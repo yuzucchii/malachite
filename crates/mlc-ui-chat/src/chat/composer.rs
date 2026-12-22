@@ -861,19 +861,15 @@ pub(super) const PANEL_PRIORITY: usize = 8;
 /// A popover drawn above everything, hanging from `origin` by `corner`, with
 /// the frost below it (down to `frost_bottom`, so the composer stays sharp).
 ///
-/// What the frost dims is out of reach while the popover is open, as behind every popup of the app: the frost is only
-/// paint, so a layer that occludes lies on the same area. The wheel beside the panel does not scroll the transcript, and
+/// What the frost dims is out of reach while the popover is open ([`mlc_ui_theme::backdrop`]). The wheel beside the panel does not scroll the transcript, and
 /// the press that closes the panel (its `on_mouse_down_out`, which goes by where the press is and not by what it hits)
 /// presses nothing. The composer below `frost_bottom` stays in use.
-fn popover(origin: Point<Pixels>, corner: Anchor, frost_bottom: Option<Pixels>, panel: impl IntoElement, window: &Window) -> AnyElement {
-    let at = |position: Point<Pixels>| anchored().position_mode(AnchoredPositionMode::Window).position(position);
-    let size = window.viewport_size();
-    let dimmed = div().debug_selector(|| "popover-dim".into()).occlude().w(size.width).h(frost_bottom.unwrap_or(size.height).clamp(px(0.), size.height));
+fn popover(origin: Point<Pixels>, corner: Anchor, frost_bottom: Option<Pixels>, panel: impl IntoElement) -> AnyElement {
+    let at = anchored().position_mode(AnchoredPositionMode::Window).position(origin);
     div()
         .absolute()
-        .child(mlc_ui_theme::frost(7, frost_bottom))
-        .child(deferred(at(Point::default()).child(dimmed)).priority(7))
-        .child(deferred(at(origin).anchor(corner).snap_to_window_with_margin(px(10.)).child(panel)).priority(PANEL_PRIORITY))
+        .child(mlc_ui_theme::backdrop(7, frost_bottom))
+        .child(deferred(at.anchor(corner).snap_to_window_with_margin(px(10.)).child(panel)).priority(PANEL_PRIORITY))
         .into_any_element()
 }
 

@@ -1082,7 +1082,7 @@ impl Explorer {
                 None => menu.disabled_item("Open in terminal (main only)"),
             };
         }
-        div().absolute().child(mlc_ui_theme::frost(7, None)).child(super::chrome::backdrop(7)).child(
+        div().absolute().child(mlc_ui_theme::backdrop(7, None)).child(
             deferred(anchored().position_mode(AnchoredPositionMode::Window).position(pos).snap_to_window_with_margin(px(10.)).child(menu))
                 .priority(8),
         )

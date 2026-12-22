@@ -780,7 +780,7 @@ impl Render for ForumWidget {
             );
         root.child(header)
             .when_some(self.options, |d, pos| {
-                d.child(options_menu(pos, self.actions(forum_id, forum.category, cx), window))
+                d.child(options_menu(pos, self.actions(forum_id, forum.category, cx)))
             })
             .when(self.searching, |d| d.child(search(&self.filter, window, cx)))
             .when_some(

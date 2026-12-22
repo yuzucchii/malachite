@@ -1315,7 +1315,7 @@ impl ChatWidget {
             .child(div().flex().flex_1().min_h_0().child(rail).child(center).child(self.reasoning(a, p, current, narrow, cx)))
             .child(footer);
         let (origin, corner) = picker_origin(self.compose.anchor.get(), p.pos, self.compose.popover.origin.get(), w.viewport_size());
-        Some(popover(origin, corner, None, panel, w))
+        Some(popover(origin, corner, None, panel))
     }
 
     /// The filter chips under the search field: one per `CapFilter`, the glyph alone until it is on (the row badges

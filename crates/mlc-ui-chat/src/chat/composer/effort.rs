@@ -462,6 +462,6 @@ impl ChatWidget {
         let origin = self.compose.popover.origin.get();
         let (at, corner) = picker::picker_origin(ui.anchor.get(), None, origin, viewport);
         // The composer stays sharp: the thumb waits there for the answer.
-        Some(popover(at, corner, origin.map(|o| o.y), panel, w))
+        Some(popover(at, corner, origin.map(|o| o.y), panel))
     }
 }

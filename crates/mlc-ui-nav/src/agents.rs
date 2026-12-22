@@ -322,7 +322,7 @@ impl Render for AgentsWidget {
             .capture_key_down(cx.listener(Self::keyboard))
             .overflow_hidden()
             .child(self.toolbar(window, cx))
-            .children(self.options.map(|position| options_menu(position, self.options(cx), window)))
+            .children(self.options.map(|position| options_menu(position, self.options(cx))))
             .when(self.rows.is_empty(), |d| d.child(self.empty(cx)))
             .when(!self.rows.is_empty() && self.view.is_wrapped(), |d| {
                 let items = (0..self.rows.len()).map(|ix| self.render_tile(ix, keyboard, cx)).collect();

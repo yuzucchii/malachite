@@ -708,7 +708,7 @@ impl ChatWidget {
             }
             panel = panel.child(head).child(list).child(footer);
         }
-        Some(popover(origin, Anchor::BottomLeft, Some(origin.y), panel, w))
+        Some(popover(origin, Anchor::BottomLeft, Some(origin.y), panel))
     }
 }
 

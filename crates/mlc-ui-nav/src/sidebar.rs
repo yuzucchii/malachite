@@ -1276,7 +1276,7 @@ impl SidebarWidget {
         menu
     }
 
-    fn render_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
         let close = cx.listener(|this, _: &(), _, cx| this.close_menu(cx));
         let m = Menu::new("nav-context-menu").min_width(px(200.));
@@ -1348,7 +1348,7 @@ impl SidebarWidget {
         } else {
             self.project_options(m, cx)
         };
-        Some(popup_menu(menu.position, px(8.), m.on_dismiss(close), window))
+        Some(popup_menu(menu.position, px(8.), m.on_dismiss(close)))
     }
 }
 
@@ -1425,7 +1425,7 @@ impl Render for SidebarWidget {
         });
         let overlay = overlay_entity(cx);
         let host_overlay = overlay.update(cx, |o, _| o.claim_fallback(me));
-        let menu = self.render_menu(window, cx);
+        let menu = self.render_menu(cx);
 
         div()
             .id("nav-sidebar")

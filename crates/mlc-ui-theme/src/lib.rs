@@ -18,7 +18,7 @@
 //! * [`assets`] embeds the fonts and the brand marks (`include_bytes!`): sub-zero stages only the
 //!   binary, nothing is read from disk. [`init`] loads the fonts once per `App`.
 //! * [`keys::label`] spells shortcuts in the platform's notation ("⌘⇧P" on macOS).
-//! * [`frost`] dims (and, with the `frost-blur` feature, blurs) the window under a popup; [`Translucency`]
+//! * [`frost`] dims (and, with the `frost-blur` feature, blurs) the window under a popup, [`backdrop`] also blocks it; [`Translucency`]
 //!   makes the pane surfaces see-through over the window vibrancy (the module doc of `frost` has the why).
 //! * [`Theme::desktop_for`] applies zoom and high contrast; [`Theme::frame`] tints the window frame
 //!   over the OS blur.
@@ -38,7 +38,7 @@ pub fn dialog_bounds(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
     )
 }
 mod frost;
-pub use frost::{Floors, ReduceEffects, Translucency, frost, refresh_surfaces, shade_for};
+pub use frost::{Floors, ReduceEffects, Translucency, backdrop, frost, refresh_surfaces, shade_for};
 
 use gpui::{App, Global, Hsla, Pixels, SharedString, px, rgb, rgba};
 use std::sync::atomic::{AtomicU8, Ordering};
