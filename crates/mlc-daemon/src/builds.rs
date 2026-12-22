@@ -211,10 +211,11 @@ async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Mine, only: Option<&Pat
                 mine.packed.lock().remove(&folder);
             }
             Ok((Err(Error::NoSpace { needs, free }), _)) => anyhow::bail!(
-                "the build in {} is compressed to save space, and restoring it needs {:.1} GB while {:.1} GB are free on this disk. Nothing was run. Tell the owner that the disk is full",
+                "the build in {} is compressed to save space, and restoring it needs {:.1} GB while {:.1} GB are free on this disk. Nothing was run. Tell the owner: they make room, or delete this build with `mlc storage builds delete {}`, and it is built again",
                 folder.display(),
                 gb(needs),
-                gb(free)
+                gb(free),
+                ctx.agent
             ),
             Ok((Err(e), _)) => {
                 tracing::warn!("unpack {}: {e}", folder.display());

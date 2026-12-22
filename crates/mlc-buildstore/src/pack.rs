@@ -58,6 +58,9 @@ struct Part {
     len: usize,
 }
 
+/// The bytes of a part, and the hash and length of each of its pieces.
+type Read = (Vec<u8>, Vec<(Hash, u32)>);
+
 struct New {
     raw: Vec<u8>,
     pieces: Vec<Place>,
@@ -255,7 +258,7 @@ impl Store {
                 size += p.len as u64;
                 batch.push(p);
             }
-            let read: Vec<(Vec<u8>, Vec<(Hash, u32)>)> = pool.install(|| batch.par_iter().map(|p| read_part(&tree::path_in(job.folder, &tree.entries[p.entry].path), p, job.folder)).collect::<Result<_>>())?;
+            let read: Vec<Read> = pool.install(|| batch.par_iter().map(|p| read_part(&tree::path_in(job.folder, &tree.entries[p.entry].path), p, job.folder)).collect::<Result<_>>())?;
             let mut full = Vec::new();
             {
                 let db = self.db.lock();
@@ -354,7 +357,7 @@ fn parts(tree: &Tree) -> Vec<Part> {
     out
 }
 
-fn read_part(path: &Path, p: &Part, folder: &Path) -> Result<(Vec<u8>, Vec<(Hash, u32)>)> {
+fn read_part(path: &Path, p: &Part, folder: &Path) -> Result<Read> {
     let f = File::open(path).map_err(at(path))?;
     sys::uncached(&f);
     let mut data = vec![0u8; p.len];

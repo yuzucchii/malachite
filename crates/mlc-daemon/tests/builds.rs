@@ -250,6 +250,29 @@ async fn scenario(dir: &Path) {
     assert!(out.contains("module.exports = 1"), "{out}");
     assert!(r.packages().exists() && !r.target().join("debug").exists(), "only the folder it looked into");
 
+    // ── Claude Code runs its tools itself: they are there when it is told that it may ──
+    r.ask(BuildsRequest::Compress { agent: None }).await;
+    let may = |name: &str, input: Value| r.c.call(Request::AuthorizeTool { agent: r.agent.id, name: name.into(), input });
+    may("Bash", json!({"command": "cat Cargo.toml"})).await.unwrap();
+    assert!(!r.target().exists() && !r.packages().exists());
+    may("Read", json!({"file_path": "web/node_modules/left-pad/index.js"})).await.unwrap();
+    assert!(!r.target().exists() && r.packages().exists());
+    may("Bash", json!({"command": "sh build.sh"})).await.unwrap();
+    assert!(r.target().join("debug/app").exists());
+
+    // ── an agent at work keeps its builds, and it is said ──
+    let (out, ()) = tokio::join!(r.bash("sh build.sh && touch working && sleep 3"), async {
+        let working = r.daemon.workdir(r.cat.id, r.agent.id).join("working");
+        wait_until("the agent works", || working.exists()).await;
+        let st = r.ask(BuildsRequest::Compress { agent: None }).await;
+        assert!(packed(&st).is_empty() && st.kept == ["worker is at work: its builds are compressed when it rests."], "{st:?}");
+        let of_one = r.c.call(Request::Builds(BuildsRequest::Compress { agent: Some(r.agent.id) })).await;
+        assert!(of_one.is_err());
+        assert!(r.c.call(Request::Builds(BuildsRequest::Delete { agents: vec![r.agent.id] })).await.is_err());
+        assert!(r.target().join("debug/app").exists() && r.packages().exists());
+    });
+    assert!(out.contains("nothing to do"), "{out}");
+
     // ── a restart keeps them packed, and they come back after it ──
     r.ask(BuildsRequest::Compress { agent: None }).await;
     r.daemon.shutdown().await;

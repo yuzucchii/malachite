@@ -30,6 +30,14 @@ pub struct Sample {
 
 const PART: u64 = 4 << 20;
 
+/// Bytes of a file from a place on, and whether they are only for speed.
+struct Part {
+    path: PathBuf,
+    off: u64,
+    len: u64,
+    only_speed: bool,
+}
+
 /// Compress about `budget` bytes of the folders' files at both levels. What repeats is in the sample as often as it is
 /// there: files with the same path in their folder, and files of the same length, are taken together or not at all.
 /// Repeats inside files of other lengths (an object and the library around it) are not seen, so a build with many of
@@ -50,13 +58,13 @@ pub fn estimate(folders: &[Folder<'_>], budget: u64, levels: (i32, i32), threads
             alike.add(e.path, len);
         }
     }
-    // (files alike, part) → all that have it, and whether only for speed.
-    let mut parts: HashMap<[u8; 32], Vec<(PathBuf, u64, u64, bool)>> = HashMap::new();
+    // (files alike, place) → all that have it.
+    let mut parts: HashMap<[u8; 32], Vec<Part>> = HashMap::new();
     for (i, (path, len, only_speed)) in files.into_iter().enumerate() {
         let name = alike.name(i).to_vec();
         for off in (0..len).step_by(PART as usize) {
             let key = blake3::Hasher::new().update(&name).update(&off.to_le_bytes()).finalize();
-            parts.entry(*key.as_bytes()).or_default().push((path.clone(), off, PART.min(len - off), only_speed));
+            parts.entry(*key.as_bytes()).or_default().push(Part { path: path.clone(), off, len: PART.min(len - off), only_speed });
         }
     }
     // The hash of a name says nothing about what is in it: taking the smallest is taking at random.
@@ -68,7 +76,7 @@ pub fn estimate(folders: &[Folder<'_>], budget: u64, levels: (i32, i32), threads
             break;
         }
         let some = parts.remove(&k).unwrap_or_default();
-        out.read += some.iter().map(|(_, _, len, _)| len).sum::<u64>();
+        out.read += some.iter().map(|p| p.len).sum::<u64>();
         taken.extend(some);
     }
     let pool = crate::pool(threads, true)?;
@@ -79,10 +87,10 @@ pub fn estimate(folders: &[Folder<'_>], budget: u64, levels: (i32, i32), threads
         let read: Vec<(Vec<u8>, bool)> = pool.install(|| {
             batch
                 .par_iter()
-                .filter_map(|(path, off, len, speed)| {
-                    let mut b = vec![0; *len as usize];
+                .filter_map(|p| {
+                    let mut b = vec![0; p.len as usize];
                     // A build may go on: what is gone meanwhile is not in the sample.
-                    std::fs::File::open(path).and_then(|f| f.read_exact_at(&mut b, *off)).ok().map(|()| (b, *speed))
+                    std::fs::File::open(&p.path).and_then(|f| f.read_exact_at(&mut b, p.off)).ok().map(|()| (b, p.only_speed))
                 })
                 .collect()
         });

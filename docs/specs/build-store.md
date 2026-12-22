@@ -108,7 +108,7 @@ Measured 2026-12-22 on the owner's Mac (10 cores, 16 GB) under the load of other
 | global `node_modules`, 72,105 files | 957 | 148 (6.5×) | 16.3 s / 8.2 s |
 | the same packages, agent 2 | 957 | **0 more** (13×) | 14.3 s / 9.8 s |
 | a fresh Python `.venv` | 14 | 3.8 (3.6×) | 0.2 s / 0.2 s |
-@@BIG@@
+| a debug build of everything with all tests, 82,908 files | 30,768 | 8,452 (3.6×) | 130 s / not measured (too little free space, and the store said so) |
 
 Memory: at most 380 MB while packing, the same while unpacking.
 
@@ -120,8 +120,8 @@ Memory: at most 380 MB while packing, the same while unpacking.
 * **APFS's own compression** (`ditto --hfsCompression`) made 1,893 MB of the release build (2.7×) in 27 s, and reading all files
   took 11.0 s instead of 3.9 s. It would be simpler, but it saves less than half as much for one build, shares nothing between
   agents, and makes every read of a build in use slower. The store is used for everything.
-* **Estimates from 128 MB**: two debug builds 332 (really 303), one 293 (227), the packages 156 (137), the release build
-  1,304 (888).
+* **Estimates from 128 MB**: two debug builds 332 MB (really 303), one 293 (227), the packages 156 (137), the large debug build
+  8,837 (8,355), the release build 1,304 (872).
 
 Tried with the real tools after packing and unpacking: `cargo build` compiles nothing (`tests/cargo.rs`, also without
 `incremental`), `npm install` says "up to date", `pip` in the environment works, `swift build` finds nothing to do in a `.build`
