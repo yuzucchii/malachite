@@ -395,6 +395,12 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn save_requests(&self, _ctx: &AgentCtx, _requests: String) {}
     /// What [`Self::save_requests`] was last given. Default: nothing (the agent then reads its room).
     async fn load_requests(&self, _ctx: &AgentCtx) -> Option<String> { None }
+    /// Keep the messages that wait behind the running turn of a chat agent (its own JSON, whole each time; `None`:
+    /// nothing waits). A stop writes them into its requests; after a crash this is all that tells of them.
+    /// Default: nothing.
+    async fn save_waiting(&self, _ctx: &AgentCtx, _waiting: Option<String>) {}
+    /// What [`Self::save_waiting`] was last given. Default: nothing.
+    async fn load_waiting(&self, _ctx: &AgentCtx) -> Option<String> { None }
     /// Was this message deleted? (Its files are then not sent again.) Default: no.
     async fn message_deleted(&self, _ctx: &AgentCtx, _message: MessageId) -> bool { false }
 

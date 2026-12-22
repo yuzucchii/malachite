@@ -475,6 +475,25 @@ fn take_command(cmd: Option<AgentCommand>, queue: &mut VecDeque<UserInput>, toke
     false
 }
 
+/// The inputs behind the running turn, stored while they wait (chat agents): they live in this task alone, and a crash
+/// would lose them.
+struct Behind {
+    on: bool,
+    running: Option<crate::asks::Ask>,
+    /// Something may be stored (at the start: by the process before).
+    stored: bool,
+}
+
+impl Behind {
+    async fn store(&mut self, env: &dyn AgentEnv, ctx: &AgentCtx, queue: &VecDeque<UserInput>) {
+        let waiting = if self.on { crate::asks::waiting(self.running.as_ref(), queue.iter(), ctx) } else { None };
+        if self.on && (self.stored || waiting.is_some()) {
+            self.stored = waiting.is_some();
+            env.save_waiting(ctx, waiting).await;
+        }
+    }
+}
+
 async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand>, done: watch::Sender<bool>) {
     let shared = runner.core.shared.clone();
     let env = runner.core.env.clone();
@@ -486,6 +505,7 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
     let idle_stop = runner_idle_stop(idle.as_ref());
     // When the idle backend process is stopped (set while nothing runs).
     let mut idle_deadline: Option<tokio::time::Instant> = None;
+    let mut behind = Behind { on: matches!(idle.as_ref().map(|r| &r.kind), Some(Kind::Chat(_))), running: None, stored: true };
 
     loop {
         if running.is_none() {
@@ -500,6 +520,11 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 let r = idle.take().expect("runner is idle");
                 let tok = CancelToken::new();
                 let queued: Vec<MessageId> = queue.iter().filter_map(|q| q.message).collect();
+                let ctx = r.core.ctx();
+                behind.running = crate::asks::Ask::untaken(&input, &ctx);
+                if !queue.is_empty() {
+                    behind.store(&*env, &ctx, &queue).await;
+                }
                 token = Some(tok.clone());
                 *shared.cancel.lock() = Some(tok.clone());
                 idle_deadline = None;
@@ -522,8 +547,13 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
 
         tokio::select! {
             cmd = rx.recv(), if !stopping => {
+                let waited = queue.len();
                 if take_command(cmd, &mut queue, token.as_ref(), &shared, &*env) {
                     stopping = true;
+                }
+                if queue.len() > waited && running.is_some() {
+                    let ctx = AgentCtx::from_info(&shared.info.lock());
+                    behind.store(&*env, &ctx, &queue).await;
                 }
             },
             r = async { running.as_mut().expect("running").await }, if running.is_some() => {
@@ -532,6 +562,10 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 token = None;
                 shared.begun.store(false, Ordering::SeqCst);
                 *shared.cancel.lock() = None;
+                behind.running = None;
+                if queue.is_empty() {
+                    behind.store(&*env, &r.core.ctx(), &queue).await;
+                }
                 let finish = shared.finish.lock().take();
                 if let Some(summary) = finish {
                     r.finish_task(summary).await;
@@ -572,6 +606,8 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
         && !queue.is_empty()
     {
         crate::chat::inputs_dropped(core, st, &queue).await;
+        behind.running = None;
+        behind.store(&*env, &core.ctx(), &VecDeque::new()).await;
     }
 
     if let Some(mut r) = idle {

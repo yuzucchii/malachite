@@ -356,6 +356,65 @@ async fn a_request_that_waited_when_mlcd_stopped_is_done_after_the_one_that_was_
     r.agent.stop().await;
 }
 
+/// mlcd is gone at once: only what was stored before is there.
+async fn crash(r: &mut Room1) {
+    let (requests, waiting) = (r.h.env.requests.lock().clone(), r.h.env.waiting.lock().clone());
+    r.restart(true).await;
+    assert_eq!(*r.h.env.waiting.lock(), None, "a stop leaves nothing waiting: it is in the requests");
+    (*r.h.env.requests.lock(), *r.h.env.waiting.lock()) = (requests, waiting);
+}
+
+#[tokio::test]
+async fn a_message_that_waited_when_mlcd_crashed_is_done_after_the_one_that_was_cut() {
+    let mut r = Room1::new(painter());
+    let (a, b) = (r.file("first.png"), r.file("second.png"));
+    r.model.then(makes(&["zero.jpg"])).then(Reply::Hang(vec![]));
+    r.owner("a shoe", &[]).await;
+    r.post(Author::Human, "a hat", &[a]);
+    r.asked(2).await;
+    r.post(Author::Agent(AgentId::new()), "a coat", &[b]);
+    let c = r.file("third.png");
+    r.post(Author::Agent(AgentId::new()), "a glove", &[c]);
+    for _ in 0..500 {
+        if r.h.env.waiting.lock().as_ref().is_some_and(|w| w.contains("a glove")) { break; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    crash(&mut r).await;
+    r.model.then(makes(&["hat.jpg"])).then(makes(&["coat.jpg"])).then(makes(&["glove.jpg"]));
+    goes_on(&mut r, CUT_SHORT_NOTICE).await;
+    let reqs: Vec<Vec<Turn>> = r.model.requests.lock()[2..].iter().map(|q| q.turns.clone()).collect();
+    assert_eq!(reqs.len(), 3, "each once: {reqs:?}");
+    for (turns, (file, text)) in reqs.iter().zip([("first.png", "a hat"), ("second.png", "a coat"), ("third.png", "a glove")]) {
+        assert!(all_words(turns).contains(text), "{turns:?}");
+        assert_eq!(all_files(turns), [file], "{turns:?}");
+    }
+    // Everything is done: nothing comes again, now or after the next crash.
+    assert_eq!(*r.h.env.waiting.lock(), None);
+    crash(&mut r).await;
+    goes_on(&mut r, CUT_SHORT_NOTICE).await;
+    assert_eq!(r.model.calls(), 5);
+    r.agent.stop().await;
+
+    // One that began since it was written down is not done twice; a model with tools has them all too.
+    let mut r = Room1::new(worker());
+    r.model.then(Reply::Hang(vec![])).then(Reply::Hang(vec![]));
+    r.post(Author::Human, "a hat", &[]);
+    r.asked(1).await;
+    r.post(Author::Human, "a coat", &[]);
+    r.post(Author::Human, "a glove", &[]);
+    for _ in 0..500 {
+        if r.h.env.waiting.lock().as_ref().is_some_and(|w| w.contains("a glove")) { break; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    r.agent.cancel();
+    r.asked(2).await;
+    crash(&mut r).await;
+    goes_on(&mut r, CUT_SHORT_NOTICE).await;
+    let t = all_words(&r.model.last());
+    assert!(t.matches("a coat").count() == 1 && t.matches("a glove").count() == 1, "{t}");
+    r.agent.stop().await;
+}
+
 #[tokio::test]
 async fn files_that_come_again_keep_to_the_limits_and_a_new_one_goes_first() {
     let mut r = Room1::new(worker());

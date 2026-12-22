@@ -320,6 +320,8 @@ impl AgentEnv for DaemonEnv {
     async fn notices_taken(&self, ctx: &AgentCtx) -> Vec<MessageId> { crate::resume::notices(&self.core, ctx.agent) }
 
     async fn save_requests(&self, ctx: &AgentCtx, requests: String) { crate::resume::save_requests(&self.core, ctx.agent, requests) }
+    async fn save_waiting(&self, ctx: &AgentCtx, waiting: Option<String>) { crate::resume::save_waiting(&self.core, ctx.agent, waiting) }
+    async fn load_waiting(&self, ctx: &AgentCtx) -> Option<String> { crate::resume::load_waiting(&self.core, ctx.agent) }
     async fn load_requests(&self, ctx: &AgentCtx) -> Option<String> { crate::resume::load_requests(&self.core, ctx.agent) }
     async fn message_deleted(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.core.live_message(message).is_none() && matches!(self.core.store.get_message(message), Ok(None)) }
 

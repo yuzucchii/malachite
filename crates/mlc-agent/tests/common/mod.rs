@@ -48,6 +48,8 @@ pub struct FakeEnv {
     pub media: FakeMedia,
     /// What `save_requests` stored (a test takes it away to see a conversation from before it was kept).
     pub requests: Mutex<Option<String>>,
+    /// What `save_waiting` stored.
+    pub waiting: Mutex<Option<String>>,
     /// What `message_deleted` says yes to.
     pub deleted: Mutex<Vec<MessageId>>,
 }
@@ -232,6 +234,7 @@ pub fn harness() -> Harness {
         fake: FakeSkills::default(),
         media: FakeMedia::default(),
         requests: Mutex::new(None),
+        waiting: Mutex::new(None),
         deleted: Mutex::new(vec![]),
     });
     Harness { env, events, perms, info }
@@ -419,6 +422,8 @@ impl AgentEnv for FakeEnv {
     }
 
     async fn save_requests(&self, _ctx: &AgentCtx, requests: String) { *self.requests.lock() = Some(requests); }
+    async fn save_waiting(&self, _ctx: &AgentCtx, waiting: Option<String>) { *self.waiting.lock() = waiting; }
+    async fn load_waiting(&self, _ctx: &AgentCtx) -> Option<String> { self.waiting.lock().clone() }
     async fn load_requests(&self, _ctx: &AgentCtx) -> Option<String> { self.requests.lock().clone() }
     async fn message_deleted(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.deleted.lock().contains(&message) }
 

@@ -7,7 +7,9 @@
 //! * A model that only makes images gets the picture that a request without one is about ([`Asks::pictures_for`]).
 //!
 //! The list is stored through `AgentEnv::save_requests` when a turn begins and ends, so it survives a crash; without a
-//! stored one it is read from the room ([`Asks::from_room`]).
+//! stored one it is read from the room ([`Asks::from_room`]). The messages that wait behind a running turn are stored
+//! while they wait ([`waiting`]): a stop writes them into the list, and after a crash they are read from there, so that
+//! the agent goes on with them too.
 
 use crate::actor::{Core, UserInput};
 use crate::env::AgentCtx;
@@ -57,6 +59,15 @@ impl Ask {
     fn new(message: Option<MessageId>, author: Author, text: String, files: Vec<Attachment>) -> Ask {
         let version = version_in(&text);
         Ask { message, author, text, files, made: vec![], version, started: false, dropped: false, done: false, refused: false, live: false }
+    }
+    /// An input that no turn has taken. None for a "go on" of the system: it asks for nothing itself.
+    pub fn untaken(input: &UserInput, ctx: &AgentCtx) -> Option<Ask> {
+        if input.author == Author::System && is_continue_notice(&input.text) {
+            return None;
+        }
+        let mut a = Ask::new(input.message, input.author, input.turn_text(ctx.agent, ctx.room), input.attachments.clone());
+        a.dropped = true;
+        Some(a)
     }
     pub fn has_picture(&self) -> bool { self.files.iter().any(is_image) }
     fn finish(&mut self) {
@@ -141,12 +152,20 @@ impl Asks {
 
     /// An input no turn took: the agent is being stopped.
     pub fn dropped(&mut self, input: &UserInput, ctx: &AgentCtx) {
-        if input.author == Author::System && is_continue_notice(&input.text) {
-            return;
+        if let Some(a) = Ask::untaken(input, ctx) {
+            self.push(a);
         }
-        let mut a = Ask::new(input.message, input.author, input.turn_text(ctx.agent, ctx.room), input.attachments.clone());
-        a.dropped = true;
-        self.push(a);
+    }
+
+    /// What waited when mlcd was gone without a stop. One a turn has taken since it was written down is known already,
+    /// and one that is handed over again gets a turn of its own (`own_turn`).
+    fn crashed_with(&mut self, waiting: Vec<Ask>, own_turn: &[MessageId]) {
+        for a in waiting {
+            let taken = |b: &Ask| b.message == a.message && (b.started || b.dropped || b.done);
+            if a.message.is_some_and(|m| !own_turn.contains(&m)) && !self.list.iter().any(taken) {
+                self.push(a);
+            }
+        }
     }
 
     /// Request `i` and, before it, the unfinished ones it goes on with (oldest first): its author's own, and for a
@@ -347,12 +366,33 @@ pub(crate) fn files_of(parts: &[Part]) -> impl Iterator<Item = &Attachment> {
 /// The requests as they were stored, else as `room` tells them (the messages the conversation is built from).
 /// `own_turn`: messages that get a turn of their own.
 pub(crate) async fn load(core: &Core, ctx: &AgentCtx, room: &[Message], own_turn: &[MessageId]) -> Asks {
-    if let Some(stored) = core.env.load_requests(ctx).await {
-        match serde_json::from_str::<Vec<Ask>>(&stored) {
-            Ok(list) => return Asks { list, ..Default::default() },
-            Err(e) => tracing::warn!("agent {}: what it was asked could not be read ({e}); reading its room", ctx.agent),
+    let read = |what: &str, stored: String| match serde_json::from_str::<Vec<Ask>>(&stored) {
+        Ok(list) => Some(list),
+        Err(e) => {
+            tracing::warn!("agent {}: {what} could not be read: {e}", ctx.agent);
+            None
         }
+    };
+    let mut asks = match core.env.load_requests(ctx).await.and_then(|s| read("what it was asked", s)) {
+        Some(list) => Asks { list, ..Default::default() },
+        None => {
+            let msgs: Vec<&Message> = room.iter().filter(|m| !own_turn.contains(&m.id)).collect();
+            Asks::from_room(&msgs, ctx, &core.env.notices_taken(ctx).await)
+        }
+    };
+    if let Some(waiting) = core.env.load_waiting(ctx).await.and_then(|s| read("what waited for it", s)) {
+        asks.crashed_with(waiting, own_turn);
     }
-    let msgs: Vec<&Message> = room.iter().filter(|m| !own_turn.contains(&m.id)).collect();
-    Asks::from_room(&msgs, ctx, &core.env.notices_taken(ctx).await)
+    asks
+}
+
+/// The inputs that wait, as they are stored: the one of the running turn too, which may not have written down yet that
+/// it took it.
+pub(crate) fn waiting<'a>(running: Option<&'a Ask>, queue: impl Iterator<Item = &'a UserInput>, ctx: &AgentCtx) -> Option<String> {
+    let behind: Vec<Ask> = queue.filter_map(|i| Ask::untaken(i, ctx)).filter(|a| a.message.is_some()).collect();
+    if behind.is_empty() {
+        return None;
+    }
+    let all: Vec<&Ask> = running.filter(|a| a.message.is_some()).into_iter().chain(&behind).collect();
+    serde_json::to_string(&all).ok()
 }

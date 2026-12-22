@@ -117,7 +117,7 @@ impl Daemon {
         // ── store + crash recovery ──
         let db = cfg.db_path();
         let store = tokio::task::spawn_blocking(move || Store::open(&db)).await??;
-        let interrupted = store.finish_streaming_messages(&MessageStatus::Failed { error: "interrupted: the daemon stopped".into() })?;
+        let interrupted = store.finish_streaming_messages(&MessageStatus::Failed { error: spawn::INTERRUPTED.into() })?;
         if !interrupted.is_empty() {
             tracing::info!("marked {} interrupted streaming message(s) as failed", interrupted.len());
         }

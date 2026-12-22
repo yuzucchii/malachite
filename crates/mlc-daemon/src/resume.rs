@@ -8,7 +8,8 @@
 //! What an agent was told in the system's name (this "continue", a workflow's report, a merge that waits) is kept as
 //! `agent.<id>.notices`: a chat agent's conversation is rebuilt from its room, where such a message looks like any
 //! notice for people ([`notices`]), and the workflow engine reads there whether its report was taken ([`taken_at`]).
-//! What a chat agent was asked, and whether it finished it, is kept as `agent.<id>.asks` ([`save_requests`]).
+//! What a chat agent was asked, and whether it finished it, is kept as `agent.<id>.asks` ([`save_requests`]), and what
+//! waits behind its running turn as `agent.<id>.waiting` ([`save_waiting`]): after a crash its agent does that too.
 
 use crate::core::Core;
 use mlc_protocol::usage::CUT_SHORT_NOTICE as CONTINUE;
@@ -163,8 +164,37 @@ pub(crate) fn load_requests(core: &Core, agent: AgentId) -> Option<String> {
     core.store.get_setting(&requests_key(agent)).ok().flatten()?.as_str().map(str::to_string)
 }
 
+fn waiting_key(agent: AgentId) -> String { format!("agent.{agent}.waiting") }
+
+/// The messages behind the running turn of `agent`, as its loop writes them down (`None`: nothing waits).
+pub(crate) fn save_waiting(core: &Core, agent: AgentId, waiting: Option<String>) {
+    let stored = match waiting {
+        Some(w) => core.store.set_setting(&waiting_key(agent), &serde_json::Value::String(w)),
+        None => core.store.delete_setting(&waiting_key(agent)).map(|_| ()),
+    };
+    if let Err(e) = stored {
+        tracing::warn!("agent {agent:?}: could not remember what waits for it: {e}");
+    }
+}
+
+pub(crate) fn load_waiting(core: &Core, agent: AgentId) -> Option<String> {
+    core.store.get_setting(&waiting_key(agent)).ok().flatten()?.as_str().map(str::to_string)
+}
+
+/// After a crash: a message waited for `agent` that no turn has taken since.
+fn left_waiting(core: &Core, agent: AgentId) -> bool {
+    #[derive(Deserialize)]
+    struct Waits {
+        message: MessageId,
+    }
+    let Some(waiting) = load_waiting(core, agent).and_then(|w| serde_json::from_str::<Vec<Waits>>(&w).ok()) else { return false };
+    let taken = load_requests(core, agent).and_then(|r| serde_json::from_str::<Vec<serde_json::Value>>(&r).ok()).unwrap_or_default();
+    waiting.iter().any(|w| !taken.iter().any(|a| a.get("message") == Some(&serde_json::json!(w.message))))
+}
+
 /// The conversation of `agent` was cleared.
 pub(crate) fn forget_requests(core: &Core, agent: AgentId) {
+    save_waiting(core, agent, None);
     if let Err(e) = core.store.delete_setting(&requests_key(agent)) {
         tracing::debug!("forget what agent {agent:?} was asked: {e}");
     }
@@ -206,6 +236,8 @@ pub(crate) fn continue_cut_short(core: &Arc<Core>, interrupted: &[Message]) {
         Author::Agent(id) => Some(id),
         _ => None,
     }));
+    // Its turn had ended and the next one not begun, or the crash came before a word of it was shown.
+    ids.extend(core.agents.read().keys().copied().filter(|a| left_waiting(core, *a)).collect::<Vec<_>>());
     // Those that had just finished their task, whether their turn was cut or had ended a moment before.
     let online: Vec<AgentId> = core.agents.read().keys().copied().collect();
     for id in online.into_iter().chain(ids.iter().copied()).collect::<BTreeSet<_>>() {
@@ -221,6 +253,8 @@ pub(crate) fn continue_cut_short(core: &Arc<Core>, interrupted: &[Message]) {
         core.publish(Event::MessageCreated(crate::agents::text_message(info.category, info.room, Author::Agent(id), &crate::spawn::finish_text(&summary))));
         tracing::info!("restart: {} had finished its task", info.spec.name);
     }
+    crate::spawn::restore_requests(core, &ids);
+    let mut told = BTreeSet::new();
     for id in ids {
         let Ok(info) = core.agent_info(id) else { continue };
         if !matches!(info.state, AgentState::Idle) || core.agent_rt(id).is_none() {
@@ -230,11 +264,16 @@ pub(crate) fn continue_cut_short(core: &Arc<Core>, interrupted: &[Message]) {
         if crate::workflow::room::works(core, &info) {
             continue;
         }
-        let msg = crate::agents::text_message(info.category, info.room, Author::System, CONTINUE);
+        let text = format!("{CONTINUE}{}", crate::spawn::still_open(core, id));
+        let msg = crate::agents::text_message(info.category, info.room, Author::System, &text);
         core.publish(Event::MessageCreated(msg.clone()));
-        let reached = core.deliver(&info, &msg, CONTINUE, mlc_protocol::mention::MentionRole::Routed, Vec::new(), Vec::new());
+        let reached = core.deliver(&info, &msg, &text, mlc_protocol::mention::MentionRole::Routed, Vec::new(), Vec::new());
         tracing::info!("restart: {} told to continue its cut-short turn (reached: {reached})", info.spec.name);
+        if reached {
+            told.insert(id);
+        }
     }
+    crate::spawn::resume_requests(core, &told);
 }
 
 #[cfg(test)]
