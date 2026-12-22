@@ -27,7 +27,7 @@ use gpui::{
 };
 use mlc_protocol::{AgentId, AgentInfo, CategoryId, Lifecycle, Room};
 use mlc_ui_kit::{
-    Button, ButtonSize, IconButton, InputEvent, Select, SelectEvent, SelectOption, TabItem, Tabs, TabsVariant, TextInput, Tooltip, icons,
+    Button, ButtonSize, IconButton, InputEvent, ScrollExt as _, Select, SelectEvent, SelectOption, TabItem, Tabs, TabsVariant, TextInput, Tooltip, icons,
 };
 use mlc_ui_nav::{AgentActivity, DialogRequest, agent_label_long, open_dialog};
 use mlc_ui_state::{AppStore, QueueMode, QueueSnapshot, StoreEvent, StoreState, Surface, show_menu};
@@ -492,7 +492,7 @@ impl Render for Orchestration {
         let t = cx.theme();
         let c = &t.colors;
         let s = self.store.read(cx);
-        let root = mlc_ui_kit::panel::body(cx).id("orchestration").role(Role::Group).aria_label("Agent orchestration").overflow_y_scroll();
+        let root = mlc_ui_kit::panel::body(cx).scroll_y("orchestration").role(Role::Group).aria_label("Agent orchestration");
         let Some(project) = self.active.and_then(|id| s.category(id)) else {
             return root.child(if self.pinned.is_some() { "Pinned project unavailable" } else { "Open a project to coordinate agents." });
         };
