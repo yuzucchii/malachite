@@ -1242,6 +1242,19 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   (`MarkdownDoc::code`, tabs expanded); the Markdown element draws those spans and never highlights while
   rendering. Fences of 4..=200 lines get line numbers, `diff` / `diff:path` fences render as diffs, and copy and the
   code menu copy the code as written.
+  `select` is the one way text to read is selected and copied (GPUI has none). A `SelectText` draws a text; an `area` is
+  what one selection runs across: it keeps what its last frame drew (rows, texts, their `TextLayout`), hears the mouse
+  and paints between background and letters. The selection itself lives per window and is anchored to content (row key,
+  which text of the row, byte), never to pixels, so rows may leave the screen, move or grow under it. Around a list,
+  each row is a `unit` and `Rows` answers for the rows that are not on screen; those whose texts are only known by
+  building them are asked for their layout (not measured, not drawn) in the next frame, and the copy is written then.
+  A move notifies the one view that shows the area, and only when the end lands on another character. `auto_area` is an
+  area only where none is around: a `CodeBlock` or `Markdown` is selectable anywhere. The chat, diffs, the file preview and
+  the terminal are areas of rows. `ground` is room that belongs to
+  texts (a gutter, between paragraphs), `solid` a control over text, `scroller` an inner scroll container that follows
+  a drag. Text to read outside of these: `select::words(id, text)` or `Label::selectable(id)`, not a bare string.
+  cmd-C and cmd-A mean the text if the owner was there last, else the input with the focus (`select::leave`). Tests
+  point at words with `select::probe`.
 * **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`, `toolbar`). `WidgetRegistry` Global maps a
   kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`, a tab glyph (`set_icon`) and
   `KindTraits` (`min_size`, `tool`, `frameless`, `hidden_from_launcher`, `keywords`; `register_with` /
