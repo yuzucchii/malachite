@@ -86,6 +86,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::Quiesce { deadline_ms } => return crate::quiesce::quiesce(core, deadline_ms).await,
         Request::Resume => {
             crate::quiesce::resume(core);
+            crate::workflow::poke(core);
             Response::Ok
         }
         req @ (Request::UpdateStatus
@@ -420,6 +421,10 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 }
                 if key == lifecycle::MAX_ONLINE_SETTING {
                     core.apply_online_cap().await;
+                }
+                if key == lifecycle::MAX_ONLINE_SETTING || key.starts_with("agents.pragma.") || key.starts_with("agents.spawn.") {
+                    // A running workflow may start more workers now (pragma.md §4.4).
+                    crate::workflow::poke(core);
                 }
                 if key.starts_with("updates.") {
                     // The update status embeds these settings: an open Updates page must see the change.

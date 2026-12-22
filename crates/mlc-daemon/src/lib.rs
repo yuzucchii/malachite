@@ -175,9 +175,9 @@ impl Daemon {
         updates::start(&core);
         defaults::start(&core);
         catalog::start(&core); // providers §4: the OpenRouter catalog refresh
-        workflow::start(&core); // workflows: picks up what a restart left
         skills::start(&core); // skills: staging cleanup, held-card recovery, owed deliveries
         resume::continue_cut_short(&core, &interrupted);
+        workflow::start(&core); // workflows: goes on where a restart cut them (after the cut-short workers were told to continue)
         watch::start(&core); // autonomy §2.3: the event loop and tick of watches, goals and nudges
         approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
         let gc_sched = gc::start(&core);
