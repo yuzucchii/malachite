@@ -529,6 +529,7 @@ while mlcd holds it. Without a lock file it only warns.
 | Intent | Request → response | CLI | Backed by |
 |---|---|---|---|
 | Undo the last change on a branch | `VcsUndo { category, branch: Option<String> }` → `Response::Undone { head: ChangesetInfo }` | `mlc vcs undo <project> [branch]` (default `main`) | `Repo::undo` |
+| Undo one change, also when more came since | `UndoChange { category, branch, change }` → `Response::Undone` | `mlc vcs undo <project> [branch] --change <id>` | `Repo::undo_change` |
 | See recently deleted branches | `DeletedBranches { category }` → `Response::DeletedBranches(Vec<DeletedBranch>)` | `mlc vcs deleted <project>` | `Repo::deleted_branches` |
 | Recover a deleted branch | `RecoverBranch { category, name }` → `Response::BranchRecovered(BranchInfo)` | `mlc vcs recover <project> <branch>` | `Repo::recover_branch` |
 

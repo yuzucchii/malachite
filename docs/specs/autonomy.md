@@ -414,7 +414,7 @@ button.
 | Plan (`submit_plan`) | **Approve as written**. The agent may set `if_no_answer: "reject"` on a risky plan. |
 | Question (`ask_user`) | Each question's `recommended` answer (the new name of the existing `default`). For a choice without one, the first option; for free text without one: "No answer: decide yourself and say what you assumed." |
 | Skill grant | **None.** It is never decided by timeout, because a load can't be undone. It stays pending, and the agent is not blocked (§5.4). |
-| Merge conflict | None. The merge is a person's action, and no agent waits on it. |
+| Merge conflict | None. An agent settles its own merges without asking; a merge a person started waits for the person. A landing on `main` (workspace-write) that nobody answers is not done: the work stays on its branch. |
 
 ### 5.3 On expiry
 
@@ -546,7 +546,7 @@ daemon services list), release build, restart mlcd, relaunch, and check live wit
     measures pending prompts from that moment.
 19. The recommended option for an asked command is Allow once. Strict, outside-the-workspace, network and
     unknown-tool prompts recommend Deny. Plans recommend Approve unless the agent sets `if_no_answer: "reject"`.
-20. Skill grants and merge prompts are never decided by timeout.
+20. Skill grants are never decided by timeout, and a landing on `main` is never allowed by one.
 21. A tool call still waiting after 2 minutes returns HELD to the agent, so it keeps working. A later allow sends
     "run it now" and a one-use ticket valid for 1 hour.
 22. Plans can be pre-approved per agent (`ask|next|always`). Pre-approved plans are still posted as cards.
@@ -580,7 +580,7 @@ it is fixed rules (parsers, templates, watches: instant, free, predictable), hal
 * The coordinator's prompt (P3, `prompt.rs`) is rewritten for this job: read the digest, decide the next step,
   use `goal_set`/`nudge_agent`/`assign_task`, keep messages short. A fallback rule from the owner: when a worker
   is out of credit or failed twice, hand its goal to the agent the owner named as fallback (`goal_set` on it,
-  with "merge <branch> first").
+  with "bring <branch> in with merge_branch first").
 
 ### 8.3 Workers fan out
 * Kitsune could have run its image requests in parallel (unwaited `ask_child`) but never did. The worker prompt

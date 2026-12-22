@@ -431,12 +431,12 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   has its own history (Mercurial filelog style) and its own common ancestor. Explicit moves
   (`commit_changes(.., moves, ..)`, `WorkspaceHandle::move_file`) and exact-content renames carry history.
 * **Merge:** per file, Mercurial style (§5): same contents → only one side changed since the file's own
-  ancestor → descendant wins → line premerge (`diffy`) → otherwise the file *waits for a decision*. No conflict
+  ancestor → descendant wins → line merge (`lines.rs`) → otherwise the file *waits for a decision*. No conflict
   markers are ever written. A waiting merge is a durable record (`merges/<id>.merge`, a GC root) with, per file,
   the candidate versions shown as the change that introduced them (author, message), and a pick with who and
-  why. `resolve_merge_file`, `ask_merge_file`, `finish_merge` (refuses while anything waits) and `abort_merge`.
-  The agent whose branch is involved proposes picks; a person sees and can change them, and finishes merges into
-  other branches (§6.1).
+  why. `resolve_merge_file`, `merge_file_parts` (conflict by conflict), `finish_merge` (refuses while anything waits),
+  `turn_merge`, `land` and `abort_merge`. Agents bring branches into their own, settle both sides there and land on
+  `main` with `merge_branch` (`mlc-daemon/src/landing.rs`, §6.1); a merge a person starts is the person's.
 * **API:** `Repo::init_or_open(dir)`, `import_dir(root, branch, author, msg)` (respects
   .gitignore and skips `.git`), `branches`, `head`, `create_branch(name, from, owner)`,
   `log(branch, limit) -> Vec<ChangesetInfo>`, `diff(cs) -> Vec<FileChange>`, `read_file(cs, path)`,
@@ -1140,7 +1140,7 @@ unit-tested there.
   are idle, no commit, merge or checkout is in flight, and the store has grown by more than 50k objects, holds more
   than 64 segments, or was last collected 6 h ago. Errors back off exponentially; a cycle that would hold up a
   writer longer than `GATE_BUDGET` gives up and retries. There is no GC request, command or setting, and reports
-  only reach `tracing` logs. Recovery is porcelain: `mlc vcs undo <project> [branch]`, `mlc vcs deleted <project>`
+  only reach `tracing` logs. Recovery is porcelain: `mlc vcs undo <project> [branch] [--change <id>]`, `mlc vcs deleted <project>`
   and `mlc vcs recover <project> <branch>` (`VcsUndo`, `DeletedBranches`, `RecoverBranch`). Chat is not a root: an
   old commit card whose change was released says "This change is no longer available." Diagnostics (`fsck`,
   dry-run reports) live in the developer-only `mlc-vcs-dev` binary.

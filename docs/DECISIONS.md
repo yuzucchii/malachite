@@ -242,7 +242,7 @@ The owner was away while these were made. Each entry gives the decision and the 
     agent is told.
 70. **Who merges:** agents involved in a merge propose and ask; they finish only merges into their own branch. A
     person finishes merges into other branches and can change any pick. An agent's why is required (one line,
-    300 chars); a person's may be empty.
+    300 chars); a person's may be empty. (Who merges: replaced by 413 and 414.)
 71. **Contents only on request.** `ShowVersion` (`mlc vcs show`, "Show code") is the only request returning file
     contents for a merge (UTF-8 up to 1 MiB; binary → none).
 72. **The shared cache is not fsynced;** an entry this process didn't write is re-hashed on first use. Re-linked
@@ -1511,6 +1511,7 @@ first design. Numbers 200 and up are reserved for the providers work.
 279. **Only a person's direct `Merge` makes the working copy follow at once.** A merge finished through `FinishMerge`
      still follows at the agent's next VCS step and sends no notice. An idle agent told of a merge takes a turn on it
      (there is no way to deliver without waking), as with the abandoned-commit notice.
+     (414: an agent's own merges move its working copy at once.)
 280. **Verdicts are sent with `QueueMode::ByAgent` to the owner `media_owner` picks**, so they start with "@agent".
      The owner is the agent of the room the image was relayed into, else the image child's parent, else the room's
      agent. Images people post (reference sheets) appear in the feed too.
@@ -1827,3 +1828,20 @@ Taken while the parts were put together:
      identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
+
+### Agents merge themselves (2026-12-22; the owner's rulings, how they were built)
+
+413. **Agents settle merges themselves.** `ask_about_conflict` is gone; a question in an old record stays readable. Until
+     now an agent had no way to bring in another branch: `mlc vcs merge` in `bash` stopped at an approval and could not
+     reach the daemon from the sandbox. `merge_branch` does it, in every mode, because only the agent's own branch and
+     copy change. Files are settled conflict by conflict, so nobody writes a whole file again to combine two lines.
+414. **Conflicts of a landing are settled on the agent's branch, never on `main`.** `main` is brought in first, and it only
+     moves to a state that stood in a working copy: after files to decide, or files combined line by line, the tool stops
+     once for the agent's check. Read-only agents and agents of a workflow do not land. A landing card that nobody
+     answers is not a yes.
+415. **`mlc vcs undo --change <id>` instead of a `backout` command.** The line in the room names the landing, so the command
+     is right also after others landed: it steps back while nothing was built on the change, else it reverses it in a new
+     change. When later work changed the same lines it says which files, and moves nothing.
+416. **A merge a person starts wakes no agent.** `SettleMerge` leaves it to one: the merge is turned round into that agent's
+     branch with the person's decisions kept, and the agent may land that merge once without a card. The order ends when
+     the merge lands or is given up.

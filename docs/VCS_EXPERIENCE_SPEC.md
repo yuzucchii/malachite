@@ -115,6 +115,7 @@ The owner chose to copy Mercurial. That **reverses my earlier suggestion** to fo
 - `undo` steps back the last action. It applies to **draft** work (unmerged agent branches). It is repeatable.
 - **Public (merged) work is changed only by `backout <change>`**, which adds a new change reversing an old one and keeps everything after it.
 - **Conflict to resolve:** today `mlc vcs undo` defaults to `main`. Under the phase model, undoing merged work on `main` would break "merged is final". Decide with the owner whether `undo` on `main` becomes a refusal that points to `backout`. Check Mercurial's own behavior (`rollback`, `backout`, phases) before deciding.
+- **Built (DECISIONS 415):** `mlc vcs undo` keeps working on `main`. With `--change <id>` it takes that change back: a step back while nothing was built on it, else a new change that reverses it and keeps everything after it (what `backout` does). There is no second command.
 - Make the refusal message plain and tell the user the next step.
 
 ### 4.8 A read-only terminal browser for changesets

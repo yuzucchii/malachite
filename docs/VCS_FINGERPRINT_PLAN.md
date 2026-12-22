@@ -361,53 +361,64 @@ Where this differs from the sketch above, the code wins. Decisions made without 
 **Engine additions** (`mlc-vcs`, `pending.rs`; records stay `format: 1`, new fields default):
 - a pending merge keeps the branch merged in (`from`; `None` for a commit that raced its own branch, and for
   records written before F2);
-- **questions are per file (decided):** `ask_merge_file(id, path, by, text)`. Asking again replaces the
-  question. It does not touch the decision;
+- records of older versions may carry a question about a file (`question`). It stays readable; nothing asks one any more
+  (DECISIONS 413);
 - `clear_merge_decision(id, path)` takes a decision back, so the file waits again. This is "picks can be undone".
   Versions written by the old decision become unreferenced;
-- `merge_file_contents(id, path, Side(..) | Decided)` reads one version on request. Nothing else returns contents.
+- `merge_file_contents(id, path, Side(..) | Decided)` reads one version on request;
+- `merge_file_parts(id, path)` gives a text file conflict by conflict: the parts that need nobody (`Same`) and the
+  conflicts with both sides and the lines both started from. `ConflictParts::assemble(picks)` builds the file from a pick
+  per conflict, so nobody has to write the whole file again. A binary, a removed or a too large file is `whole`;
+- `turn_merge(id, author)` does a waiting merge the other way round, into the branch it came from, and keeps the decisions
+  that were made. `land(src, from, into, msg)` moves `into` to `src` only when it already holds `into` and `from` still
+  stands where it was read. `undo_change(branch, change, author)` takes one change back wherever it is in the branch.
 
 **Protocol** (additive, `mlc_protocol::merge`): `PendingMerges { category }`, `Conflicts { category, merge }`,
 `ResolveFile { category, merge, path, pick, why }` (`pick`: a side, a change id or unique prefix, `combined`
-with the text, or `undecided`), `ShowVersion { category, merge, path, candidate }` (a side, a change, or the
+with the text, `parts` with a pick per conflict, or `undecided`), `ConflictParts { category, merge, path }`, `ShowVersion { category, merge, path, candidate }` (a side, a change, or the
 decided version), `FinishMerge` and `AbortMerge`. Each candidate is shown as a `ChangesetInfo` (author, message),
-never as contents. **ShowVersion is the only request that carries contents (decided):** UTF-8 text up to
+never as contents. **ShowVersion and ConflictParts are the only requests that carry contents:** UTF-8 text up to
 `MAX_VERSION_TEXT` (1 MiB, then `truncated`), and `text: None` for binary files. `Merged` gained an optional
 `merge` naming the waiting merge. This updates §5.1, where the shape was unchanged. Events: `MergePending` (a
-merge started waiting, or a question was asked), `MergeResolved` (one decision), and `MergeFinished` (landed
+merge started waiting), `MergeResolved` (one decision), and `MergeFinished` (landed
 with `landed: Some(changeset)`, also announced as `Committed`, or abandoned or replaced by a newer merge, with
 `None`). When a person abandons the merge of an agent's raced commit, the agent is told that its changes are
 uncommitted edits again, and which files will wait again on its next commit. Human-facing errors
 say "a merge `id` waiting for decisions" and never use storage words.
 
-**Who merges (decided):**
-- the agents a merge concerns are those whose branch it involves (`into` or `from` is their branch). They see,
-  decide and ask about only those merges. Other merges answer `PermissionDenied`;
-- when a merge starts waiting, mlcd publishes `MergePending` and gives each involved live agent a system notice.
-  A merge can start waiting because a person merged, because finishing found the target moved, or because an
-  agent's commit raced its branch (checked after every agent commit). The notice lists the files and the merge
-  id, includes the guideline, and says who finishes;
-- agents finish only merges *into* their own branch (raced commits). Merges into another branch, such as
-  `main`, are finished by a person, after seeing the agent's proposals. The person can change any decision;
+**Who merges (DECISIONS 413–415):**
+- an agent merges with one tool. `merge_branch {branch}` brings any branch of the project into its own branch and working
+  copy, in every permission mode and without a question; its uncommitted edits are committed first. What cannot be combined
+  waits as a merge into the agent's branch, which it settles itself;
+- `merge_branch {into: "main"}` lands the agent's own branch. In full-auto without a question, in workspace-write with one
+  card ("Merge <branch> into main: N files", Always possible), in read-only never, and not for the agents of a workflow.
+  Uncommitted files are named and refused. When `main` has new work it is brought into the branch first, and when that left
+  files to decide, or files combined line by line that nobody has tried, the tool stops so that the agent runs its check
+  before it lands. `main` therefore only moves to a state that stood in a working copy;
+- after a landing the room gets one line: what landed and `mlc vcs undo <project> --change <id>`. A settled merge gets one
+  line too, with each file, what was taken and why;
+- a merge a person starts is the person's: no agent is woken. `SettleMerge { category, merge, agent }` leaves it to an agent:
+  the merge is turned round into that agent's branch with the person's decisions kept, the agent settles the rest and may land
+  it once without a question. A merge that is completely decided simply lands;
+- agents see and decide only merges into their own branch. When their own commit raced the branch, or a person merged
+  something into it that needs decisions, they get a short notice;
+- nothing here writes into the project folder. What the owner has not committed there stays as it is; their next
+  `mlc vcs commit` is merged like every other change, and what clashes waits for them;
 - **an agent's why is required, a person's may be empty (decided).** It is cut to one line of at most 300
   characters.
 
 **Agent tools** (`mlc-agent/src/tools/merge.rs`; also exposed to Claude Code through the MCP bridge):
-`merge_conflicts` (versions as changes), `show_version` (contents, only when the messages are not enough),
-`resolve_conflict` (`pick`: target / incoming / ancestor / a change id / `combined`, plus `why`),
-`ask_about_conflict` and `finish_merge`. **A combined version is written with the normal edit tools (decided)**
-into the conflicted path in the agent's workspace, or `combined_from`. `resolve_conflict` then reads it back.
-For a merge into another branch (e.g. `main`), the conflicted path itself is refused. The combined version goes
-in a scratch file (`combined_from`), which is removed once decided, and the agent's own copy stays as it is. The
-merge does not land on the agent's branch, so the version must not be committed there.
-That path is checked to be inside the workspace and not secret, so it stays sandboxed. A commit refused because
-the workspace waits now points at these tools. The guideline is `prompt::MERGE_GUIDELINE`. It is in every agent
-prompt (harness and external) and in the notice.
+`merge_branch`, `merge_conflicts` (the files and the changes behind each side; with `path` the conflicts of that file, or what
+decides it when it goes as a whole), `show_version` (one whole version), `resolve_conflict` (`conflicts`: per conflict target /
+incoming / both / own text; or `pick` for the whole file: target / incoming / ancestor / a change id / `combined`, which reads
+the file from the agent's working copy; plus `why`) and `finish_merge`. `merge` can be left out while one merge waits. The
+guideline is `prompt::MERGE_GUIDELINE`, in every agent prompt (harness and external).
 
 **CLI:** `mlc vcs conflicts <project> [--merge id]`, `mlc vcs pick <project> <file> <version> [--why ..]`
 (`version`: `target`, `incoming`, `ancestor`, a change id, `combined --from <path>`, or `none` to take the
 decision back), `mlc vcs show <project> <file> [version]` (default: the chosen one), `mlc vcs finish <project>` and
-`mlc vcs abort <project>`. The merge is found from `--merge` (an id prefix), else as the one waiting on the file,
+`mlc vcs abort <project>`. `mlc vcs undo <project> [branch] --change <id>` takes one change back, also when more came
+since. The merge is found from `--merge` (an id prefix), else as the one waiting on the file,
 else as the only one waiting. `mlc vcs merge` prints the waiting merge's id and exits 2.
 
 **UI:** `StoreState.merges` (per category) follows the three events and is refetched with everything else.
@@ -419,9 +430,10 @@ chosen version (change, author, who chose it and why), the alternatives, the que
 Abandon. The mock source seeds one merge (Quill's branch into main: one combined proposal, one question) and
 answers all six requests.
 
-Tests: `crates/mlc-vcs/tests/merge.rs` (`decisions_can_be_asked_about_taken_back_and_shown`),
-`crates/mlc-daemon/tests/merge_decisions.rs` (a person's merge with an agent's proposal, show code, choose
-another, finish, abort; an agent's raced commit asked about, decided and finished by the agent),
+Tests: `crates/mlc-vcs/tests/merge.rs` (`decisions_can_be_taken_back_and_shown`), `crates/mlc-vcs/tests/landing.rs`,
+`crates/mlc-daemon/tests/merge_decisions.rs` (a person's merge: conflict by conflict, show code, choose
+another, finish, abort; an agent's raced commit decided and finished by the agent), `crates/mlc-daemon/tests/landing.rs`
+(agents bringing in, settling, landing at once, undo, the owner's folder, a merge left to an agent),
 `crates/mlc-cli/tests/cli.rs` (`vcs_merge_decisions`), `crates/mlc-ui-state/tests/state_reducer.rs`
 (`merges_track_events_and_rooms`, `mock_merge_decisions`), `crates/mlc-ui-chat` (card model,
 `merge_card_shows_code_chooses_and_finishes`), plus unit tests in `mlc-protocol`, `mlc-agent` and `mlc-cli`.

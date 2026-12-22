@@ -232,8 +232,7 @@ orchestrator's clean working copy to the new head, and posts **no** notice to th
   when the pending merge is gone: worker's head is an ancestor of the branch → merged; another pending merge of the same
   branches → keep waiting on that one; else the merge was abandoned → task Failed "its merge was abandoned", §"Failure".
   Decide from the repository, not from the event, so a restart ends in the same place.
-* The orchestrator goes idle with files undecided: remind it, twice; then, or as soon as a file carries a question
-  (`ask_about_conflict`), `waiting: owner`; 24 h → Failed. When the last file is decided it is told once more to finish the
+* The orchestrator goes idle with files undecided: remind it, twice; then `waiting: owner`; 24 h → Failed. When the last file is decided it is told once more to finish the
   merge, however often it was reminded.
 * Uncommitted edits of the orchestrator are never touched: a merge moves the branch only, and its next commit merges with
   it (the VCS's own rule).
