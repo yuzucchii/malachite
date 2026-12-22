@@ -1722,9 +1722,10 @@ first design. Numbers 200 and up are reserved for the providers work.
      `track_scroll` would be dropped without a sign.
 366. **Scroll arbitration is the leaf crate `mlc-ui-scroll`** (gpui only), re-exported by the kit: the dock owns the
      outermost scroller, may not depend on the kit, and must share one latch with the widgets.
-367. **The chat's lists (`scroll_list`) and the agents list restore a `gpui::list`** through
-     `ListState::set_offset_from_scrollbar`: the transcript no longer moves along with the dock or loses its hold on the
-     end from the jitter of a sideways swipe.
+367. **A `gpui::list` is put back like any other container**, through `ListState::set_offset_from_scrollbar`: the
+     transcript no longer moves along with the dock or loses its hold on the end from the jitter of a sideways swipe. The
+     guard does it now; the chat's `scroll_list` and the agents list's own probe came first and may shrink to
+     `guard_scroll`.
 368. **Layout that depends on size is built in a container query** (`mlc_ui_kit::layout::responsive`), never measured
      after layout and applied with a notify, which drew one frame of every resize with the old layout (process cells up
      to 278 px outside their row). Done in Processes, sidebar, chat, inspectors and gallery.
