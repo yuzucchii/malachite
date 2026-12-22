@@ -2193,7 +2193,9 @@ mod tests {
     /// `custom:painter` lists one model, `pic`, that makes images, takes images in and drives no tools; every answer
     /// is a file and a line of text. The line says what it was shown ("saw 2 images: a.png, b.png") when its last
     /// user turn carried files; "jpeg" in the prompt gets a JPEG, "slowly" an answer after 1.5 s, "break" a failure.
-    struct Painter;
+    /// It keeps the turns of every request.
+    #[derive(Default)]
+    struct Painter(Arc<parking_lot::Mutex<Vec<Vec<mlc_llm::Turn>>>>);
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xde";
     /// 32 x 16, with an alpha channel (colour type 6).
@@ -2214,6 +2216,7 @@ mod tests {
         }
         async fn stream(&self, req: mlc_llm::ChatRequest) -> mlc_llm::LlmResult<futures::stream::BoxStream<'static, mlc_llm::LlmResult<mlc_llm::ChatEvent>>> {
             use mlc_llm::ChatEvent as E;
+            self.0.lock().push(req.turns.clone());
             let last = req.turns.iter().rev().find(|t| t.content.iter().any(|c| matches!(c, mlc_llm::Content::Text { .. } | mlc_llm::Content::Media(_))));
             let said = |w: &str| last.is_some_and(|t| t.content.iter().any(|c| matches!(c, mlc_llm::Content::Text { text } if text.contains(w))));
             let media: Vec<String> = last.map(|t| t.content.iter().filter_map(|c| if let mlc_llm::Content::Media(m) = c { Some(format!("{} ({})", m.name, m.mime)) } else { None }).collect()).unwrap_or_default();
@@ -2236,7 +2239,13 @@ mod tests {
         }
     }
 
-    fn with_painter(f: &Fixture) { f.core.backends.write().insert(ProviderId::Custom("painter".into()), mlc_llm::Backend::Chat(Arc::new(Painter))); }
+    /// Add the painter; returns the turns of every request it gets.
+    fn with_painter(f: &Fixture) -> Arc<parking_lot::Mutex<Vec<Vec<mlc_llm::Turn>>>> {
+        let painter = Painter::default();
+        let seen = painter.0.clone();
+        f.core.backends.write().insert(ProviderId::Custom("painter".into()), mlc_llm::Backend::Chat(Arc::new(painter)));
+        seen
+    }
 
     fn pic(task: &str) -> SpawnChild { SpawnChild { name: Some("pix".into()), model: Some("custom:painter:pic".into()), wait: Some(false), ..ask(task) } }
 
@@ -2332,6 +2341,48 @@ mod tests {
         assert_eq!((again.agent, again.status.as_str()), (kid.id, "finished"));
         assert!(again.summary.as_deref().is_some_and(|s| s.contains("generated/pix/003.png") && s.contains("Prompt: A pear, please.")), "{again:?}");
         assert_eq!(children(&f.core, &c).await.unwrap().len(), 1, "still one child");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_image_child_is_never_left_with_an_older_request_to_draw() {
+        let f = fixture().await;
+        let seen = with_painter(&f);
+        let parent = f.agent("cook").await;
+        spawn_child(&f.core, &ctx(&parent), SpawnChild { wait: Some(true), ..pic("Draw a banana.") }).await.unwrap();
+        seen.lock().clear();
+        for name in ["a.png", "b.png"] {
+            std::fs::write(parent.workdir.join(name), PNG_ALPHA).unwrap();
+        }
+        let c = ctx(&parent);
+        let words = |t: &mlc_llm::Turn| t.content.iter().filter_map(|c| if let mlc_llm::Content::Text { text } = c { Some(text.as_str()) } else { None }).collect::<String>();
+        let files = |t: &mlc_llm::Turn| t.content.iter().filter_map(|c| if let mlc_llm::Content::Media(m) = c { Some(m.name.clone()) } else { None }).collect::<Vec<_>>();
+
+        // Each request and each version of it goes alone with its own files.
+        ask_child(&f.core, &c, AskChild { files: vec!["a.png".into()], variants: Some(2), ..req("pix", "Redraw the hat.") }).await.unwrap();
+        ask_child(&f.core, &c, AskChild { files: vec!["b.png".into()], ..req("pix", "Only the kimono.") }).await.unwrap();
+        let got = std::mem::take(&mut *seen.lock());
+        let want = [("a.png", "Request 2 from @cook: Redraw the hat.\n\nVersion 1 of 2"), ("a.png", "Request 2 from @cook: Redraw the hat.\n\nVersion 2 of 2"), ("b.png", "Request 3 from @cook: Only the kimono.")];
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (turns, (file, start)) in got.iter().zip(want) {
+            assert_eq!(turns.len(), 1, "{turns:?}");
+            assert_eq!(files(&turns[0]), [file]);
+            assert!(words(&turns[0]).contains(start), "{turns:?}");
+        }
+
+        // A request that failed is not open when the next one comes; the answered ones are closed by their record.
+        let failed = ask_child(&f.core, &c, req("pix", "Paint a break in the wall.")).await.unwrap();
+        assert!(failed.files.is_empty(), "{failed:?}");
+        ask_child(&f.core, &c, req("pix", "A pear, please.")).await.unwrap();
+        let turns = seen.lock().last().unwrap().clone();
+        assert!(words(turns.last().unwrap()).contains("A pear, please.") && turns.iter().all(|t| files(t).is_empty()), "{turns:?}");
+        for pair in turns.windows(2).filter(|p| p[0].role == mlc_llm::Role::User) {
+            if pair[1].role == mlc_llm::Role::Assistant {
+                assert!(words(&pair[1]).contains("that request is finished"), "{pair:?}");
+            } else {
+                assert!(words(&pair[0]).contains("Paint a break") && words(&pair[0]).contains("got no answer"), "an open request: {pair:?}");
+            }
+        }
         f.daemon.shutdown().await;
     }
 

@@ -587,7 +587,7 @@ Then the planner (package L2, `mlc-policy/src/media.rs`, pure: `plan(input_head,
 * **Agent loop**: `ChatEvent::Media` -> `env.store_media(ctx, GeneratedMedia)` -> `Part::Attachment` pushed into the turn's
   message; the file never enters the turns. A line at the end of the answer says it was made and that the request is
   finished (`close_with_files`, the same live and reloaded). A model that makes images and has no tools gets a request
-  that brings its own images without the turns before it.
+  that brings its own images without the turns before it; in any other request, one that got no answer is marked closed.
 * Image/audio **generation through dedicated endpoints** (`/images`, `/audio/speech`, `/videos`) and a `generate_media` tool are
   not built today; the spike notes live in the scout summary of the owner's request.
 

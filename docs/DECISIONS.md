@@ -1756,3 +1756,4 @@ first design. Numbers 200 and up are reserved for the providers work.
      turn, so the model saw the old request as unanswered and carried it out with the new reference. Now every answer
      that made files ends with a line saying so, live and reloaded; and a model that makes images and is known to have
      no tools gets a request with its own images alone (the transcript keeps the rest; no compaction on such a turn).
+     Without images of its own, earlier requests that got no answer (failed, stopped) are sent to it marked as closed.

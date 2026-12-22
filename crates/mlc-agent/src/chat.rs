@@ -250,6 +250,19 @@ fn only_makes_images(eff: &EffectiveTuning) -> bool {
     eff.capabilities.as_ref().is_some_and(|c| c.no_tools() && c.is_native(Capability::ImageOut))
 }
 
+/// Said at the end of a request nobody answered (its turn failed or was stopped), to a model that only makes images.
+const UNANSWERED: &str = "[Malachite: the request above got no answer and is closed. Do it only if a later message asks to try it again or to continue.]";
+
+/// The turns for a model that only makes images: a request with no answer before the next message is one it would
+/// draw instead of the newest. Only this request says so; the transcript stays as it is.
+fn close_unanswered(turns: &mut [Turn]) {
+    for i in 1..turns.len() {
+        if turns[i - 1].role == Role::User && turns[i].role == Role::User {
+            push_text(&mut turns[i - 1].content, &format!("\n\n{UNANSWERED}"));
+        }
+    }
+}
+
 pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, cancel: CancelToken, queued: &[MessageId]) {
     let ctx0 = core.ctx();
     let window = st.window(core).await;
@@ -300,7 +313,8 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     st.transcript.push(turn);
     // Where the request starts when it goes without the turns before it (they stay in the transcript).
     let brings_images = input.attachments.iter().any(|a| input_kind(&a.mime, &a.name) == InputKind::Image);
-    let alone = (brings_images && only_makes_images(&eff)).then(|| st.transcript.len() - 1);
+    let images_only = only_makes_images(&eff);
+    let alone = (brings_images && images_only).then(|| st.transcript.len() - 1);
 
     let tools = guard::tools_for(&eff, agent_tool_defs_for(&*core.env, &ctx0, false));
     let role = if coordinator { Some(core.env.coordinator_prompt(&ctx0).await) } else { None };
@@ -373,10 +387,14 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                 }
         }
 
+        let mut turns = st.transcript[alone.unwrap_or(0)..].to_vec();
+        if images_only {
+            close_unanswered(&mut turns);
+        }
         let req = ChatRequest {
             model: model.clone(),
             system,
-            turns: st.transcript[alone.unwrap_or(0)..].to_vec(),
+            turns,
             tools: tools.clone(),
             reasoning_effort: mlc_protocol::reasoning::request_effort(effort.as_deref()).map(str::to_string),
             max_output_tokens: None,

@@ -816,16 +816,21 @@ async fn a_text_model_without_tools_keeps_the_conversation_as_it_was() {
 async fn an_answer_that_failed_without_a_file_is_not_called_finished() {
     let mut h = harness();
     on_model(&mut h, "mock-vision");
-    *h.env.media.caps.lock() = Some(image_maker(Some(false)));
     let m = |author, parts, status| Message { id: MessageId::new(), category: h.info.category, room: h.info.room, author, created_ms: 1, parts, status, place: Default::default() };
     let asked = m(Author::Human, vec![Part::Text { text: HORNS.into() }], MessageStatus::Complete);
     let failed = m(Author::Agent(h.info.id), vec![], MessageStatus::Failed { error: "refused".into() });
     let cancelled = m(Author::Agent(h.info.id), vec![], MessageStatus::Cancelled);
     h.env.messages.lock().extend([asked, failed, cancelled]);
-    let chat = Arc::new(ScriptedChat::echo());
-    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
-    agent.user_message("again");
-    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
-    assert_eq!(requests(&chat)[0].turns, [Turn::user(HORNS), Turn::user("again")]);
-    agent.stop().await;
+    // An image model is told the old request is not open; it can still be asked for again. Others see it as it was.
+    let closed = format!("{HORNS}\n\n[Malachite: the request above got no answer and is closed. Do it only if a later message asks to try it again or to continue.]");
+    for (tools, first) in [(Some(false), closed.as_str()), (None, HORNS), (Some(true), HORNS)] {
+        *h.env.media.caps.lock() = Some(image_maker(tools));
+        let chat = Arc::new(ScriptedChat::echo());
+        let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+        agent.user_message("again");
+        assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+        assert_eq!(requests(&chat)[0].turns, [Turn::user(first), Turn::user("again")], "tools {tools:?}");
+        agent.stop().await;
+        h.env.messages.lock().truncate(3);
+    }
 }
