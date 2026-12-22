@@ -354,10 +354,10 @@ fn notice(m: &PendingMerge) -> String {
     };
     let files: Vec<String> = m.undecided().map(|f| format!("`{}`", f.path)).collect();
     format!(
-        "{what} waits for a decision on {} file(s) (merge `{}`): {}. Nothing has moved yet. See both sides with `merge_conflicts`, decide each file with `resolve_conflict`, then call `finish_merge`.",
+        "{what} waits for a decision on {} file(s): {} (merge `{}`). Nothing has moved yet. See both sides with `merge_conflicts`, decide each file with `resolve_conflict`, then call `finish_merge`.",
         files.len(),
-        m.id,
-        files.join(", ")
+        files.join(", "),
+        m.id
     )
 }
 
