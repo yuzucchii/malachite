@@ -1,7 +1,7 @@
 //! The policy engine: mode semantics, rule overrides, scoped approvals and the
 //! decision cache.
 
-use crate::classify::{classify, positionals, write_targets, Class};
+use crate::classify::{classify, copied, positionals, renames_blocked, write_targets, Class};
 use crate::parse::{parse_full, Parsed, RedirectKind, SimpleCommand};
 use crate::pathutil::{
     home, is_harmless_device, is_protected_path, is_temp_path, lexical, normalize, real_path, secret_dirs, within_any,
@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Separator between the signatures of a compound `Ask`
@@ -180,6 +180,7 @@ struct Inner {
     approvals: RwLock<Approvals>,
     cache: DashMap<u64, CacheEntry>,
     generation: AtomicU64,
+    enclosed: AtomicBool,
 }
 
 /// The command permission engine. Cheap to clone (`Arc` inside), `Send + Sync`.
@@ -216,6 +217,7 @@ impl Policy {
                 approvals: RwLock::new(Approvals::default()),
                 cache: DashMap::new(),
                 generation: AtomicU64::new(0),
+                enclosed: AtomicBool::new(true),
             }),
         }
     }
@@ -223,6 +225,14 @@ impl Policy {
     /// Built-in rules plus `paths::global_policy_path()` (`$MLC_HOME/policy.toml`) if it exists.
     pub fn load_default() -> Result<Self, RulesError> {
         Ok(Self::with_rules(RuleSet::load(&mlc_protocol::paths::global_policy_path())?))
+    }
+
+    /// Do the commands run in the sandbox ([`crate::sandbox`], as [`crate::ExecRequest`] does unless told otherwise)?
+    /// It bounds writes by the real path, so there an uncertain *place* is no question: a `cd` or a path that cannot be
+    /// resolved, a link to another working copy of the project, a tool run in one. Without it they are asked about.
+    pub fn set_enclosed(&self, enclosed: bool) {
+        self.inner.enclosed.store(enclosed, Ordering::SeqCst);
+        self.clear_cache();
     }
 
     /// Replace the override rules; clears the decision cache.
@@ -477,7 +487,8 @@ impl Policy {
         let parsed = parse_full(command);
         let rules = self.inner.rules.read().clone();
         let zones = Zones::new(&ctx.workdir);
-        let analysis = evaluate_parsed(&zones, ctx, cwd, command, &parsed, &rules);
+        let enclosed = self.inner.enclosed.load(Ordering::SeqCst) && ctx.mode != PermissionMode::ReadOnly;
+        let analysis = evaluate_parsed(&zones, ctx, cwd, command, &parsed, &rules, enclosed);
         (analysis, zones.deps.into_inner())
     }
 }
@@ -485,6 +496,8 @@ impl Policy {
 /// Filesystem zones for one evaluation.
 pub(crate) struct Zones {
     roots: Vec<PathBuf>,
+    /// Where the working copies of the project are (`…/categories/<id>/work`).
+    copies: Vec<PathBuf>,
     secrets: Vec<PathBuf>,
     data: Vec<PathBuf>,
     /// Symlink resolutions performed (lexical → resolved), for cache validation.
@@ -496,17 +509,20 @@ fn zone_rank(z: Zone) -> u8 {
     match z {
         Zone::Device | Zone::Workspace | Zone::Temp => 0,
         Zone::Outside => 1,
-        Zone::Protected => 2,
+        Zone::Protected | Zone::Copy => 2,
         Zone::Secret => 3,
     }
 }
 
 impl Zones {
     pub(crate) fn new(workdir: &Path) -> Self {
+        let data = workspace_roots(&mlc_protocol::paths::data_dir());
+        let copies = workdir.parent().filter(|p| p.file_name().is_some_and(|n| n == "work") && within_any(p, &data));
         Zones {
             roots: workspace_roots(workdir),
+            copies: copies.map(workspace_roots).unwrap_or_default(),
             secrets: secret_dirs(),
-            data: workspace_roots(&mlc_protocol::paths::data_dir()),
+            data,
             deps: RefCell::new(Vec::new()),
         }
     }
@@ -542,6 +558,8 @@ impl Zones {
             Zone::Secret
         } else if within_any(p, &self.roots) {
             Zone::Workspace
+        } else if within_any(p, &self.copies) {
+            Zone::Copy
         } else if within_any(p, &self.data) {
             Zone::Protected // other agents' workspaces, VCS store, database
         } else if is_temp_path(p) {
@@ -583,7 +601,7 @@ impl Zones {
         let dir_sig = || {
             let parent = p.parent().unwrap_or(p);
             let broad = parent == Path::new("/") || home().is_some_and(|h| parent == h);
-            let target = if is_dir { p } else if !broad && zone != Zone::Protected { parent } else { p };
+            let target = if is_dir { p } else if !broad && zone == Zone::Outside { parent } else { p };
             format!("write {}", target.display())
         };
         match zone {
@@ -598,9 +616,13 @@ impl Zones {
                     });
                 }
             }
-            Zone::Protected => needs.push(Need {
+            Zone::Protected | Zone::Copy => needs.push(Need {
                 signature: dir_sig(),
-                reason: format!("{what} {}{via} is a protected location", p.display()),
+                reason: format!(
+                    "{what} {}{via} is {}",
+                    p.display(),
+                    if zone == Zone::Copy { "another agent's working copy" } else { "a protected location" }
+                ),
                 strict: true,
             }),
             Zone::Outside => needs.push(Need {
@@ -619,6 +641,8 @@ enum Zone {
     Secret,
     Workspace,
     Temp,
+    /// Another agent's working copy of the same project.
+    Copy,
     Protected,
     Outside,
 }
@@ -681,7 +705,8 @@ fn appends_to_path(name: &str, value: &str) -> bool {
 /// Sources of `ln` / `cp -l|-s` links, and the directory a relative
 /// symbolic-link source is resolved against.
 struct LinkSpec {
-    sources: Vec<(String, bool)>,
+    /// Their places in `argv`.
+    sources: Vec<usize>,
     symbolic: bool,
     /// Where the link is created (relative symbolic sources resolve here).
     link_dir: Option<String>,
@@ -704,19 +729,14 @@ fn link_spec(cmd: &SimpleCommand) -> Option<LinkSpec> {
     let pos: Vec<(usize, &str)> = positionals(cmd, &with_value);
     let tdir = args.iter().position(|a| a == "-t" || a == "--target-directory").and_then(|i| args.get(i + 1).cloned())
         .or_else(|| args.iter().find_map(|a| a.strip_prefix("--target-directory=").map(str::to_string)));
-    let dynamic = |i: usize| cmd.arg_is_dynamic(i);
+    let all: Vec<usize> = pos.iter().map(|(i, _)| *i).collect();
     let (sources, link_dir, link_name) = if let Some(t) = tdir {
-        (pos.iter().map(|(i, a)| (a.to_string(), dynamic(*i))).collect(), Some(t), None)
+        (all, Some(t), None)
     } else if pos.len() == 1 && matches!(name, "ln" | "gln") {
-        (vec![(pos[0].1.to_string(), dynamic(pos[0].0))], None, None)
+        (all, None, None)
     } else if pos.len() >= 2 {
         let (last_i, last) = *pos.last().unwrap();
-        let srcs = pos[..pos.len() - 1].iter().map(|(i, a)| (a.to_string(), dynamic(*i))).collect();
-        if dynamic(last_i) {
-            (srcs, None, None)
-        } else {
-            (srcs, None, Some(last.to_string()))
-        }
+        (all[..all.len() - 1].to_vec(), None, (!cmd.arg_is_dynamic(last_i)).then(|| last.to_string()))
     } else {
         return None;
     };
@@ -739,7 +759,8 @@ impl Cwd {
     }
 }
 
-pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, parsed: &Parsed, rules: &RuleSet) -> Analysis {
+/// `enclosed`: the sandbox bounds what the command writes, and the mode may write ([`Policy::set_enclosed`]).
+fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, parsed: &Parsed, rules: &RuleSet, enclosed: bool) -> Analysis {
     let mode = ctx.mode;
     let mut needs: Vec<Need> = Vec::new();
     let start = lexical(&if cwd.is_absolute() { cwd.to_path_buf() } else { ctx.workdir.join(cwd) });
@@ -887,6 +908,16 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
             return Analysis::Deny { reason: format!("{}{}", b.deny_line(), via_note(cmd)) };
         }
 
+        // `cd /bin && cp rm x`: the same as `cp /bin/rm x`.
+        for (i, file) in copied(cmd).into_iter().filter(|(i, a)| !a.contains('/') && !cmd.arg_is_dynamic(*i)) {
+            let Some(b) = rules.blocked(file).filter(|_| i + 1 < cmd.argv.len()) else { continue };
+            if !wd.known {
+                needs.push(unknown_cwd_need(&format!("`{name}` copies or links `{file}`, a blocked program,")));
+            } else if !zones.inside(&normalize(&cur, file)) {
+                return Analysis::Deny { reason: renames_blocked(cmd, file, &b) };
+            }
+        }
+
         // Built-in classification, then user rules (which never relax a critical or the owner's own block).
         let mut class = classify(cmd, &parsed.functions, rules);
         if let Class::Locked(reason) = class {
@@ -930,7 +961,7 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
                 match static_prefix(&t.path) {
                     Some(pre) => normalize(&cur, pre),
                     // Relative or variable-rooted: the sandbox enforces the workspace boundary.
-                    None if !wd.known => {
+                    None if !wd.known && !enclosed => {
                         needs.push(unknown_cwd_need(&format!("`{name}` writes {}", t.path)));
                         continue;
                     }
@@ -938,7 +969,12 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
                 }
             } else {
                 if relative && !wd.known && !is_harmless_device(&t.path) {
-                    needs.push(unknown_cwd_need(&format!("`{name}` writes {}", t.path)));
+                    if !enclosed {
+                        needs.push(unknown_cwd_need(&format!("`{name}` writes {}", t.path)));
+                    } else if let Some(what) = sensitive_workspace_file(&ctx.workdir, &normalize(&ctx.workdir, &t.path)) {
+                        // The sandbox does not guard those: they are in the workspace.
+                        needs.push(unknown_cwd_need(&format!("`{name}` writes {}, which may change {what},", t.path)));
+                    }
                     continue;
                 }
                 normalize(&cur, &t.path)
@@ -972,12 +1008,16 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
                 }
                 (None, None) => Some(cur.clone()),
             };
-            for (src, dynamic) in &spec.sources {
+            for i in spec.sources {
+                let (src, dynamic) = (&cmd.argv[i], cmd.arg_is_dynamic(i));
+                // Where it points to is the sandbox's business; that it is no blocked program under another name is ours.
+                let only_the_place = enclosed && cmd.file_name(i).is_some_and(|n| rules.blocked(n).is_none());
                 let base = if spec.symbolic { link_dir.clone().unwrap_or_else(|| cur.clone()) } else { cur.clone() };
                 let relative = !(src.starts_with('/') || src.starts_with('~'));
-                let path = if *dynamic {
+                let path = if dynamic {
                     match static_prefix(src) {
                         Some(pre) => normalize(&base, pre),
+                        None if only_the_place => continue,
                         None => {
                             needs.push(Need {
                                 signature: raw_sig.clone(),
@@ -988,7 +1028,9 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
                         }
                     }
                 } else if relative && !wd.known {
-                    needs.push(unknown_cwd_need(&format!("`{name}` links to {src}")));
+                    if !only_the_place {
+                        needs.push(unknown_cwd_need(&format!("`{name}` links to {src}")));
+                    }
                     continue;
                 } else {
                     normalize(&base, src)
@@ -999,13 +1041,14 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
                     Zone::Secret => {
                         return Analysis::Deny { reason: format!("`{name}` links to {}, a credential location", at.display()) };
                     }
-                    Zone::Outside | Zone::Protected => needs.push(Need {
+                    Zone::Copy if only_the_place => {}
+                    Zone::Outside | Zone::Protected | Zone::Copy => needs.push(Need {
                         signature: format!("link {}", at.display()),
                         reason: format!(
                             "`{name}` links to {}, outside the workspace: writes through the link would land there",
                             at.display()
                         ),
-                        strict: zone == Zone::Protected || *dynamic,
+                        strict: zone != Zone::Outside || dynamic,
                     }),
                 }
             }
@@ -1014,8 +1057,10 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
         // Dev tools write into their working directory.
         if is_dev {
             if !wd.known {
-                needs.push(unknown_cwd_need(&format!("`{name}` runs")));
-            } else if !zones.inside(&cur)
+                if !enclosed {
+                    needs.push(unknown_cwd_need(&format!("`{name}` runs")));
+                }
+            } else if !(zones.inside(&cur) || enclosed && zones.zone(&cur).0 == Zone::Copy)
                 && let Err(reason) = zones.check_write_path(&cur, true, mode, &format!("`{name}` runs in"), &mut needs)
             {
                 return Analysis::Deny { reason };

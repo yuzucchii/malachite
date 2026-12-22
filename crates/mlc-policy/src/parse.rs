@@ -8,14 +8,17 @@
 //! `nice`, `command`, `exec`, `xargs`, `timeout`, `stdbuf`, `watch`, …) and
 //! `find -exec`. `argv[0]` is normalized to its basename (`/bin/rm` → `rm`).
 //!
-//! `$NAME` is read as its value where only one value is possible (`crate::vars`).
+//! `$NAME` is read as its value where only one value is possible (`crate::vars`), and `"$DIR/bin/python"` is `python`
+//! whatever `$DIR` holds ([`SimpleCommand::names`]). Here-docs are taken out before the text is parsed (`crate::heredoc`).
 //! Anything else that cannot be resolved statically (a dynamic command name such as
 //! `$X` or `$(echo rm)`, a dynamic `-c` script, recursion too deep) is emitted
 //! as a command with [`SimpleCommand::opaque`] set, so the policy can refuse to
 //! auto-allow it.
 
+use crate::heredoc::{self, Heredoc};
 use crate::vars::Vars;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use tree_sitter::{Node, Parser};
 
@@ -65,6 +68,9 @@ pub struct SimpleCommand {
     /// Parallel to `argv`: the word contains an unresolvable expansion, glob,
     /// brace expansion or a runtime placeholder (`{}` of `find -exec`/`xargs -I`).
     pub dynamic: Vec<bool>,
+    /// Parallel to `argv`: the file name of a dynamic word of which only the folder is unknown (`"$DIR/bin/python"` and
+    /// `"$(command -v python)"` are `python`, wherever that is).
+    pub names: Vec<Option<String>>,
     /// `argv[0]` exactly as resolved, before basename normalization.
     pub program: String,
     pub redirects: Vec<Redirect>,
@@ -99,6 +105,13 @@ impl SimpleCommand {
     pub fn arg_is_dynamic(&self, argv_index: usize) -> bool {
         self.dynamic.get(argv_index).copied().unwrap_or(false)
     }
+    /// The last component of a path argument, when it is certain (its folder may not be).
+    pub fn file_name(&self, argv_index: usize) -> Option<&str> {
+        match self.arg_is_dynamic(argv_index) {
+            true => self.names.get(argv_index)?.as_deref(),
+            false => self.argv.get(argv_index).map(|a| basename(a)),
+        }
+    }
 }
 
 /// Full parse result.
@@ -120,10 +133,10 @@ pub fn parse(command: &str) -> Vec<SimpleCommand> {
 /// Like [`parse`], but also reports syntax errors and defined functions.
 pub fn parse_full(command: &str) -> Parsed {
     let mut out = Parsed::default();
-    if parse_into(command, 0, &Frame { values: true, ..Frame::default() }, &mut out) {
+    if parse_into(command, 0, &Frame { values: true, ..Frame::default() }, None, &mut out) {
         // Something in it may change variables unseen: no value is certain.
         out = Parsed::default();
-        parse_into(command, 0, &Frame::default(), &mut out);
+        parse_into(command, 0, &Frame::default(), None, &mut out);
     }
     out
 }
@@ -154,16 +167,32 @@ struct Frame {
     values: bool,
 }
 
-/// Returns whether a variable that was read as certain may have changed after all.
-fn parse_into(src: &str, depth: usize, frame: &Frame, out: &mut Parsed) -> bool {
+/// Returns whether a variable that was read as certain may have changed after all. `vars`: those of the text that `src`
+/// is a part of (a substitution in the body of a here-doc).
+fn parse_into(src: &str, depth: usize, frame: &Frame, vars: Option<&mut Vars>, out: &mut Parsed) -> bool {
     if depth > MAX_DEPTH {
         out.commands.push(opaque_cmd(src, frame, "shell nesting too deep"));
         return false;
     }
+    let split = if src.contains("<<") || src.contains("((") { heredoc::split(src) } else { None };
+    let (text, docs) = match split {
+        Some((.., doubled)) if !doubled.is_empty() => {
+            let mut spaced = src.to_string();
+            for at in doubled.into_iter().rev() {
+                spaced.insert(at, ' ');
+            }
+            return parse_into(&spaced, depth, frame, vars, out);
+        }
+        Some((text, docs, _)) => (Cow::Owned(text), docs),
+        None => {
+            out.syntax_error |= src.contains("<<");
+            (Cow::Borrowed(src), Vec::new())
+        }
+    };
     // Parsing is re-entrant only across separate calls: collect the tree first.
     let tree = with_parser(|p| {
         p.reset();
-        p.parse(src, None)
+        p.parse(text.as_ref(), None)
     });
     let Some(tree) = tree else {
         out.syntax_error = true;
@@ -171,14 +200,41 @@ fn parse_into(src: &str, depth: usize, frame: &Frame, out: &mut Parsed) -> bool 
         return false;
     };
     let root = tree.root_node();
-    if root.has_error() {
-        out.syntax_error = true;
-    }
-    let vars = if frame.values && !root.has_error() { Vars::new(root, src) } else { Vars::default() };
+    let broken = root.has_error() && has_error(root);
+    out.syntax_error |= broken;
     let start = out.commands.len();
-    let mut w = Walker { src, depth, out, vars, in_redirect: 0, whole: Cell::new(false), unsure: false };
+    let mut own = Vars::default();
+    let vars = match vars {
+        Some(v) => v,
+        None => {
+            if frame.values && !broken {
+                own = Vars::new(root, src, &docs, depth == 0);
+            }
+            &mut own
+        }
+    };
+    let mark = vars.mark();
+    let mut w = Walker { src, docs, depth, out, vars, tail: None, whole: Cell::new(false), unsure: false };
     w.visit(root, frame);
-    w.unsure || w.vars.unsure(&w.out.commands[start..])
+    let unsure = w.unsure || w.vars.unsure(&w.out.commands[start..]);
+    vars.forget_since(mark);
+    unsure
+}
+
+/// tree-sitter's `has_error`, without the command name that it misses in `NAME=value 2>/dev/null`.
+fn has_error(node: Node) -> bool {
+    if nameless(node) {
+        return false;
+    }
+    let mut c = node.walk();
+    node.is_error() || node.is_missing() || node.children(&mut c).any(|ch| ch.has_error() && has_error(ch))
+}
+
+/// The empty name of a command that is only an assignment with a redirect.
+fn nameless(node: Node) -> bool {
+    node.kind() == "command_name"
+        && node.byte_range().is_empty()
+        && node.parent().and_then(|p| p.named_child(0)).is_some_and(|first| first.kind() == "variable_assignment")
 }
 
 fn opaque_cmd(src: &str, frame: &Frame, reason: &str) -> SimpleCommand {
@@ -186,6 +242,7 @@ fn opaque_cmd(src: &str, frame: &Frame, reason: &str) -> SimpleCommand {
     SimpleCommand {
         argv: vec![text.clone()],
         dynamic: vec![true],
+        names: vec![None],
         program: text.clone(),
         redirects: vec![],
         env: vec![],
@@ -199,32 +256,77 @@ fn opaque_cmd(src: &str, frame: &Frame, reason: &str) -> SimpleCommand {
 
 /// A resolved shell word.
 #[derive(Clone, Debug, Default)]
-struct Word {
-    text: String,
+pub(crate) struct Word {
+    pub text: String,
     /// Contains an unresolvable expansion.
     dynamic: bool,
     /// Contains an unquoted glob or brace expansion.
     glob: bool,
     /// Is (or contains) a process substitution `<(…)`.
     procsub: bool,
+    /// Its unresolvable part may be several words, or none.
+    splits: bool,
+    /// Where the text behind the last unresolvable part begins.
+    fixed: usize,
+    /// All of it is the path of the program with this name.
+    found: Option<String>,
 }
 
 impl Word {
     fn literal(s: &str) -> Self {
         Word { text: s.to_string(), ..Default::default() }
     }
-    fn is_static(&self) -> bool {
+    pub(crate) fn is_static(&self) -> bool {
         !self.dynamic && !self.glob && !self.procsub
+    }
+    /// Text that the shell replaces, `splits` when it stands unquoted.
+    fn unknown(text: &str, splits: bool) -> Self {
+        Word { text: text.to_string(), dynamic: true, splits, fixed: text.len(), ..Default::default() }
+    }
+    /// The path of the program `name`, wherever it is.
+    pub(crate) fn program(text: &str, name: &str, splits: bool) -> Self {
+        Word { found: Some(name.to_string()), ..Word::unknown(text, splits) }
+    }
+    /// The file name of an unresolvable word, when only its folder is unknown (`"$DIR/bin/python"`).
+    pub(crate) fn name(&self) -> Option<&str> {
+        if !self.dynamic || self.glob || self.procsub || self.splits {
+            return None;
+        }
+        let written = || self.text.get(self.fixed..)?.rsplit_once('/').map(|(_, n)| n).filter(|n| !matches!(*n, "" | "." | ".."));
+        self.found.as_deref().or_else(written)
+    }
+    /// The last component of its path, when that is certain.
+    pub(crate) fn file_name(&self) -> Option<&str> {
+        self.name().or_else(|| self.is_static().then(|| basename(&self.text))).filter(|n| !n.is_empty())
+    }
+    fn append(&mut self, w: Word) {
+        if w.dynamic {
+            self.fixed = self.text.len() + w.fixed;
+        }
+        self.found = w.found.filter(|_| self.text.is_empty());
+        self.text.push_str(&w.text);
+        self.dynamic |= w.dynamic;
+        self.glob |= w.glob;
+        self.procsub |= w.procsub;
+        self.splits |= w.splits;
+    }
+    /// Replaced at run time by something else (`{}` of `find -exec` and `xargs -I`).
+    fn placeholder(&mut self) {
+        self.dynamic = true;
+        self.splits = true;
+        self.found = None;
     }
 }
 
 struct Walker<'s, 'o> {
     src: &'s str,
+    /// The here-docs of `src`; in the tree each is a `<` redirect at the same place.
+    docs: Vec<Heredoc>,
     depth: usize,
     out: &'o mut Parsed,
-    vars: Vars,
-    /// Inside a redirect (which holds the rest of the line after a here-doc): assignments there are not followed.
-    in_redirect: usize,
+    vars: &'o mut Vars,
+    /// What stands behind a pipeline or list belongs to its last command, the node with this id.
+    tail: Option<(usize, Vec<Redirect>, Vec<Word>)>,
     /// Reading the right side of an assignment, where the shell does not split words.
     whole: Cell<bool>,
     /// A nested script may have changed a variable.
@@ -271,12 +373,12 @@ impl<'s> Walker<'s, '_> {
         self.whole.set(true);
         let word = value.map(|v| self.word(v)).unwrap_or_default();
         self.whole.set(false);
-        if let (Some(n), Some(v), Some(export), 0) = (name, value, follow, self.in_redirect)
-            && word.is_static()
+        if let (Some(n), Some(v), Some(export)) = (name, value, follow)
+            && (word.is_static() || word.name().is_some())
             && &self.src[n.end_byte()..v.start_byte()] == "="
         {
             let n = self.text(n).to_string();
-            self.vars.assign(&n, &word.text, export);
+            self.vars.assign(&n, &word, export);
         }
         (name.map(|n| self.text(n).to_string()).unwrap_or_default(), word)
     }
@@ -287,7 +389,7 @@ impl<'s> Walker<'s, '_> {
         }
         match node.kind() {
             "comment" => {}
-            "command" => self.visit_command(node, frame, Vec::new()),
+            "command" => self.visit_command(node, frame, Vec::new(), Vec::new(), self.text(node)),
             "redirected_statement" => self.visit_redirected(node, frame),
             "pipeline" => self.visit_pipeline(node, frame, false),
             "list" => self.visit_list(node, frame),
@@ -347,15 +449,10 @@ impl<'s> Walker<'s, '_> {
                 cmd.env = vec![(name, value.text)];
                 self.out.commands.push(cmd);
             }
-            "file_redirect" | "herestring_redirect" | "heredoc_redirect" => {
-                // A redirect without a command (`> file`): emit a no-op carrying it.
-                let mut redirs = Vec::new();
-                self.collect_redirect(node, frame, &mut redirs);
-                if !redirs.is_empty() {
-                    let mut cmd = self.make_cmd(vec![Word::literal(":")], node, frame);
-                    cmd.redirects = redirs;
-                    self.out.commands.push(cmd);
-                }
+            "file_redirect" | "herestring_redirect" => {
+                let (mut redirs, mut words) = (Vec::new(), Vec::new());
+                self.collect_redirect(node, frame, &mut redirs, &mut words);
+                self.emit_redirects(node, frame, redirs, words);
             }
             _ => self.visit_children(node, frame),
         }
@@ -390,7 +487,7 @@ impl<'s> Walker<'s, '_> {
 
     fn visit_redirected(&mut self, node: Node, frame: &Frame) {
         let body = node.child_by_field_name("body");
-        let mut redirs = Vec::new();
+        let (mut redirs, mut words) = (Vec::new(), Vec::new());
         let mut c = node.walk();
         let children: Vec<Node> = node.named_children(&mut c).collect();
         for ch in &children {
@@ -398,48 +495,57 @@ impl<'s> Walker<'s, '_> {
                 continue;
             }
             if ch.kind().ends_with("redirect") {
-                self.collect_redirect(*ch, frame, &mut redirs);
+                self.collect_redirect(*ch, frame, &mut redirs, &mut words);
             } else {
                 self.visit(*ch, frame);
             }
         }
         match body {
-            Some(b) if b.kind() == "command" => self.visit_command(b, frame, redirs),
+            Some(b) if b.kind() == "command" => {
+                let source = if words.is_empty() { b } else { node };
+                self.visit_command(b, frame, redirs, words, self.text(source));
+            }
+            Some(b) if let Some(last) = last_command(b) => {
+                self.tail = Some((last.id(), redirs, words));
+                self.visit(b, frame);
+            }
             Some(b) => {
                 let start = self.out.commands.len();
                 self.visit(b, frame);
-                if self.out.commands.len() == start && !redirs.is_empty() {
-                    let mut cmd = self.make_cmd(vec![Word::literal(":")], node, frame);
-                    cmd.redirects = redirs;
-                    self.out.commands.push(cmd);
+                if !words.is_empty() {
+                    self.out.syntax_error = true; // `( a ) > f b` is none in bash either
+                }
+                if self.out.commands.len() == start {
+                    self.emit_redirects(node, frame, redirs, words);
                 } else {
                     for cmd in &mut self.out.commands[start..] {
                         cmd.redirects.extend(redirs.iter().cloned());
                     }
                 }
             }
-            None => {
-                if !redirs.is_empty() {
-                    let mut cmd = self.make_cmd(vec![Word::literal(":")], node, frame);
-                    cmd.redirects = redirs;
-                    self.out.commands.push(cmd);
-                }
-            }
+            None => self.emit_redirects(node, frame, redirs, words),
         }
     }
 
-    /// Parse one redirect node into `out`, visiting any commands nested in it.
-    fn collect_redirect(&mut self, node: Node, frame: &Frame, out: &mut Vec<Redirect>) {
-        self.in_redirect += 1;
-        self.collect_redirect_node(node, frame, out);
-        self.in_redirect -= 1;
+    /// Redirects without a command before them: a no-op carries them (`> file`), or the words that follow are the command.
+    fn emit_redirects(&mut self, node: Node, frame: &Frame, redirs: Vec<Redirect>, words: Vec<Word>) {
+        if !words.is_empty() {
+            self.emit(words, redirs, Vec::new(), frame.clone(), self.text(node).to_string(), false);
+        } else if !redirs.is_empty() {
+            let mut cmd = self.make_cmd(vec![Word::literal(":")], node, frame);
+            cmd.redirects = redirs;
+            self.out.commands.push(cmd);
+        }
     }
 
-    fn collect_redirect_node(&mut self, node: Node, frame: &Frame, out: &mut Vec<Redirect>) {
+    /// Parse one redirect node into `out`, visiting any commands nested in it. The grammar takes every word behind the
+    /// target for one more target (`2>/dev/null --include=x`): those are `words` of the command.
+    fn collect_redirect(&mut self, node: Node, frame: &Frame, out: &mut Vec<Redirect>, words: &mut Vec<Word>) {
         match node.kind() {
             "file_redirect" => {
                 let mut fd = None;
                 let mut op = String::new();
+                let mut at = None;
                 let mut dest: Option<Word> = None;
                 let mut c = node.walk();
                 for (i, ch) in node.children(&mut c).enumerate() {
@@ -449,18 +555,18 @@ impl<'s> Walker<'s, '_> {
                     } else if field == Some("destination") {
                         self.visit(ch, frame); // substitutions in the target
                         let w = self.word(ch);
-                        dest = Some(match dest {
-                            Some(mut d) => {
-                                d.text.push_str(&w.text);
-                                d.dynamic |= w.dynamic;
-                                d.glob |= w.glob;
-                                d
-                            }
-                            None => w,
-                        });
+                        match dest {
+                            Some(_) => words.push(w),
+                            None => dest = Some(w),
+                        }
                     } else if !ch.is_named() {
                         op.push_str(ch.kind());
+                        at.get_or_insert(ch.start_byte());
                     }
+                }
+                if let Some(i) = self.docs.iter().position(|d| Some(d.at) == at) {
+                    out.push(self.heredoc(i, fd, frame));
+                    return;
                 }
                 let dest = dest.unwrap_or_default();
                 let kind = match op.as_str() {
@@ -495,64 +601,43 @@ impl<'s> Walker<'s, '_> {
                         fd = self.text(ch).parse().ok();
                     } else if ch.is_named() {
                         self.visit(ch, frame);
-                        let w = self.word(ch);
-                        word.text.push_str(&w.text);
-                        word.dynamic |= w.dynamic;
+                        word.append(self.word(ch));
                     }
                 }
                 out.push(Redirect { fd, kind: RedirectKind::Herestring, target: word.text, dynamic: word.dynamic });
-            }
-            "heredoc_redirect" => {
-                let mut fd = None;
-                let mut body = String::new();
-                let mut dynamic = false;
-                let mut quoted = false;
-                let mut c = node.walk();
-                let children: Vec<(Option<&'static str>, Node)> = node
-                    .children(&mut c)
-                    .enumerate()
-                    .map(|(i, ch)| (node.field_name_for_child(i as u32), ch))
-                    .collect();
-                for (field, ch) in children {
-                    match (field, ch.kind()) {
-                        (Some("descriptor"), _) => fd = self.text(ch).parse().ok(),
-                        (_, "heredoc_start") => {
-                            let t = self.text(ch);
-                            quoted = t.contains('\'') || t.contains('"') || t.contains('\\');
-                        }
-                        (_, "heredoc_body") => {
-                            body.push_str(self.text(ch));
-                            let mut cc = ch.walk();
-                            for sub in ch.named_children(&mut cc) {
-                                if sub.kind() != "heredoc_content" {
-                                    dynamic = true;
-                                    if !quoted {
-                                        self.visit(sub, frame);
-                                    }
-                                }
-                            }
-                        }
-                        (_, "pipeline") => self.visit_pipeline(ch, frame, true),
-                        (_, k) if k.ends_with("redirect") => self.collect_redirect(ch, frame, out),
-                        (_, "heredoc_end") => {}
-                        _ if ch.is_named() => self.visit(ch, frame),
-                        _ => {}
-                    }
-                }
-                out.push(Redirect {
-                    fd,
-                    kind: RedirectKind::Heredoc,
-                    target: body,
-                    dynamic: dynamic && !quoted,
-                });
             }
             _ => self.visit(node, frame),
         }
     }
 
-    fn visit_command(&mut self, node: Node, frame: &Frame, mut redirs: Vec<Redirect>) {
+    /// The here-doc `i` of this text, with the commands that expanding its body runs.
+    fn heredoc(&mut self, i: usize, fd: Option<u32>, frame: &Frame) -> Redirect {
+        let Heredoc { quoted, ref body, .. } = self.docs[i];
+        let body = &self.src[body.clone()];
+        let mut dynamic = false;
+        if !quoted {
+            match heredoc::expansions(body) {
+                Some((expands, scripts)) => {
+                    dynamic = expands;
+                    let f = Frame { stdin_piped: false, ..frame.clone() };
+                    for s in scripts {
+                        self.unsure |= parse_into(&s, self.depth + 1, &f, Some(self.vars), self.out);
+                    }
+                }
+                None => {
+                    dynamic = true;
+                    self.out.syntax_error = true;
+                }
+            }
+        }
+        Redirect { fd, kind: RedirectKind::Heredoc, target: body.to_string(), dynamic }
+    }
+
+    /// `more`: arguments that stand behind a redirect.
+    fn visit_command(&mut self, node: Node, frame: &Frame, mut redirs: Vec<Redirect>, more: Vec<Word>, source: &str) {
         let mut words: Vec<Word> = Vec::new();
         let mut env: Vec<(String, String)> = Vec::new();
+        let tail = self.tail.take_if(|(id, ..)| *id == node.id());
         let mut c = node.walk();
         let children: Vec<(Option<&'static str>, Node)> = node
             .children(&mut c)
@@ -561,6 +646,8 @@ impl<'s> Walker<'s, '_> {
             .collect();
         for (field, ch) in children {
             match (field, ch.kind()) {
+                (Some("name"), _) if nameless(ch) => {}
+                (Some("name"), _) if let Some(split) = self.split_words(ch) => words.extend(split),
                 (Some("name"), _) => {
                     self.visit_children(ch, frame);
                     let mut cc = ch.walk();
@@ -575,16 +662,21 @@ impl<'s> Walker<'s, '_> {
                     self.visit(ch, frame);
                     words.push(self.word(ch));
                 }
-                (Some("redirect"), _) => self.collect_redirect(ch, frame, &mut redirs),
+                (Some("redirect"), _) => self.collect_redirect(ch, frame, &mut redirs, &mut words),
                 (_, "variable_assignment") => {
                     self.visit_children(ch, frame);
                     let (name, value) = self.assigned(ch, None); // for this command only
                     env.push((name, value.text));
                 }
-                (_, k) if k.ends_with("redirect") => self.collect_redirect(ch, frame, &mut redirs),
+                (_, k) if k.ends_with("redirect") => self.collect_redirect(ch, frame, &mut redirs, &mut words),
                 _ if ch.is_named() => self.visit(ch, frame),
                 _ => {}
             }
+        }
+        words.extend(more);
+        if let Some((_, r, w)) = tail {
+            redirs.extend(r);
+            words.extend(w);
         }
         if words.is_empty() {
             if !redirs.is_empty() {
@@ -595,8 +687,7 @@ impl<'s> Walker<'s, '_> {
             }
             return;
         }
-        let source = self.text(node).to_string();
-        self.emit(words, redirs, env, frame.clone(), source, false);
+        self.emit(words, redirs, env, frame.clone(), source.to_string(), false);
     }
 
     fn make_cmd(&self, words: Vec<Word>, node: Node, frame: &Frame) -> SimpleCommand {
@@ -618,7 +709,7 @@ impl<'s> Walker<'s, '_> {
                 return;
             }
             let w0 = &words[0];
-            if !w0.is_static() {
+            let Some(name) = w0.file_name().map(str::to_string).or_else(|| w0.is_static().then(String::new)) else {
                 // `$SHELL -c 'rm x'`: still look inside a literal `-c` script.
                 let script = words
                     .iter()
@@ -636,8 +727,7 @@ impl<'s> Walker<'s, '_> {
                     }
                 }
                 return;
-            }
-            let name = basename(&w0.text).to_string();
+            };
             let rest = &words[1..];
             // Index (into `words`) where the wrapped command starts, if any.
             let inner: Option<usize> = match name.as_str() {
@@ -680,7 +770,7 @@ impl<'s> Walker<'s, '_> {
                             if let Some(r) = replace {
                                 for w in &mut words[i..] {
                                     if w.text.contains(&r) {
-                                        w.dynamic = true;
+                                        w.placeholder();
                                     }
                                 }
                             }
@@ -787,7 +877,7 @@ impl<'s> Walker<'s, '_> {
     fn recurse(&mut self, script: &str, frame: &Frame, via: &str) {
         let mut f = frame.clone();
         f.via.push(via.to_string());
-        self.unsure |= parse_into(script, self.depth + 1, &f, self.out);
+        self.unsure |= parse_into(script, self.depth + 1, &f, None, self.out);
     }
 
     fn unwrap_env(
@@ -861,6 +951,7 @@ impl<'s> Walker<'s, '_> {
         source: &str,
     ) -> bool {
         let mut has_c = false;
+        let mut has_s = false; // the script is stdin, and the words are its arguments
         let mut i = 1;
         while i < words.len() {
             let t = words[i].text.as_str();
@@ -881,9 +972,8 @@ impl<'s> Walker<'s, '_> {
                     i += 2;
                     continue;
                 }
-                if t[1..].contains('c') && t.starts_with('-') {
-                    has_c = true;
-                }
+                has_c |= t[1..].contains('c') && t.starts_with('-');
+                has_s |= t[1..].contains('s') && t.starts_with('-');
                 i += 1;
                 continue;
             }
@@ -903,7 +993,7 @@ impl<'s> Walker<'s, '_> {
                 f.via.push(via);
                 let s = script.text.clone();
                 let start = self.out.commands.len();
-                self.unsure |= parse_into(&s, self.depth + 1, &f, self.out);
+                self.unsure |= parse_into(&s, self.depth + 1, &f, None, self.out);
                 for cmd in &mut self.out.commands[start..] {
                     cmd.redirects.extend(redirs.iter().cloned());
                 }
@@ -914,7 +1004,7 @@ impl<'s> Walker<'s, '_> {
             }
             return true;
         }
-        if i < words.len() {
+        if i < words.len() && !has_s {
             // `bash script.sh …` — leave it for the policy (it cannot see the script).
             return false;
         }
@@ -933,7 +1023,7 @@ impl<'s> Walker<'s, '_> {
                 let mut f = frame.clone();
                 f.stdin_piped = false;
                 f.via.push(format!("{name} <<"));
-                self.unsure |= parse_into(&body, self.depth + 1, &f, self.out);
+                self.unsure |= parse_into(&body, self.depth + 1, &f, None, self.out);
             }
             return true;
         }
@@ -964,7 +1054,7 @@ impl<'s> Walker<'s, '_> {
                 let mut inner: Vec<Word> = words[start..end.min(words.len())].to_vec();
                 for w in &mut inner {
                     if w.text.contains("{}") {
-                        w.dynamic = true;
+                        w.placeholder();
                     }
                 }
                 kept.push(Word::literal(&flag));
@@ -1009,7 +1099,7 @@ impl<'s> Walker<'s, '_> {
             }
             "number" => {
                 if node.named_child_count() > 0 {
-                    Word { text: self.text(node).to_string(), dynamic: true, ..Default::default() }
+                    Word::unknown(self.text(node), true)
                 } else {
                     Word::literal(self.text(node))
                 }
@@ -1027,14 +1117,12 @@ impl<'s> Walker<'s, '_> {
                     if saw_open && p.kind() == "word" && (w.text.contains(',') || w.text.contains("..")) {
                         out.glob = true;
                     }
-                    out.text.push_str(&w.text);
-                    out.dynamic |= w.dynamic;
-                    out.glob |= w.glob;
-                    out.procsub |= w.procsub;
+                    out.append(w);
                 }
                 out
             }
             "simple_expansion" | "expansion" => self.expansion(node, self.whole.get()),
+            "command_substitution" => self.substitution(node, self.whole.get()),
             "process_substitution" => Word { text: self.text(node).to_string(), dynamic: true, procsub: true, ..Default::default() },
             "brace_expression" | "extglob_pattern" => Word { text: self.text(node).to_string(), glob: true, ..Default::default() },
             "command_name" => {
@@ -1042,10 +1130,10 @@ impl<'s> Walker<'s, '_> {
                 let inner: Vec<Node> = node.named_children(&mut c).collect();
                 match inner.as_slice() {
                     [one] => self.word(*one),
-                    _ => Word { text: self.text(node).to_string(), dynamic: true, ..Default::default() },
+                    _ => Word::unknown(self.text(node), true),
                 }
             }
-            _ => Word { text: self.text(node).to_string(), dynamic: true, ..Default::default() },
+            _ => Word::unknown(self.text(node), true),
         }
     }
 
@@ -1066,16 +1154,36 @@ impl<'s> Walker<'s, '_> {
             }
             let w = match ch.kind() {
                 "simple_expansion" | "expansion" => self.expansion(ch, true),
-                _ => Word { text: self.text(ch).to_string(), dynamic: true, ..Default::default() },
+                "command_substitution" => self.substitution(ch, true),
+                _ => Word::unknown(self.text(ch), false),
             };
-            out.text.push_str(&w.text);
-            out.dynamic |= w.dynamic;
+            out.append(w);
             pos = ch.end_byte().max(pos);
         }
         if close > pos {
-            out.text.push_str(&dq_unescape(&self.src[pos..close]));
+            out.append(Word::literal(&dq_unescape(&self.src[pos..close])));
         }
         out
+    }
+
+    /// The words of `$P` when that is the command and its value has several (`P=".venv/bin/python -I x.py"; $P a`).
+    fn split_words(&self, name: Node) -> Option<Vec<Word>> {
+        let one = (name.named_child_count() == 1).then(|| name.named_child(0)).flatten().filter(|n| n.kind() == "simple_expansion")?;
+        self.vars.words(self.text(one).trim_start_matches('$')).map(|w| w.map(Word::literal).collect())
+    }
+
+    /// `$(…)`: `$(command -v NAME)` is the path of `NAME` (or nothing), any other is unknown.
+    fn substitution(&self, node: Node, quoted: bool) -> Word {
+        let text = self.text(node);
+        let words: Vec<&str> = text.trim_start_matches("$(").trim_end_matches(')').split_whitespace().collect();
+        let name = match words.strip_suffix(&["2>/dev/null"]).unwrap_or(&words) {
+            ["command", "-v", n] | ["which", n] | ["type", "-P", n] => *n,
+            _ => "",
+        };
+        if !name.is_empty() && !name.starts_with('-') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)) {
+            return Word::program(text, name, !quoted);
+        }
+        Word::unknown(text, !quoted)
     }
 
     /// `$HOME`/`${HOME}`/`$TMPDIR` and variables whose value is certain resolve to it; everything else is dynamic.
@@ -1096,10 +1204,19 @@ impl<'s> Walker<'s, '_> {
         if !suffix
             && let Some(v) = self.vars.get(var, quoted)
         {
-            return Word::literal(v);
+            return v;
         }
-        Word { text: t.to_string(), dynamic: true, ..Default::default() }
+        // `"$@"` and `"${a[@]}"` are several words even in quotes.
+        Word::unknown(t, !quoted || t.contains('@'))
     }
+}
+
+/// The command that a redirect behind `node` belongs to: the grammar hangs it on all of `a | b >f`.
+fn last_command(mut node: Node) -> Option<Node> {
+    while matches!(node.kind(), "pipeline" | "list" | "negated_command") {
+        node = node.named_child(node.named_child_count().checked_sub(1)?)?;
+    }
+    (node.kind() == "command").then_some(node)
 }
 
 /// The parts of `a && b || c` in order, each with whether `||` stands before it.
@@ -1134,18 +1251,22 @@ fn build_cmd(
     let program = words.first().map(|w| w.text.clone()).unwrap_or_default();
     let mut argv: Vec<String> = Vec::with_capacity(words.len());
     let mut dynamic = Vec::with_capacity(words.len());
+    let mut names = Vec::with_capacity(words.len());
     for (i, w) in words.into_iter().enumerate() {
         let d = !w.is_static();
-        if i == 0 && !d {
-            argv.push(basename(&w.text).to_string());
-        } else {
-            argv.push(w.text);
-        }
+        let name = w.name().map(str::to_string);
+        argv.push(match (i, d) {
+            (0, false) => basename(&w.text).to_string(),
+            (0, true) => name.clone().unwrap_or(w.text),
+            _ => w.text,
+        });
         dynamic.push(d);
+        names.push(name);
     }
     SimpleCommand {
         argv,
         dynamic,
+        names,
         program,
         redirects,
         env,
@@ -1490,6 +1611,87 @@ mod tests {
         assert!(cs[1].stdin_piped && cs[1].argv == ["sh"]);
         let cs = parse("cat <<EOF | bash\nrm x\nEOF");
         assert!(cs.iter().any(|c| c.argv[0] == "bash" && c.stdin_piped));
+    }
+
+    /// The grammar takes every word behind a redirect's target for one more target.
+    #[test]
+    fn words_behind_a_redirect_are_arguments() {
+        let c = &parse("grep -r x . 2>/dev/null --include=*.rs --exclude-dir='a b' < in y")[0];
+        assert_eq!(c.argv, ["grep", "-r", "x", ".", "--include=*.rs", "--exclude-dir=a b", "y"]);
+        let targets: Vec<_> = c.redirects.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(targets, ["/dev/null", "in"]);
+        assert_eq!(parse("cat <<'E' - b\nx\nE")[0].argv, ["cat", "-", "b"]);
+        assert_eq!(parse("find . 2>/dev/null -delete")[0].argv, ["find", ".", "-delete"]);
+        assert_eq!(names("2>/dev/null rm x"), ["rm"]);
+        assert_eq!(names("cat < a | xargs 2>/dev/null rm"), ["cat", "rm"]);
+        // …and the redirect itself is the last command's.
+        let cs = parse("a x && ! b | c 2>/dev/null >f d");
+        assert_eq!((cs[0].redirects.len(), cs[1].redirects.len(), cs[2].redirects.len()), (0, 0, 2));
+        assert_eq!(cs[2].argv, ["c", "d"]);
+    }
+
+    /// Only the folder is unknown: the program is not.
+    #[test]
+    fn a_program_in_an_unknown_folder_has_its_name() {
+        for (cmd, name) in [
+            ("\"$D/bin/python\" x.py", "python"),
+            ("\"$D\"/bin/python x.py", "python"),
+            ("\"$(pwd)/.venv/bin/python\" x.py", "python"),
+            ("\"$D/rm\" x", "rm"),
+            ("\"$(command -v python3)\" x.py", "python3"),
+            ("\"$(which rm 2>/dev/null)\" x", "rm"),
+            // …through variables as well
+            ("PY=\"$D/bin/python\"; \"$PY\" x.py", "python"),
+            ("A=\"$D/bin\"; PY=\"$A/python\"; \"$PY\" x.py", "python"),
+            ("CH=$(command -v chrome-headless-shell); \"$CH\" --headless", "chrome-headless-shell"),
+            // an assignment that may not have run: that program or none
+            ("cd d && PY=/w/python; \"$PY\" x.py", "python"),
+            ("[ -x a ] || V=\"$D/python\"; \"$V\" x.py", "python"),
+            ("cd d && X=rm; \"$X\" y", "rm"),
+            ("CH=\"$(command -v rm)\" && \"$CH\" x", "rm"),
+            // the harness's own variables
+            ("\"$CHROME_PATH\" --headless", "chrome-headless-shell"),
+            ("env A=1 \"${D}/rm\" x", "rm"),
+        ] {
+            let c = parse(cmd).pop().unwrap();
+            assert!(c.name() == name && c.opaque.is_none() && c.arg_is_dynamic(0), "{cmd}: {c:?}");
+        }
+        // Unquoted, `$D` may bring words of its own (`D='rm x '`), as `"$@"` does; and a name may be unknown itself.
+        for cmd in ["cd d && X=ls; $X rm y", "cd d && X=ls; X=rm; \"$X\" y", "P=\"a 'b c'\"; $P d", "P='a *'; $P d", "\"$(command -v python)x\" a", "\"x$(command -v python)\" a", "$(command -v python) a", "\"$(command -v $N)\" a", "$D/bin/python x.py", "\"$@/python\" x", "\"${a[@]}/ls\"", "\"$D/$N\" x", "\"$D/\"", "\"$D/..\"", "\"$D/py\"* x", "\"$D\" x", "PY=\"$D/python\"; $PY x", "PY=\"$D/python\"; read PY; \"$PY\" x", "CHROME_PATH=x; . ./f; \"$CHROME_PATH\"", ". ./f; \"$CHROME_PATH\"", "find . -exec {}/ls \\;"] {
+            assert!(parse(cmd).iter().any(|c| c.opaque.is_some()), "{cmd}: {:?}", parse(cmd));
+        }
+        assert_eq!(names("\"$B/bash\" -c 'rm x'"), ["rm"]);
+        // A value of several words is those words.
+        assert_eq!(parse("P='.venv/bin/python -I x.py'; $P a").pop().unwrap().argv, ["python", "-I", "x.py", "a"]);
+        assert_eq!(parse("P='rm -rf'; $P a").pop().unwrap().argv, ["rm", "-rf", "a"]);
+    }
+
+    /// Texts that bash accepts are no syntax errors, and their commands are found.
+    #[test]
+    fn what_bash_accepts_is_no_error() {
+        for (cmd, expected) in [
+            ("( a ) & b & wait", "a b wait"),
+            ("cat > x <<'E'\ny\nE\n( a ) & b & wait", "cat a b wait"),
+            ("((a x; b) & c >/dev/null & wait)", "a b c wait"),
+            ("echo \"$((a); b)\"", "a b echo"),
+            ("X=1 2>/dev/null; a", ": a"),
+            ("a & b <<E &\nx\nE\nwait", "a b wait"),
+            ("a <<A <<'B'\n1\nA\n2\nB\nb", "a b"),
+            ("while read -r l; do a \"$l\"; done <<'E' | b\n1\nE\nc", "read a b c"),
+            ("f() { a <<'E'; }\nx\nE\nf", "a f"),
+            ("for ((i=0;i<3;i++)); do a; done; echo $((1<<2)) $(( (1+2)*3 ))", "a echo echo"),
+            ("case $x in a|b) c;; (d) e ;; *) f;; esac", "c e f"),
+            ("a |& b; c &> f; d >| g", "a b c d"),
+            ("time ( a; b )", "a b time"),
+            ("if ! a; then { b; } 2>&1 | c; fi", "a b c"),
+        ] {
+            let p = parse_full(cmd);
+            let expected: Vec<&str> = expected.split(' ').filter(|e| *e != "echo").collect();
+            let found: Vec<&str> = p.commands.iter().map(|c| c.name()).filter(|n| !matches!(*n, "echo") && (*n != ":" || cmd.starts_with("X="))).collect();
+            assert!(!p.syntax_error, "{cmd}: {:?}", p.commands);
+            assert_eq!(found, expected, "{cmd}");
+        }
+        assert_eq!(names("((a; rm x) & b)"), ["a", "rm", "b"]);
     }
 
     #[test]

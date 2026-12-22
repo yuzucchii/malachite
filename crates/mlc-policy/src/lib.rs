@@ -21,10 +21,12 @@
 //! (hard locks, credential paths) always stays `Deny`. *Strict* asks — commands
 //! that cannot be analyzed statically (`$X`, `$(…)` as a command name, dynamic
 //! `sh -c`, syntax errors), writes to protected system/dotfile locations, and
-//! explicit `ask` rules — are asked even in `FullAuto`.
+//! explicit `ask` rules — are asked even in `FullAuto`. An uncertain *place* is
+//! no question while the sandbox encloses the commands ([`Policy::set_enclosed`]).
 
 pub mod browsers;
 mod classify;
+mod heredoc;
 pub mod parse;
 mod pathutil;
 mod policy;

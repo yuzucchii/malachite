@@ -258,6 +258,10 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
                 return c;
             }
         }
+        // Asking for an image's size and format; everything else sips does writes files.
+        "sips" if args.iter().all(|a| !a.starts_with('-') || matches!(a.as_str(), "-g" | "--getProperty" | "-1" | "--oneLine" | "--help" | "-h" | "--version" | "-v")) => {
+            return Class::ReadOnly;
+        }
         "rsync" => {
             if has("-e") || has_prefix("--rsh") || has_prefix("--rsync-path") || args.iter().any(|a| a.starts_with("-e") && !a.starts_with("--")) {
                 return Class::Ask("`rsync -e/--rsync-path` runs a command".into());
@@ -290,17 +294,14 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
         _ => {}
     }
 
-    if matches!(name, "cp" | "gcp" | "ln" | "gln" | "install" | "ginstall" | "ditto" | "mv" | "rsync") {
-        for (i, a) in positionals(cmd, &["-S", "--suffix", "-t", "--target-directory", "-m", "-o", "-g", "--mode", "--owner", "--group"]) {
-            if !cmd.arg_is_dynamic(i)
-                && let Some(b) = copies_locked_binary(a, rules)
-            {
-                let why = format!(
-                    "`{name} {a}` copies or links a blocked program under another name, which would get around the block. {}",
-                    b.deny_line()
-                );
-                return if b.hard() { Class::Locked(why) } else { Class::Deny(why) };
-            }
+    for (i, a) in copied(cmd) {
+        let blocked = match cmd.arg_is_dynamic(i) {
+            false => copies_locked_binary(a, rules),
+            true => cmd.file_name(i).and_then(|n| rules.blocked(n)), // `"$DIR/rm"`
+        };
+        if let Some(b) = blocked {
+            let why = renames_blocked(cmd, a, &b);
+            return if b.hard() { Class::Locked(why) } else { Class::Deny(why) };
         }
     }
 
@@ -396,7 +397,7 @@ fn classify_shell(cmd: &SimpleCommand) -> Class {
             if (name == "source" || name == ".") && stdin_from_pipe && s.starts_with("/dev/") {
                 return Class::Deny(format!("sourcing code from a pipe is blocked here.{PIPE_INSTEAD}"));
             }
-            if cmd.arg_is_dynamic(i) {
+            if cmd.file_name(i).is_none() {
                 return Class::Strict(format!("`{name}` runs a script whose path cannot be resolved"));
             }
             Class::Ask(format!("`{name}` runs the script `{s}`, which the policy cannot inspect"))
@@ -441,7 +442,8 @@ fn classify_interpreter(cmd: &SimpleCommand) -> Option<Class> {
         if is_code_flag {
             let code = args.get(i + 1).map(String::as_str).unwrap_or("");
             if cmd.arg_is_dynamic(i + 2) {
-                return Some(Class::Strict(format!("`{name}` runs inline code that cannot be resolved statically")));
+                // Not strict: at worst it is one of the APIs below, and those are no question in full-auto either.
+                return Some(Class::Ask(format!("`{name}` runs inline code that cannot be resolved statically")));
             }
             if let Some(api) = dangerous_api(code) {
                 return Some(Class::Ask(format!("inline `{name}` code uses `{api}`")));
@@ -999,6 +1001,24 @@ pub(crate) fn scan_awk(prog: &str) -> AwkScan {
         scan.runs_commands = true;
     }
     scan
+}
+
+/// The files that a command copies, links or moves (and where to), by their place in `argv`.
+pub(crate) fn copied(cmd: &SimpleCommand) -> Vec<(usize, &str)> {
+    match cmd.name() {
+        "cp" | "gcp" | "ln" | "gln" | "install" | "ginstall" | "ditto" | "mv" | "rsync" => {
+            positionals(cmd, &["-S", "--suffix", "-t", "--target-directory", "-m", "-o", "-g", "--mode", "--owner", "--group"])
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn renames_blocked(cmd: &SimpleCommand, file: &str, b: &crate::rules::Blocked) -> String {
+    format!(
+        "`{} {file}` copies or links a blocked program under another name, which would get around the block. {}",
+        cmd.name(),
+        b.deny_line()
+    )
 }
 
 /// Does a `cp`/`ln` source name a blocked program (`/bin/rm`, a link to it)?
