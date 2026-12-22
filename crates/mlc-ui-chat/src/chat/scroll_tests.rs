@@ -540,6 +540,121 @@ fn a_block_that_slides_under_a_resting_pointer_does_not_stop_the_transcript(cx: 
     assert_eq!((row_y(pane.cx, row) - top, block_y(pane.cx)), (0., -25.));
 }
 
+/// Whatever a hand does over the chat: a flick that turns around, one that drifts to the side, a wheel click in the middle
+/// of it, a pointer that wanders from the output to the table, the transcript, the draft and the header. After every single
+/// event at most one of the five has moved, and after a pause something under the pointer always moves again if it can.
+#[gpui::test]
+fn no_event_over_the_chat_ever_moves_two_things(cx: &mut TestAppContext) {
+    let cells = |f: &dyn Fn(usize) -> String| format!("| {} |", (0..14).map(f).collect::<Vec<_>>().join(" | "));
+    let table = [cells(&|c| format!("column {c}")), cells(&|_| "---".into()), cells(&|c| format!("value {c}"))].join("\n");
+    let (mut msg, mut wide) = (None, None);
+    // Smaller than the chat needs in both directions, so that the dock scrolls both ways.
+    let (mut pane, _) = open(cx, 330., 300., |s| {
+        s.chatter(4);
+        msg = Some(s.say(agent_author(), tool(lines(60))));
+        wide = Some(s.say(agent_author(), text(table)));
+        s.chatter(4);
+    });
+    let (chat, msg, wide) = (pane.widget.clone(), msg.unwrap(), wide.unwrap());
+    set_open(&chat, pane.cx, msg, 0, true);
+    let draft = chat.read_with(pane.cx, |c, _| c.composer.clone());
+    draft.update(pane.cx, |c, cx| {
+        c.set_text(lines(16), cx);
+        c.set_cursor(0, cx);
+    });
+    refresh(pane.cx);
+    let list = list_of(&chat, pane.cx);
+    // Every row measured: from here on the position in pixels changes only when the transcript scrolls.
+    for ix in (0..list.item_count()).rev() {
+        show_row(&chat, pane.cx, ix);
+    }
+    let (output, wide) = (row_of(&chat, pane.cx, msg, 0), row_of(&chat, pane.cx, wide, 0));
+
+    // Where each of them is scrolled to, `None` for one that is not on screen.
+    let draft_box = |cx: &mut VisualTestContext| at(cx, "chat-composer").1;
+    let read = |pane: &mut Docked<ChatWidget>| -> [Option<(f32, f32)>; 5] {
+        let inner = |cx: &mut VisualTestContext, viewport: &'static str, content: &'static str| {
+            (cx.debug_bounds(viewport).is_some() && cx.debug_bounds(content).is_some()).then(|| scrolled(cx, viewport, content))
+        };
+        let block = inner(pane.cx, CODE_VIEWPORT_SELECTOR, CODE_CONTENT_SELECTOR);
+        let table = inner(pane.cx, MARKDOWN_TABLE_SELECTOR, MARKDOWN_TABLE_CONTENT_SELECTOR);
+        // Within a pixel of its end the transcript holds the end, and is there from the next frame on.
+        let position = if list.is_following_tail() { -list.max_offset_for_scrollbar().y } else { list.scroll_px_offset_for_scrollbar().y };
+        let transcript = Some((0., f32::from(position)));
+        let text = Some((0., first_character(&draft, pane.cx) - draft_box(pane.cx)));
+        [block, table, transcript, text, Some(pane.dock_scroll())]
+    };
+    const NAMES: [&str; 5] = ["the output", "the table", "the transcript", "the draft", "the dock"];
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    // Mostly on with the same gesture; now and then another place, another direction, a rest.
+    let window = Bounds::new(point(px(0.), px(0.)), gpui::size(px(330.), px(300.)));
+    let (mut x, mut y, mut dx, mut dy) = (160_f32, 150_f32, 0_f32, -20_f32);
+    let mut moves = [0usize; 5];
+    for step in 0..4000 {
+        let fresh = match random(20) {
+            0 => {
+                // Anywhere, or at one of the small ones, brought into view as "Show in chat" does (a click: the gesture
+                // before it is over).
+                let aim = [None, Some(CODE_VIEWPORT_SELECTOR), Some(MARKDOWN_TABLE_SELECTOR), Some("chat-composer")][random(4) as usize];
+                match aim {
+                    // The output starts under the head of its call and the input.
+                    Some(CODE_VIEWPORT_SELECTOR) => list.scroll_to(ListOffset { item_ix: output, offset_in_item: px(200.) }),
+                    Some(MARKDOWN_TABLE_SELECTOR) => list.scroll_to(ListOffset { item_ix: wide, offset_in_item: px(0.) }),
+                    _ => {}
+                }
+                pause(pane.cx);
+                refresh(pane.cx);
+                let seen = aim.and_then(|s| pane.cx.debug_bounds(s)).map(|b| b.intersect(&window)).filter(|b| b.size.width > px(8.) && b.size.height > px(8.));
+                (x, y) = match seen {
+                    Some(b) => (f32::from(b.center().x), f32::from(b.center().y)),
+                    None => (5. + random(320) as f32, 5. + random(290) as f32),
+                };
+                false
+            }
+            1 | 2 => {
+                (dx, dy) = [(0., -20.), (0., 25.), (-30., 0.), (30., 0.), (-25., 4.), (12., -14.), (0., -400.), (0., 400.), (-400., 3.)][random(9) as usize];
+                false
+            }
+            3 | 4 => {
+                pause(pane.cx);
+                true
+            }
+            _ => false,
+        };
+        let phase = if random(30) == 0 { gpui::TouchPhase::Started } else if random(30) == 0 { gpui::TouchPhase::Ended } else { gpui::TouchPhase::Moved };
+        let before = read(&mut pane);
+        if random(8) == 0 {
+            pane.cx.simulate_event(mlc_ui_kit::test_scene::notch(x, y, if dy < 0. { -1. } else { 1. }));
+        } else {
+            // The jitter of a hand.
+            let jitter = random(3) as f32 - 1.;
+            pane.cx.simulate_event(event(x, y, dx + if dx == 0. { jitter } else { 0. }, dy + if dy.abs() < 5. { jitter } else { 0. }, phase));
+        }
+        let after = read(&mut pane);
+        let moved: Vec<usize> = (0..5)
+            .filter(|&i| matches!((before[i], after[i]), (Some(b), Some(a)) if (a.0 - b.0).abs() > 0.01 || (a.1 - b.1).abs() > 0.01))
+            .collect();
+        let names: Vec<&str> = moved.iter().map(|&i| NAMES[i]).collect();
+        assert!(moved.len() <= 1, "step {step}: one event ({dx}, {dy}) at ({x}, {y}) moved {names:?}: {before:?} -> {after:?}");
+        for i in moved {
+            moves[i] += 1;
+        }
+        // Over the transcript, a new flick up or down with room for it is never lost.
+        let over_transcript = bounds(pane.cx, TRANSCRIPT).contains(&point(px(x), px(y)));
+        if fresh && over_transcript && dx == 0. && names.is_empty() {
+            let (at, max) = (after[2].unwrap().1, f32::from(list.max_offset_for_scrollbar().y));
+            assert!(if dy < 0. { at <= -max + 0.01 } else { at >= -0.01 }, "step {step}: a new flick ({dy}) at ({x}, {y}) was lost at {at} of {max}");
+        }
+    }
+    assert!(moves.iter().all(|&n| n > 20), "the run moved each of them many times: {moves:?} for {NAMES:?}");
+}
+
 // ── following the tail ──
 
 /// Appends to message `id` as a streaming turn does.
