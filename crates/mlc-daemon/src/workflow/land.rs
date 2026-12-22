@@ -1,40 +1,466 @@
 //! A worker's branch goes into the orchestrator's branch (docs/specs/pragma-engine.md §5). The merge itself, who is asked
 //! and what a working copy does live in [`crate::merges`]; this is the engine's side of it, in the engine's words.
 //!
-//! * [`step`] merges the next finished worker, and watches a merge that waits for decisions.
-//! * [`integrate`] can be called again at any time (after a restart, after the orchestrator was brought online): work
-//!   that is on the branch already is [`Integrated::Nothing`], a merge that waits already is the same
-//!   [`Integrated::Waiting`], and an orchestrator that was not told about it yet is told then.
+//! * [`step`] looks at every task in [`TaskStep::Merge`], one merge at a time and in the order of the plan.
+//! * **Whoever comes second combines, on its own branch** ([`combine`]): the newest state of the orchestrator's branch is
+//!   merged into the worker's, the worker decides the files, its check runs again on the combined state, and only then
+//!   its work is merged. So the orchestrator's branch gets no state that nobody has checked, and the orchestrator is
+//!   not woken. The same way goes work that changed the same files as others without a conflict of lines, when it has a
+//!   check: two changes that fit line by line can still be wrong together.
+//! * What two rounds did not settle waits for the orchestrator ([`waits`]), then for the owner. It holds up only what
+//!   needs that task.
 //! * Nobody's work is overwritten: a merge moves the orchestrator's branch only. Its working copy follows when it is
 //!   idle and clean; uncommitted edits stay as they are and are merged by its next commit.
-//! * [`merge_state`] is decided from the repository, never from an event, so a restart ends in the same place.
+//! * Everything is decided from the repository and the rooms, never from an event, and can be done again: after a restart
+//!   it ends in the same place.
 
-use super::hands::{Off, failed, has_cards, online, say};
-use super::run::{Mem, SAFETY, SETTLE, Wait, closing};
-use super::{LeftMerge, Live, Merging, Record, Run, text};
-use crate::core::{Core, blocking, vcs_err};
-use crate::merges::{self, WorkerMerge};
+use super::hands::{self, Off, failed, has_cards, online, say};
+use super::run::{BRIEF, Mem, SAFETY, SETTLE, Step, Wait, closing};
+use super::{Combining, LeftMerge, Live, Merging, Record, Run};
+use crate::core::{Core, RpcResult, blocking, vcs_err};
+use crate::merges::{self, Brought, WorkerMerge};
 use crate::routing::at_name;
+use mlc_agent::swarm;
 use mlc_protocol::lifecycle::Lifecycle;
+use mlc_protocol::workflow::MAX_STATUS_TEXT;
+use mlc_protocol::workflow::clip;
+use mlc_protocol::workflow::faults::TaskFault;
 use mlc_protocol::*;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Paths named in one note.
-const NAMED: usize = 8;
 /// Times the orchestrator is told to go on with a merge.
 const MAX_NUDGES: u8 = 2;
-/// The longest wait for a decision.
-const WAIT_MS: Millis = 24 * 60 * 60_000;
+/// Times a worker combines its work with what was merged before it; after that the orchestrator decides.
+const ROUNDS: u8 = 2;
+/// How the message that asks a worker to combine begins ([`swarm::conflict`]): the rounds are counted in its room.
+const ROUND_WORDS: &str = "Your work is finished, but others were merged first";
+/// How the change on a worker's branch begins that brings the newest state of the orchestrator's.
+const COMBINE: &str = "Combine with what was merged before";
+/// Changes of a worker's branch in which that one is looked for.
+const RECENT: usize = 60;
+/// How long until a merge that was refused is tried again; then somebody is asked.
+const AGAIN: &[Duration] = &[Duration::from_secs(30), Duration::from_secs(120)];
 
-pub(super) enum Merged {
-    /// Every finished worker of the phase is in the orchestrator's branch.
-    All,
+/// Merges that were refused: how often, and when the next try is due. (A restart starts counting again.)
+static REFUSED: Mutex<Vec<(WorkflowId, String, usize, Instant)>> = Mutex::new(Vec::new());
+
+/// What came of looking at one merge.
+enum Look {
     /// Something changed: look again.
     Again,
     Waits(Wait, Duration),
 }
+
+// ───────────────────────────────── one look ─────────────────────────────────
+
+/// The tasks whose work is on its way into the orchestrator's branch.
+pub(super) async fn step(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo) -> Step {
+    if tidy(core, live).await {
+        return Step::Changed;
+    }
+    let r = live.read(Record::clone);
+    let mut soon = SAFETY;
+    for t in r.status.tasks().filter(|t| in_merge(t)) {
+        let Some((run, c)) = r.runs.get(&t.name).and_then(|x| Some((x, x.combining.as_ref()?))) else { continue };
+        match combining(core, live, mem, &r, &t.name, run, c).await {
+            Step::Changed => return Step::Changed,
+            Step::Soon(d) => soon = soon.min(d),
+            Step::Idle => {}
+        }
+    }
+    if let Some(m) = &r.merge {
+        match waits(core, live, mem, owner, &r, m).await {
+            Look::Again => return Step::Changed,
+            Look::Waits(w, d) => {
+                mem.waits.push(w);
+                soon = soon.min(d);
+            }
+        }
+    }
+    let waiting = r.merge.as_ref().map(|m| m.task.as_str());
+    let mut next = None;
+    for t in r.status.tasks().filter(|t| in_merge(t) && waiting != Some(t.name.as_str())) {
+        match r.runs.get(&t.name) {
+            Some(x) if x.combining.is_some() => {}
+            _ => match due_in(&live.id, &t.name) {
+                Some(d) => {
+                    let who = r.runs.get(&t.name);
+                    let text = format!("Merging {} into your branch did not work and is tried again.", who.map_or_else(|| t.name.clone(), |x| at_name(&x.name)));
+                    mem.waits.push(Wait { kind: WaitKind::Merge, text, agent: who.map(|x| x.agent), merge: None, account: false });
+                    soon = soon.min(d);
+                }
+                None => {
+                    next = Some(t.name.clone());
+                    break;
+                }
+            },
+        }
+    }
+    // Then what older records ended before it was merged, and what workers did after their tasks, once they rest.
+    let done = |t: &&TaskStatus| t.is_done() && waiting != Some(t.name.as_str()) && r.runs.get(&t.name).is_some_and(|x| !x.merged && x.combining.is_none()) && !r.task_spec(&t.name).is_some_and(TaskSpec::reports_only);
+    if next.is_none() {
+        next = r.status.tasks().find(done).map(|t| t.name.clone());
+    }
+    if next.is_none() && waiting.is_none() {
+        next = gone_on(core, &r).await.into_iter().find(|(_, busy)| !busy).map(|(n, _)| n);
+    }
+    let Some(task) = next else { return if soon < SAFETY { Step::Soon(soon) } else { Step::Idle } };
+    if crate::quiesce::is_quiesced(core) {
+        let text = "What is finished is merged after the restart for an update.".to_string();
+        mem.waits.push(Wait { kind: WaitKind::Room, text, agent: r.runs.get(&task).map(|x| x.agent), merge: None, account: false });
+        return Step::Soon(SAFETY);
+    }
+    if closing(core) {
+        return Step::Soon(SAFETY);
+    }
+    bring_in(core, live, owner, &r, &task).await;
+    Step::Changed
+}
+
+fn in_merge(t: &TaskStatus) -> bool { t.state == TaskState::Running && t.step == TaskStep::Merge }
+
+/// Merge the work of `task`, or send it to who combines it.
+async fn bring_in(core: &Arc<Core>, live: &Live, owner: &AgentInfo, r: &Record, task: &str) {
+    let open = r.task(task).is_some_and(in_merge);
+    let Some(run) = r.runs.get(task) else { return hands::fault(core, live, task, TaskFault::NotMerged, "its agent is not known") };
+    let head = heads(core, owner.category, vec![run.branch.clone()]).await.remove(&run.branch);
+    if open && r.task_spec(task).is_some_and(TaskSpec::reports_only) {
+        return live.change(core, |r| {
+            // Who looks changes its copy as it likes; one that was asked for a report and wrote files may not know.
+            let changed = r.task(task).filter(|t| !t.role.looks()).and_then(|t| t.changed.as_ref()).map_or(0, |c| c.files);
+            if changed > 0 {
+                r.status.notes.push(format!("{} was asked for a report only and changed {changed} file{}: they are on its branch {} and were not merged.", at_name(&run.name), if changed == 1 { "" } else { "s" }, run.branch));
+            }
+            landed(r, task, head);
+        });
+    }
+    let there = core.agent_info(run.agent).ok().filter(|i| i.meta.fired.is_none());
+    // Its own words say that nothing can be combined: it is not asked again.
+    let gave_up = run.report.as_ref().is_some_and(|x| x.gave_up().is_some());
+    let combines = match &there {
+        Some(w) if open && !gave_up => rounds(core, w) < ROUNDS,
+        _ => false,
+    };
+    // A worker that was removed after it finished: its branch is still there.
+    let worker = there.unwrap_or_else(|| AgentInfo {
+        id: run.agent,
+        branch: run.branch.clone(),
+        spec: AgentSpec { name: run.name.clone(), ..owner.spec.clone() },
+        ..owner.clone()
+    });
+    // (What the judge does for a task that is still open.)
+    let missing = if open || run.merged { Vec::new() } else { unrecorded(core, &worker).await };
+    if !missing.is_empty() {
+        live.change(core, |r| {
+            r.status.notes.push(super::text::unrecorded_note(&run.name, &missing, 8));
+            if let Some(x) = r.runs.get_mut(task) {
+                x.unrecorded = missing;
+            }
+        });
+    }
+    let checked = r.task_spec(task).is_some_and(|t| t.check.is_some());
+    if combines && checked && meets_others(core, owner, &worker).await {
+        match combine(core, live, owner, task, &worker).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => return refused(core, live, r, task, &worker, owner, &e, head),
+        }
+    }
+    let message = match r.spec.phase_of(task) {
+        Some(i) => format!("{}: {task} (workflow {})", r.spec.phases[i].name, r.spec.name),
+        None => format!("{task} (workflow {})", r.spec.name),
+    };
+    match merges::merge_worker(core, owner, &worker.branch, message, !combines).await {
+        Ok(WorkerMerge::Landed | WorkerMerge::UpToDate) => {
+            forgive(&live.id, task);
+            live.change(core, |r| landed(r, task, head));
+        }
+        Ok(WorkerMerge::Conflicts(merge)) => {
+            // Given up at once: nobody was told of it. The worker gets the other direction.
+            let combined = match merges::drop_quietly(core, owner.category, &merge, false).await {
+                Ok(()) => combine(core, live, owner, task, &worker).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = combined {
+                refused(core, live, r, task, &worker, owner, &e, head);
+            }
+        }
+        Ok(WorkerMerge::Waits(merge)) => {
+            forgive(&live.id, task);
+            let again = !open && run.merged;
+            live.change(core, |r| {
+                if let Some(t) = r.task_mut(task).filter(|t| in_merge(t)) {
+                    t.note = Some("its merge waits for a decision".into());
+                }
+                r.merge = Some(Merging { task: task.to_string(), id: merge, nudges: 0, told_decided: false, since_ms: now_ms(), head, again });
+            });
+        }
+        Err(e) => refused(core, live, r, task, &worker, owner, &e, head),
+    }
+}
+
+/// The work of `task` is on the orchestrator's branch (or there was nothing to bring): it is done.
+fn landed(r: &mut Record, task: &str, head: Option<ChangesetId>) {
+    if r.merge.as_ref().is_some_and(|m| m.task == task) {
+        r.merge = None;
+    }
+    let mut said = String::new();
+    if let Some(x) = r.runs.get_mut(task) {
+        x.merged = true;
+        x.merged_head = head;
+        x.combining = None;
+        said = x.report.as_ref().map(|r| clip(&r.summary, MAX_STATUS_TEXT)).unwrap_or_default();
+    }
+    if r.end_task(task, TaskState::Done { summary: said })
+        && let Some(t) = r.task_mut(task)
+    {
+        t.note = None;
+    }
+}
+
+/// The merge could not be made. That can pass (a full disk, a file that cannot be read): twice again, then it is a fault.
+#[allow(clippy::too_many_arguments)]
+fn refused(core: &Core, live: &Live, r: &Record, task: &str, worker: &AgentInfo, owner: &AgentInfo, e: &RpcError, head: Option<ChangesetId>) {
+    if closing(core) {
+        return;
+    }
+    tracing::warn!("workflow {}: the work of {task} could not be merged: {}", live.id, e.message);
+    let tries = {
+        let mut all = REFUSED.lock();
+        let i = all.iter().position(|(w, t, ..)| *w == live.id && t == task).unwrap_or_else(|| {
+            all.push((live.id.clone(), task.to_string(), 0, Instant::now()));
+            all.len() - 1
+        });
+        let n = all[i].2;
+        if let Some(d) = AGAIN.get(n) {
+            (all[i].2, all[i].3) = (n + 1, Instant::now() + *d);
+        }
+        n
+    };
+    if tries < AGAIN.len() {
+        return;
+    }
+    forgive(&live.id, task);
+    let why = format!(
+        "The branch `{}` of {} could not be merged into your branch `{}`: {}. Your branch and your files are as they were, and its work is still on its own branch.",
+        worker.branch,
+        at_name(&worker.spec.name),
+        owner.branch,
+        e.message.trim_end_matches('.'),
+    );
+    not_merged(core, live, task, &why, head, r.runs.get(task).is_some_and(|x| x.merged));
+}
+
+fn forgive(id: &str, task: &str) { REFUSED.lock().retain(|(w, t, ..)| w != id || t != task); }
+
+/// How long until a refused merge is tried again; `None`: now.
+fn due_in(id: &str, task: &str) -> Option<Duration> {
+    let at = REFUSED.lock().iter().find(|(w, t, ..)| w == id && t == task).map(|x| x.3)?;
+    at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+}
+
+/// The work of a finished task, `head` of its branch, did not get into the orchestrator's branch. `again`: its task had,
+/// and this is what its worker did after it.
+fn not_merged(core: &Core, live: &Live, task: &str, why: &str, head: Option<ChangesetId>, again: bool) {
+    let open = live.change(core, |r| {
+        if r.merge.as_ref().is_some_and(|m| m.task == task) {
+            r.merge = None;
+        }
+        if again {
+            // The task stays done. Not tried a second time: the same would come of it.
+            if let Some(x) = r.runs.get_mut(task) {
+                x.merged_head = head;
+                let note = format!("What {} did after its task is only on its own branch {}: {why}", at_name(&x.name), x.branch);
+                r.status.notes.push(note);
+            }
+            return false;
+        }
+        let Some(t) = r.task_mut(task) else { return false };
+        if let TaskState::Done { summary } = &t.state {
+            t.state = failed(clip(&format!("{why} It had reported: {summary}"), super::SUMMARY_CHARS));
+            return false;
+        }
+        true
+    });
+    if open {
+        hands::fault(core, live, task, TaskFault::NotMerged, why);
+    }
+}
+
+// ───────────────────────────────── the worker combines ─────────────────────────────────
+
+/// Times this agent was asked to combine.
+fn rounds(core: &Core, worker: &AgentInfo) -> u8 {
+    let told = core.history(worker.room, None, 1_000).map_or(0, |all| all.iter().filter(|m| m.author == Author::System && m.text().starts_with(ROUND_WORDS)).count());
+    told.min(usize::from(u8::MAX)) as u8
+}
+
+/// The worker changed a file that others changed too since its branch had their work, and it has not combined the two yet.
+/// (Once is enough: in a swarm where all change one file nobody would ever land.)
+async fn meets_others(core: &Arc<Core>, owner: &AgentInfo, worker: &AgentInfo) -> bool {
+    let Ok(cat) = core.cat_rt(owner.category) else { return false };
+    let (into, branch, by) = (owner.branch.clone(), worker.branch.clone(), Author::Agent(worker.id));
+    let meets = blocking(move || {
+        let repo = &cat.repo;
+        let (theirs, own) = (repo.head(&into).map_err(vcs_err)?, repo.head(&branch).map_err(vcs_err)?);
+        let base = repo.merge_base(&theirs, &own).map_err(vcs_err)?;
+        if base == theirs || base == own || repo.log_from(&own, RECENT).map_err(vcs_err)?.iter().any(|c| c.author == by && c.message.starts_with(COMBINE)) {
+            return Ok(false);
+        }
+        let changed = |head: &ChangesetId| merges::changed_paths(repo, &base, head).map(|(came, gone)| came.into_iter().chain(gone).collect::<std::collections::HashSet<String>>());
+        Ok(!changed(&theirs)?.is_disjoint(&changed(&own)?))
+    });
+    meets.await.unwrap_or(false)
+}
+
+/// Bring the newest state of the orchestrator's branch into the worker's. Clean: its check runs again on both together.
+/// Else it decides the files. False: its branch has all of it already.
+async fn combine(core: &Arc<Core>, live: &Live, owner: &AgentInfo, task: &str, worker: &AgentInfo) -> RpcResult<bool> {
+    let (got, change) = merges::bring(core, worker, &owner.branch, format!("{COMBINE} ({})", owner.branch)).await?;
+    forgive(&live.id, task);
+    // From here on its own changes are what differs from this state.
+    let begins = |r: &mut Record, combining: Option<Combining>| {
+        if let Some(x) = r.runs.get_mut(task) {
+            x.base = Some(change);
+            x.combining = combining;
+        }
+    };
+    match got {
+        Brought::Nothing => Ok(false),
+        Brought::Combined => {
+            tracing::info!("workflow {}: {task} is checked again together with what was merged before", live.id);
+            live.change(core, |r| {
+                begins(r, None);
+                if let Some(t) = r.task_mut(task) {
+                    t.step = TaskStep::Check;
+                    t.note = Some("checked again together with what was merged before".into());
+                }
+            });
+            Ok(true)
+        }
+        Brought::Waits(m) => {
+            let round = rounds(core, worker) + 1;
+            tracing::info!("workflow {}: {task} combines {} file(s) with what was merged before (merge {}, round {round})", live.id, m.files.len(), m.id);
+            live.change(core, |r| {
+                begins(r, Some(Combining { merge: m.id.clone(), rounds: round, nudges: 0, since_ms: now_ms() }));
+                if let Some(t) = r.task_mut(task) {
+                    t.note = Some(format!("combines its work with what was merged before ({})", swarm::ticked(&m.undecided().map(|f| f.path.clone()).collect::<Vec<_>>(), 3)));
+                }
+            });
+            hands::tell(core, live, task, &swarm::conflict(&m.id, &whose(core, &m)));
+            Ok(true)
+        }
+    }
+}
+
+/// The files to decide, and who changed each one on the other side.
+fn whose(core: &Core, m: &PendingMerge) -> Vec<(String, String)> {
+    m.undecided()
+        .map(|f| {
+            let change = f.candidate(CandidateSide::Theirs).and_then(|c| c.change.as_ref());
+            let who = change.map(|c| {
+                let name = match c.author {
+                    Author::Agent(id) => core.agent_info(id).map_or_else(|_| "another agent".into(), |i| at_name(&i.spec.name)),
+                    Author::Human => "the owner".into(),
+                    Author::System => "Malachite".into(),
+                };
+                format!("{name}: \"{}\"", clip(c.message.lines().next().unwrap_or_default(), 100))
+            });
+            (f.path.clone(), who.unwrap_or_default())
+        })
+        .collect()
+}
+
+/// A worker that combines: is its merge over? (Its agent is watched like one that works.)
+async fn combining(core: &Arc<Core>, live: &Live, mem: &mut Mem, r: &Record, task: &str, run: &Run, c: &Combining) -> Step {
+    match state_of(core, r.status.category, &c.merge).await {
+        MergeState::Open => {
+            // mlcd went away between the merge and the words about it.
+            if let Ok(info) = core.agent_info(run.agent)
+                && !closing(core)
+                && !crate::quiesce::is_quiesced(core)
+                && !merges::was_asked(core, info.room, &c.merge)
+                && let Some(m) = pending(core, info.category, &c.merge, &run.branch, None).await
+            {
+                hands::tell(core, live, task, &swarm::conflict(&m.id, &whose(core, &m)));
+                return Step::Changed;
+            }
+            Step::Idle
+        }
+        // It lands: the check comes next, with its report or without one once it rests.
+        MergeState::Finished => {
+            let rests = match core.agent_rt(run.agent) {
+                Some(rt) if rt.handle.at_rest() && rt.handle.info().state.lifecycle() != Lifecycle::Busy => mem.settling(run.agent, rt.handle.turn()),
+                Some(_) => return Step::Soon(SETTLE),
+                None => Duration::ZERO,
+            };
+            if !rests.is_zero() {
+                return Step::Soon(rests.max(BRIEF));
+            }
+            live.change(core, |r| {
+                if let Some(x) = r.runs.get_mut(task) {
+                    x.combining = None;
+                }
+                if let Some(t) = r.task_mut(task).filter(|t| in_merge(t)) {
+                    t.step = TaskStep::Check;
+                    t.note = None;
+                }
+            });
+            Step::Changed
+        }
+        // Somebody gave it up: tried again, as another round.
+        MergeState::Abandoned => {
+            let base = fork(core, live, &run.branch).await;
+            live.change(core, |r| {
+                if let Some(x) = r.runs.get_mut(task) {
+                    x.combining = None;
+                    x.base = base.or(x.base);
+                }
+            });
+            Step::Changed
+        }
+    }
+}
+
+/// Where a worker's branch and the orchestrator's part.
+async fn fork(core: &Arc<Core>, live: &Live, branch: &str) -> Option<ChangesetId> {
+    let owner = core.agent_info(live.read(|r| r.owner)).ok()?;
+    let (cat, branch) = (core.cat_rt(owner.category).ok()?, branch.to_string());
+    blocking(move || cat.repo.head(&owner.branch).and_then(|a| cat.repo.merge_base(&a, &cat.repo.head(&branch)?)).map_err(vcs_err)).await.ok()
+}
+
+/// Rounds that are over because the task went on another way (its agent reported, gave up, was stopped or replaced): the
+/// merge into a branch nobody works on any more does not stay open. True: something was changed.
+async fn tidy(core: &Arc<Core>, live: &Live) -> bool {
+    let over: Vec<(String, AgentId, String, String)> = live.read(|r| {
+        let now = r.runs.iter().filter(|(n, _)| !r.task(n).is_some_and(in_merge));
+        now.chain(r.past.iter().map(|(n, x)| (n, x))).filter_map(|(n, x)| Some((n.clone(), x.agent, x.branch.clone(), x.combining.as_ref()?.merge.clone()))).collect()
+    });
+    for (task, agent, branch, merge) in &over {
+        let category = live.read(|r| r.status.category);
+        let mut base = None;
+        if state_of(core, category, merge).await == MergeState::Open {
+            let id = pending(core, category, merge, branch, None).await.map_or_else(|| merge.clone(), |m| m.id);
+            if let Err(e) = merges::drop_quietly(core, category, &id, true).await {
+                tracing::warn!("workflow {}: merge {id} into the branch of {task} stays open: {}", live.id, e.message);
+            }
+            base = fork(core, live, branch).await;
+        }
+        live.change(core, |r| {
+            let past = r.past.iter_mut().map(|(_, x)| x);
+            for x in r.runs.values_mut().chain(past).filter(|x| x.agent == *agent) {
+                x.combining = None;
+                x.base = base.or(x.base);
+            }
+        });
+    }
+    !over.is_empty()
+}
+
+// ───────────────────────────────── the orchestrator decides ─────────────────────────────────
 
 /// The merge that waits is no longer waited for. It stays open in the project, and the report has to say so.
 pub(super) fn leave_merge(r: &mut Record) {
@@ -43,187 +469,42 @@ pub(super) fn leave_merge(r: &mut Record) {
     }
 }
 
-/// The heads of these branches now (one that cannot be read is left out).
-pub(super) async fn heads(core: &Arc<Core>, category: CategoryId, branches: Vec<String>) -> HashMap<String, ChangesetId> {
-    let Ok(cat) = core.cat_rt(category) else { return HashMap::new() };
-    blocking(move || Ok(branches.into_iter().filter_map(|b| cat.repo.head(&b).ok().map(|h| (b, h))).collect())).await.unwrap_or_default()
-}
-
-/// It works on something, or a message waits for it.
-fn at_work(core: &Core, agent: AgentId) -> bool {
-    core.agent_rt(agent).is_some_and(|rt| rt.handle.queued() || rt.handle.info().state.lifecycle() == Lifecycle::Busy)
-}
-
-/// The tasks that are done and merged whose worker went on after that (somebody asked it for more): what it does then
-/// is on its branch only.
-async fn gone_on(core: &Arc<Core>, r: &Record) -> Vec<(String, bool)> {
-    let merged: Vec<(&String, &Run)> = r.runs.iter().filter(|(n, x)| x.merged && x.merged_head.is_some() && matches!(r.task(n).map(|t| &t.state), Some(TaskState::Done { .. }))).collect();
-    let now = heads(core, r.status.category, merged.iter().map(|(_, x)| x.branch.clone()).collect()).await;
-    merged
-        .into_iter()
-        .map(|(n, x)| (n.clone(), at_work(core, x.agent), now.get(&x.branch).is_some_and(|h| Some(*h) != x.merged_head)))
-        .filter(|(_, busy, moved)| *busy || *moved)
-        .map(|(n, busy, _)| (n, busy))
-        .collect()
-}
-
-/// The tasks whose worker still does more than its task, or did and that is not merged, when the workflow ends.
-pub(super) async fn late(core: &Arc<Core>, r: &Record) -> Vec<String> { gone_on(core, r).await.into_iter().map(|(n, _)| n).collect() }
-
-/// The work of a finished task, `head` of its branch, did not get into the orchestrator's branch. `again`: its task had,
-/// and this is what its worker did after it.
-fn not_merged(r: &mut Record, task: &str, why: &str, head: Option<ChangesetId>, again: bool) {
-    r.merge = None;
-    if again {
-        // The task stays done. Not tried a second time: the same would come of it.
-        if let Some(x) = r.runs.get_mut(task) {
-            x.merged_head = head;
-            let note = format!("What {} did after its task is only on its own branch {}: {why}", at_name(&x.name), x.branch);
-            r.status.notes.push(note);
-        }
-        return;
-    }
-    if let Some(t) = r.task_mut(task) {
-        let said = match &t.state {
-            TaskState::Done { summary } => format!(" It had reported: {summary}"),
-            _ => String::new(),
-        };
-        t.state = failed(text::clip(&format!("{why}{said}"), super::SUMMARY_CHARS));
-    }
-}
-
-fn merged(r: &mut Record, task: &str, head: Option<ChangesetId>) {
-    r.merge = None;
-    if let Some(x) = r.runs.get_mut(task) {
-        x.merged = true;
-        x.merged_head = head;
-    }
-}
-
-/// Files the worker wrote with its file tools that are in its working copy and on no commit, because the project
-/// ignores them: its result says "done", and nobody gets them.
-async fn unrecorded(core: &Arc<Core>, worker: &AgentInfo) -> Vec<String> {
-    let mut wrote: Vec<String> = Vec::new();
-    for m in core.history(worker.room, None, 200).unwrap_or_default().iter().filter(|m| m.author == Author::Agent(worker.id)) {
-        for p in &m.parts {
-            let Part::ToolCall { name, input, .. } = p else { continue };
-            // Malachite's own tools (also over MCP, with a prefix) and those of the `claude` CLI.
-            if !["write_file", "edit_file", "Write", "Edit"].iter().any(|t| name.ends_with(t)) {
-                continue;
-            }
-            let Some(path) = ["path", "file_path"].iter().find_map(|k| input.get(k)?.as_str()) else { continue };
-            let path = std::path::Path::new(path);
-            let rel = path.strip_prefix(&worker.workdir).unwrap_or(path).to_string_lossy();
-            if let Ok(rel) = mlc_vcs::normalize_rel_path(&rel)
-                && !wrote.contains(&rel)
-            {
-                wrote.push(rel);
-            }
-        }
-    }
-    let Ok(cat) = core.cat_rt(worker.category) else { return Vec::new() };
-    if wrote.is_empty() {
-        return wrote;
-    }
-    let (root, branch) = (worker.workdir.clone(), worker.branch.clone());
-    blocking(move || {
-        wrote.retain(|p| mlc_vcs::is_ignored(&root, p));
-        if !wrote.is_empty() {
-            // An ignored file the project has anyway is recorded like any other.
-            let on = cat.repo.head(&branch).and_then(|h| cat.repo.list_files(&h)).map_err(vcs_err)?;
-            wrote.retain(|p| !on.contains(p));
-        }
-        Ok(wrote)
-    })
-    .await
-    .unwrap_or_default()
-}
-
-/// Merge the next finished worker of the phase into the orchestrator's branch, in the order of the spec; then what
-/// workers did after their tasks, when they are at rest again.
-pub(super) async fn merge(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo) -> Merged {
-    let r = live.read(Record::clone);
-    if let Some(m) = &r.merge {
-        return merge_waits(core, live, mem, owner, &r, m).await;
-    }
-    let mut next = r.now().iter().filter(|t| matches!(t.state, TaskState::Done { .. })).find_map(|t| r.runs.get(&t.name).filter(|x| !x.merged).map(|x| (t.name.clone(), x)));
-    if next.is_none() {
-        next = gone_on(core, &r).await.into_iter().find(|(_, busy)| !busy).and_then(|(n, _)| r.runs.get(&n).map(|x| (n, x)));
-    }
-    let Some((task, run)) = next else { return Merged::All };
-    if crate::quiesce::is_quiesced(core) {
-        let text = "The work of this phase is merged after the restart for an update.".to_string();
-        return Merged::Waits(Wait { kind: WaitKind::Room, text, agent: None, merge: None, account: false }, SAFETY);
-    }
-    let (again, there) = (run.merged, core.agent_info(run.agent));
-    let missing = match &there {
-        Ok(w) if !again => unrecorded(core, w).await,
-        _ => Vec::new(),
-    };
-    // A worker that was removed after it finished: its branch is still there.
-    let worker = there.unwrap_or_else(|_| AgentInfo {
-        id: run.agent,
-        branch: run.branch.clone(),
-        spec: AgentSpec { name: run.name.clone(), ..owner.spec.clone() },
-        ..owner.clone()
-    });
-    // Read before the merge: what is committed while it runs counts as not merged, and is looked at again.
-    let head = heads(core, owner.category, vec![run.branch.clone()]).await.remove(&run.branch);
-    let out = integrate(core, owner, &worker).await;
-    if matches!(out, Integrated::Refused { .. }) && closing(core) {
-        return Merged::Again;
-    }
-    live.change(core, |r| {
-        match out {
-            Integrated::Done | Integrated::Nothing => merged(r, &task, head),
-            Integrated::Waiting { merge } => r.merge = Some(Merging { task: task.clone(), id: merge, nudges: 0, told_decided: false, since_ms: now_ms(), head, again }),
-            Integrated::Refused { why } => not_merged(r, &task, &why, head, again),
-        }
-        if !missing.is_empty()
-            && let Some(x) = r.runs.get_mut(&task)
-        {
-            r.status.notes.push(text::unrecorded_note(&x.name, &missing, NAMED));
-            x.unrecorded = missing;
-        }
-    });
-    Merged::Again
-}
-
-/// The pending merge itself, or the one that took its place.
-async fn pending(core: &Arc<Core>, category: CategoryId, id: &str, into: &str, from: &str) -> Option<PendingMerge> {
+/// The pending merge itself, or the one that took its place (`from`: also the branch it comes from has to be this one).
+async fn pending(core: &Arc<Core>, category: CategoryId, id: &str, into: &str, from: Option<&str>) -> Option<PendingMerge> {
     let cat = core.cat_rt(category).ok()?;
-    let all = blocking(move || Ok(cat.repo.pending_merges().map_err(vcs_err)?.into_iter().map(crate::merges::present).collect::<Vec<_>>())).await.ok()?;
-    let of = |m: &&PendingMerge| m.into == into && m.from.as_deref() == Some(from);
+    let all = blocking(move || Ok(cat.repo.pending_merges().map_err(vcs_err)?.into_iter().map(merges::present).collect::<Vec<_>>())).await.ok()?;
+    let of = |m: &&PendingMerge| m.into == into && m.from.is_some() && (from.is_none() || m.from.as_deref() == from);
     all.iter().find(|m| m.id == id).or_else(|| all.iter().find(of)).cloned()
 }
 
-/// A merge waits for decisions: is it over, and does the orchestrator know that it is waited for?
-async fn merge_waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, r: &Record, m: &Merging) -> Merged {
-    let (c, category, id) = (core.clone(), owner.category, m.id.clone());
-    let state = tokio::task::spawn_blocking(move || merge_state(&c, category, &id)).await.unwrap_or(MergeState::Open);
-    match state {
+/// What the orchestrator reads when a merge of a worker's work waits for it.
+fn reminder(workflow: &str, worker: &str, merge: &str, files: &[String]) -> String {
+    let what = if files.is_empty() { "every file is decided, it only has to be finished".to_string() } else { format!("a decision is missing for {}", files.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")) };
+    format!(
+        "Merging {}'s work into your branch waits for you (merge `{merge}`): {what}. What needs it in your workflow \"{workflow}\" waits until it is finished. See the versions with merge_conflicts, decide each file with resolve_conflict, then call finish_merge. If only the owner can decide a file, ask with ask_about_conflict.",
+        at_name(worker)
+    )
+}
+
+/// A merge into the orchestrator's branch waits for decisions: is it over, and does the orchestrator know that it is
+/// waited for? It never runs out: two reminders, then the owner is asked.
+async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, r: &Record, m: &Merging) -> Look {
+    match state_of(core, owner.category, &m.id).await {
         MergeState::Finished => {
-            live.change(core, |r| merged(r, &m.task, m.head));
-            return Merged::Again;
+            live.change(core, |r| landed(r, &m.task, m.head));
+            return Look::Again;
         }
         MergeState::Abandoned => {
-            live.change(core, |r| not_merged(r, &m.task, "its merge into your branch was abandoned, so its work is only on its own branch.", m.head, m.again));
-            return Merged::Again;
-        }
-        MergeState::Open if now_ms().saturating_sub(m.since_ms) > WAIT_MS => {
-            live.change(core, |r| {
-                leave_merge(r);
-                not_merged(r, &m.task, "its merge into your branch waited 24 hours for a decision.", m.head, m.again);
-            });
-            return Merged::Again;
+            not_merged(core, live, &m.task, "Its merge into your branch was abandoned, so its work is only on its own branch.", m.head, m.again);
+            return Look::Again;
         }
         MergeState::Open => {}
     }
     let Some(run) = r.runs.get(&m.task) else {
-        live.change(core, |r| not_merged(r, &m.task, "its worker is not known", m.head, m.again));
-        return Merged::Again;
+        not_merged(core, live, &m.task, "Its agent is not known.", m.head, m.again);
+        return Look::Again;
     };
-    let waiting = pending(core, owner.category, &m.id, &owner.branch, &run.branch).await;
+    let waiting = pending(core, owner.category, &m.id, &owner.branch, Some(&run.branch)).await;
     let files: Vec<String> = waiting.iter().flat_map(|p| p.undecided()).map(|f| f.path.clone()).collect();
     let asked = waiting.iter().flat_map(|p| p.undecided()).any(|f| f.question.is_some());
     let decided = waiting.is_some() && files.is_empty();
@@ -233,7 +514,7 @@ async fn merge_waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &Agent
         1 => format!("Merging {} into your branch needs a decision on 1 file.", at_name(&run.name)),
         n => format!("Merging {} into your branch needs a decision on {n} files.", at_name(&run.name)),
     };
-    let wait = |kind: WaitKind, after: Duration| Merged::Waits(Wait { kind, text: words.clone(), agent: Some(run.agent), merge: Some(shown.clone()), account: false }, after);
+    let wait = |kind: WaitKind, after: Duration| Look::Waits(Wait { kind, text: words.clone(), agent: Some(run.agent), merge: Some(shown.clone()), account: false }, after);
     // It was told twice, or it asked: only the owner moves it now. When the owner has decided the last file it is told
     // once more, since finishing the merge is all that is left.
     if asked || (m.nudges >= MAX_NUDGES && (!decided || m.told_decided)) {
@@ -289,66 +570,116 @@ async fn merge_waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &Agent
     });
     mem.idle.remove(&owner.id);
     if let Ok(o) = core.agent_info(owner.id) {
-        say(core, &o, &text::merge_reminder(r, &run.name, &shown, &files));
+        say(core, &o, &reminder(&r.spec.name, &run.name, &shown, &files));
     }
     wait(WaitKind::Merge, SAFETY)
 }
 
-// ───────────────────────────────── one branch into another ─────────────────────────────────
+// ───────────────────────────────── work after the task ─────────────────────────────────
 
-/// What became of a worker's branch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Integrated {
-    /// Its work is on the orchestrator's branch now.
-    Done,
-    /// It had nothing the orchestrator's branch does not have (no commits, or merged before).
-    Nothing,
-    /// Files need a decision; the orchestrator was asked for it. Nothing has moved. See [`merge_state`].
-    Waiting { merge: String },
-    /// It could not be merged and nothing has moved. `why` is for the orchestrator: what happened and what to do.
-    Refused { why: String },
+/// The heads of these branches now (one that cannot be read is left out).
+pub(super) async fn heads(core: &Arc<Core>, category: CategoryId, branches: Vec<String>) -> HashMap<String, ChangesetId> {
+    if branches.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(cat) = core.cat_rt(category) else { return HashMap::new() };
+    blocking(move || Ok(branches.into_iter().filter_map(|b| cat.repo.head(&b).ok().map(|h| (b, h))).collect())).await.unwrap_or_default()
 }
 
-/// Where a merge that had to wait ([`Integrated::Waiting`]) is now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MergeState {
-    /// Still waiting for decisions, or for its finish (also as a newer merge that took its place).
-    Open,
-    /// The worker's work is on the orchestrator's branch.
-    Finished,
-    /// Somebody abandoned it: the work is on the worker's branch only.
-    Abandoned,
+/// It works on something, or a message waits for it.
+fn at_work(core: &Core, agent: AgentId) -> bool {
+    core.agent_rt(agent).is_some_and(|rt| rt.handle.queued() || rt.handle.info().state.lifecycle() == Lifecycle::Busy)
 }
 
-/// Merge `worker`'s branch into `owner`'s (the orchestrator's) branch.
-pub(crate) async fn integrate(core: &Arc<Core>, owner: &AgentInfo, worker: &AgentInfo) -> Integrated {
-    let who = crate::routing::at_name(&worker.spec.name);
-    if owner.category != worker.category {
-        return Integrated::Refused { why: format!("{who} works in another project; its branch cannot be merged into yours.") };
+/// The tasks that are done and merged whose worker went on after that (somebody asked it for more): what it does then
+/// is on its branch only. (Not the ones that only report: nothing of theirs is merged.)
+async fn gone_on(core: &Arc<Core>, r: &Record) -> Vec<(String, bool)> {
+    let merges = |n: &str| matches!(r.task(n).map(|t| &t.state), Some(TaskState::Done { .. })) && !r.task_spec(n).is_some_and(TaskSpec::reports_only);
+    let merged: Vec<(&String, &Run)> = r.runs.iter().filter(|(n, x)| x.merged && x.merged_head.is_some() && merges(n)).collect();
+    let now = heads(core, r.status.category, merged.iter().map(|(_, x)| x.branch.clone()).collect()).await;
+    merged
+        .into_iter()
+        .map(|(n, x)| (n.clone(), at_work(core, x.agent), now.get(&x.branch).is_some_and(|h| Some(*h) != x.merged_head)))
+        .filter(|(_, busy, moved)| *busy || *moved)
+        .map(|(n, busy, _)| (n, busy))
+        .collect()
+}
+
+/// The tasks whose worker still does more than its task, or did and that is not merged, when the workflow ends.
+pub(super) async fn late(core: &Arc<Core>, r: &Record) -> Vec<String> { gone_on(core, r).await.into_iter().map(|(n, _)| n).collect() }
+
+// ───────────────────────────────── the barrier of the first engine ─────────────────────────────────
+
+/// What [`merge`] answers the loop that merges between two phases.
+pub(super) enum Merged {
+    All,
+    Again,
+    Waits(Wait, Duration),
+}
+
+/// [`step`] for a loop that ends a task before its work is merged.
+pub(super) async fn merge(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo) -> Merged {
+    let before = mem.waits.len();
+    match step(core, live, mem, owner).await {
+        Step::Changed => Merged::Again,
+        Step::Soon(d) if mem.waits.len() > before => Merged::Waits(mem.waits.swap_remove(before), d),
+        _ => Merged::All,
     }
-    if owner.branch == worker.branch {
-        return Integrated::Nothing;
-    }
-    match merges::merge_worker(core, owner, &worker.branch, message(core, owner, worker)).await {
-        Ok(WorkerMerge::Landed) => Integrated::Done,
-        Ok(WorkerMerge::UpToDate) => Integrated::Nothing,
-        Ok(WorkerMerge::Waits(merge)) => Integrated::Waiting { merge },
-        Err(e) => {
-            tracing::warn!("workflow: {:?} could not be merged into {:?}'s branch: {}", worker.id, owner.id, e.message);
-            Integrated::Refused {
-                why: format!(
-                    "The branch `{}` of {who} could not be merged into your branch `{}`: {}. Your branch and your files are as they were, and its work is still on its own branch: tell the owner, who can merge it.",
-                    worker.branch,
-                    owner.branch,
-                    e.message.trim_end_matches('.'),
-                ),
+}
+
+/// Files the worker wrote with its file tools that are in its working copy and on no commit, because the project
+/// ignores them: its result says "done", and nobody gets them.
+async fn unrecorded(core: &Arc<Core>, worker: &AgentInfo) -> Vec<String> {
+    let mut wrote: Vec<String> = Vec::new();
+    for m in core.history(worker.room, None, 200).unwrap_or_default().iter().filter(|m| m.author == Author::Agent(worker.id)) {
+        for p in &m.parts {
+            let Part::ToolCall { name, input, .. } = p else { continue };
+            // Malachite's own tools (also over MCP, with a prefix) and those of the `claude` CLI.
+            if !["write_file", "edit_file", "Write", "Edit"].iter().any(|t| name.ends_with(t)) {
+                continue;
+            }
+            let Some(path) = ["path", "file_path"].iter().find_map(|k| input.get(k)?.as_str()) else { continue };
+            let path = std::path::Path::new(path);
+            let rel = path.strip_prefix(&worker.workdir).unwrap_or(path).to_string_lossy();
+            if let Ok(rel) = mlc_vcs::normalize_rel_path(&rel)
+                && !wrote.contains(&rel)
+            {
+                wrote.push(rel);
             }
         }
     }
+    let Ok(cat) = core.cat_rt(worker.category) else { return Vec::new() };
+    if wrote.is_empty() {
+        return wrote;
+    }
+    let (root, branch) = (worker.workdir.clone(), worker.branch.clone());
+    blocking(move || {
+        wrote.retain(|p| mlc_vcs::is_ignored(&root, p));
+        if !wrote.is_empty() {
+            // An ignored file the project has anyway is recorded like any other.
+            let on = cat.repo.head(&branch).and_then(|h| cat.repo.list_files(&h)).map_err(vcs_err)?;
+            wrote.retain(|p| !on.contains(p));
+        }
+        Ok(wrote)
+    })
+    .await
+    .unwrap_or_default()
 }
 
-/// Where the waiting merge `merge` of [`integrate`] is now.
-pub(crate) fn merge_state(core: &Core, category: CategoryId, merge: &str) -> MergeState {
+// ───────────────────────────────── where a merge is ─────────────────────────────────
+
+/// Where a merge that had to wait is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeState {
+    /// Still waiting for decisions, or for its finish (also as a newer merge that took its place).
+    Open,
+    /// What it brings is on the branch.
+    Finished,
+    /// Somebody abandoned it.
+    Abandoned,
+}
+
+fn merge_state(core: &Core, category: CategoryId, merge: &str) -> MergeState {
     match merges::worker_merge_state(core, category, merge) {
         Ok(Some(true)) => MergeState::Finished,
         Ok(Some(false)) => MergeState::Abandoned,
@@ -361,15 +692,28 @@ pub(crate) fn merge_state(core: &Core, category: CategoryId, merge: &str) -> Mer
     }
 }
 
-/// The message of the merge: "{phase}: {task} (workflow {name})", as far as the worker's place in its workflow is known.
-fn message(core: &Core, owner: &AgentInfo, worker: &AgentInfo) -> String {
-    let Some(role) = crate::tuning::load_meta(core, worker.id).workflow else {
-        return format!("merge {} into {}", worker.branch, owner.branch);
-    };
-    let status = core.store.get_setting(&format!("workflow.{}", role.id)).ok().flatten().and_then(|mut r| serde_json::from_value::<WorkflowStatus>(r.get_mut("status")?.take()).ok());
-    let phase = status.as_ref().and_then(|s| s.phases.iter().find(|p| p.tasks.iter().any(|t| t.name == role.task)));
-    match (&status, phase) {
-        (Some(s), Some(p)) => format!("{}: {} (workflow {})", p.name, role.task, s.name),
-        _ => format!("{} ({})", role.task, crate::routing::at_name(&worker.spec.name)),
+async fn state_of(core: &Arc<Core>, category: CategoryId, merge: &str) -> MergeState {
+    let (c, id) = (core.clone(), merge.to_string());
+    tokio::task::spawn_blocking(move || merge_state(&c, category, &id)).await.unwrap_or(MergeState::Open)
+}
+
+/// Does this merge still wait for decisions or for its finish? (`finish_task` asks.)
+pub(super) fn is_open(core: &Core, category: CategoryId, merge: &str) -> bool { merge_state(core, category, merge) == MergeState::Open }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_round_is_recognised_by_its_words_and_a_refused_merge_waits_longer_each_time() {
+        // Counted in the worker's room: the words and the count must not come apart.
+        assert!(swarm::conflict("m1", &[("a.rs".into(), String::new())]).starts_with(ROUND_WORDS));
+        assert!(swarm::conflict("m1", &[]).contains("(merge `m1`)"), "`merges::was_asked` looks for this");
+        assert!(AGAIN.windows(2).all(|w| w[0] < w[1]));
+        assert!(due_in("wf", "a").is_none());
+        REFUSED.lock().push(("wf".into(), "a".into(), 1, Instant::now() + Duration::from_secs(20)));
+        assert!(due_in("wf", "a").is_some_and(|d| d > Duration::from_secs(10)) && due_in("wf", "b").is_none());
+        forgive("wf", "a");
+        assert!(due_in("wf", "a").is_none());
     }
 }

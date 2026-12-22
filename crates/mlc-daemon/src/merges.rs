@@ -329,10 +329,12 @@ pub(crate) fn opened(core: &Arc<Core>, category: CategoryId, m: PendingMerge) {
             return;
         }
     };
-    let has_target_agent = agents.iter().any(|a| a.branch == m.into);
+    // In a workflow only the agent of the branch merged into is asked: a worker's task is over when its work goes to the
+    // orchestrator, and the orchestrator has nothing to do with a worker that combines on its own branch.
+    let works = |a: &AgentInfo| crate::tuning::load_meta(core, a.id).workflow.is_some();
+    let target: Vec<&AgentInfo> = agents.iter().filter(|a| a.branch == m.into).collect();
     for a in agents.iter().filter(|a| m.involves(&a.branch)) {
-        // A workflow's worker is done with its task: the agent merged into (the orchestrator) decides alone.
-        if has_target_agent && a.branch != m.into && crate::tuning::load_meta(core, a.id).workflow.is_some() {
+        if !target.is_empty() && a.branch != m.into && (works(a) || target.iter().any(|t| works(t))) {
             continue;
         }
         let Some(rt) = core.agent_rt(a.id).filter(|rt| rt.handle.is_alive()) else { continue };
@@ -427,6 +429,8 @@ pub(crate) enum WorkerMerge {
     UpToDate,
     /// The merge with this id waits for the orchestrator's decisions.
     Waits(String),
+    /// It would have to wait for decisions, and nobody was asked or told ([`drop_quietly`] takes it back).
+    Conflicts(String),
 }
 
 /// What a merge of [`merge_worker`] that waits is about. Kept because the merge itself is gone once it is finished or
@@ -466,8 +470,9 @@ fn holding(repo: &Repo, into: &str, change: &ChangesetId) -> RpcResult<Option<Pe
 /// Merge a worker's branch into the branch of `owner`, the orchestrator of its workflow. Unlike a person's [`merge`]
 /// it says nothing in the orchestrator's room when it lands (that would start a turn per worker; the workflow reports
 /// once), and asking again for a merge that waits changes nothing. It moves the branch only: the orchestrator's
-/// uncommitted edits stay, and its next commit merges them with the branch.
-pub(crate) async fn merge_worker(core: &Arc<Core>, owner: &AgentInfo, branch: &str, message: String) -> RpcResult<WorkerMerge> {
+/// uncommitted edits stay, and its next commit merges them with the branch. `ask`: the orchestrator is asked for the
+/// decisions; without it nobody hears of a merge that would wait ([`WorkerMerge::Conflicts`]).
+pub(crate) async fn merge_worker(core: &Arc<Core>, owner: &AgentInfo, branch: &str, message: String, ask: bool) -> RpcResult<WorkerMerge> {
     // mlcd is about to restart: the next one starts here again, or the update was called off and this goes on.
     until_resumed(core).await?;
     let cat = core.cat_rt(owner.category)?;
@@ -497,8 +502,10 @@ pub(crate) async fn merge_worker(core: &Arc<Core>, owner: &AgentInfo, branch: &s
             }
         }
     };
-    let note = serde_json::to_value(WorkerMergeNote { into: owner.branch.clone(), change }).map_err(|e| RpcError::internal(e.to_string()))?;
-    core.store.set_setting(&note_key(&waiting.id), &note)?;
+    if !ask {
+        return Ok(WorkerMerge::Conflicts(waiting.id));
+    }
+    keep_note(core, &waiting.id, &owner.branch, change)?;
     // Asking the orchestrator starts a turn (`opened`), so it waits for the end of a quiesce too.
     until_resumed(core).await?;
     let id = waiting.id.clone();
@@ -508,8 +515,64 @@ pub(crate) async fn merge_worker(core: &Arc<Core>, owner: &AgentInfo, branch: &s
     Ok(WorkerMerge::Waits(id))
 }
 
-/// Does the room have the notice ([`notice`]) about this merge?
-fn was_asked(core: &Core, room: Room, merge: &str) -> bool {
+fn keep_note(core: &Core, merge: &str, into: &str, change: ChangesetId) -> RpcResult<()> {
+    let note = serde_json::to_value(WorkerMergeNote { into: into.to_string(), change }).map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(core.store.set_setting(&note_key(merge), &note)?)
+}
+
+/// Take back a waiting merge nobody was asked about. (One that is gone already is taken back.) `announced`: clients were
+/// told that it waits.
+pub(crate) async fn drop_quietly(core: &Arc<Core>, category: CategoryId, merge: &str, announced: bool) -> RpcResult<()> {
+    let (cat, id) = (core.cat_rt(category)?, merge.to_string());
+    let gone = blocking(move || {
+        let Ok(m) = cat.repo.pending_merge(&id) else { return Ok(None) };
+        match cat.repo.abort_merge(&id) {
+            Ok(()) => Ok(Some(m.into)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(vcs_err(e)),
+        }
+    })
+    .await?;
+    if let Some(into) = gone.filter(|_| announced) {
+        core.publish(Event::MergeFinished { category, merge: merge.to_string(), into, landed: None });
+    }
+    Ok(())
+}
+
+/// What became of the newest state of the orchestrator's branch on its way into a worker's ([`bring`]).
+pub(crate) enum Brought {
+    /// The worker's branch had all of it.
+    Nothing,
+    /// Both are on the worker's branch now, without a decision.
+    Combined,
+    /// Files were changed on both sides: the merge waits for the worker, who has not been told yet.
+    Waits(PendingMerge),
+}
+
+/// Merge the orchestrator's branch `from` into the branch of its worker, who combines the two ([`crate::workflow`]).
+/// Answers also the head of `from` that was brought. Asking again for a merge that waits gives the same one. Its state is
+/// read with [`worker_merge_state`].
+pub(crate) async fn bring(core: &Arc<Core>, worker: &AgentInfo, from: &str, message: String) -> RpcResult<(Brought, ChangesetId)> {
+    until_resumed(core).await?;
+    let (cat, f) = (core.cat_rt(worker.category)?, from.to_string());
+    let change = blocking(move || cat.repo.head(&f).map_err(vcs_err)).await?;
+    let ran = run_merge(core, worker.category, from, &worker.branch, Author::Agent(worker.id), Some(message)).await?;
+    if let Some(m) = ran.waiting {
+        // The branch may have moved since it was read: what is waited for is what this merge brings.
+        let change = m.theirs;
+        keep_note(core, &m.id, &worker.branch, change)?;
+        core.publish(Event::MergePending { category: worker.category, merge: m.clone() });
+        return Ok((Brought::Waits(m), change));
+    }
+    let Some((_, after)) = ran.moved else { return Ok((Brought::Nothing, change)) };
+    if let Some(rt) = core.agent_rt(worker.id).filter(|rt| rt.handle.is_alive()) {
+        follow(&rt, &worker.spec.name, after).await;
+    }
+    Ok((Brought::Combined, change))
+}
+
+/// Does the room have the words of the system ([`notice`], or the workflow's) about this merge?
+pub(crate) fn was_asked(core: &Core, room: Room, merge: &str) -> bool {
     let named = format!("(merge `{merge}`)");
     core.history(room, None, 200).is_ok_and(|msgs| msgs.iter().any(|m| m.author == Author::System && m.text().contains(&named)))
 }
@@ -546,7 +609,7 @@ pub(crate) fn worker_merge_state(core: &Core, category: CategoryId, merge: &str)
 const ARRIVED_NAMES: usize = 8;
 
 /// The files that differ between two changesets: (added or changed, removed).
-fn changed_paths(repo: &Repo, before: &ChangesetId, after: &ChangesetId) -> RpcResult<(Vec<String>, Vec<String>)> {
+pub(crate) fn changed_paths(repo: &Repo, before: &ChangesetId, after: &ChangesetId) -> RpcResult<(Vec<String>, Vec<String>)> {
     let old = repo.flat_tree(before).map_err(vcs_err)?;
     let new = repo.flat_tree(after).map_err(vcs_err)?;
     let came: Vec<String> = new
@@ -666,11 +729,17 @@ fn not_yours(id: &str) -> RpcError {
     RpcError::new(ErrorCode::PermissionDenied, format!("merge {id} does not involve your branch"))
 }
 
-/// Pending merges involving the agent's branch (merged into it or from it).
+/// Pending merges involving the agent's branch (merged into it or from it). An orchestrator does not see the ones its
+/// workers decide on their own branches.
 pub(crate) async fn agent_merges(core: &Arc<Core>, ctx: &AgentCtx) -> RpcResult<Vec<PendingMerge>> {
     let rt = core.cat_rt(ctx.category)?;
     let branch = ctx.branch.clone();
-    blocking(move || Ok(list_blocking(&rt.repo)?.into_iter().filter(|m| m.involves(&branch)).collect())).await
+    let mut all: Vec<PendingMerge> = blocking(move || Ok(list_blocking(&rt.repo)?.into_iter().filter(|m| m.involves(&branch)).collect())).await?;
+    if all.iter().any(|m| m.into != ctx.branch) {
+        let theirs: Vec<String> = core.list_agents(Some(ctx.category))?.into_iter().filter(|a| a.id != ctx.agent && a.meta.workflow.is_some()).map(|a| a.branch).collect();
+        all.retain(|m| !theirs.contains(&m.into));
+    }
+    Ok(all)
 }
 
 async fn agent_merge(core: &Arc<Core>, ctx: &AgentCtx, merge: &str) -> RpcResult<PendingMerge> {
