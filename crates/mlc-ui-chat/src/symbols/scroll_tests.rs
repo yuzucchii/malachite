@@ -114,3 +114,22 @@ fn the_notice_of_an_empty_search_scrolls_before_the_dock_does(cx: &mut TestAppCo
     pane.cx.simulate_event(wheel(200., 152., -10.));
     assert_eq!((button(pane.cx), pane.dock_scroll()), (end - 10., (0., -10.)), "then the dock, with the notice in it");
 }
+
+/// Stepping through the results with the keys keeps the selected one in view.
+#[gpui::test]
+fn the_arrow_keys_scroll_the_selected_result_into_view(cx: &mut TestAppContext) {
+    let pane = open(cx, 600., 500., "parse");
+    let symbols = pane.widget.clone();
+    pane.cx.update(|window, cx| {
+        let input = symbols.read(cx).input.read(cx).focus_handle(cx);
+        window.focus(&input, cx)
+    });
+    assert!(pane.cx.debug_bounds("symbol-hit-14").is_none());
+    for _ in 0..14 {
+        pane.cx.simulate_keystrokes("down");
+    }
+    refresh(pane.cx);
+    assert_eq!(symbols.read_with(pane.cx, |s, _| s.selected), Some(14));
+    let (row, first) = (bounds(pane.cx, "symbol-hit-14"), symbols.read_with(pane.cx, |s, _| s.list.0.borrow().base_handle.bounds()));
+    assert!(row.top() >= first.top() && row.bottom() <= first.bottom(), "{row:?} in {first:?}");
+}

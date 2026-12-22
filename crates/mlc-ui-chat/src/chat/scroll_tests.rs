@@ -1318,6 +1318,56 @@ fn the_button_of_the_model_picker_closes_it_again(cx: &mut TestAppContext) {
     assert!(is_open(pane.cx));
 }
 
+/// The arrow keys keep the highlighted item in view, in every list of the composer, and typing sends a list back to its top.
+#[gpui::test]
+fn the_arrow_keys_scroll_the_highlighted_item_into_view(cx: &mut TestAppContext) {
+    let (mut pane, _) = open_midway(cx, (900., 460.));
+    // The rows of a list that are in view, from the row it starts with (its top is the top of the list) to `height` below.
+    let in_view = |cx: &mut VisualTestContext, prefix: &str, (top, height): (f32, f32)| -> Vec<usize> {
+        let rows = (0..200).filter_map(|i| cx.debug_bounds(leak(format!("{prefix}-{i}"))).map(|b| (i, b)));
+        rows.filter(|(_, b)| f32::from(b.top()) >= top - 1. && f32::from(b.bottom()) <= top + height + 1.).map(|(i, _)| i).collect()
+    };
+
+    type_text(&mut pane, "/");
+    let list = (at(pane.cx, "chat-suggestion-0").1, 240.);
+    assert!(!in_view(pane.cx, "chat-suggestion", list).contains(&9));
+    for _ in 0..9 {
+        pane.cx.simulate_keystrokes("down");
+    }
+    assert!(in_view(pane.cx, "chat-suggestion", list).contains(&9), "nine down: the tenth command is in view");
+    type_text(&mut pane, "/a");
+    type_text(&mut pane, "/");
+    assert_eq!(at(pane.cx, "chat-suggestion-0").1, list.0, "typing starts from the top");
+    pane.cx.simulate_keystrokes("up");
+    let last = items(pane.cx, "chat-suggestion").last().unwrap().0;
+    assert!(in_view(pane.cx, "chat-suggestion", list).contains(&last), "up from the first is the last");
+
+    type_text(&mut pane, "");
+    pane.cx.simulate_keystrokes("secondary-/");
+    let top = at(pane.cx, "completion-0").1;
+    let last = items(pane.cx, "completion").last().unwrap().0;
+    // The list ends where the panel's footer starts, above the composer.
+    let list = (top, at(pane.cx, "prompt-delivery").1 - top);
+    assert!(!in_view(pane.cx, "completion", list).contains(&last));
+    pane.cx.simulate_keystrokes("up");
+    assert!(in_view(pane.cx, "completion", list).contains(&last), "up from the first prompt is the last");
+    type_text(&mut pane, "x");
+    assert_eq!(at(pane.cx, "completion-0").1, top, "typing starts from the top here too");
+    pane.cx.simulate_keystrokes("escape");
+
+    pane.cx.simulate_keystrokes("secondary-shift-m");
+    click(pane.cx, "favorites");
+    click(pane.cx, "favorites");
+    let top = at(pane.cx, "choose-model-0").1;
+    let list = (top, at(pane.cx, "access").1 - top);
+    let seen = in_view(pane.cx, "choose-model", list);
+    let next = seen.last().unwrap() + 3;
+    for _ in 0..next {
+        pane.cx.simulate_keystrokes("down");
+    }
+    assert!(!seen.contains(&next) && in_view(pane.cx, "choose-model", list).contains(&next), "the {next}. model is in view");
+}
+
 // ── the trajectory and the image viewer ──
 
 #[gpui::test]

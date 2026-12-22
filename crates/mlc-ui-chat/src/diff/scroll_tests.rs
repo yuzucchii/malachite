@@ -126,3 +126,25 @@ fn the_notice_of_an_empty_history_scrolls_before_the_dock_does(cx: &mut TestAppC
     pane.cx.simulate_event(wheel(x, y, -10.));
     assert_eq!((button(pane.cx), pane.dock_scroll()), (end - 10., (0., -10.)), "then the dock, with the notice in it");
 }
+
+/// Stepping through the commits with the keys keeps the selected one in view.
+#[gpui::test]
+fn the_arrow_keys_scroll_the_selected_commit_into_view(cx: &mut TestAppContext) {
+    let pane = open(cx, 700., 600.);
+    let diff = pane.widget.clone();
+    pane.cx.update(|window, cx| diff.update(cx, |d, cx| window.focus(&d.search.focus_handle(cx), cx)));
+    pane.cx.simulate_keystrokes("enter");
+    refresh(pane.cx);
+    let list = diff.read_with(pane.cx, |d, _| d.log_list.clone());
+    let shown = |ix: usize| {
+        let (row, view) = (list.bounds_for_item(ix), list.viewport_bounds());
+        row.is_some_and(|row| row.top() >= view.top() - px(1.) && row.bottom() <= view.bottom() + px(1.))
+    };
+    assert!(shown(0) && !shown(15));
+    for _ in 0..3 {
+        pane.cx.simulate_keystrokes("pagedown");
+    }
+    refresh(pane.cx);
+    assert!(diff.read_with(pane.cx, |d, _| d.selected_changeset() == Some(d.log()[15].id)));
+    assert!(shown(15), "fifteen down: the commit is in view");
+}

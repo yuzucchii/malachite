@@ -13,6 +13,12 @@
 //! * [`GalleryWidget`] (kind `"gallery"`): every image of the project as it
 //!   arrives, with a viewer and approve / reject ([`gallery`]).
 //!
+//! Scrolling (docs/specs/scroll.md): every scroll container here is made with
+//! `scroll_y` / `scroll_x` / `guard_scroll`, and a `gpui::list` with
+//! `scroll_list`, so that one wheel event moves one thing. A popup over a dimmed
+//! part of the window occludes that part (`chat/composer.rs`, `popover`). The
+//! `scroll_tests` modules hold each widget against the real dock.
+//!
 //! All widgets talk only to [`mlc_ui_state::AppStore`] (global) and render
 //! with `mlc-ui-kit` + `mlc-ui-theme`. Call [`register`] once after
 //! `mlc_ui_theme::init`, `mlc_ui_kit::init`, `mlc_ui_workspace::init` and
