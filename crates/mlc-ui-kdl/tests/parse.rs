@@ -47,6 +47,22 @@ fn buttons(n: &RNode, out: &mut Vec<(String, Result<Action, String>)>) {
     }
 }
 
+/// The keys of the nodes that have one, from the root down.
+fn keys(n: &RNode, out: &mut Vec<String>) {
+    let (RNode::Col { style, .. }
+    | RNode::Row { style, .. }
+    | RNode::Text { style, .. }
+    | RNode::Badge { style, .. }
+    | RNode::Dot { style, .. }
+    | RNode::Button { style, .. }
+    | RNode::Divider { style }
+    | RNode::Spacer { style }) = n;
+    out.extend(style.key.clone());
+    if let RNode::Col { children, .. } | RNode::Row { children, .. } = n {
+        children.iter().for_each(|c| keys(c, out));
+    }
+}
+
 fn snapshot() -> (Value, ChannelId, AgentId) {
     let ch = ChannelId::new();
     let ag = AgentId::new();
@@ -317,4 +333,31 @@ fn snapshot_hash_is_stable_and_sensitive() {
     let mut c = a.clone();
     c["agents"][0]["name"] = json!("Atlas2");
     assert_ne!(snapshot_hash(&a), snapshot_hash(&c));
+}
+
+/// The element ids of the boxes that scroll (and of what has a tooltip) come from these keys: rows that the data adds
+/// before a box must not make it another box, or it would start at the top again.
+#[test]
+fn a_box_is_known_by_its_place_in_the_file_not_by_the_data_before_it() {
+    let doc = parse(
+        r#"
+        list bind="agents" {
+            row { dot tooltip="{name}"; text "{name}" }
+        }
+        if bind="busy" {
+            col scroll=#true { text "busy" }
+            else { col scroll=#true { text "idle" } }
+        }
+        row { text "no tooltip"; col scroll=#true { text "log" } }
+        "#,
+    );
+    let keys_of = |agents: usize, busy: bool| {
+        let agents: Vec<Value> = (0..agents).map(|i| json!({ "name": format!("a{i}") })).collect();
+        let mut out = Vec::new();
+        keys(&resolve(&doc, &json!({ "agents": agents, "busy": busy })).root, &mut out);
+        out
+    };
+    assert_eq!(keys_of(1, true), ["root", "0.0.0.0", "1.0.0", "2.1"]);
+    assert_eq!(keys_of(3, true), ["root", "0.0.0.0", "0.1.0.0", "0.2.0.0", "1.0.0", "2.1"], "more agents, the same boxes");
+    assert_eq!(keys_of(0, false), ["root", "1.1.0", "2.1"], "the other branch is another box");
 }

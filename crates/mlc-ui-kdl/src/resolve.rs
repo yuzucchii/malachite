@@ -16,6 +16,11 @@ pub const MAX_NODES: usize = 5000;
 /// Resolved presentation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RStyle {
+    /// Where the node stands in the file, and for which item of the lists around it (`"2.0.1"`; the widget itself is
+    /// `"root"`): what its element id is made of. Set for the nodes that keep something between two renders: a box
+    /// that scrolls (its position) and anything with a tooltip. It does not depend on how many nodes the data
+    /// produces before it, so a widget that shows one agent more is still scrolled to where the reader left it.
+    pub key: Option<String>,
     pub gap: Option<Len>,
     pub padding: Option<Len>,
     pub grow: bool,
@@ -63,14 +68,27 @@ struct Ctx {
     buttons: usize,
     nodes: usize,
     truncated: bool,
+    /// The way from the root of the file to the node being resolved (see [`RStyle::key`]).
+    path: Vec<usize>,
+}
+
+impl Ctx {
+    fn key(&self) -> String {
+        if self.path.is_empty() {
+            return "root".into();
+        }
+        self.path.iter().map(usize::to_string).collect::<Vec<_>>().join(".")
+    }
 }
 
 fn opt(t: &Option<Template>, scope: &Scope<'_>) -> Option<String> {
     t.as_ref().map(|t| t.render(scope)).filter(|s| !s.is_empty())
 }
 
-fn style(s: &Style, scope: &Scope<'_>) -> RStyle {
+fn style(s: &Style, scope: &Scope<'_>, cx: &Ctx) -> RStyle {
+    let tooltip = opt(&s.tooltip, scope);
     RStyle {
+        key: (s.scroll || tooltip.is_some()).then(|| cx.key()),
         gap: s.gap,
         padding: s.padding,
         grow: s.grow,
@@ -88,25 +106,27 @@ fn style(s: &Style, scope: &Scope<'_>) -> RStyle {
         weight: s.weight,
         mono: s.mono,
         truncate: s.truncate,
-        tooltip: opt(&s.tooltip, scope),
+        tooltip,
     }
 }
 
 /// Resolve `doc` against `snapshot`.
 pub fn resolve(doc: &WidgetDoc, snapshot: &Value) -> Resolved {
     let scope = Scope::new(snapshot);
-    let mut cx = Ctx { buttons: 0, nodes: 0, truncated: false };
+    let mut cx = Ctx { buttons: 0, nodes: 0, truncated: false, path: Vec::new() };
     let mut children = Vec::new();
     resolve_nodes(&doc.body, &scope, &mut cx, &mut children);
     let title = doc.title.as_ref().map(|t| t.render(&scope)).filter(|t| !t.trim().is_empty());
     // The root column fills the widget (so `scroll` has a bounded height).
-    let root_style = RStyle { grow: true, ..style(&doc.style, &scope) };
+    let root_style = RStyle { grow: true, ..style(&doc.style, &scope, &cx) };
     Resolved { title, root: RNode::Col { style: root_style, children }, truncated: cx.truncated }
 }
 
 fn resolve_nodes(nodes: &[Node], scope: &Scope<'_>, cx: &mut Ctx, out: &mut Vec<RNode>) {
-    for n in nodes {
+    for (ix, n) in nodes.iter().enumerate() {
+        cx.path.push(ix);
         resolve_node(n, scope, cx, out);
+        cx.path.pop();
     }
 }
 
@@ -133,7 +153,9 @@ fn resolve_node(n: &Node, scope: &Scope<'_>, cx: &mut Ctx, out: &mut Vec<RNode>)
             let cap = limit.unwrap_or(MAX_LIST_ITEMS).min(MAX_LIST_ITEMS);
             for (i, item) in items.iter().take(cap).enumerate() {
                 let inner = scope.push(item, i, alias.as_deref());
+                cx.path.push(i);
                 resolve_nodes(children, &inner, cx, out);
+                cx.path.pop();
                 if cx.truncated {
                     return;
                 }
@@ -158,11 +180,14 @@ fn resolve_node(n: &Node, scope: &Scope<'_>, cx: &mut Ctx, out: &mut Vec<RNode>)
             if cond.negate {
                 ok = !ok;
             }
+            // The two branches are different nodes, also where both begin with the same kind of box.
+            cx.path.push(usize::from(!ok));
             resolve_nodes(if ok { then } else { otherwise }, scope, cx, out);
+            cx.path.pop();
         }
         kind => {
             cx.nodes += 1;
-            let st = style(&n.style, scope);
+            let st = style(&n.style, scope, cx);
             let node = match kind {
                 NodeKind::Col(kids) | NodeKind::Row(kids) => {
                     let mut children = Vec::new();

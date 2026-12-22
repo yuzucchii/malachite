@@ -15,7 +15,7 @@ use gpui::{
 };
 use mlc_protocol::subzero::ProcState;
 use mlc_ui_kit::panel::INSET;
-use mlc_ui_kit::{Badge, Button, ButtonSize, ButtonVariant, Divider, DotStatus, StatusDot, Tooltip};
+use mlc_ui_kit::{Badge, Button, ButtonSize, ButtonVariant, Divider, DotStatus, ScrollExt, StatusDot, Tooltip};
 use mlc_ui_state::AppStore;
 use mlc_ui_theme::{ActiveTheme, Theme};
 use mlc_ui_workspace::{Widget, WidgetRegistry};
@@ -363,6 +363,10 @@ fn base<E: Styled>(mut el: E, s: &RStyle, t: &Theme) -> E {
     }
     if let Some(h) = s.height {
         el = el.h(px(h));
+        if s.scroll {
+            // What scrolls may shrink to nothing: in a widget with more below it than fits, the box would.
+            el = el.min_h(px(h));
+        }
     }
     if let Some(sz) = s.size {
         el = el.text_size(text_size(sz, t));
@@ -389,18 +393,15 @@ struct RenderCx<'a> {
     widget: WeakEntity<KdlWidget>,
     /// Unique per widget instance, for element ids.
     uid: u64,
-    /// Running counter: ids stay stable while the tree's shape does.
-    next_id: Cell<usize>,
     /// The next column rendered is the root one and gets the standard panel insets
     /// (the `widget` node set no `padding`). Taken by the first column.
     root_inset: Cell<bool>,
 }
 
 impl RenderCx<'_> {
-    fn id(&self, what: &str) -> SharedString {
-        let n = self.next_id.get();
-        self.next_id.set(n + 1);
-        SharedString::from(format!("kdl-{what}-{}-{n}", self.uid))
+    /// The element id of a node that scrolls or has a tooltip, the same for as long as the file is (see [`RStyle::key`]).
+    fn id(&self, what: &str, style: &RStyle) -> SharedString {
+        SharedString::from(format!("kdl-{what}-{}-{}", self.uid, style.key.as_deref().unwrap_or_default()))
     }
 }
 
@@ -442,10 +443,7 @@ fn render_node(n: &RNode, r: &RenderCx<'_>) -> AnyElement {
             match (&style.tooltip, style.scroll) {
                 (None, false) => el.into_any_element(),
                 (tip, scroll) => {
-                    let mut el = el.id(r.id("box"));
-                    if scroll {
-                        el = el.overflow_y_scroll();
-                    }
+                    let mut el = el.scroll_axes(r.id("box", style), false, scroll);
                     if let Some(tip) = tip {
                         el = el.tooltip(Tooltip::text(tip.clone()));
                     }
@@ -457,7 +455,7 @@ fn render_node(n: &RNode, r: &RenderCx<'_>) -> AnyElement {
             let el = base(div().min_w_0(), style, t).child(text.clone());
             match &style.tooltip {
                 Some(tip) => el
-                    .id(r.id("text"))
+                    .id(r.id("text", style))
                     .tooltip(Tooltip::text(tip.clone()))
                     .into_any_element(),
                 None => el.into_any_element(),
@@ -479,7 +477,7 @@ fn render_node(n: &RNode, r: &RenderCx<'_>) -> AnyElement {
             }
             match &style.tooltip {
                 Some(tip) => div()
-                    .id(r.id("dot"))
+                    .id(r.id("dot", style))
                     .flex_none()
                     .tooltip(Tooltip::text(tip.clone()))
                     .child(d)
@@ -605,7 +603,6 @@ impl Render for KdlWidget {
                 t: &t,
                 widget: cx.entity().downgrade(),
                 uid,
-                next_id: Cell::new(0),
                 root_inset: Cell::new(inset),
             };
             root = root.child(render_node(&res.root, &rcx));
