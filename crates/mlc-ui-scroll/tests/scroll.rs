@@ -567,14 +567,13 @@ fn a_uniform_list_that_slides_under_a_parked_pointer_does_not_steal_either(cx: &
 }
 
 #[gpui::test]
-fn a_list_state_cannot_be_put_back_so_it_scrolls_along_with_the_page_the_documented_limit(cx: &mut TestAppContext) {
-    // A `ListState` has no exact restore (its follow-tail state is part of its position). The page keeps the gesture
-    // (it is not stolen), and the list moves with it, as it would without a guard.
+fn a_list_state_that_slides_under_a_resting_pointer_is_put_back(cx: &mut TestAppContext) {
+    // The page keeps the gesture (it is not stolen), and the list that slid under the pointer does not move with it.
     let (page, state) = (ScrollHandle::new(), list_state(30, ListAlignment::Top));
     let (_, cx) = open(cx, list_in_a_page(&page, &state));
     flick(cx, 6);
     assert_eq!(y(&page), -180., "the page keeps scrolling");
-    assert!(list_top(&state) < 0., "the list scrolled along (limit)");
+    assert_eq!(list_top(&state), 0., "the list was put back");
 }
 
 #[gpui::test]
