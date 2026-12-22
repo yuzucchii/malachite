@@ -2,6 +2,7 @@
 //! use extra height. GPUI's variable-height list creates the visible rows.
 use super::model::{spawned_by, toggle_collapsed};
 use super::*;
+use mlc_ui_kit::layout::{column as stack, row as line};
 
 /// The trailing action of a row (package U6: fire). `None` leaves the row as it is. Rendered as the last child of
 /// the identity line, so a wide action never pushes the identity off the card.
@@ -37,13 +38,6 @@ fn sentence_case(s: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
-}
-
-fn line() -> gpui::Div {
-    div().flex().items_center().min_w_0()
-}
-fn stack() -> gpui::Div {
-    div().flex().flex_col().min_w_0()
 }
 
 fn heading(title: &'static str, count: usize, first: bool, cx: &App) -> gpui::Div {

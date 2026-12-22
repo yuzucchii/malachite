@@ -2,15 +2,19 @@
 //! one container, an open menu keeps the wheel off the list behind it, and a resize draws the right density at once.
 
 use gpui::accesskit::Role;
-use gpui::{AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, Window, div, point, px};
+use gpui::{
+    AnyView, AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render, Styled as _, TestAppContext, Window, div, point, px,
+};
 use mlc_protocol::*;
-use mlc_ui_kit::sweep::{Region, Rig, mount_pane};
+use mlc_ui_kit::sweep::{Findings, Region, Rig, TOL, mount_pane, sizes};
 use mlc_ui_kit::test_scene::{a11y_on, a11y_rect, pause, wheel};
 use mlc_ui_nav::*;
 use mlc_ui_state::{AppStore, MockOptions, MockSource};
-use mlc_ui_workspace::{Axis, Dock, LayoutSnapshot, TreeSnapshot, Widget, WidgetSnapshot};
+use mlc_ui_theme::{Appearance, Theme};
+use mlc_ui_workspace::{Axis, Dock, LayoutSnapshot, TreeSnapshot, Widget, WidgetRegistry, WidgetSnapshot};
 use serde_json::{Value, json};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -57,6 +61,15 @@ fn posts(cx: &mut TestAppContext, store: &Entity<AppStore>) -> Vec<ForumThread> 
         let forum = s.channels_of(cat).iter().find(|c| c.kind == ChannelKind::Forum).unwrap().id;
         s.threads_of(forum).to_vec()
     })
+}
+
+/// A window that shows one view, a whole dock or a widget built through the registry.
+struct Host(AnyView);
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.0.clone())
+    }
 }
 
 fn region(rig: &mut Rig<'_>, name: &str) -> Region {
@@ -119,6 +132,67 @@ fn a_resize_does_not_make_the_sidebar_render_itself_again(cx: &mut TestAppContex
         assert_eq!(rig.region(&time).is_some(), shown, "at {width}");
     }
     assert_eq!(notified.get(), 0, "the width is known while the tree is laid out: nothing to draw twice");
+}
+
+/// The controls of the last frame, as assistive technology sees them: the children of every node, in window pixels.
+fn controls(rig: &mut Rig<'_>) -> Vec<Vec<Region>> {
+    let (scale, tree) = rig.cx.update(|window, _| (window.scale_factor(), window.last_a11y_tree_update().cloned().expect("accessibility is on")));
+    let nodes: HashMap<_, _> = tree.nodes.iter().map(|(id, node)| (*id, node)).collect();
+    let region = |id| {
+        let node = nodes.get(id)?;
+        let b = node.bounds()?;
+        let at = |v: f64| px(v as f32 / scale);
+        Some(Region { name: node.label()?.to_string(), bounds: gpui::Bounds::from_corners(point(at(b.x0), at(b.y0)), point(at(b.x1), at(b.y1))) })
+    };
+    nodes.values().map(|node| node.children().iter().filter_map(region).collect()).collect()
+}
+
+/// From the smallest pane the dock gives a widget up to a wide one, no control covers another and none sticks out of the
+/// pane, at both ends of the text sizes.
+#[gpui::test]
+fn the_controls_stay_apart_and_inside_the_pane_at_every_size(cx: &mut TestAppContext) {
+    demo(cx);
+    let mut found = Findings::default();
+    let agents = |view: &str| ("agents", json!({ "scope": "all", "sort": "name", "view": view }));
+    for (kind, state) in [
+        ("sidebar", Value::Null),
+        ("sidebar", json!({ "filter": "live" })),
+        ("forum", Value::Null),
+        ("forum", json!({ "filter": "i" })),
+        agents("list"),
+        agents("grid"),
+        agents("cards"),
+    ] {
+        for zoom in [0, 4] {
+            // What the dock never goes below: the kind's own minimum, more for larger text (its height with the pane's header).
+            let (width, height) = cx.update(|cx| {
+                cx.set_global(Theme::desktop_for(Appearance::Dark, zoom, false));
+                let (w, h) = cx.global::<WidgetRegistry>().traits(kind).min_size.unwrap();
+                let more = (f32::from(cx.global::<Theme>().metrics.text_base) - 15.).max(0.);
+                (w + 6. * more, h + 8. * more - 50.)
+            });
+            let build = state.clone();
+            let (_, vcx) = cx.add_window_view(|window, cx| Host(WidgetRegistry::build(kind, build, window, cx).view()));
+            let mut rig = Rig::new(vcx);
+            a11y_on(rig.cx);
+            // The first agent shows its details: the row with the most buttons.
+            rig.resize(900., 700.);
+            if kind == "agents" && state["view"] != "grid" {
+                click(&mut rig, None, "Model, capabilities, usage and permissions · ⌥D");
+            }
+            for (w, h) in sizes(&[width, width + 40., 520., 900.], &[height, 420., 700.]) {
+                rig.resize(w, h);
+                let case = format!("{kind} {state} zoom {zoom} {w}x{h}");
+                for siblings in controls(&mut rig) {
+                    found.disjoint(&case, &siblings);
+                    for r in &siblings {
+                        found.check("pane", r.left() >= -TOL && r.right() <= w + TOL, || format!("{case}: {} is not in the pane", r.describe()));
+                    }
+                }
+            }
+        }
+    }
+    found.assert_clean("the nav widgets");
 }
 
 // ── a scroll container inside another ────────────────────────────────────────────────────────────────────
@@ -325,14 +399,6 @@ fn the_agents_behind_their_open_menu_are_out_of_reach(cx: &mut TestAppContext) {
 
 // ── the widgets in a dock that scrolls itself ────────────────────────────────────────────────────────────
 
-struct DockHost(Entity<Dock>);
-
-impl Render for DockHost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.0.clone())
-    }
-}
-
 /// Where the rows with these debug selectors are (`None`: not on screen, a list draws only the rows in view).
 fn tops(rig: &mut Rig<'_>, rows: &[String]) -> Vec<Option<f32>> {
     rows.iter().map(|row| rig.region(row).map(|r| r.top())).collect()
@@ -370,7 +436,7 @@ fn a_list_in_a_dock_that_is_too_small_scrolls_alone_and_the_dock_gets_the_wheel_
         ),
     ] {
         let layout = LayoutSnapshot::new(layout);
-        let (_, vcx) = cx.add_window_view(|window, cx| DockHost(cx.new(|cx| Dock::from_snapshot(layout, window, cx))));
+        let (_, vcx) = cx.add_window_view(|window, cx| Host(cx.new(|cx| Dock::from_snapshot(layout, window, cx)).into()));
         let mut rig = Rig::new(vcx);
         rig.resize(if kind == "palette" { 760. } else { 380. }, 200.);
         a11y_on(rig.cx);
@@ -391,6 +457,37 @@ fn a_list_in_a_dock_that_is_too_small_scrolls_alone_and_the_dock_gets_the_wheel_
         pause(rig.cx);
         assert_eq!(step(&mut rig, -20.), (-20., -20.), "{kind}: a new flick at the end moves the dock with everything in it");
     }
+}
+
+/// A flick that scrolls the dock brings the lists under the resting pointer. They are not what the person is scrolling:
+/// they stay where they are while the dock goes by.
+#[gpui::test]
+fn a_list_that_slides_under_the_pointer_while_the_dock_scrolls_stays_put(cx: &mut TestAppContext) {
+    let (store, _) = demo(cx);
+    let agents: Vec<String> = store.read_with(cx, |s, _| s.agents.keys().map(|id| format!("agent-card-{id}")).collect());
+    let pane = |kind: &str, state: Value| TreeSnapshot::tabs(vec![WidgetSnapshot::new(kind, state)]);
+    let below = pane("agents", json!({ "scope": "all", "sort": "name" }));
+    let layout = LayoutSnapshot::new(TreeSnapshot::split(Axis::Vertical, vec![(0.5, pane("forum", Value::Null)), (0.5, below)]));
+    let (_, vcx) = cx.add_window_view(|window, cx| Host(cx.new(|cx| Dock::from_snapshot(layout, window, cx)).into()));
+    let mut rig = Rig::new(vcx);
+    rig.resize(380., 160.);
+    a11y_on(rig.cx);
+    let toolbar = |rig: &mut Rig<'_>| a11y_rect(rig.cx, None, "Project scope, filters and sorting").expect("the agents are in the dock").1;
+    // The cards by their distance to the toolbar above them: what their own list scrolled.
+    let cards = |rig: &mut Rig<'_>| {
+        let top = toolbar(rig);
+        tops(rig, &agents).into_iter().map(|t| t.map(|t| t - top)).collect::<Vec<_>>()
+    };
+    let (start, first) = (cards(&mut rig), toolbar(&mut rig));
+    // On the topic line of the forum, which does not scroll.
+    let mut over = 0;
+    for _ in 0..30 {
+        rig.cx.simulate_event(wheel(190., 110., -20.));
+        assert_eq!(moved(&start, &cards(&mut rig)), 0., "the agents scroll with the dock and not in their list");
+        over += usize::from(toolbar(&mut rig) < 60.);
+    }
+    assert!(first - toolbar(&mut rig) > 300., "the dock scrolled");
+    assert!(over > 5, "with the agents' list under the pointer for a while ({over} events)");
 }
 
 /// Keys and a dragged row move the list through its handle, next to the wheel.
