@@ -19,10 +19,14 @@
 //!   act through the `AgentEnv` merge methods ([`agent_merges`] & co.): they
 //!   see and decide only merges of their own branch, and finish only merges
 //!   into it. Merges into another branch (e.g. `main`) are finished by a
-//!   person, who sees the agent's proposals and can change them.
+//!   person, who sees the agent's proposals and can change them;
+//! * workflows ([`merge_worker`], [`worker_merge_state`], docs/specs/pragma.md
+//!   §4.3): a worker's branch goes into its orchestrator's branch between two
+//!   phases. The orchestrator is asked for decisions like for any merge into
+//!   its branch; the worker, whose task is over, is not woken for them.
 
 use crate::agents::text_message;
-use crate::core::{Core, RpcResult, blocking, vcs_err};
+use crate::core::{AgentRt, Core, RpcResult, blocking, vcs_err};
 use mlc_agent::{AgentCommand, AgentCtx};
 use mlc_protocol::*;
 use mlc_vcs::{MAIN_BRANCH, MergeChoice, MergeContent, MergeOutcome, MergePick, MergeSide, MergeVersion, Repo};
@@ -325,7 +329,12 @@ pub(crate) fn opened(core: &Arc<Core>, category: CategoryId, m: PendingMerge) {
             return;
         }
     };
+    let has_target_agent = agents.iter().any(|a| a.branch == m.into);
     for a in agents.iter().filter(|a| m.involves(&a.branch)) {
+        // A workflow's worker is done with its task: the agent merged into (the orchestrator) decides alone.
+        if has_target_agent && a.branch != m.into && crate::tuning::load_meta(core, a.id).workflow.is_some() {
+            continue;
+        }
         let Some(rt) = core.agent_rt(a.id).filter(|rt| rt.handle.is_alive()) else { continue };
         let text = notice(&m, &a.branch);
         let msg = text_message(category, a.room, Author::System, &text);
@@ -357,15 +366,27 @@ fn notice(m: &PendingMerge, branch: &str) -> String {
 
 // ───────────────────────────── requests ─────────────────────────────
 
-/// `Merge`: a waiting result is announced (`opened`), a landed one is `Committed`.
-pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String, into: Option<String>) -> RpcResult<Response> {
+/// What a merge did. The events of the change are out ([`run_merge`]); nobody was asked or told anything yet.
+struct Ran {
+    outcome: MergeOutcome,
+    /// It waits for decisions.
+    waiting: Option<PendingMerge>,
+    /// The target's head before and after, when it landed.
+    moved: Option<(ChangesetId, ChangesetId)>,
+}
+
+/// Merge `branch` into `into` and publish the change (`Committed`) and the merges it replaced. `message`: the words of
+/// the merge, else "merge X into Y".
+async fn run_merge(core: &Arc<Core>, category: CategoryId, branch: &str, into: &str, by: Author, message: Option<String>) -> RpcResult<Ran> {
     let rt = core.cat_rt(category)?;
-    let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
-    let target = into.clone();
-    let from = branch.clone();
+    let (from, target) = (branch.to_string(), into.to_string());
     let (outcome, info, waiting, before) = blocking(move || {
-        let before = rt.repo.head(&into).ok();
-        let o = rt.repo.merge_as(&branch, &into, Author::Human).map_err(vcs_err)?;
+        let before = rt.repo.head(&target).ok();
+        let o = match &message {
+            Some(m) => rt.repo.merge_branch_with(&from, &target, by, m),
+            None => rt.repo.merge_as(&from, &target, by),
+        }
+        .map_err(vcs_err)?;
         // A merge waiting for decisions did not move `into`
         // (`conflicts` lists the files; docs/VCS_FINGERPRINT_PLAN.md §5.1).
         let landed = !o.up_to_date && !o.is_pending();
@@ -377,19 +398,142 @@ pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String
         Ok((o, info, waiting, before))
     })
     .await?;
-    let landed = info.as_ref().map(|c| c.id);
+    let moved = before.zip(info.as_ref().map(|c| c.id));
     if let Some(changeset) = info {
         core.publish(Event::Committed { category, changeset });
     }
-    replaced(core, category, &target, &outcome, None);
-    if let Some(m) = waiting {
+    replaced(core, category, into, &outcome, None);
+    Ok(Ran { outcome, waiting, moved })
+}
+
+/// `Merge`: a waiting result is announced (`opened`), a landed one is `Committed`.
+pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String, into: Option<String>) -> RpcResult<Response> {
+    let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+    let ran = run_merge(core, category, &branch, &into, Author::Human, None).await?;
+    if let Some(m) = ran.waiting {
         opened(core, category, m);
     }
-    if let (Some(before), Some(after)) = (before, landed) {
-        arrived(core, category, &from, &target, before, after).await;
+    if let Some((before, after)) = ran.moved {
+        arrived(core, category, &branch, &into, before, after).await;
     }
-    Ok(Response::Merged { head: outcome.head, conflicts: outcome.conflicts, merge: outcome.pending })
+    Ok(Response::Merged { head: ran.outcome.head, conflicts: ran.outcome.conflicts, merge: ran.outcome.pending })
 }
+
+// ───────────────────────────── workflows ─────────────────────────────
+
+/// What [`merge_worker`] did.
+pub(crate) enum WorkerMerge {
+    Landed,
+    UpToDate,
+    /// The merge with this id waits for the orchestrator's decisions.
+    Waits(String),
+}
+
+/// What a merge of [`merge_worker`] that waits is about. Kept because the merge itself is gone once it is finished or
+/// abandoned, and then only its change tells which of the two it was.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkerMergeNote {
+    into: String,
+    change: ChangesetId,
+}
+
+/// How often a merge looks whether new work is accepted again (`crate::quiesce`).
+const QUIESCE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn note_key(merge: &str) -> String { format!("merges.worker.{merge}") }
+
+/// The merge waiting to go into `into` that brings `change` (or something made from it).
+fn holding(repo: &Repo, into: &str, change: &ChangesetId) -> RpcResult<Option<PendingMerge>> {
+    for m in list_blocking(repo)? {
+        if m.into == into && repo.is_ancestor(change, &m.theirs).map_err(vcs_err)? {
+            return Ok(Some(m));
+        }
+    }
+    Ok(None)
+}
+
+/// Merge a worker's branch into the branch of `owner`, the orchestrator of its workflow. Unlike a person's [`merge`]
+/// it says nothing in the orchestrator's room when it lands (that would start a turn per worker; the workflow reports
+/// once), and asking again for a merge that waits changes nothing. It moves the branch only: the orchestrator's
+/// uncommitted edits stay, and its next commit merges them with the branch.
+pub(crate) async fn merge_worker(core: &Arc<Core>, owner: &AgentInfo, branch: &str, message: String) -> RpcResult<WorkerMerge> {
+    // mlcd is about to restart: the next one starts here again, or the update was called off and this goes on.
+    while crate::quiesce::is_quiesced(core) {
+        tokio::time::sleep(QUIESCE_POLL).await;
+    }
+    let cat = core.cat_rt(owner.category)?;
+    let (from, into) = (branch.to_string(), owner.branch.clone());
+    let (change, held) = blocking(move || {
+        let change = cat.repo.head(&from).map_err(vcs_err)?;
+        let head = cat.repo.head(&into).map_err(vcs_err)?;
+        let held = if cat.repo.is_ancestor(&change, &head).map_err(vcs_err)? { None } else { holding(&cat.repo, &into, &change)? };
+        Ok((change, held))
+    })
+    .await?;
+    let waiting = match held {
+        Some(m) => m,
+        None => {
+            let ran = run_merge(core, owner.category, branch, &owner.branch, Author::Agent(owner.id), Some(message)).await?;
+            match ran.waiting {
+                Some(m) => m,
+                None => {
+                    if let Some((_, after)) = ran.moved
+                        && let Some(rt) = core.agent_rt(owner.id).filter(|rt| rt.handle.is_alive())
+                        && follow(&rt, &owner.spec.name, after).await
+                    {
+                        core.touch_agent_index(owner.id);
+                    }
+                    return Ok(if ran.outcome.up_to_date { WorkerMerge::UpToDate } else { WorkerMerge::Landed });
+                }
+            }
+        }
+    };
+    let note = serde_json::to_value(WorkerMergeNote { into: owner.branch.clone(), change }).map_err(|e| RpcError::internal(e.to_string()))?;
+    core.store.set_setting(&note_key(&waiting.id), &note)?;
+    // Asking the orchestrator starts a turn (`opened`), so it waits for the end of a quiesce too.
+    while crate::quiesce::is_quiesced(core) {
+        tokio::time::sleep(QUIESCE_POLL).await;
+    }
+    let id = waiting.id.clone();
+    if !was_asked(core, owner.room, &id) {
+        opened(core, owner.category, waiting);
+    }
+    Ok(WorkerMerge::Waits(id))
+}
+
+/// Does the room have the notice ([`notice`]) about this merge?
+fn was_asked(core: &Core, room: Room, merge: &str) -> bool {
+    let named = format!("(merge `{merge}`)");
+    core.history(room, None, 200).is_ok_and(|msgs| msgs.iter().any(|m| m.author == Author::System && m.text().contains(&named)))
+}
+
+/// Where a merge that waited in [`merge_worker`] is now: `None` it still waits (itself, or the merge that took its
+/// place), `Some(true)` the worker's change is on the branch, `Some(false)` it was abandoned.
+pub(crate) fn worker_merge_state(core: &Core, category: CategoryId, merge: &str) -> RpcResult<Option<bool>> {
+    let repo = &core.cat_rt(category)?.repo;
+    match repo.pending_merge(merge) {
+        Ok(_) => return Ok(None),
+        Err(e) if e.is_not_found() => {}
+        Err(e) => return Err(vcs_err(e)),
+    }
+    let Some(note) = core.store.get_setting(&note_key(merge))?.and_then(|v| serde_json::from_value::<WorkerMergeNote>(v).ok()) else {
+        return Ok(Some(false));
+    };
+    let landed = || -> RpcResult<bool> {
+        let head = repo.head(&note.into).map_err(vcs_err)?;
+        repo.is_ancestor(&note.change, &head).map_err(vcs_err)
+    };
+    // Looked at twice: a merge that took its place can land between the first look and the search for it.
+    if landed()? {
+        return Ok(Some(true));
+    }
+    if holding(repo, &note.into, &note.change)?.is_some() {
+        return Ok(None);
+    }
+    landed().map(Some)
+}
+
+// ───────────────────────────── files that arrived ─────────────────────────────
 
 /// Most file names listed in the "files arrived" notice.
 const ARRIVED_NAMES: usize = 8;
@@ -428,6 +572,19 @@ fn arrived_notice(from: &str, came: &[String], gone: &[String], followed: bool) 
     text
 }
 
+/// The working copy of an idle agent moves to its branch's new `head` now, if it is clean. A busy agent's follows at its
+/// next VCS step, and so does one with uncommitted edits (they are kept). Is it there?
+async fn follow(rt: &AgentRt, name: &str, head: ChangesetId) -> bool {
+    let busy = rt.handle.has_pending_input() || rt.handle.info().state.lifecycle() == mlc_protocol::lifecycle::Lifecycle::Busy;
+    if !busy && !rt.ws.is_closed() {
+        // `status` reconciles: a clean working copy moves to the branch head (the actor works on the blocking pool).
+        if let Err(e) = rt.ws.status().await {
+            tracing::debug!("working copy of {name} after a merge: {e}");
+        }
+    }
+    !rt.ws.is_closed() && rt.ws.head().await.ok() == Some(head)
+}
+
 /// A merge by a person landed in `into`: the working copy of each online
 /// agent on that branch follows it now (an idle agent's only; a busy one
 /// follows at its next VCS step, as does a copy with uncommitted edits), and
@@ -456,14 +613,7 @@ async fn arrived(core: &Arc<Core>, category: CategoryId, from: &str, into: &str,
         return;
     }
     for (a, rt) in on_branch {
-        let busy = rt.handle.has_pending_input() || rt.handle.info().state.lifecycle() == mlc_protocol::lifecycle::Lifecycle::Busy;
-        if !busy && !rt.ws.is_closed() {
-            // `status` reconciles: a clean working copy moves to the branch head (the actor works on the blocking pool).
-            if let Err(e) = rt.ws.status().await {
-                tracing::debug!("working copy of {} after a merge: {e}", a.spec.name);
-            }
-        }
-        let followed = !rt.ws.is_closed() && rt.ws.head().await.ok() == Some(after);
+        let followed = follow(&rt, &a.spec.name, after).await;
         let text = arrived_notice(from, &came, &gone, followed);
         let msg = text_message(category, a.room, Author::System, &text);
         core.publish(Event::MessageCreated(msg.clone()));
