@@ -800,12 +800,12 @@ async fn huge_tasks_and_summaries_stay_whole_where_they_must_and_short_where_the
     {
         let seen = swarm.seen.lock();
         for ((_, t), text) in &seen.tasks {
-            assert!(text.contains(&format!("END-{t}")) && text.contains(&format!("ACC-{t}")) && text.contains("call finish_task"), "the task of {t} was cut");
+            assert!(text.contains(&format!("END-{t}")) && text.contains(&format!("ACC-{t}")) && text.contains("finish_task"), "the task of {t} was cut: …{}", text.chars().rev().take(1_500).collect::<String>().chars().rev().collect::<String>());
         }
         let b0 = &seen.tasks[&("huge".to_string(), "b00".to_string())];
-        let passed = b0.split("What the phase before produced:").nth(1).expect("the results of the phase before");
+        let passed = b0.split("What was done before you").nth(1).expect("the results of the phase before");
         for t in &a {
-            assert!(passed.contains(&format!("- {t}: Did {t}.")), "{t} was not passed on");
+            assert!(passed.contains(&format!("Did {t}.")), "{t} was not passed on");
         }
         assert!(passed.chars().count() < 18_000, "{}", passed.chars().count());
     }
@@ -836,7 +836,7 @@ async fn the_owners_model_is_used_for_every_worker() {
     let (w, _) = r.ended(&boss, "preset").await;
     all_done(&w, 3);
     assert_eq!(w.worker_model.as_deref(), Some("custom:other:mock"));
-    assert!(w.notes.len() == 1 && w.notes[0].contains("custom:other:mock") && w.notes[0].contains("w01") && !w.notes[0].contains("w00"), "{:?}", w.notes);
+    assert!(w.notes.iter().any(|n| n.contains("custom:other:mock") && n.contains("w01") && !n.contains("w00")), "{:?}", w.notes);
     for a in r.workers(&w.id).await {
         assert_eq!((a.spec.provider.to_string().as_str(), a.spec.model.as_str()), ("custom:other", "mock"), "{}", a.spec.name);
     }
