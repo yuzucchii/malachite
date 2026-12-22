@@ -11,7 +11,7 @@ use mlc_protocol::workflow::faults::nth_agent;
 use mlc_protocol::workflow::graph::{self, Need};
 use mlc_protocol::workflow::review::{Severity, Verdict, CRITIC_ANGLE};
 use mlc_protocol::workflow::steer::Questions;
-use mlc_protocol::workflow::{clip, faults, graph::name_files};
+use mlc_protocol::workflow::{clip, faults};
 use mlc_protocol::{
     FindingState, Ledger, LedgerItem, Millis, PhaseState, RequirementState, ReviewState, TaskRole, TaskSpec, TaskState, TaskStatus, WorkflowSpec, WorkflowState, WorkflowStatus,
 };
@@ -209,7 +209,7 @@ impl View<'_> {
         }
         match t.writes.as_deref() {
             Some([]) => out.push_str("\nYou only report: try what you need in your own copy, none of it is merged. Everything worth keeping goes into your report."),
-            Some(w) => out.push_str(&format!("\nChange only: {}. Other agents change the rest at the same time. If something else has to change, say so in your report.", w.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", "))),
+            Some(w) => out.push_str(&format!("\nChange only: {}. Other agents change the rest at the same time. If something else has to change, say so in your report.", ticked(w, w.len()))),
             None => out.push_str("\nOther agents work at the same time: change only what your task names."),
         }
         out
@@ -261,7 +261,11 @@ impl View<'_> {
         let name = |r: &TaskStatus| self.who(&r.name).filter(|w| w[1..] != r.name).map_or_else(|| r.name.clone(), |w| format!("{} ({w})", r.name));
         let line = |r: &TaskStatus, max: usize, short: bool| {
             let said = self.said(r);
-            let said = if short { first_line(&said, max) } else { clip(&said, max) };
+            let mut said = if short { first_line(&said, max) } else { clip(&said, max) };
+            // It reads "wrote X" and would look for a file that is not there.
+            if let Some(c) = r.changed.as_ref().filter(|c| !c.unrecorded.is_empty()) {
+                said.push_str(&format!(" (You do not have {}: the project ignores it, so it was not committed.)", ticked(&c.unrecorded, 4)));
+            }
             match r.state {
                 TaskState::Done { .. } => format!("- {}: {said}", name(r)),
                 TaskState::Failed { .. } => format!("- {} FAILED: {said}", name(r)),
@@ -355,7 +359,7 @@ impl View<'_> {
             }
         }
         if let Some(files) = t.writes.as_ref().filter(|f| !f.is_empty()) {
-            out.push_str(&format!("Change only {} and their tests: others repair other files right now. If the right fix is elsewhere, answer \"open\" and say what is needed there.", files.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")));
+            out.push_str(&format!("Change only {} and their tests: others repair other files right now. If the right fix is elsewhere, answer \"open\" and say what is needed there.", ticked(files, files.len())));
         }
         out
     }
@@ -393,7 +397,7 @@ Then check your whole task against its acceptance again, and call finish_task wi
         if let Some(c) = t.changed.as_ref().filter(|_| !looks) {
             facts.push(if c.files == 0 { "changed nothing".into() } else { format!("{} file{}, +{} -{}", c.files, s(c.files as usize), c.added, c.removed) });
             if !c.outside.is_empty() {
-                facts.push(format!("also changed {} outside its task", c.outside.iter().take(4).map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")));
+                facts.push(format!("also changed {} outside its task", ticked(&c.outside, 4)));
             }
         }
         if t.is_done() && !looks {
@@ -458,10 +462,8 @@ Then check your whole task against its acceptance again, and call finish_task wi
         format!("{done} of {all} tasks done, {} agents, {}{cost}", sp.agents, took(now.saturating_sub(self.status.created_ms)))
     }
 
-    /// The message that asks the orchestrator: what it has to decide or to write, what was done since `since` (when it was
-    /// told last), what is still planned, and how to answer.
-    pub fn ask(&self, q: &Questions, since: Millis, now: Millis) -> String {
-        let st = self.status;
+    /// Why the orchestrator is needed, one short clause each.
+    fn wanted(&self, q: &Questions) -> Vec<String> {
         let decide = q.tasks.len();
         let mut why: Vec<String> = Vec::new();
         if decide > 0 {
@@ -473,6 +475,36 @@ Then check your whole task against its acceptance again, and call finish_task wi
         if let Some(i) = q.plan {
             why.push(format!("phase {} \"{}\" has no tasks yet", i + 1, self.spec.phases[i].name));
         }
+        why
+    }
+
+    /// The orchestrator ended its turn and [`View::ask`] is not answered. `last`: after this one the owner is asked.
+    pub fn remind(&self, q: &Questions, last: bool) -> String {
+        let st = self.status;
+        let mut out = format!("Your workflow \"{}\" ({}) still waits for your answer: {}. What happened is in the message before.\nAnswer now with steer_workflow:", st.name, st.id, self.wanted(q).join("; "));
+        if !q.tasks.is_empty() {
+            let more = if q.tasks.len() > 12 { ", …" } else { "" };
+            out.push_str(&format!("\n- `decide`: `retry`, `accept` or `skip` for each of {}{more}.", q.tasks.iter().take(12).map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")));
+        }
+        if let Some(i) = q.plan {
+            out.push_str(&format!("\n- `phases`: everything that should still run, phase \"{}\" with its tasks ([] when nothing more should).", self.spec.phases[i].name));
+        }
+        if q.tasks.is_empty() && q.plan.is_none() {
+            out.push_str("\n- `phases` when the plan has to change; a call with nothing in it when it can stay as it is.");
+        }
+        out.push_str("\nIf only the owner can decide, ask the owner and say what you would do.");
+        if last {
+            out.push_str(" This is the last reminder: after it the owner is asked.");
+        }
+        out
+    }
+
+    /// The message that asks the orchestrator: what it has to decide or to write, what was done since `since` (when it was
+    /// told last), what is still planned, and how to answer.
+    pub fn ask(&self, q: &Questions, since: Millis, now: Millis) -> String {
+        let st = self.status;
+        let decide = q.tasks.len();
+        let why = self.wanted(q);
         let goes_on = st.tasks().any(|t| t.state == TaskState::Running);
         let mut head = format!("Your workflow \"{}\" ({}) needs you: {}.{}\nGoal: {}\n{}.", st.name, st.id, why.join("; "), if goes_on { " The other agents go on." } else { " Nothing runs until you answer." }, st.goal, self.so_far(now));
 
@@ -519,7 +551,7 @@ Then check your whole task against its acceptance again, and call finish_task wi
         }
         tail.push_str("\n\nWhat is done is merged into your branch. Judge it before you go on: open the files that matter, run the checks, hold it against the requirements. Whole reports: read_channel with channel \"spawned\", thread = the agent's name.\nThen answer with steer_workflow:");
         if decide > 0 {
-            tail.push_str("\n- `tasks`: for each task to decide `retry` (find the cause first, then say in `note` what was wrong or missing; the same words fail the same way), `accept` or `skip`.");
+            tail.push_str("\n- `decide`: for each task `retry` (find the cause first, then say in `note` what was wrong or missing; the same words fail the same way), `accept` or `skip`.");
         }
         match q.plan {
             Some(i) => tail.push_str(&format!("\n- `phases`: everything that should still run, in order. Phase \"{}\" needs its tasks now: write them from what you learned.", self.spec.phases[i].name)),
@@ -687,8 +719,14 @@ fn finding(i: &LedgerItem) -> String {
     format!("- {} [{severity}]{}: {}{evidence}\n", i.id, if i.place.is_empty() { String::new() } else { format!(" {}", clip(&i.place, 200)) }, i.title.trim())
 }
 
-/// Names of files for a sentence of the engine.
-pub fn files(paths: &[String]) -> String { name_files(paths, 4) }
+/// "`a`, `b` and 3 more".
+pub fn ticked(paths: &[String], most: usize) -> String {
+    let shown = paths.iter().take(most).map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ");
+    match paths.len().saturating_sub(most) {
+        0 => shown,
+        n => format!("{shown} and {n} more"),
+    }
+}
 
 #[cfg(test)]
 mod tests;

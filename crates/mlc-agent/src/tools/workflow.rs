@@ -13,6 +13,7 @@
 use super::{def, obj, ok, TResult};
 use crate::env::{AgentCtx, AgentEnv};
 use mlc_protocol::usage::format_usd;
+use mlc_protocol::workflow::review::REVIEWS_OFF;
 use mlc_protocol::workflow::steer::{Act, MAX_NOTE_CHARS};
 use mlc_protocol::workflow::{MAX_PHASES, MAX_TASKS, MAX_TASK_CHARS};
 use mlc_protocol::{
@@ -65,7 +66,11 @@ fn phases_schema(words: bool, description: &str) -> Value {
                         "additionalProperties": false
                     }
                 },
-                "review": review_schema(words, "Fresh agents try to prove each task of this phase wrong before its work is merged; what they prove goes back to its agent, then others look again. {} is a good default.")
+                "review": review_schema(
+                    words,
+                    "Fresh agents try to prove each task of this phase wrong before its work is merged; what they prove goes back to its agent, then others look again. {} is a good default.",
+                    "How to attack, one fresh agent per angle and task: \"Send empty, huge and malformed input to every new route.\" Default: use it for real, then what its author did not mention.",
+                )
             },
             "required": ["name", "goal"],
             "additionalProperties": false
@@ -73,7 +78,7 @@ fn phases_schema(words: bool, description: &str) -> Value {
     })
 }
 
-fn review_schema(words: bool, description: &str) -> Value {
+fn review_schema(words: bool, description: &str, angles: &str) -> Value {
     let mut s = json!({
         "type": "object",
         "properties": {
@@ -85,13 +90,11 @@ fn review_schema(words: bool, description: &str) -> Value {
     });
     if words {
         s["description"] = json!(description);
-        s["properties"]["angles"]["description"] = json!("How to attack, one fresh agent per angle: \"Send empty, huge and malformed input to every new route.\" Default: use it for real, then what its author did not mention.");
+        s["properties"]["angles"]["description"] = json!(angles);
         s["properties"]["rounds"]["description"] = json!("Most looks. Default 3; it ends when nothing is left. 0: no review.");
     }
     s
 }
-
-const DECISIONS: &str = "What becomes of tasks that wait for a decision (or still run).";
 
 pub(crate) fn defs() -> Vec<ToolDef> {
     let run = format!(
@@ -112,15 +115,19 @@ One workflow at a time, at most {MAX_PHASES} phases and {MAX_TASKS} agents. Afte
                 "requirements": {"type": "array", "items": {"type": "string"}, "description": "What the owner asked for, in the owner's own words, one demand per entry. Every agent gets them, and at the end each one is shown to be met or not."},
                 "context": {"type": "string", "description": "What every agent must know, sent to each before its task: the facts you found (paths, names, commands that work, what was broken before), the conventions, the limits. Say it here once, not in every task."},
                 "phases": phases_schema(true, "In order."),
-                "review": review_schema(true, "How fresh agents attack the whole result after the last phase; what they prove is repaired, then others look again. Runs by default when anything was merged: give `angles` that fit the job.")
+                "review": review_schema(
+                    true,
+                    "How fresh agents attack the whole result after the last phase; what they prove is repaired, then others look again. Runs by default when anything was merged.",
+                    "How to attack, one fresh agent per angle; give ones that fit this job: \"Import real spreadsheets: quotes, accents, 100,000 rows.\" Default: use it like the owner, and break it. One more agent always rules on each of the `requirements`.",
+                )
             }), &["name", "goal", "requirements", "context", "phases"])),
         def("steer_workflow",
             "Answer your workflow when it asks you, or change what has not started yet while it runs. Everything is optional; with nothing at all it goes on as planned.\n\
 Decide a failed task only after you found the cause: read its room, the output of its check, its files. A retry with the same words fails the same way.\n\
-`phases` replaces EVERY phase that has not started: give all that should still run, in order, with new task names; [] plans nothing more. Leave it out to keep the plan.\n\
+`phases` replaces EVERY phase that has not started: give all that should still run, in order, with new task names (a phase you write tasks for now keeps its name); [] plans nothing more. Leave it out to keep the plan.\n\
 Commit your own edits first: new agents start from your last commit. Then END YOUR TURN.",
             obj(json!({
-                "tasks": {"type": "array", "description": DECISIONS, "items": {
+                "decide": {"type": "array", "description": "What becomes of tasks that wait for a decision (or still run).", "items": {
                     "type": "object",
                     "properties": {
                         "task": {"type": "string", "description": "Name of the task."},
@@ -133,7 +140,7 @@ Commit your own edits first: new agents start from your last commit. Then END YO
                 }},
                 "phases": phases_schema(false, "Everything that should still run, in order; the fields mean what they mean in run_workflow."),
                 "context": {"type": "string", "description": "What you decided, and facts later agents need: added to what each of them is told."},
-                "review": review_schema(false, "")
+                "review": review_schema(false, "", "")
             }), &[])),
         def("workflow_status",
             "Your workflows: phases, tasks, what each one does or waits for, what reviews found. You do not need it to wait: you are woken when you are needed, and at the end. Give an id for one workflow.",
@@ -165,7 +172,9 @@ const WORKFLOW_KEYS: &[&str] = &["name", "goal", "requirements", "context", "pha
 const PHASE_KEYS: &[&str] = &["name", "goal", "tasks", "review", "pass_results"];
 const TASK_KEYS: &[&str] = &["name", "goal", "task", "acceptance", "writes", "check", "effort", "each", "each_from", "needs", "model", "guardrails"];
 const REVIEW_KEYS: &[&str] = &["angles", "rounds", "effort"];
-const STEER_KEYS: &[&str] = &["tasks", "phases", "context", "review", "id"];
+/// `decide` is also taken under the names models give it.
+const DECIDE: &[&str] = &["decide", "decisions", "tasks"];
+const STEER_KEYS: &[&str] = &["decide", "phases", "context", "review", "decisions", "tasks", "id"];
 const DECISION_KEYS: &[&str] = &["task", "do", "note", "effort"];
 
 pub(crate) async fn run(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: &Value) -> TResult {
@@ -205,7 +214,8 @@ fn render_started(status: &WorkflowStatus, spec: &WorkflowSpec) -> String {
         let at_once = status.max_parallel.map(|n| format!(", at most {n} at once (how many really run follows this Mac's memory and the provider)")).unwrap_or_default();
         tail.push_str(&format!("The agents run on {m}{at_once}.\n"));
     }
-    if spec.review.as_ref().is_none_or(|r| r.rounds > 0) && spec.tasks().any(|t| !t.reports_only()) {
+    let off = status.notes.iter().any(|n| n.starts_with(REVIEWS_OFF));
+    if !off && spec.review.as_ref().is_none_or(|r| r.rounds > 0) && spec.tasks().any(|t| !t.reports_only()) {
         tail.push_str("After the last phase fresh agents try to prove the whole result wrong, and what they prove is repaired.\n");
     }
     if spec.requirements.is_empty() {
@@ -220,7 +230,7 @@ fn render_started(status: &WorkflowStatus, spec: &WorkflowSpec) -> String {
             out.push_str(&format!("Phase {} \"{}\" (you write its tasks when the phases before are done): {}\n", i + 1, p.name, clip(&one_line(&p.goal), 200)));
             continue;
         }
-        let review = if p.review.as_ref().is_some_and(|r| r.rounds > 0) { ", each looked at by fresh agents" } else { "" };
+        let review = if !off && p.review.as_ref().is_some_and(|r| r.rounds > 0) { ", each looked at by fresh agents" } else { "" };
         out.push_str(&format!("Phase {} \"{}\" ({}{review}): {}\n", i + 1, p.name, plural(p.tasks.len(), "task"), clip(&one_line(&p.goal), 200)));
         for t in &p.tasks {
             let many = match (&t.each_from, t.each.len()) {
@@ -471,14 +481,17 @@ fn guardrails(raw: &str, at: &str) -> Result<GuardrailPreset, String> {
 // ─────────────────────────────── steer_workflow ───────────────────────────────
 
 async fn steer_workflow(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
-    let top = input.as_object().ok_or("the arguments must be an object with `tasks`, `phases`, `context` or `review`")?;
+    let top = input.as_object().ok_or("the arguments must be an object with `decide`, `phases`, `context` or `review`")?;
     let at = "steer_workflow";
-    check_keys(top, STEER_KEYS, at)?;
+    if let Some(k) = top.keys().find(|k| !STEER_KEYS.contains(&k.as_str())) {
+        return Err(format!("{at}: unknown field `{}`. The fields are: `decide`, `phases`, `context`, `review`.", clip(k, 30)));
+    }
     let id = id_arg(input, false)?;
-    let decided = match top.get("tasks") {
+    let key = DECIDE.iter().find(|k| top.contains_key(**k)).copied().unwrap_or(DECIDE[0]);
+    let decided = match top.get(key) {
         // One decision without the list around it.
         Some(v @ Value::Object(_)) => vec![parse_decision(0, v)?],
-        _ => list(top, "tasks", at)?.unwrap_or_default().iter().enumerate().map(|(i, d)| parse_decision(i, d)).collect::<Result<Vec<_>, _>>()?,
+        _ => list(top, key, at)?.unwrap_or_default().iter().enumerate().map(|(i, d)| parse_decision(i, d)).collect::<Result<Vec<_>, _>>()?,
     };
     let phases = if matches!(top.get("phases"), None | Some(Value::Null)) { None } else { Some(parse_phases(top, at)?) };
     let steer = Steer {
@@ -495,8 +508,11 @@ async fn steer_workflow(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TR
 }
 
 fn parse_decision(index: usize, v: &Value) -> Result<TaskDecision, String> {
-    let at = format!("`tasks` {}", index + 1);
+    let at = format!("`decide` {}", index + 1);
     let o = v.as_object().ok_or_else(|| format!("{at} must be an object with `task`, `do` and `note`"))?;
+    if o.contains_key("acceptance") || o.contains_key("goal") {
+        return Err(format!("{at} looks like a new task: new tasks go into a phase of `phases`; `decide` says what becomes of one that failed"));
+    }
     check_keys(o, DECISION_KEYS, &at)?;
     let task = opt_text(o, "task", &at)?.unwrap_or_default().trim().trim_start_matches('@').to_ascii_lowercase();
     if task.is_empty() {

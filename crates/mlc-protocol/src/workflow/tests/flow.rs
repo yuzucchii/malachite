@@ -144,6 +144,21 @@ fn stop_all_ends_the_rest() {
     assert_eq!(verdict(&r.spec, &r.st), Some(WorkflowState::Failed));
 }
 
+#[test]
+fn two_hundred_tasks_are_looked_at_quickly() {
+    let phases = (0..4).map(|p| phase(&format!("p{p}"), (0..50).map(|i| task(&format!("t{p}-{i}"), &format!("part {p} {i}"))).collect())).collect();
+    let mut r = run(plan(phases));
+    for t in &mut r.st.phases[0].tasks {
+        t.state = TaskState::Done { summary: "done".into() };
+    }
+    let t = std::time::Instant::now();
+    for _ in 0..20 {
+        settle(&r.spec, &mut r.st);
+        assert_eq!(r.ready().len(), 50);
+    }
+    assert!(t.elapsed().as_millis() < 2_000, "{:?} for 20 looks", t.elapsed());
+}
+
 // ───────────────────────────────── lists from reports ─────────────────────────────────
 
 #[test]
@@ -232,6 +247,48 @@ fn a_phase_without_tasks_is_written_when_its_turn_comes() {
     // Nothing more is planned.
     r.steer(Steer { phases: Some(vec![]), ..Default::default() }).unwrap();
     assert_eq!(verdict(&r.spec, &r.st), Some(WorkflowState::Done));
+}
+
+#[test]
+fn a_task_that_waits_for_its_second_agent_stays_in_the_plan() {
+    let mut r = run(ask_mode(plan(vec![phase("one", vec![task("a", "a")]), phase("two", vec![task("b", "b")])])));
+    r.ask("a", TaskFault::GaveUp);
+    r.steer(Steer { tasks: vec![decide("a", Act::Retry, "Look in db/ instead.")], ..Default::default() }).unwrap();
+    assert_eq!((r.state("a"), first_unstarted(&r.st), r.phases()[0]), (&TaskState::Waiting, 1, PhaseState::Running));
+    r.steer(Steer { phases: Some(vec![phase("three", vec![task("c", "c")])]), ..Default::default() }).unwrap();
+    assert_eq!(names(&r.spec), ["a", "c"]);
+    // One that was left out happened too.
+    let mut r = run(ask_mode(plan(vec![phase("one", vec![task("a", "a")]), phase("two", vec![])])));
+    r.ask("a", TaskFault::GaveUp);
+    r.steer(Steer { tasks: vec![decide("a", Act::Skip, "")], ..Default::default() }).unwrap();
+    r.steer(Steer { phases: Some(vec![]), ..Default::default() }).unwrap();
+    assert_eq!((names(&r.spec), verdict(&r.spec, &r.st)), (vec!["a"], Some(WorkflowState::Done)));
+}
+
+#[test]
+fn a_phase_that_others_overtook_is_written_in_its_place() {
+    let make = || {
+        let mut r = run(ask_mode(plan(vec![phase("one", vec![task("a", "a")]), phase("two", vec![]), phase("side", vec![needs(task("docs", "docs"), &[])]), phase("last", vec![task("z", "z")])])));
+        r.done(&["a"]).set("docs", TaskState::Running);
+        assert_eq!((to_plan(&r.spec, &r.st), first_unstarted(&r.st)), (Some(1), 3));
+        r
+    };
+    let mut r = make();
+    r.steer(Steer { phases: Some(vec![phase("two", vec![task("b", "b")]), phase("last", vec![task("z", "z")])]), ..Default::default() }).unwrap();
+    assert_eq!(r.spec.phases.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["one", "two", "side", "last"]);
+    assert_eq!(r.ready(), ["b"], "it does not wait for what overtook it");
+    // Not named: it is not wanted any more.
+    let mut r = make();
+    r.steer(Steer { phases: Some(vec![phase("last", vec![task("z", "z")])]), ..Default::default() }).unwrap();
+    assert_eq!((to_plan(&r.spec, &r.st), r.spec.phases.len()), (None, 3));
+    let mut r = make();
+    let e = r.steer(Steer { phases: Some(vec![phase("two", vec![])]), ..Default::default() }).unwrap_err();
+    assert!(e.contains("phase \"two\" is next: write its `tasks` now"), "{e}");
+    // Something that will not go away waits for it.
+    let mut r = run(ask_mode(plan(vec![phase("one", vec![task("a", "a")]), phase("two", vec![]), phase("side", vec![needs(task("docs", "docs"), &[]), needs(task("sum", "sum"), &["two"])])])));
+    r.done(&["a"]).set("docs", TaskState::Running);
+    let e = r.steer(Steer { phases: Some(vec![]), ..Default::default() }).unwrap_err();
+    assert!(e.contains("`sum` waits for `two`, which your `phases` leave out"), "{e}");
 }
 
 #[test]

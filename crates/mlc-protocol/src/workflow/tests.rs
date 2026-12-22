@@ -4,6 +4,7 @@
 use super::*;
 
 mod flow;
+mod random;
 mod reviews;
 
 pub(super) fn task(name: &str, what: &str) -> TaskSpec {

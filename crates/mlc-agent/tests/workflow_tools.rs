@@ -416,7 +416,7 @@ async fn an_answer_to_a_waiting_workflow_is_checked_and_says_what_comes() {
     let env = WfEnv::default();
     *env.running.lock() = Some(running());
     // Again, with words; the rest as planned.
-    let (is_err, text) = call(&env, "steer_workflow", json!({"tasks": {"task": "@billing-notes", "do": "Retry", "note": "The table is in db/billing.sql, not in the code.", "effort": "max"}, "context": "Use db/ for tables."})).await;
+    let (is_err, text) = call(&env, "steer_workflow", json!({"decide": {"task": "@billing-notes", "do": "Retry", "note": "The table is in db/billing.sql, not in the code.", "effort": "max"}, "context": "Use db/ for tables."})).await;
     assert!(!is_err, "{text}");
     let s = env.steered.lock()[0].clone();
     assert_eq!((s.tasks[0].task.as_str(), s.tasks[0].act, s.tasks[0].effort.as_deref()), ("billing-notes", Act::Retry, Some("max")));
@@ -427,15 +427,16 @@ async fn an_answer_to_a_waiting_workflow_is_checked_and_says_what_comes() {
     let (is_err, text) = call(&env, "steer_workflow", json!({"phases": [{"name": "other", "goal": "Another way.", "tasks": [task("write-it", "auth")]}, {"name": "last", "goal": "The rest."}]})).await;
     assert!(!is_err && text.contains("Still waiting for a decision: billing-notes.") && text.contains("Next: \"other\" (1 task), then \"last\" (you write its tasks then)."), "{text}");
     *env.running.lock() = Some(running());
-    let (is_err, text) = call(&env, "steer_workflow", json!({"phases": [], "tasks": [{"task": "billing-notes", "do": "skip", "note": "Not needed."}]})).await;
+    let (is_err, text) = call(&env, "steer_workflow", json!({"phases": [], "decisions": [{"task": "billing-notes", "do": "skip", "note": "Not needed."}]})).await;
     assert!(!is_err && text.contains("Nothing more is planned"), "{text}");
 
     let before = env.steered.lock().len();
     let bad: Vec<(Value, &[&str])> = vec![
-        (json!({"tasks": [{"task": "billing-notes", "do": "retry", "note": "again"}]}), &["`tasks` 1 (\"billing-notes\")", "at least 20 characters", "fails the same way"]),
-        (json!({"tasks": [{"task": "billing-notes", "do": "redo", "note": "x"}]}), &["retry, accept or skip"]),
-        (json!({"tasks": [{"do": "skip"}]}), &["missing `task`"]),
-        (json!({"task": "billing-notes"}), &["unknown field `task`", "`tasks`"]),
+        (json!({"decide": [{"task": "billing-notes", "do": "retry", "note": "again"}]}), &["`decide` 1 (\"billing-notes\")", "at least 20 characters", "fails the same way"]),
+        (json!({"decide": [{"task": "billing-notes", "do": "redo", "note": "x"}]}), &["retry, accept or skip"]),
+        (json!({"tasks": [task("new-one", "auth")]}), &["looks like a new task", "`phases`"]),
+        (json!({"decide": [{"do": "skip"}]}), &["missing `task`"]),
+        (json!({"task": "billing-notes"}), &["unknown field `task`", "`decide`"]),
         (json!({"phases": "later"}), &["`phases` must be an array"]),
     ];
     for (input, needles) in bad {
@@ -446,7 +447,7 @@ async fn an_answer_to_a_waiting_workflow_is_checked_and_says_what_comes() {
         }
     }
     assert_eq!(env.steered.lock().len(), before, "nothing of it reached the daemon");
-    let (is_err, text) = call(&env, "steer_workflow", json!({"tasks": [{"task": "auth-notes", "do": "skip", "note": "x"}]})).await;
+    let (is_err, text) = call(&env, "steer_workflow", json!({"decide": [{"task": "auth-notes", "do": "skip", "note": "x"}]})).await;
     assert!(is_err && text.contains("is done and merged") && text.contains("Nothing was changed"), "{text}");
 }
 

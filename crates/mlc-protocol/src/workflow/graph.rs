@@ -5,7 +5,7 @@
 //! changes the spec calls [`follow`], and the functions here that add tasks do it themselves.
 
 use super::{
-    ITEM, MAX_TASKS, OnFailure, PhaseSpec, PhaseState, Problems, TaskRole, TaskSpec, TaskState, TaskStatus, WorkflowSpec, WorkflowState, WorkflowStatus, clip, for_items, normalize, one_line, phase_at, say, shown, task_at,
+    ITEM, MAX_TASKS, OnFailure, PhaseSpec, PhaseState, Problems, TaskRole, TaskSpec, TaskState, TaskStatus, WorkflowSpec, WorkflowState, WorkflowStatus, clip, for_items, normalize, phase_at, say, shown, task_at,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -144,11 +144,11 @@ pub fn to_plan(spec: &WorkflowSpec, status: &WorkflowStatus) -> Option<usize> {
     status.phases[..i.min(status.phases.len())].iter().flat_map(|p| &p.tasks).all(TaskStatus::is_settled).then_some(i)
 }
 
+/// Something has happened to this task: an agent had it, or somebody decided about it.
+fn begun(t: &TaskStatus) -> bool { !matches!(t.state, TaskState::Waiting | TaskState::Skipped) || t.waived || t.agent.is_some() || !t.tried.is_empty() }
+
 /// The first phase of which nothing has started, with nothing started behind it either: from there the plan can change.
-pub fn first_unstarted(status: &WorkflowStatus) -> usize {
-    let started = |t: &TaskStatus| !matches!(t.state, TaskState::Waiting | TaskState::Skipped);
-    status.phases.iter().rposition(|p| p.tasks.iter().any(started)).map_or(0, |i| i + 1)
-}
+pub fn first_unstarted(status: &WorkflowStatus) -> usize { status.phases.iter().rposition(|p| p.tasks.iter().any(begun)).map_or(0, |i| i + 1) }
 
 /// Bring the status in line with what has ended: tasks that can never start are skipped, phases begin and end, the
 /// current phase moves on. True when something changed. (It never ends the workflow: [`verdict`] says how it ended.)
@@ -187,9 +187,8 @@ pub fn settle(spec: &WorkflowSpec, status: &mut WorkflowStatus) -> bool {
 /// and so is one with a failed task where that stops everything.
 fn phase_state(spec: &WorkflowSpec, tasks: &[TaskStatus]) -> PhaseState {
     let rows: Vec<&TaskStatus> = tasks.iter().filter(|t| t.role != TaskRole::Checker).collect();
-    let never = |t: &&TaskStatus| t.state == TaskState::Waiting || (t.state == TaskState::Skipped && !t.waived);
     let broke = |t: &&TaskStatus| t.state == TaskState::Cancelled || (spec.on_failure == OnFailure::StopAll && matches!(t.state, TaskState::Failed { .. }));
-    if rows.iter().all(never) {
+    if !rows.iter().any(|t| begun(t)) {
         PhaseState::Waiting
     } else if rows.iter().any(|t| !t.is_settled()) {
         PhaseState::Running
@@ -312,24 +311,47 @@ pub(crate) fn add_tasks(spec: &mut WorkflowSpec, status: &mut WorkflowStatus, ph
     follow(spec, status);
 }
 
-/// The plan with everything that has not started replaced by `phases` (none: nothing more is started). The names of
-/// tasks that are gone may be used again. The error is for the orchestrator.
-pub fn replan(spec: &WorkflowSpec, status: &WorkflowStatus, phases: Vec<PhaseSpec>) -> Result<WorkflowSpec, String> {
-    let from = first_unstarted(status);
-    let mut next = WorkflowSpec { phases: spec.phases[..from.min(spec.phases.len())].to_vec(), ..spec.clone() };
+/// The plan with everything that has not started replaced by `phases` (none: nothing more is started). A phase that was
+/// left without tasks and has others running behind it ([`TaskSpec::needs`]) is written in its place, by its name, or
+/// goes away. The names of tasks that are gone may be used again. The error is for the orchestrator.
+pub fn replan(spec: &WorkflowSpec, status: &WorkflowStatus, mut phases: Vec<PhaseSpec>) -> Result<WorkflowSpec, String> {
+    let from = first_unstarted(status).min(spec.phases.len());
     let idle = status.phases[..from].iter().flat_map(|p| &p.tasks).all(TaskStatus::is_settled);
+    let mut next = WorkflowSpec { phases: Vec::with_capacity(from + phases.len()), ..spec.clone() };
+    // How the phases that stay as they are are called in a message.
+    let mut stay = Vec::new();
+    for p in &spec.phases[..from] {
+        if !p.tasks.is_empty() {
+            stay.push(phase_at(next.phases.len(), p));
+            next.phases.push(p.clone());
+        } else if let Some(i) = phases.iter().position(|q| q.name == p.name) {
+            let p = phases.remove(i);
+            if p.tasks.is_empty() {
+                return Err(unwritten(&p));
+            }
+            next.phases.push(p);
+        }
+    }
     if idle
+        && next.phases.len() == stay.len()
         && let Some(p) = phases.first().filter(|p| p.tasks.is_empty())
     {
-        return Err(format!("phase \"{}\" is next: write its `tasks` now (only a later phase may leave them out).", shown(&p.name)));
+        return Err(unwritten(p));
     }
     next.phases.extend(phases);
-    let mut all = next.problems();
+    // A task that still waits for a phase that goes away would wait for ever.
+    let there = names(&next);
+    for t in next.tasks().filter(|t| status.task(&t.name).is_some_and(|r| r.state == TaskState::Waiting)) {
+        if let Some(n) = t.needs.iter().flatten().find(|n| !there.contains(*n)) {
+            return Err(format!("`{}` waits for `{}`, which your `phases` leave out: write that phase too, or decide `skip` for `{}` first.", t.name, shown(n), t.name));
+        }
+    }
     // The phases that ran stand: only what is new can be wrong.
-    all.retain(|p| !(0..from).any(|i| p.starts_with(&phase_at(i, &spec.phases[i]))));
-    say(all)?;
+    say(next.problems().into_iter().filter(|p| !stay.iter().any(|s| p.starts_with(s))).collect())?;
     Ok(next.expand())
 }
+
+fn unwritten(p: &PhaseSpec) -> String { format!("phase \"{}\" is next: write its `tasks` now (only a later phase may leave them out).", shown(&p.name)) }
 
 // ───────────────────────────────── the check of a plan ─────────────────────────────────
 
@@ -525,14 +547,4 @@ pub(crate) fn folded(p: &str) -> String {
 pub fn owns(writes: &[String], path: &str) -> bool {
     let path = folded(path);
     writes.iter().map(|w| folded(w)).any(|w| w.is_empty() || path == w || path.strip_prefix(w.as_str()).is_some_and(|rest| rest.starts_with('/')))
-}
-
-/// For people: "3 files (src/a.rs, src/b.rs, …)".
-pub fn name_files(files: &[String], most: usize) -> String {
-    let n = files.len();
-    let mut names = files.iter().take(most).map(|f| one_line(f)).collect::<Vec<_>>().join(", ");
-    if n > most {
-        names.push_str(", …");
-    }
-    format!("{n} file{} ({names})", if n == 1 { "" } else { "s" })
 }

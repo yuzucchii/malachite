@@ -130,6 +130,9 @@ fn a_worker_is_told_everything_it_cannot_ask() {
     for no in ["You take this task over", "`items`", "{{", "@@", "## \n"] {
         assert!(!b.contains(no), "{no:?} in:\n{b}");
     }
+    // A file nobody else gets is named.
+    w.st.task_mut("format").unwrap().changed = Some(TaskChange { files: 1, unrecorded: vec!["dist/csv.js".into()], ..Default::default() });
+    has(&w.brief("export"), &["14 passed. (You do not have `dist/csv.js`: the project ignores it, so it was not committed.)"]);
     // Not said whose files are whose, and nothing before it.
     let b = w.brief("export");
     has(&b, &["change only what your task names"]);
@@ -217,7 +220,7 @@ fn who_looks_at_the_result_and_who_repairs_it() {
     let mut w = world(vec![phase("build", vec![task("import", None), task("export", None)])]);
     for t in ["import", "export"] {
         w.done(t, &format!("The {t} works.\nLong details."));
-        w.st.task_mut(t).unwrap().changed = Some(TaskChange { files: 2, added: 90, removed: 3, outside: vec![] });
+        w.st.task_mut(t).unwrap().changed = Some(TaskChange { files: 2, added: 90, removed: 3, ..Default::default() });
     }
     let mut limits = Limits { rounds: 3, agents: 50 };
     assert!(review::close(&mut w.spec, &mut w.st, &mut w.ledger, &mut limits));
@@ -268,7 +271,7 @@ fn a_question_has_what_the_answer_needs() {
     w.done("format", "csv.ts reads and writes.\nMore.");
     w.done("export", "Export works.");
     let row = w.st.task_mut("export").unwrap();
-    row.changed = Some(TaskChange { files: 3, added: 212, removed: 8, outside: vec!["package.json".into()] });
+    row.changed = Some(TaskChange { files: 3, added: 212, removed: 8, outside: vec!["package.json".into()], ..Default::default() });
     row.review = Some(TaskReview { look: 1, rounds: 3, open: 0, state: ReviewState::Passed });
     row.replan = Some("The page has two routers: the other tasks change the dead one.".into());
     w.st.task_mut("import").unwrap().agent = Some(AgentId::new());
@@ -287,7 +290,7 @@ fn a_question_has_what_the_answer_needs() {
         "Done since you last heard:",
         "- export (@export; 3 files, +212 -8; also changed `package.json` outside its task; held against fresh agents): Export works.",
         "Still planned:\n- Phase 3 \"integrate\": Everything of integrate is done. (no tasks yet)",
-        "answer with steer_workflow:\n- `tasks`:",
+        "answer with steer_workflow:\n- `decide`:",
         "- `phases`, only when the plan has to change",
     ]);
     // What it heard before is not said again.
@@ -300,7 +303,25 @@ fn a_question_has_what_the_answer_needs() {
     let q = Questions::of(&w.spec, &w.st);
     let m = w.view(|v| v.ask(&q, 0, 90_000));
     has(&m, &["needs you: phase 2 \"integrate\" has no tasks yet. Nothing runs until you answer.", "Phase \"integrate\" needs its tasks now: write them from what you learned.", "- format (@format; NOT checked): Done."]);
-    assert!(!m.contains("`tasks`: for each task"), "{m}");
+    assert!(!m.contains("`decide`"), "{m}");
+}
+
+#[test]
+fn a_reminder_is_short_and_says_how_to_answer() {
+    let mut w = csv();
+    w.done("format", "csv.ts reads and writes.");
+    w.done("export", "Export works.");
+    steer::ask(&mut w.st, "import", TaskFault::CheckFailed, "`npm test -- import` fails after two repairs", false, 70_000);
+    let q = Questions::of(&w.spec, &w.st);
+    let m = w.view(|v| v.remind(&q, false));
+    assert!(m.starts_with("Your workflow \"csv-reports\" (wf_01TEST) still waits for your answer: 1 task needs a decision. What happened is in the message before."), "{m}");
+    has(&m, &["steer_workflow:\n- `decide`: `retry`, `accept` or `skip` for each of `import`.", "ask the owner and say what you would do."]);
+    assert!(!m.contains("`phases`") && !m.contains("last reminder") && !m.contains("Its check printed"), "{m}");
+    // A phase to write, and only a plan that was called wrong.
+    let m = w.view(|v| v.remind(&Questions { plan: Some(2), ..Default::default() }, true));
+    has(&m, &["phase 3 \"integrate\" has no tasks yet", "phase \"integrate\" with its tasks ([] when nothing more should)", "after it the owner is asked"]);
+    assert!(!m.contains("`decide`"), "{m}");
+    has(&w.view(|v| v.remind(&Questions { replan: vec!["export".into()], ..Default::default() }, false)), &["a call with nothing in it when it can stay as it is"]);
 }
 
 #[test]
@@ -322,7 +343,7 @@ fn the_report_says_first_what_is_open_and_never_calls_a_claim_checked() {
     w.looked_at();
     w.report("check-import", TaskReport { findings: Some(vec![found("Quotes are cut", "web/import.ts:40")]), ..TaskReport::of_summary("One thing.") });
     w.done("import", "Import works.\nDetails.");
-    w.st.task_mut("import").unwrap().changed = Some(TaskChange { files: 1, added: 5, removed: 0, outside: vec![] });
+    w.st.task_mut("import").unwrap().changed = Some(TaskChange { files: 1, added: 5, removed: 0, ..Default::default() });
     w.done("export", "Export works.");
     w.spec.phases.pop();
     graph::follow(&w.spec, &mut w.st);

@@ -770,6 +770,10 @@ pub struct TaskChange {
     /// Changed files that [`TaskSpec::writes`] does not name, at most 10.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<String>,
+    /// Files it wrote that no commit records, because the project's ignore files leave them out, at most 10: nobody else
+    /// gets them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrecorded: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

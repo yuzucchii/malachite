@@ -29,6 +29,9 @@ pub const RESULT_ANGLES: &[&str] = &[
 /// The angle of the agent that rules on the owner's requirements, one by one.
 pub const CRITIC_ANGLE: &str = "The owner's words, one requirement at a time.";
 
+/// The start of the note (`WorkflowStatus::notes`) of a workflow whose reviews the owner has turned off in Settings.
+pub const REVIEWS_OFF: &str = "The owner turned off the reviews by fresh agents";
+
 /// Effort of the agents that look at one task, that look at the whole result, and that repair (again: a finding that came
 /// back after a repair).
 pub const CHECK_EFFORT: &str = "xhigh";
