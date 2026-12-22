@@ -18,7 +18,7 @@ use gpui::{
 };
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Avatar, Badge, Button, ButtonSize, Chip, IconButton, InputEvent, Label, Menu, StatusDot, TextInput, fuzzy_match, icons,
+    Avatar, Badge, Button, ButtonSize, Chip, IconButton, InputEvent, Label, Menu, ScrollExt, StatusDot, TextInput, fuzzy_match, icons,
 };
 use mlc_ui_state::{AppStore, StoreState};
 use mlc_ui_theme::ActiveTheme;
@@ -661,7 +661,7 @@ impl Render for ForumWidget {
             );
         root.child(header)
             .when_some(self.options, |d, pos| {
-                d.child(options_menu(pos, self.actions(forum_id, forum.category, cx)))
+                d.child(options_menu(pos, self.actions(forum_id, forum.category, cx), window))
             })
             .when(self.searching, |d| d.child(search(&self.filter, window, cx)))
             .when_some(
@@ -678,14 +678,13 @@ impl Render for ForumWidget {
             )
             .child(
                 div()
-                    .id("forum-cards")
-                    .track_scroll(&self.page.scroll)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
+                    .scroll_y("forum-cards")
+                    .track_scroll(&self.page.scroll)
                     .when(threads.is_empty(), |d| {
                         d.child(
                             div()

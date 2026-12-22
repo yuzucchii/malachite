@@ -2,8 +2,8 @@
 //! One scroll child per result keeps the page-local scroll index exact.
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, Focusable, FontWeight, KeyDownEvent, Pixels, Point, ScrollHandle, Window, div, point,
-    px,
+    AnchoredPositionMode, AnyElement, App, Bounds, Context, Entity, Focusable, FontWeight, KeyDownEvent, Pixels, Point, ScrollHandle, Window,
+    anchored, deferred, div, point, px,
 };
 use mlc_ui_kit::{IconButton, Menu, TextInput, Tooltip, icons};
 use mlc_ui_theme::ActiveTheme;
@@ -293,16 +293,24 @@ pub(crate) fn filter_button(
 }
 
 /// Secondary list controls share a single viewport-aware menu.
-pub(crate) fn options_menu(position: gpui::Point<gpui::Pixels>, menu: Menu) -> AnyElement {
-    let anchor = gpui::anchored()
-        .position_mode(gpui::AnchoredPositionMode::Window)
-        .position(position)
-        .snap_to_window_with_margin(px(10.))
-        .child(menu.min_width(px(210.)));
+pub(crate) fn options_menu(position: Point<Pixels>, menu: Menu, window: &Window) -> AnyElement {
+    popup_menu(position, px(10.), menu.min_width(px(210.)), window)
+}
+
+/// `menu` at `position` (window coordinates, kept `margin` inside the window) over the dimmed window.
+///
+/// The window behind it is out of reach while the menu is open: the dim layer itself blocks nothing, so a backdrop
+/// occludes the page. The wheel does not scroll the row away from under its menu, nothing behind lights up, and a click
+/// beside the menu only closes it (`Menu::on_dismiss`).
+pub(crate) fn popup_menu(position: Point<Pixels>, margin: Pixels, menu: Menu, window: &Window) -> AnyElement {
+    let at = |position| anchored().position_mode(AnchoredPositionMode::Window).position(position);
+    let size = window.viewport_size();
+    let backdrop = div().occlude().w(size.width).h(size.height);
     div()
         .absolute()
         .child(mlc_ui_theme::frost(4, None))
-        .child(gpui::deferred(anchor).priority(5))
+        .child(deferred(at(Point::default()).child(backdrop)).priority(4))
+        .child(deferred(at(position).snap_to_window_with_margin(margin).child(menu)).priority(5))
         .into_any_element()
 }
 

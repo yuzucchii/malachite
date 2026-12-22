@@ -17,8 +17,8 @@ use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight,
 use gpui::{ListAlignment, ListState, list};
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Avatar, Button, ButtonSize, IconButton, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Label, Menu, Select, SelectEvent, SelectOption,
-    TextInput, Tooltip, icons,
+    Avatar, Button, ButtonSize, IconButton, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Label, ListScrollExt, Menu, Select, SelectEvent,
+    SelectOption, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, ModelAccount, StoreState};
 use mlc_ui_theme::ActiveTheme;
@@ -313,7 +313,7 @@ impl Render for AgentsWidget {
             .capture_key_down(cx.listener(Self::keyboard))
             .overflow_hidden()
             .child(self.toolbar(window, cx))
-            .children(self.options.map(|position| options_menu(position, self.options(cx))))
+            .children(self.options.map(|position| options_menu(position, self.options(cx), window)))
             .when(self.rows.is_empty(), |d| d.child(self.empty(cx)))
             .when(!self.rows.is_empty() && self.view.is_wrapped(), |d| {
                 let items = (0..self.rows.len()).map(|ix| self.render_tile(ix, keyboard, cx)).collect();
@@ -329,6 +329,7 @@ impl Render for AgentsWidget {
                         self.list.clone(),
                         cx.processor(move |this, ix, _, cx| this.render_row(ix, keyboard, cx)),
                     )
+                    .guard_scroll(&self.list, "agents-list")
                     .flex_1()
                     .min_h_0()
                     .w_full(),
