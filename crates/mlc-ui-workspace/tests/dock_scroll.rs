@@ -16,9 +16,9 @@ use std::rc::Rc;
 use gpui::{
     App, AppContext as _, Bounds, Context, InteractiveElement as _, IntoElement, ListAlignment, ListState, Modifiers, MouseButton,
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestAppContext,
-    UniformListScrollHandle, Window, div, list, point, px, size, uniform_list,
+    TouchPhase, UniformListScrollHandle, Window, div, list, point, px, size, uniform_list,
 };
-use mlc_ui_scroll::scene::{pause, swipe, wheel};
+use mlc_ui_scroll::scene::{event, pause, swipe, wheel};
 use mlc_ui_scroll::{ListScrollExt, ScrollExt, UniformListScrollExt};
 use mlc_ui_workspace::{
     AnyWidget, Axis, KindTraits, LayoutSnapshot, PlacementStyle, TreeSnapshot, Widget, WidgetRegistry, WidgetSnapshot,
@@ -117,7 +117,7 @@ impl Render for Page {
                     .scroll_y("page")
                     .track_scroll(outer)
                     .child(row(0))
-                    .child(div().flex_none().h(px(100.)).scroll_y("block").track_scroll(block).child(lines))
+                    .child(div().debug_selector(|| "block".into()).flex_none().h(px(100.)).scroll_y("block").track_scroll(block).child(lines))
                     .children((1..ROWS).map(row))
                     .into_any_element()
             }
@@ -579,7 +579,8 @@ impl Dice {
     }
 }
 
-/// Random wheels and swipes all over a crowded dock in a window too small for it: no event ever moves two containers.
+/// Random wheels, swipes and tilted steps all over a crowded dock in a window too small for it: no event ever moves two
+/// containers.
 #[gpui::test]
 fn no_event_ever_moves_two_containers(cx: &mut TestAppContext) {
     let strip: Vec<String> = (0..8).map(|i| format!("tab {i}")).collect();
@@ -598,18 +599,32 @@ fn no_event_ever_moves_two_containers(cx: &mut TestAppContext) {
         let ((page_at, block), dock) = (page(f, "nested", Page::offsets), dock_at(f));
         [strip_at(f, "tab 0"), page_at, block, at(f, "uniform"), at(f, "area"), dock.0 * 10_000. + dock.1]
     };
+    let strip = format!("dock-tabs:{}", f.pane_ids()[0].0);
     let mut dice = Dice(7);
     let (mut spot, mut before) = ((200., 200.), positions(&mut f));
     let mut moved = [0usize; 6];
     for step in 0..3000 {
         match dice.roll(6) {
-            0 => spot = (dice.roll(420) as f32, dice.roll(420) as f32),
+            0 => {
+                // Anywhere, or at the two that are small (where they are now, if that is in the window).
+                let anywhere = (dice.roll(420) as f32, dice.roll(420) as f32);
+                let small = match dice.roll(4) {
+                    0 => Some(centre(&mut f, &strip)),
+                    1 => Some(centre(&mut f, "block")),
+                    _ => None,
+                };
+                spot = small.filter(|(x, y)| (0. ..420.).contains(x) && (0. ..420.).contains(y)).unwrap_or(anywhere);
+            }
             1 => pause(f.vcx),
             _ => {}
         }
-        let delta = dice.roll(121) as f32 - 60.;
-        let event = if dice.roll(4) == 0 { swipe(spot.0, spot.1, delta) } else { wheel(spot.0, spot.1, delta) };
-        f.vcx.simulate_event(event);
+        let (delta, tilt) = (dice.roll(121) as f32 - 60., dice.roll(9) as f32 - 4.);
+        f.vcx.simulate_event(match dice.roll(8) {
+            0 | 1 => swipe(spot.0, spot.1, delta),
+            2 => event(spot.0, spot.1, tilt, delta, TouchPhase::Moved),
+            3 => event(spot.0, spot.1, delta, tilt, TouchPhase::Moved),
+            _ => wheel(spot.0, spot.1, delta),
+        });
         let now = positions(&mut f);
         let changed: Vec<usize> = (0..6).filter(|&i| now[i] != before[i]).collect();
         assert!(changed.len() <= 1, "step {step}: one event at {spot:?} moved {changed:?} ({before:?} -> {now:?})");
