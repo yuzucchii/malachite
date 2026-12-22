@@ -423,24 +423,26 @@ fn fork_context(source: &str, orig: &AgentInfo, copy: &AgentInfo, same_project: 
     let mut out = format!(
         "<malachite-context>\nThis conversation was forked from {source}. You are {me}, a copy of {was}: what follows happened before the fork, and the messages marked [you] were {was}'s and are now yours. {branch}\n"
     );
-    // Newest first until the budget is spent, then shown oldest first.
+    // In the order people see them: a turn that others interrupted goes on below what they said. Newest first until the
+    // budget is spent, then shown oldest first.
+    let blocks = mlc_protocol::timeline::project(msgs, 0);
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
-    for m in msgs.iter().rev() {
-        let line = render_line(m, copy.id, names);
+    for s in blocks.iter().rev() {
+        let line = render_line(&s.excerpt(msgs), s.continued(), copy.id, names);
         if used + line.len() > CONTEXT_BUDGET && !lines.is_empty() {
             break;
         }
         used += line.len() + 1;
         lines.push(line);
     }
-    let omitted = msgs.len() - lines.len();
+    let omitted = blocks[..blocks.len() - lines.len()].iter().map(|s| s.msg).collect::<HashSet<_>>().len();
     if msgs.is_empty() {
         out.push_str("Nothing had been said in the room yet.\n");
     } else if omitted > 0 {
         out.push_str(&format!(
             "The last {} of {} messages (read the {omitted} earlier ones with the read_channel tool):\n",
-            lines.len(),
+            msgs.len() - omitted,
             msgs.len()
         ));
     } else {
@@ -454,8 +456,8 @@ fn fork_context(source: &str, orig: &AgentInfo, copy: &AgentInfo, same_project: 
     out
 }
 
-/// `[speaker] text [markers]` for one message of a fork context.
-fn render_line(m: &Message, me: AgentId, names: &HashMap<AgentId, String>) -> String {
+/// `[speaker] text [markers]` for one message of a fork context, or for a block of one that others interrupted.
+fn render_line(m: &Message, continued: bool, me: AgentId, names: &HashMap<AgentId, String>) -> String {
     let speaker = match m.author {
         Author::Human => "person".to_string(),
         Author::System => "Malachite".to_string(),
@@ -478,7 +480,8 @@ fn render_line(m: &Message, me: AgentId, names: &HashMap<AgentId, String>) -> St
     if !tools.is_empty() {
         body.push_str(&format!(" [used {}]", tools.join(", ")));
     }
-    format!("[{speaker}] {}", body.trim())
+    let continued = if continued { " (continued)" } else { "" };
+    format!("[{speaker}]{continued} {}", body.trim())
 }
 
 /// `text` with a fork context after it. The request comes first: the actor
@@ -651,7 +654,7 @@ mod tests {
         let names = HashMap::from([(me, "alpha-copy".to_string())]);
         let big = "x".repeat(CONTEXT_MESSAGE_CHARS + 10);
         let msgs: Vec<Message> = (0..20).map(|i| msg(if i % 2 == 0 { Author::Human } else { Author::Agent(me) }, vec![Part::Text { text: big.clone() }])).collect();
-        let line = render_line(&msgs[1], me, &names);
+        let line = render_line(&msgs[1], false, me, &names);
         assert!(line.starts_with("[you] ") && line.ends_with(" […]"), "{}", &line[..20]);
         let orig = agent("alpha");
         let mut copy = agent("alpha-copy");
@@ -661,6 +664,18 @@ mod tests {
         assert!(text.len() < CONTEXT_BUDGET + 2 * 1024, "{}", text.len());
         assert!(text.contains("read the 14 earlier ones with the read_channel tool"), "{text}");
         assert!(text.ends_with("</malachite-context>"));
+    }
+
+    #[test]
+    fn a_context_follows_the_order_people_saw() {
+        let (orig, copy) = (agent("alpha"), agent("alpha-copy"));
+        let text = |t: &str| Part::Text { text: t.into() };
+        let mut turn = msg(Author::Agent(copy.id), vec![text("I look."), Part::ToolCall { call_id: "a".into(), name: "grep".into(), input: serde_json::json!({}) }, text("It was the parser.")]);
+        turn.place = Place { seq: 1, cuts: vec![Cut { at: Pos { seq: 2, n: 1 }, ms: 9, part: 1, offset: 0, open: vec![] }] };
+        let mut said = msg(Author::Human, vec![text("and the tests?")]);
+        said.place.seq = 2;
+        let note = fork_context("#general", &orig, &copy, true, &[turn, said], &HashMap::new());
+        assert!(note.contains("The conversation:\n[you] I look.\n[person] and the tests?\n[you] (continued) It was the parser. [used grep]\n</malachite-context>"), "{note}");
     }
 
     #[test]

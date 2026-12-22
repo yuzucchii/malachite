@@ -1141,25 +1141,62 @@ async fn load_history(core: &Core, st: &mut ChatState, ctx: &AgentCtx, input: &U
 /// agent ([`crate::env::AgentEnv::notices_taken`]); the others are for people and stay out, as in the live turns.
 pub(crate) fn transcript_from_history(msgs: &[Message], me: AgentId, coordinator: bool, notices: &[MessageId]) -> Vec<Turn> {
     let mut turns = Vec::new();
-    for m in msgs {
-        match m.author {
-            Author::Human => {
-                let t = perceive::with_notes(m.text(), &attachment_notes(m, coordinator));
-                if !t.trim().is_empty() { turns.push(Turn::user(t)); }
-            }
-            Author::System if notices.contains(&m.id) => {
-                let t = m.text();
-                if !t.trim().is_empty() { turns.push(Turn::user(format!("[System notice]\n{t}"))); }
-            }
-            Author::System => {}
-            Author::Agent(id) if id != me => {
-                let t = perceive::with_notes(m.text(), &attachment_notes(m, coordinator));
-                if !t.trim().is_empty() { turns.push(Turn::user(format!("[Message from agent {id}]\n{t}"))); }
-            }
-            Author::Agent(_) => own_message_turns(m, &mut turns),
-        }
+    for s in told_in_order(msgs, me) {
+        message_turns(s.message(msgs), s.continued, me, coordinator, notices, &mut turns);
     }
     turns
+}
+
+/// A message of the history, or a block of one that others interrupted.
+pub(crate) struct Told {
+    /// Index of its message.
+    pub msg: usize,
+    block: Option<Message>,
+    /// Its turn began in a block above.
+    pub continued: bool,
+}
+
+impl Told {
+    pub fn message<'a>(&'a self, msgs: &'a [Message]) -> &'a Message { self.block.as_ref().unwrap_or(&msgs[self.msg]) }
+}
+
+/// The messages in the order an agent is told of them: as people see them ([`mlc_protocol::timeline::project`]), so what
+/// another agent said later in a long turn comes after what was posted meanwhile.
+///
+/// The agent's own turns stay whole, where they began. A message that came while one ran was given to it after that
+/// turn, so this is the conversation it had: the provider's prompt cache still knows it after a restart, every call is
+/// followed by its results, and it does not look as if the agent had read the message and gone on without a word.
+pub(crate) fn told_in_order(msgs: &[Message], me: AgentId) -> Vec<Told> {
+    let own = |m: &Message| m.author == Author::Agent(me);
+    if msgs.iter().all(|m| own(m) || m.place.cuts.is_empty()) {
+        return (0..msgs.len()).map(|msg| Told { msg, block: None, continued: false }).collect();
+    }
+    let mut room = msgs.to_vec();
+    room.iter_mut().filter(|m| own(m)).for_each(|m| m.place.cuts.clear());
+    mlc_protocol::timeline::project(&room, 0)
+        .iter()
+        .map(|s| Told { msg: s.msg, block: (!room[s.msg].place.cuts.is_empty()).then(|| s.excerpt(&room)), continued: s.continued() })
+        .collect()
+}
+
+pub(crate) fn message_turns(m: &Message, continued: bool, me: AgentId, coordinator: bool, notices: &[MessageId], turns: &mut Vec<Turn>) {
+    match m.author {
+        Author::Human => {
+            let t = perceive::with_notes(m.text(), &attachment_notes(m, coordinator));
+            if !t.trim().is_empty() { turns.push(Turn::user(t)); }
+        }
+        Author::System if notices.contains(&m.id) => {
+            let t = m.text();
+            if !t.trim().is_empty() { turns.push(Turn::user(format!("[System notice]\n{t}"))); }
+        }
+        Author::System => {}
+        Author::Agent(id) if id != me => {
+            let t = perceive::with_notes(m.text(), &attachment_notes(m, coordinator));
+            let continued = if continued { ", continued" } else { "" };
+            if !t.trim().is_empty() { turns.push(Turn::user(format!("[Message from agent {id}{continued}]\n{t}"))); }
+        }
+        Author::Agent(_) => own_message_turns(m, turns),
+    }
 }
 
 /// The files of a message in a reloaded conversation: a note with each handle; the files themselves are not sent again.
@@ -1321,6 +1358,39 @@ mod tests {
         // The same form as the live turn's input (`UserInput::turn_text`).
         assert_eq!(transcript_from_history(&msgs, me, false, &given), [Turn::user("[System notice]\nWorkflow \"job\" is done."), Turn::assistant("Good.")]);
         assert_eq!(transcript_from_history(&msgs, me, false, &[]), [Turn::assistant("Good.")]);
+    }
+
+    #[test]
+    fn another_agents_long_turn_is_told_in_the_order_people_see_and_the_agents_own_stay_whole() {
+        use mlc_protocol::{Cut, Place, Pos};
+        let (me, other) = (AgentId::new(), AgentId::new());
+        let text = |t: &str| Part::Text { text: t.into() };
+        let call = |id: &str| Part::ToolCall { call_id: id.into(), name: "grep".into(), input: serde_json::json!({}) };
+        let result = |id: &str| Part::ToolResult { call_id: id.into(), output: format!("of {id}"), is_error: false };
+        let cut = |seq, n, part, open: &[usize]| Cut { at: Pos { seq, n }, ms: 1, part, offset: 0, open: open.to_vec() };
+        let at = |seq: u64, cuts: Vec<Cut>, m: Message| Message { place: Place { seq, cuts }, ..m };
+        let msgs = [
+            at(1, vec![], msg(Author::Human, vec![text("fix it")])),
+            // The other one worked through everything that follows.
+            at(2, vec![cut(4, 1, 1, &[])], msg(Author::Agent(other), vec![text("I look."), text("It was the parser.")])),
+            // This agent was interrupted between a call and its result, and went on.
+            at(3, vec![cut(4, 2, 2, &[1])], msg(Author::Agent(me), vec![text("Me too."), call("a"), result("a"), text("Done.")])),
+            at(4, vec![], msg(Author::Human, vec![text("and the tests?")])),
+        ];
+        let turns = transcript_from_history(&msgs, me, false, &[]);
+        let result = Content::ToolResult { call_id: "a".into(), output: "of a".into(), is_error: false };
+        assert_eq!(
+            turns,
+            [
+                Turn::user("fix it"),
+                Turn::user(format!("[Message from agent {other}]\nI look.")),
+                Turn { role: Role::Assistant, content: vec![Content::Text { text: "Me too.".into() }, Content::ToolCall { call_id: "a".into(), name: "grep".into(), arguments: "{}".into() }] },
+                Turn { role: Role::User, content: vec![result] },
+                Turn::assistant("Done."),
+                Turn::user("and the tests?"),
+                Turn::user(format!("[Message from agent {other}, continued]\nIt was the parser.")),
+            ]
+        );
     }
 
     #[test]

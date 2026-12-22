@@ -219,24 +219,30 @@ pub(crate) async fn restore(core: &Core, st: &mut ChatState, ctx: &AgentCtx) -> 
         }
     };
     // Position first: ULIDs made in the same millisecond are not ordered, the store's order is.
-    let mut after: Vec<&Message> = match summary.upto {
+    let mut after: Vec<Message> = match summary.upto {
         Some(u) => match history.iter().position(|m| m.id == u) {
-            Some(i) => history[i + 1..].iter().collect(),
-            None => history.iter().filter(|m| m.id > u).collect(),
+            Some(i) => history[i + 1..].to_vec(),
+            None => history.iter().filter(|m| m.id > u).cloned().collect(),
         },
-        None => history.iter().collect(),
+        None => history.clone(),
     };
     // The message that started this turn is added by the loop itself.
     if after.last().is_some_and(|m| answers_current_input(core, m, ctx.agent)) {
         after.pop();
     }
     let notices = core.env.notices_taken(ctx).await;
-    let skip = after.len().saturating_sub(RESTORE_TAIL);
+    after.drain(..after.len().saturating_sub(RESTORE_TAIL));
     let mut turns: Vec<Turn> = Vec::new();
     let mut ends: Vec<(usize, MessageId)> = Vec::new();
-    for m in &after[skip..] {
-        turns.extend(crate::chat::transcript_from_history(std::slice::from_ref(*m), ctx.agent, crate::prompt::is_coordinator(ctx), &notices));
-        ends.push((turns.len(), m.id));
+    let told = crate::chat::told_in_order(&after, ctx.agent);
+    let mut newest = 0;
+    for (i, t) in told.iter().enumerate() {
+        crate::chat::message_turns(t.message(&after), t.continued, ctx.agent, crate::prompt::is_coordinator(ctx), &notices, &mut turns);
+        newest = newest.max(t.msg);
+        // A summary reaches up to a message only when nothing of an earlier one comes further below.
+        if told[i + 1..].iter().all(|later| later.msg > newest) {
+            ends.push((turns.len(), after[newest].id));
+        }
     }
     let added = prepend_summary(&mut turns, summary.text.clone());
     st.transcript = turns;
