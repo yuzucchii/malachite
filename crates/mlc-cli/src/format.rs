@@ -2,6 +2,7 @@
 //! `String` so it can be unit tested; nothing here prints.
 
 use crate::style::*;
+use mlc_protocol::timeline::Segment;
 use mlc_protocol::*;
 use std::collections::HashMap;
 
@@ -563,6 +564,21 @@ pub fn message_block(m: &Message, names: &Names, verbose: bool) -> String {
     }
     out
 }
+
+/// One segment of a room (`mlc_protocol::timeline::project`): a message, or the stretch of a turn that stands here.
+pub fn segment_block(msgs: &[Message], seg: &Segment, names: &Names, verbose: bool) -> String {
+    let block = message_block(&seg.excerpt(msgs), names, verbose);
+    if !seg.continued() {
+        return block;
+    }
+    match block.split_once('\n') {
+        Some((header, rest)) => format!("{header}{}\n{rest}", dim(CONTINUED)),
+        None => block,
+    }
+}
+
+/// Follows the name in the header of a turn that goes on below other messages.
+pub const CONTINUED: &str = " (continued)";
 
 fn push_indented(out: &mut String, line: &str) {
     if line.is_empty() {

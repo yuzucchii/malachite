@@ -38,6 +38,17 @@ pub struct Ctx {
     pub clock: Clock,
 }
 
+/// What the CLI says about itself when it connects: it follows running turns (`Event::MessageCut`). Not part of
+/// `mlc version`'s own list, so an older mlcd is not called degraded for lacking it.
+fn hello_build() -> BuildInfo {
+    let mut b = version::this_build();
+    let cap = build::caps::LIVE_TURN_V1;
+    if !b.wants.iter().any(|w| w == cap) {
+        b.wants.push(cap.to_string());
+    }
+    b
+}
+
 impl Ctx {
     pub fn from_cli(cli: &Cli) -> Self {
         let socket = cli.socket.clone().unwrap_or_else(paths::socket_path);
@@ -58,7 +69,7 @@ impl Ctx {
     /// sub-zero to enable or restart the `mlcd` daemon and wait for it. The
     /// sub-zero connection is released as soon as mlcd answers.
     pub async fn client(&self, sz: SzClient) -> Result<Client> {
-        match Client::connect_as(&self.socket, daemon::CLIENT_NAME, Some(version::this_build())).await {
+        match Client::connect_as(&self.socket, daemon::CLIENT_NAME, Some(hello_build())).await {
             Ok(c) => {
                 version::warn_compat(&c);
                 Ok(c)
