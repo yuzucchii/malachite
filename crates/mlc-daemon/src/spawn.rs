@@ -134,6 +134,9 @@ fn save_outcome(core: &Core, id: AgentId, o: &Outcome) {
     }
 }
 
+/// Another agent (or a workflow) waits for the finish of the turn `id` began at `since`, and the watcher has seen none.
+pub(crate) fn owes_finish(core: &Core, id: AgentId, since: Millis) -> bool { meta_of(core, id).parent.is_some() && outcome_of(core, id).is_none_or(|o| o.ms < since) }
+
 /// Every agent of the project that was spawned by another, with its record.
 fn spawned_in(core: &Core, category: CategoryId) -> Vec<(AgentInfo, AgentMeta)> {
     let agents = core.list_agents(Some(category)).unwrap_or_default();

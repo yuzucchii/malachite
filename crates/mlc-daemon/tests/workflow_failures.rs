@@ -593,6 +593,33 @@ world_test!(what_the_owner_also_asked_a_worker_for_is_not_passed_over, |a| match
     assert!(w.files(&w.boss.branch).await.contains("out/extra.md") || r.contains(&chatty.branch), "{r}");
 });
 
+// The same while another phase follows: what the worker did besides its task is merged at the next barrier, and the
+// phase in between is not held up by it.
+world_test!(what_the_owner_also_asked_a_worker_for_is_merged_at_the_next_barrier, |a| match a.who.as_str() {
+    "boss" => boss(a),
+    "chatty" if a.last.contains("also write") && a.results == 2 => gate("extra", write("out/extra.md", "extra\n")),
+    "chatty" if a.last.contains("also write") => Play::Say("Written."),
+    "chatty" if a.results == 1 => gate("go", works(a)),
+    "later" if a.results == 1 => gate("later", works(a)),
+    _ => works(a),
+}, |w| {
+    w.start(phases(&[&["chatty"], &["later"]])).await;
+    w.asked("chatty", 2).await;
+    let chatty = w.worker("chatty").await.unwrap();
+    w.say(chatty.room, "Please also write out/extra.md.").await;
+    w.team.open("go");
+    // The second phase runs although the first one's worker is still at it.
+    w.asked("later", 2).await;
+    assert_eq!(w.team.asked("chatty"), 3, "{}", w.dump().await);
+    w.team.open("extra");
+    w.until("the extra file is committed", async |w| w.files(&chatty.branch).await.contains("out/extra.md")).await;
+    w.until("it is off again", async |w| w.worker("chatty").await.unwrap().state == AgentState::Stopped).await;
+    w.team.open("later");
+    let r = w.ends(WorkflowState::Done).await;
+    assert_eq!(w.files(&w.boss.branch).await, set(&["chatty", "extra", "later"]));
+    assert!(r.contains("Everything is on your branch.") && !r.contains(&chatty.branch), "{r}");
+});
+
 // Agents save their work with finish_task: until then everything a worker did is uncommitted. Stopping a swarm must not
 // leave an hour of its work only in working copies nobody looks at: it is on the branches the report names.
 world_test!(the_unfinished_work_of_cancelled_workers_is_on_their_branches, crew, |w| {

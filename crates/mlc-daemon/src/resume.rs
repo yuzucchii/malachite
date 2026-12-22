@@ -187,14 +187,23 @@ pub(crate) fn continue_cut_short(core: &Arc<Core>, interrupted: &[Message]) {
         Author::Agent(id) => Some(id),
         _ => None,
     }));
-    for id in ids {
+    // Those that had just finished their task, whether their turn was cut or had ended a moment before.
+    let online: Vec<AgentId> = core.agents.read().keys().copied().collect();
+    for id in online.into_iter().chain(ids.iter().copied()).collect::<BTreeSet<_>>() {
         let Ok(info) = core.agent_info(id) else { continue };
-        if let Some(summary) = interrupted.iter().rev().find(|m| m.author == Author::Agent(id)).and_then(finished_in) {
-            crate::spawn::watch(core);
-            core.publish(Event::MessageCreated(crate::agents::text_message(info.category, info.room, Author::Agent(id), &crate::spawn::finish_text(&summary))));
-            tracing::info!("restart: {} had finished its task", info.spec.name);
+        let msgs = core.history(info.room, None, 20).unwrap_or_default();
+        let Some(m) = msgs.iter().rev().find(|m| m.author == Author::Agent(id)) else { continue };
+        let Some(summary) = finished_in(m) else { continue };
+        // Its end was said before, and somebody deleted that message: not a second time.
+        if !ids.remove(&id) && !crate::spawn::owes_finish(core, id, m.created_ms) {
             continue;
         }
+        crate::spawn::watch(core);
+        core.publish(Event::MessageCreated(crate::agents::text_message(info.category, info.room, Author::Agent(id), &crate::spawn::finish_text(&summary))));
+        tracing::info!("restart: {} had finished its task", info.spec.name);
+    }
+    for id in ids {
+        let Ok(info) = core.agent_info(id) else { continue };
         if !matches!(info.state, AgentState::Idle) || core.agent_rt(id).is_none() {
             continue;
         }

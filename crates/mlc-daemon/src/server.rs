@@ -353,6 +353,21 @@ mod tests {
         assert!(speaks_usage(Some(&b)));
     }
 
+    #[test]
+    fn workflow_changed_goes_only_to_clients_that_speak_pragma_v1() {
+        let category = CategoryId::new();
+        let ev = Event::WorkflowChanged(WorkflowStatus::from_spec("wf_1".into(), category, None, &WorkflowSpec::default(), 1));
+        let mut s = Subs::default();
+        s.subscribe(Some(category));
+        assert!(!s.wants(&ev) && s.wants(&Event::CategoryDeleted { id: category }));
+        s.pragma = true;
+        assert!(s.wants(&ev));
+        // Of its own projects only, like every event.
+        s.unsubscribe(Some(category));
+        s.subscribe(Some(CategoryId::new()));
+        assert!(!s.wants(&ev));
+    }
+
     use std::pin::Pin;
     use std::task::{Context, Poll};
 

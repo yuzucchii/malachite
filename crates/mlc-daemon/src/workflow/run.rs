@@ -715,7 +715,7 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
         Lifecycle::OnlineIdle => {
             let Some(rt) = core.agent_rt(info.id) else { return Seen::Soon(SETTLE) };
             // About to begin a turn, or ending one: its state says which when it is time.
-            if rt.handle.has_pending_input() {
+            if !rt.handle.at_rest() {
                 return Seen::Soon(SETTLE);
             }
             if let Some(h) = &info.meta.hold {
@@ -885,7 +885,7 @@ async fn release(core: &Arc<Core>, live: &Live) -> Option<Duration> {
             }
             Ok(info) => {
                 let life = core.effective_state(&info).lifecycle();
-                let between = core.agent_rt(id).is_some_and(|rt| rt.handle.has_pending_input());
+                let between = core.agent_rt(id).is_some_and(|rt| !rt.handle.at_rest());
                 if closing(core) || (done && life == Lifecycle::Busy) {
                     later(SAFETY);
                     continue;
@@ -1124,7 +1124,7 @@ async fn merge_waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &Agent
             if owner.meta.hold.is_some() {
                 return wait(WaitKind::Merge, SAFETY);
             }
-            if rt.handle.has_pending_input() {
+            if !rt.handle.at_rest() {
                 return wait(WaitKind::Merge, SETTLE);
             }
             if has_cards(core, owner) {
@@ -1224,7 +1224,7 @@ async fn hand_over(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Option<Durat
     }
     let rt = core.agent_rt(owner.id);
     let reading = rt.as_ref().is_some_and(|rt| rt.handle.current_input() == Some(id));
-    let rests = rt.as_ref().is_none_or(|rt| !rt.handle.has_pending_input());
+    let rests = rt.as_ref().is_none_or(|rt| rt.handle.at_rest());
     let busy = core.effective_state(&owner).lifecycle() == Lifecycle::Busy;
     let taken = crate::resume::taken_at(core, owner.id, id);
     // Asked after the look at its turn: a turn that this stop of mlcd cut did not end by itself.

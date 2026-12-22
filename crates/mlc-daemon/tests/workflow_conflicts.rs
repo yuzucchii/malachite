@@ -842,6 +842,11 @@ async fn a_result_in_an_ignored_folder_is_not_lost_without_a_word() {
     let (_, report) = f.ended().await;
     let merged = f.on("boss", "out/result.txt").await.as_deref() == Some("42\n");
     assert!(merged || report.contains("out/result.txt"), "out/result.txt is only in the worker's working copy and nobody was told:\n{report}");
+    // The worker heard it when it wrote the file, and the next phase, which was told "the result is written", as well.
+    assert!(f.team.results("build")[0].contains("no commit records it"), "{:#?}", f.team.results("build"));
+    let check = f.agents().await.into_iter().find(|a| a.spec.name == "check").unwrap();
+    let Response::Messages(m) = f.c.call(Request::History { room: check.room, before: None, limit: 50 }).await.unwrap() else { panic!() };
+    assert!(m[0].text().contains("- build: The result is written. (You do not have `out/result.txt`"), "{}", m[0].text());
     f.daemon.shutdown().await;
 }
 

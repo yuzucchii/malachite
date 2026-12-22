@@ -128,13 +128,15 @@ pure step over the record and what the daemon knows (agent states, holds, pendin
 next actions; the loop does them and waits on one `select!`: the event bus, a `Notify` (`poke`, cancel) and the earliest
 deadline. No polling; a safety re-evaluation every 30 s and after `RecvError::Lagged` only repairs missed events.
 
-Record: setting `workflow.<id>` (JSON), written **before** each action that must not happen twice:
+Record: setting `workflow.<id>` (JSON), written **before** each action that must not happen twice. The plan (`spec`) never
+changes and is stored once, as `workflow_spec.<id>`:
 
 ```text
-{ "v": 1, "status": WorkflowStatus, "spec": WorkflowSpec, "branch": "<orchestrator's branch>",
-  "worker": {"provider", "model"}, "cancelling": bool,
-  "runs": { "<task>": { "agent", "branch", "message": <task message>, "nudges", "retries", "merged": bool } },
-  "merge": { "task", "id", "nudges" } | null, "report_message": <id>|null, "reported": bool }
+{ "v": 1, "status": WorkflowStatus, "owner": <orchestrator>, "room": <its room>, "provider", "model", "cancelling": bool,
+  "runs": { "<task>": { "agent", "branch", "message": <task message>, "nudges", "retries", "merged": bool,
+                        "merged_head": <change>, "unrecorded": [<path>], "released": bool } },
+  "merge": { "task", "id", "nudges", "told_decided", "head", "again" } | null,
+  "left_merges": [{ "task", "id" }], "late": [<task>], "report_message": <id>|null, "reported": bool }
 ```
 
 Every save publishes `Event::WorkflowChanged(status)`. The last 50 finished records of a project are kept.
@@ -162,8 +164,9 @@ task      Waiting ─► Running ─► Done | Failed | Cancelled;  Waiting ─�
 ```
 
 **Run a phase.** Start waiting tasks in order while fewer than `min(max_parallel setting, spec.max_parallel)` workers of
-this workflow run and nothing refuses. Order of a start: spawn the agent from the orchestrator's branch head → write
-`meta {parent, depth, workflow: {id, task}}` → save `runs[task]` → post and deliver the task message. A worker gets the
+this workflow run and nothing refuses. Order of a start: write `meta {parent, depth, workflow: {id, task}}` → store and
+start the agent from the orchestrator's branch head → save `runs[task]` → post and deliver the task message. A crash in
+between leaves a worker the next mlcd finds by its `meta`, never an agent that belongs to nothing. A worker gets the
 orchestrator's permission mode, `tuning.spawn = Some(false)`, the task's `effort` (through `normalize_effort`) and
 `guardrails`.
 
@@ -171,7 +174,10 @@ orchestrator's permission mode, `tuning.spawn = Some(false)`, the task's `effort
 `NoWorker::Room(why)` (project live limit, online cap, orchestrator would be evicted, quiesced, spawning turned off) is
 waited out, `NoWorker::Failed(why)` fails the task. Workers are **not** counted against `agents.spawn.max_children`
 (`max_parallel` is their limit) but count against `max_live` and the online cap. An agent with `meta.workflow` may never
-spawn or start workflows, whatever its tuning says.
+spawn or start workflows, whatever its tuning says. While `agents.max_online` is not set, the orchestrators of running
+workflows do not count against its default (8), so that the 8 workers of the default `max_parallel` fit; a number the owner
+set counts everybody. While tasks wait for a place although fewer run than may, `notes` says so and why ("7 of 16 agents
+run at once: …"), and `max_parallel` follows the setting.
 
 Task message:
 
@@ -201,27 +207,34 @@ agent (the owner or `ask_child` gave it more to do) are relayed as for any child
 | finish summary | Done (Failed when it starts with `FAILED:`, any case) |
 | idle without a finish for 3 s (the finish message is posted just after the turn ends), nothing queued, no hold, no open card of its own | nudge: "You ended your turn without finish_task. Go on with your task, or call finish_task (start with "FAILED:" if it cannot be done)."; after 2 nudges Failed "stopped twice without reporting; its last words: …" |
 | `AgentState::Failed` | once: bring it back (`agent_on`) and tell it to go on; the second time Failed "{error}" |
-| fired / removed / turned off without a hold | Failed "was let go: {reason}" / "was removed" / "was turned off before it finished" |
+| fired / removed / turned off by a person (also while it waits for a limit) | Failed "was let go: {reason}" / "was removed" / "was turned off before it finished" |
 | busy with no event of its own for 60 min | its turn is cancelled; Failed "was silent for 60 minutes" |
 | waits for the owner (permission, question or plan card, a hold with no `until`) | `waiting: owner`; after 24 h Failed "waited 24 hours for the owner" |
-| on a provider's limit or a spend cap that resets | `waiting: limit`; goes on by itself (`usage::park`, `spawn_resumes`); if the cap turned it off meanwhile, `agent_on` at the reset |
+| on a provider's limit or a spend cap that resets | `waiting: limit`; goes on by itself (`usage::park`, `spawn_resumes`); if the online cap turned it off meanwhile (`Activity::was_evicted`), `agent_on` at the reset. No new worker starts while the limit is the account's; a pause of one agent alone (its own cap, a dropped connection) holds nobody else up |
+| its turn was cut by a stop or crash of mlcd | goes on; it does not count as a nudge, and never as "stopped by the owner" |
 
 A worker whose task ended is turned off once its turn is over and its mailbox empty (room, history, branch stay), so it no
-longer counts as live.
+longer counts as live. One that is still at something somebody asked it besides its task is not waited for: the workflow
+goes on and may end, and the worker is turned off when it is done. What a stopped worker (cancelled, failed, let go, turned
+off) had not committed is committed on its own branch, unmerged.
 
 **Barrier and merging.** When every task of the phase has ended: for each Done task in spec order, merge its branch into
 the orchestrator's branch with `merges::integrate(core, category, from, into, Author::Agent(orchestrator), message)`
 (message: "{phase}: {task} (workflow {name})"). It shares `merge`'s code, publishes `Committed`, moves an idle
 orchestrator's clean working copy to the new head, and posts **no** notice to the orchestrator (`arrived` would wake it).
 
-* Landed or up to date: `runs[task].merged = true`, next task.
+* Landed or up to date: `runs[task].merged = true`, next task. What a worker commits after its task (it was asked for more)
+  is merged at the next barrier at which it is at rest; what is left at the end is named in the report.
+* Files a worker wrote with its file tools that the project's ignore files leave out are on no branch: `notes`, the report
+  and the next phase's task messages name them.
 * A file needs a decision: `record.merge`, `waiting: merge` "Merging @{worker} into your branch needs a decision on {n}
   file(s)." `merges::opened` tells the orchestrator (the engine brings it online first when it is off). Merging goes on
   when the pending merge is gone: worker's head is an ancestor of the branch → merged; another pending merge of the same
   branches → keep waiting on that one; else the merge was abandoned → task Failed "its merge was abandoned", §"Failure".
   Decide from the repository, not from the event, so a restart ends in the same place.
 * The orchestrator goes idle with files undecided: remind it, twice; then, or as soon as a file carries a question
-  (`ask_about_conflict`), `waiting: owner`; 24 h → Failed.
+  (`ask_about_conflict`), `waiting: owner`; 24 h → Failed. When the last file is decided it is told once more to finish the
+  merge, however often it was reminded.
 * Uncommitted edits of the orchestrator are never touched: a merge moves the branch only, and its next commit merges with
   it (the VCS's own rule).
 
@@ -230,17 +243,22 @@ The next phase's workers branch from the orchestrator's branch head after the me
 **Failure** (`on_failure: stop_all`, the default): the phase's running workers are cancelled and turned off, waiting tasks
 become Cancelled, later phases' tasks Skipped; the Done tasks of the phase are still merged (they are finished work); then
 Failed. `continue`: failed branches are not merged, the next phase is told what failed; the workflow ends Done if at least
-one task of every phase is Done, else Failed.
+one task of every phase is Done, else Failed. A phase without a single Done task therefore ends it at once: later phases
+would be paid for to build on nothing.
 
 **Cancel** (agent, owner, or the orchestrator is fired or removed): `cancelling` is saved first; workers' turns are
 cancelled and they are turned off; nothing starts, nothing more is merged; the current phase's open tasks are Cancelled,
-later ones Skipped. Branches stay. A merge that waits stays with the normal merge flow.
+later ones Skipped. Branches stay. A merge that waits stays with the normal merge flow; the report names it, because no new
+workflow can start before it is settled (§4.2, 7).
 Taking the orchestrator off Pragma does not stop a running workflow; turning it off does not either (the report brings it
 back).
 
-**The report.** Exactly one message, author System, in the orchestrator's room, that wakes it (`deliver_existing`, or
-`agent_on` when it is off; while quiesced it waits for `Resume`). `report_message` is saved before it is posted and
-`reported` after it was handed over; a restart in between hands over the same message again.
+**The report.** Exactly one message, author System, in the orchestrator's room (also when the agent was removed and its
+room is still there), that wakes it (`deliver`, after `agent_on` when it is off; while quiesced it waits for `Resume`).
+`report_message` is saved before it is posted. `reported` is saved when a turn that began on it has ended, not when it is in
+the mailbox: that is lost when the orchestrator is turned off or mlcd stops, and then the same message is handed over again.
+`agent.<id>.notices` (`resume.rs`) records which system messages an agent was given and when; a chat agent's conversation
+that is rebuilt from its room contains exactly those (and a report it is still owed, which then counts as read).
 
 ```text
 Workflow "{name}" ({id}) is done: 9 of 9 tasks in 3 phases, 14m 20s.        | failed in phase 2 "build": … | was cancelled …
@@ -248,9 +266,13 @@ Phase 1 "survey": done
 - map-routes (@map-routes): {summary, ≤ 1,500 characters}
 Phase 2 "build": failed
 - api (@api) FAILED: {error}
-Not merged into your branch: agent/api-x1y2 (@api). The owner can merge it.
+Not merged into your branch: agent/api-x1y2 (@api). What they did, finished or not, is on these branches; the owner can merge them.
+Merging @web into your branch (merge `…`) still waits, and no new workflow can start before that is settled: …
+@docs was asked for more besides its task: what it does after its report is only on its own branch, agent/docs-z9.
 {done: "Everything is on your branch. Check it, then tell the owner what each phase produced." |
- failed/cancelled: "Decide what to do next: finish it yourself, start a new workflow for what is missing, or tell the owner."}
+ cancelled by the owner: "The owner stopped it. Do not go on with it, neither with other agents nor by yourself: say in a few words what is there, and wait for the owner." |
+ failed, or cancelled otherwise: "Decide what to do next: finish it yourself, start a new workflow for what is missing, or tell the owner."}
+Your working copy has 2 uncommitted file(s), so the merged files are not in it yet: commit first, then check.
 ```
 
 At most 24,000 characters (summaries shrink first; the rooms have them in full).
@@ -266,12 +288,15 @@ state. Bounds: `Limit` ends at the reset; every other wait ends after 24 h as a 
 
 ### 4.5 Restart
 
-`workflow::start` runs **after** `resume::continue_cut_short` in `lib.rs` (move it), so workers cut mid-turn have their
-"continue" before the engine looks. For each running record: a Waiting task whose worker already exists (an agent of the
+`workflow::find` registers the stored workflows **before** `resume::continue_cut_short` in `lib.rs`, so that a worker that
+finishes at once reports to its workflow; `workflow::start` runs **after** it, so workers cut mid-turn have their "continue"
+before the engine looks. A stop waits for the workflows' current step (`workflow::stopped`), then no agent starts and no
+message is handed out, then the agents stop. For each running record: a Waiting task whose worker already exists (an agent of the
 project with `meta.workflow == {id, task}`) is adopted, not started again, and gets the task message if its room lacks it;
 a Running one whose room has a finish message after the task message is Done; a Running one that is offline is brought
 online and told to continue (only here: later, offline means turned off); a waiting merge is looked up in the repository;
-a finished record not yet `reported` reports. A finished task is never started twice.
+a finished record not yet `reported` reports. A finished task is never started twice. An agent that was cut between a
+`finish_task` that succeeded and its finish message has that message posted for it.
 
 ### 4.6 Wire
 

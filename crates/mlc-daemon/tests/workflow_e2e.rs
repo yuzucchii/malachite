@@ -125,6 +125,14 @@ async fn two_phases_three_workers_one_report() {
         tuning: Default::default(),
     };
     let Response::Agent(boss) = c.call(Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await.unwrap() else { panic!() };
+    // One client's Hello lists `pragma.v1`; the other is an older build that would not know the event.
+    let build = |wants: &[&str]| BuildInfo { wants: wants.iter().map(|w| w.to_string()).collect(), ..mlc_protocol::build::current("test") };
+    let new = Client::connect_as(daemon.socket_path(), "new", Some(build(&[mlc_protocol::build::caps::PRAGMA_V1]))).await.unwrap();
+    let old = Client::connect_as(daemon.socket_path(), "old", Some(build(&[]))).await.unwrap();
+    let (mut new_events, mut old_events) = (new.events(), old.events());
+    for o in [&new, &old] {
+        o.call(Request::Subscribe { category: None }).await.unwrap();
+    }
     c.call(Request::SendMessage { room: boss.room, text: "Survey the project.".into() }).await.unwrap();
 
     let started = Instant::now();
@@ -159,5 +167,21 @@ async fn two_phases_three_workers_one_report() {
         assert_eq!((w.meta.parent, w.spec.tuning.spawn, &w.state), (Some(boss.id), Some(false), &AgentState::Stopped), "{}", w.spec.name);
         assert!(!is_pragma(w.spec.reasoning_effort.as_deref()) && w.branch != boss.branch);
     }
+    // Every step was announced to the client that knows the event, up to the end; the other one got the rest.
+    let mut steps: Vec<WorkflowStatus> = Vec::new();
+    while let Ok(e) = new_events.try_recv() {
+        if let Event::WorkflowChanged(w) = e {
+            steps.push(w);
+        }
+    }
+    let last = steps.last().expect("the workflow's steps");
+    assert_eq!((&last.id, last.state, last.progress()), (&done.id, WorkflowState::Done, (3, 3)));
+    assert!(steps.iter().any(|w| w.state == WorkflowState::Running && w.current_phase == 1) && steps.windows(2).all(|w| w[0] != w[1]), "{steps:#?}");
+    let mut others = 0;
+    while let Ok(e) = old_events.try_recv() {
+        assert!(!matches!(e, Event::WorkflowChanged(_)), "a client without pragma.v1 got {e:?}");
+        others += 1;
+    }
+    assert!(others > 0);
     daemon.shutdown().await;
 }
