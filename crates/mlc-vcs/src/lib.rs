@@ -64,7 +64,7 @@ mod workspace;
 
 pub use diff::{MAX_DIFF_INPUT, MAX_DIFF_OUTPUT, is_binary, unified_diff};
 pub use error::{Result, VcsError};
-pub use fsutil::{is_ignored, normalize_rel_path};
+pub use fsutil::{is_ignored, normalize_rel_path, records_from};
 pub use gc::{FsckReport, GcOptions, GcReport, PinGuard};
 pub use id::{ObjectId, ObjectKind};
 pub use merge::MergeContent;

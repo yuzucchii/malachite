@@ -119,6 +119,17 @@ pub fn is_ignored(root: &Path, rel: &str) -> bool {
     !b.build().flatten().any(|e| e.path() == file)
 }
 
+/// Would a commit record anything of the folder `rel` below `root` that the branch does not have yet? Not when the ignore
+/// files leave all of it out.
+pub fn records_from(root: &Path, rel: &str) -> bool {
+    let folder = root.join(rel);
+    let mut b = rules(root);
+    let to = folder.clone();
+    // Only the folders that lead to it are read, and what is in it.
+    b.filter_entry(move |e| e.file_name() != ".git" && (to.starts_with(e.path()) || e.path().starts_with(&to)));
+    b.build().flatten().any(|e| e.path().starts_with(&folder) && e.file_type().is_some_and(|t| !t.is_dir()))
+}
+
 fn walk_with(root: &Path, unreadable: impl Fn(PathBuf, std::io::Error) -> Result<()>) -> Result<Vec<WalkedFile>> {
     let mut b = rules(root);
     b.filter_entry(|e| e.file_name() != ".git");
@@ -315,6 +326,18 @@ mod tests {
         assert_eq!(normalize_rel_path("a//b/./c").unwrap(), "a/b/c");
         assert!(normalize_rel_path("/etc/passwd").is_err());
         assert!(normalize_rel_path("").is_err());
+    }
+
+    #[test]
+    fn a_folder_is_recorded_from_unless_all_of_it_is_ignored() {
+        let t = tempfile::tempdir().unwrap();
+        for (p, text) in [(".gitignore", "target/\nnode_modules/*\n!node_modules/ours\n"), ("target/debug/a", "a"), ("node_modules/x/i.js", "i"), ("web/node_modules/ours", "o"), ("web/node_modules/x/i.js", "i"), ("dist/a.js", "a")] {
+            std::fs::create_dir_all(t.path().join(p).parent().unwrap()).unwrap();
+            std::fs::write(t.path().join(p), text).unwrap();
+        }
+        std::fs::write(t.path().join("web/.gitignore"), "node_modules/*\n!node_modules/ours\n").unwrap();
+        let recorded: Vec<&str> = ["target", "node_modules", "web/node_modules", "dist", "none"].into_iter().filter(|p| records_from(t.path(), p)).collect();
+        assert_eq!(recorded, ["web/node_modules", "dist"]);
     }
 
     #[test]
