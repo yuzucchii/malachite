@@ -251,7 +251,7 @@ their own copies under the data dir. Changes come back only when you merge and e
 ```sh
 # try it without any account: the mock backend echoes your messages
 mlc agent spawn myproj -p mock --name echo --room 'myproj/#general'
-mlc send 'myproj/#general' 'hello'
+mlc send 'myproj/#general' 'hello'     # exit code 3: kept in the room, but the agent it was for is off
 mlc tail 'myproj/#general'
 
 # real agents

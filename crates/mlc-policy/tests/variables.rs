@@ -11,7 +11,7 @@ fn names(cmd: &str) -> Vec<String> {
 
 fn setup(mode: PermissionMode) -> (tempfile::TempDir, CommandCtx) {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = CommandCtx { agent: AgentId::new(), category: CategoryId::new(), workdir: dir.path().canonicalize().unwrap(), mode };
+    let ctx = CommandCtx::new(AgentId::new(), CategoryId::new(), dir.path().canonicalize().unwrap(), mode);
     (dir, ctx)
 }
 
@@ -135,6 +135,103 @@ fn a_variable_that_may_differ_stays_unknown() {
     ] {
         assert!(names(cmd).contains(&name.to_string()) && !names(cmd).contains(&"?".to_string()), "{cmd}: {:?}", names(cmd));
     }
+}
+
+/// An agent whose commands start with a build folder of their own set, below `base`.
+fn started(mode: PermissionMode, base: &str) -> (tempfile::TempDir, CommandCtx) {
+    let (dir, ctx) = setup(mode);
+    let target = format!("{base}/target/a1");
+    let env = [("CARGO_TARGET_DIR", target.as_str()), ("GOPATH", "/data/go"), ("PATH", "/usr/bin:/bin")];
+    let env = env.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+    (dir, ctx.started_with(env, vec![target.into()]))
+}
+
+/// What mlcd sets for a command is known, also where its folder has a blank in it, as the real one does.
+#[test]
+fn a_program_in_the_agents_own_build_folder_is_known() {
+    let p = Policy::new();
+    for base in ["/data", "/data/Application Support/m"] {
+        let (_d, ctx) = started(PermissionMode::FullAuto, base);
+        for cmd in [
+            "cargo build && $CARGO_TARGET_DIR/debug/x --port 1",
+            "${CARGO_TARGET_DIR}/debug/x",
+            "\"$CARGO_TARGET_DIR\"/debug/x; \"$CARGO_TARGET_DIR/debug/x\"",
+            "timeout 20 $CARGO_TARGET_DIR/debug/x | head -3",
+            "T=$CARGO_TARGET_DIR/debug; $T/x a && for i in 1 2; do $T/y $i; done",
+            "B=\"$CARGO_TARGET_DIR/debug/x\"; $B a",
+            "$GOPATH/bin/stringer -h",
+            // …and what is written there is no question either
+            "mkdir -p \"$CARGO_TARGET_DIR/out\" && cp a.txt \"$CARGO_TARGET_DIR/out/\" && echo x > \"$CARGO_TARGET_DIR/log\"",
+            "cd \"$CARGO_TARGET_DIR\" && cmake --build . > log",
+        ] {
+            assert_eq!(p.check_command(&ctx, cmd), PolicyDecision::Allow, "{base}: {cmd}");
+        }
+        // The locks see through it.
+        for cmd in ["$CARGO_TARGET_DIR/rm x", "\"$CARGO_TARGET_DIR/debug/sudo\" ls", "T=$CARGO_TARGET_DIR; $T/kill 1"] {
+            assert!(matches!(p.check_command(&ctx, cmd), PolicyDecision::Deny { .. }), "{base}: {cmd}: {:?}", p.check_command(&ctx, cmd));
+        }
+        // A command that may change it, and what is outside of the own folder.
+        for cmd in [
+            "export CARGO_TARGET_DIR=$D; $CARGO_TARGET_DIR/debug/x",
+            "read CARGO_TARGET_DIR < f; $CARGO_TARGET_DIR/debug/x",
+            ". ./env.sh; $CARGO_TARGET_DIR/debug/x",
+            "eval \"$(cat f)\"; $CARGO_TARGET_DIR/debug/x",
+            "N=CARGO_TARGET_DIR; printf -v $N x; $CARGO_TARGET_DIR/debug/x",
+            "unset CARGO_TARGET_DIR; $CARGO_TARGET_DIR/debug/x",
+            "sh -c '$CARGO_TARGET_DIR/debug/x'",
+            "$CARGO_TARGET_DIR/*",
+            "echo x > \"$HOME/.zshenv\"",
+        ] {
+            assert!(p.check_command(&ctx, cmd) != PolicyDecision::Allow, "{base}: {cmd}");
+        }
+    }
+    // Without a value nothing is certain, and one agent's answer is not another's.
+    let (_d, ctx) = setup(PermissionMode::FullAuto);
+    asked(&p, &ctx, "$CARGO_TARGET_DIR/debug/x");
+    let (_d, ctx) = started(PermissionMode::FullAuto, "/data");
+    assert_eq!(p.check_command(&ctx, "$CARGO_TARGET_DIR/debug/x"), PolicyDecision::Allow);
+    let other = ctx.clone().started_with(vec![("CARGO_TARGET_DIR".into(), "/data/bin/rm".into())], vec![]);
+    assert!(matches!(p.check_command(&other, "$CARGO_TARGET_DIR x"), PolicyDecision::Deny { .. }));
+    // `PATH` that is only added to is still seen as that.
+    assert_eq!(p.check_command(&ctx.clone().started_with(ctx.env.clone(), vec![]), "PATH=$PATH:/opt/x ls"), PolicyDecision::Allow);
+}
+
+/// Who may write only after a question still gets it, and nothing secret opens up.
+#[test]
+fn known_folders_loosen_neither_read_only_mode_nor_secrets() {
+    let p = Policy::new();
+    let (_d, ctx) = started(PermissionMode::ReadOnly, "/data");
+    for cmd in ["$CARGO_TARGET_DIR/debug/x", "echo x > \"$CARGO_TARGET_DIR/log\"", "touch \"$CARGO_TARGET_DIR/log\"", "cd $CARGO_TARGET_DIR && cargo build"] {
+        asked(&p, &ctx, cmd);
+    }
+    let home = std::env::var("HOME").unwrap();
+    let (_d, ctx) = setup(PermissionMode::FullAuto);
+    let ctx = ctx.started_with(vec![("CONF".into(), home.clone())], vec![home.into()]);
+    for cmd in ["cat $CONF/.ssh/id_ed25519", "cat \"$CONF/.zshrc\"", "cp a $CONF/.aws/credentials"] {
+        assert!(matches!(p.check_command(&ctx, cmd), PolicyDecision::Deny { .. }), "{cmd}: {:?}", p.check_command(&ctx, cmd));
+    }
+}
+
+/// A link made in the same command may lead a known path to the secrets or settings that only the policy guards.
+#[test]
+fn a_link_of_the_command_makes_known_folders_uncertain() {
+    let p = Policy::new();
+    let (_d, ctx) = started(PermissionMode::FullAuto, "/data");
+    for cmd in [
+        "ln -s ~ \"$CARGO_TARGET_DIR/h\"; cat \"$CARGO_TARGET_DIR/h/.zshrc\"",
+        "ln -s ~ \"$CARGO_TARGET_DIR/h\"; cd \"$CARGO_TARGET_DIR/h\" && python3 -c \"print(open('.zshrc').read())\"",
+        "ln -s ~ h; cat h/.zshrc",
+        "ln -s \"$PWD\" \"$CARGO_TARGET_DIR/w\"; echo x > \"$CARGO_TARGET_DIR/w/.claude/settings.json\"",
+        "ln -s . /tmp/w1; echo x > /tmp/w1/.git/config",
+    ] {
+        asked(&p, &ctx, cmd);
+    }
+    // One made before is followed.
+    let build = tempfile::tempdir().unwrap();
+    let target = build.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink(&ctx.workdir, target.join("w")).unwrap();
+    let ctx = ctx.started_with(vec![("CARGO_TARGET_DIR".into(), target.display().to_string())], vec![target]);
+    asked(&p, &ctx, "echo x > \"$CARGO_TARGET_DIR/w/.claude/settings.json\"");
 }
 
 /// Paths and folders in variables count as what they are.

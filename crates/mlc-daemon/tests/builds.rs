@@ -234,6 +234,15 @@ async fn scenario(dir: &Path) {
     // ── what there is ──
     let out = r.bash("sh build.sh").await;
     assert!(out.contains("compiling"), "{out}");
+    // What it built runs by its path without a question, as mlcd set that variable; an answer would be waited for here.
+    let out = r.bash("$CARGO_TARGET_DIR/debug/app && T=\"$CARGO_TARGET_DIR/debug\" && $T/app | cat").await;
+    assert!(out.contains("built\nbuilt"), "{out}");
+    // Claude Code runs its commands itself, with the same folder.
+    let claude = |command: &str| r.c.call(Request::AuthorizeTool { agent: r.agent.id, name: "Bash".into(), input: json!({"command": command}) });
+    let Response::Authorization { allow, .. } = tokio::time::timeout(WAIT, claude("$CARGO_TARGET_DIR/debug/app")).await.expect("no question").unwrap() else { panic!() };
+    assert!(allow);
+    let Response::Authorization { allow, message, .. } = claude("$CARGO_TARGET_DIR/debug/rm x").await.unwrap() else { panic!() };
+    assert!(!allow && message.is_some_and(|m| m.contains("rm")), "a lock is a lock under any path");
     let st = r.ask(BuildsRequest::Status).await;
     let found: Vec<(&str, BuildState)> = st.builds.iter().map(|b| (b.language.as_str(), b.state)).collect();
     assert_eq!(found, [("rust", BuildState::Plain), ("node", BuildState::Plain)], "and not lib/node_modules, which the project has");

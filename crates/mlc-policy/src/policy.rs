@@ -2,7 +2,7 @@
 //! decision cache.
 
 use crate::classify::{classify, copied, positionals, renames_blocked, write_targets, Class};
-use crate::parse::{parse_full, Parsed, RedirectKind, SimpleCommand};
+use crate::parse::{parse_in, Parsed, RedirectKind, SimpleCommand};
 use crate::pathutil::{
     home, is_harmless_device, is_protected_path, is_temp_path, lexical, may_be_open_secret, mentions_open_secret, normalize,
     real_path, secret_dirs, small, within_any, workspace_roots,
@@ -35,11 +35,22 @@ pub struct CommandCtx {
     /// The agent's workspace; commands run here unless told otherwise.
     pub workdir: PathBuf,
     pub mode: PermissionMode,
+    /// Variables that are set when a command starts, with the values it gets (a later one of the same name counts).
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// Folders beside the workdir that are there for its commands to write in: build output, caches, temporary files.
+    #[serde(default)]
+    pub own_dirs: Vec<PathBuf>,
 }
 
 impl CommandCtx {
     pub fn new(agent: AgentId, category: CategoryId, workdir: impl Into<PathBuf>, mode: PermissionMode) -> Self {
-        CommandCtx { agent, category, workdir: workdir.into(), mode }
+        CommandCtx { agent, category, workdir: workdir.into(), mode, env: Vec::new(), own_dirs: Vec::new() }
+    }
+
+    /// What the commands of this agent are started with.
+    pub fn started_with(self, env: Vec<(String, String)>, own_dirs: Vec<PathBuf>) -> Self {
+        CommandCtx { env, own_dirs, ..self }
     }
 }
 
@@ -174,6 +185,9 @@ struct CacheEntry {
     generation: u64,
     command: Box<str>,
     workdir: PathBuf,
+    /// Those that the command names.
+    env: Vec<(String, String)>,
+    own_dirs: Vec<PathBuf>,
     cwd: PathBuf,
     analysis: Arc<Analysis>,
     /// Paths whose symlink resolution the analysis depended on (lexical →
@@ -295,11 +309,14 @@ impl Policy {
     /// Cached mode-aware analysis (approvals not applied) for a command run from `cwd`.
     pub fn analyze_in(&self, ctx: &CommandCtx, cwd: &Path, command: &str) -> Arc<Analysis> {
         let generation = self.inner.generation.load(Ordering::SeqCst);
+        let env: Vec<&(String, String)> = ctx.env.iter().filter(|(n, _)| command.contains(n.as_str())).collect();
         let key = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             ctx.mode.hash(&mut h);
             ctx.category.hash(&mut h);
             ctx.workdir.hash(&mut h);
+            env.hash(&mut h);
+            ctx.own_dirs.hash(&mut h);
             cwd.hash(&mut h);
             command.hash(&mut h);
             h.finish()
@@ -308,6 +325,8 @@ impl Policy {
             && e.generation == generation
             && *e.command == *command
             && e.workdir == ctx.workdir
+            && e.env.iter().eq(env.iter().copied())
+            && e.own_dirs == ctx.own_dirs
             && e.cwd == cwd
             && e.fs_deps.iter().all(|(l, r)| real_path(l) == *r)
         {
@@ -324,6 +343,8 @@ impl Policy {
                 generation,
                 command: command.into(),
                 workdir: ctx.workdir.clone(),
+                env: env.into_iter().cloned().collect(),
+                own_dirs: ctx.own_dirs.clone(),
                 cwd: cwd.to_path_buf(),
                 analysis: analysis.clone(),
                 fs_deps,
@@ -501,9 +522,9 @@ impl Policy {
     // ── evaluation ──────────────────────────────────────────────────────────
 
     fn evaluate(&self, ctx: &CommandCtx, cwd: &Path, command: &str) -> (Analysis, Vec<(PathBuf, PathBuf)>) {
-        let parsed = parse_full(command);
+        let parsed = parse_in(command, &ctx.env);
         let rules = self.inner.rules.read().clone();
-        let zones = Zones::new(&ctx.workdir);
+        let zones = Zones { own: ctx.own_dirs.iter().flat_map(|d| workspace_roots(d)).collect(), ..Zones::new(&ctx.workdir) };
         let enclosed = self.inner.enclosed.load(Ordering::SeqCst) && ctx.mode != PermissionMode::ReadOnly;
         let analysis = evaluate_parsed(&zones, ctx, cwd, command, &parsed, &rules, enclosed);
         (analysis, zones.deps.into_inner())
@@ -513,6 +534,8 @@ impl Policy {
 /// Filesystem zones for one evaluation.
 pub(crate) struct Zones {
     roots: Vec<PathBuf>,
+    /// [`CommandCtx::own_dirs`].
+    own: Vec<PathBuf>,
     /// Where the working copies of the project are (`…/categories/<id>/work`).
     copies: Vec<PathBuf>,
     /// In small letters.
@@ -538,6 +561,7 @@ impl Zones {
         let copies = workdir.parent().filter(|p| p.file_name().is_some_and(|n| n == "work") && within_any(p, &data));
         Zones {
             roots: workspace_roots(workdir),
+            own: Vec::new(),
             copies: copies.map(workspace_roots).unwrap_or_default(),
             secrets: secret_dirs().iter().map(|d| small(d)).collect(),
             data,
@@ -578,6 +602,8 @@ impl Zones {
             Zone::Workspace
         } else if within_any(p, &self.copies) {
             Zone::Copy
+        } else if within_any(p, &self.own) {
+            Zone::Temp
         } else if within_any(p, &self.data) {
             Zone::Protected // other agents' workspaces, VCS store, database
         } else if is_temp_path(p) {
@@ -606,10 +632,8 @@ impl Zones {
 
     /// A file of the workspace that decides what other programs run, under this name or where its links lead?
     fn sensitive(&self, workdir: &Path, p: &Path) -> Option<&'static str> {
-        if self.zone(p).0 != Zone::Workspace {
-            return None;
-        }
-        sensitive_workspace_file(workdir, p).or_else(|| sensitive_workspace_file(workdir, &self.real(p)))
+        let named = (self.zone(p).0 == Zone::Workspace).then(|| sensitive_workspace_file(workdir, p)).flatten();
+        named.or_else(|| sensitive_workspace_file(workdir, &self.real(p)))
     }
 
     /// Writable without asking (in a writing mode)?
@@ -855,6 +879,8 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
 
     // A link was made in this command to a place that is not known: a path through it leads there.
     let mut unknown_link = false;
+    // Any link was made in this command: a path that is not there yet may lead elsewhere.
+    let mut linked = false;
 
     for cmd in &parsed.commands {
         let name = cmd.name();
@@ -950,10 +976,10 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
         }
 
         // …or to one of those that not every sandbox closes, as far as the certain end of the path tells.
-        let unknown_place = !wd.known || unknown_link;
+        let unknown_place = !wd.known || linked;
         let may_be_secret = |path: &str, dynamic: bool| match dynamic {
             true => may_be_open_secret(certain_tail(path)),
-            false => unknown_place && !path.starts_with(['/', '~']) && may_be_open_secret(path),
+            false => (linked || unknown_place && !path.starts_with(['/', '~'])) && may_be_open_secret(path),
         };
         let secret_need = |path: &str| Need {
             signature: raw_sig.clone(),
@@ -1110,6 +1136,8 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                     reason: format!("`{name}` writes {}, which changes {what}", path.display()),
                     strict: true,
                 });
+            } else if !t.dynamic && linked && let Some(what) = names_sensitive(&t.path) {
+                needs.push(sensitive_need(&t.path, what));
             }
         }
 
@@ -1127,6 +1155,7 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                 }
                 (None, None) => Some(cur.clone()),
             };
+            linked = true;
             for i in spec.sources {
                 let (src, dynamic) = (&cmd.argv[i], cmd.arg_is_dynamic(i));
                 // Where it points to is the sandbox's business; that it is no blocked program under another name is ours.

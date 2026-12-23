@@ -174,7 +174,8 @@ pub(crate) fn recommend_permission(core: &Core, req: &PermissionRequest) -> Reco
         // Asked in Full-auto: a strict command by definition.
         return deny;
     }
-    let full = mlc_policy::CommandCtx::new(req.agent, req.category, info.workdir.clone(), PermissionMode::FullAuto);
+    let ctx = mlc_agent::AgentCtx { mode: PermissionMode::FullAuto, ..mlc_agent::AgentCtx::from_info(&info) };
+    let full = if info.spec.provider == ProviderId::ClaudeCode { crate::env::session_ctx(core, &ctx) } else { crate::env::exec_ctx(core, &ctx) };
     let cwd = if cwd.as_os_str().is_empty() { info.workdir.as_path() } else { cwd.as_path() };
     match core.policy.check_command_in(&full, cwd, command) {
         PolicyDecision::Allow => Recommended::AllowOnce,

@@ -172,6 +172,9 @@ pub enum Cmd {
         cmd: ThreadCmd,
     },
     /// Post a message to a room (the agent living there receives it).
+    ///
+    /// Exit code 3: the message is in the room, but an agent it was for did not get it (it is off, or nobody has
+    /// that name). It is not handed over later.
     Send {
         room: String,
         /// Message text, words are joined with spaces ("-" reads stdin; use `--` before text starting with -).

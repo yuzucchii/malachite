@@ -160,6 +160,28 @@ const CHAT_HELP: &str = "\
 
 // ───────────────────────────── send ─────────────────────────────
 
+/// Exit code of `send` when the message is in the room but an agent it was for did not get it.
+pub const EXIT_NOT_DELIVERED: i32 = 3;
+
+/// Who did not get a message that was for them, and what to do: one line each. Empty when it arrived, or was for nobody.
+fn missed(sent: &mention::PostResult, agents: &[AgentInfo]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for m in &sent.mentions {
+        match m {
+            mention::MentionOutcome::Offline { agent, name, .. } => lines.push(match agents.iter().find(|a| a.id == *agent) {
+                Some(a) => mention::not_reached(a),
+                None => format!("{name} did not get this message."),
+            }),
+            mention::MentionOutcome::Unknown { error, .. } if !sent.reached() => lines.push(error.clone()),
+            _ => {}
+        }
+    }
+    if let routing::RouteOutcome::Unavailable { reason } = &sent.route {
+        lines.extend(reason.lines().map(str::to_string));
+    }
+    lines
+}
+
 pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bool) -> Result<i32> {
     let text = if text.len() == 1 && text[0] == "-" {
         read_stdin(ctx).await?
@@ -173,41 +195,41 @@ pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bo
     let rr = resolve_room(c, room).await?;
     let mut events = c.events();
     let mut renderer = None;
+    let agents = c.agents(Some(rr.category.id)).await?;
     if wait {
         c.call(Request::Subscribe {
             category: Some(rr.category.id),
         })
         .await?;
-        let agents = c.agents(Some(rr.category.id)).await?;
         let mut r =
             LiveRenderer::new(Some(rr.room()), Some(rr.category.id), &agents).json(ctx.json);
         r.expect_own(&text);
         renderer = Some(r);
     }
-    let sent = match c
-        .call(Request::SendMessage {
-            room: rr.room(),
-            text: text.clone(),
-        })
-        .await?
-    {
-        Response::Message(m) => Some(m),
-        Response::Ok => None,
-        other => return Err(unexpected(&other)),
-    };
-    let Some(mut r) = renderer else {
+    let sent = c.post_message(rr.room(), text, vec![]).await?;
+    let missed = missed(&sent, &agents);
+    let code = if missed.is_empty() { 0 } else { EXIT_NOT_DELIVERED };
+    // Without anybody who has it there is no reply to wait for.
+    let renderer = renderer.filter(|_| code == 0 || sent.reached());
+    if renderer.is_none() {
         if ctx.json {
-            out_json(
-                &serde_json::json!({ "room": rr.room(), "label": rr.label(), "message": sent }),
-            );
+            out_json(&serde_json::json!({
+                "room": rr.room(), "label": rr.label(), "message": sent.message,
+                "delivered": code == 0, "mentions": sent.mentions, "route": sent.route,
+            }));
         } else {
-            let id = sent
-                .map(|m| format!(" ({})", dim(&format!("msg_{}", m.id))))
-                .unwrap_or_default();
-            outln(&format!("sent to {}{id}", bold(&rr.label())));
+            let what = if code == 0 || sent.reached() { "sent to" } else { "not delivered, only kept in" };
+            let id = dim(&format!("msg_{}", sent.message.id));
+            outln(&format!("{what} {} ({id})", bold(&rr.label())));
         }
-        return Ok(0);
-    };
+    }
+    for line in &missed {
+        eprintln!("{}", yellow(line));
+    }
+    if code != 0 {
+        eprintln!("{}", dim("It is not handed over later: send it again after that."));
+    }
+    let Some(mut r) = renderer else { return Ok(code) };
     if r.answering_agents().is_empty() {
         eprintln!(
             "{}",
@@ -216,7 +238,7 @@ pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bo
                 rr.label()
             ))
         );
-        return Ok(0);
+        return Ok(code);
     }
     let mut life = ctx.clock.enter_follow();
     loop {
@@ -252,7 +274,7 @@ pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bo
         }
     }
     out(&r.flush_line());
-    Ok(0)
+    Ok(code)
 }
 
 // ───────────────────────────── tail ─────────────────────────────

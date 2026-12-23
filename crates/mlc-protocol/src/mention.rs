@@ -30,7 +30,7 @@
 use crate::attachment::Attachment;
 use crate::ids::{AgentId, MemoryId, MessageId};
 use crate::lifecycle::Lifecycle;
-use crate::model::{Author, Message, Room};
+use crate::model::{AgentInfo, AgentState, Author, Message, Room};
 use crate::routing::RouteOutcome;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -323,6 +323,28 @@ pub struct PostResult {
     pub mentions: Vec<MentionOutcome>,
     /// What the routing rule did (`Addressed` when the message named an agent).
     pub route: RouteOutcome,
+}
+
+impl PostResult {
+    /// Did at least one agent get it?
+    pub fn reached(&self) -> bool {
+        self.mentions.iter().any(|m| matches!(m, MentionOutcome::Routed { .. }))
+            || matches!(self.route, RouteOutcome::DefaultAgent { .. } | RouteOutcome::Chordinator { .. })
+    }
+}
+
+/// Why `agent` did not get a message, with the command that changes it.
+pub fn not_reached(agent: &AgentInfo) -> String {
+    let (name, at) = (&agent.spec.name, format!("@{}", handle(&agent.spec.name)));
+    // `/agent on` is refused for an agent that was let go: point at what works.
+    if agent.meta.fired.is_some() {
+        return format!("{name} was let go and did not get this message. Take it back with Rehire, or `mlc agent rehire {at}`.");
+    }
+    let on = format!("`/agent on {at}`, or `mlc agent on {at}` in a terminal");
+    match &agent.state {
+        AgentState::Failed { error } => format!("{name} stopped on an error ({error}) and did not get this message. Retry with {on}."),
+        _ => format!("{name} is offline and did not get this message. Bring it online with {on}."),
+    }
 }
 
 // ───────────────────────────── autocomplete ─────────────────────────────
