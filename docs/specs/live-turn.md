@@ -39,7 +39,8 @@ Only mlcd (`Core::publish`) and the mock, both through `timeline::sink`:
 
 A turn that has shown nothing new since its last cut gets no new one: its last cut moves down (`keep` in the event says
 how many cuts stay). Thinking, context chips and token counts do not count as shown. An agent's own post leaves the tool
-call that posted it above. The lock on the running messages is held until the events are on the bus, so clients get
+call that posted it above, and only that one (`sink_below`): mlcd knows it for Claude Code and ADK agents (`InvokeTool`),
+and `mlc-agent` runs the calls of one answer one after the other, so there it is the first open one. The lock on the running messages is held until the events are on the bus, so clients get
 them in the order they were applied. Reasoning is dropped when a turn ends, and the cuts are renumbered with it
 (`Message::drop_reasoning`, the same on both sides).
 
@@ -50,8 +51,10 @@ opens the same file, ignores the table and shows each turn where it began.
 
 A text cut in mid-sentence finishes the sentence above. `settle(text, offset)` finds the first place at or after the cut
 where another block can begin: a sentence of plain prose, a paragraph, a list item, or what follows a table, quote or
-code fence. It never divides a word, link, emphasis, code or table; in doubt it waits for the next paragraph. A break
-depends only on the text up to the first character after it, so once found it never moves.
+code fence. It never divides a word, link, emphasis, code, table, quote, HTML or words in quotation marks; in doubt it
+waits for the next paragraph. Nor does it divide before a character that would be a mark at the start of a block (`# > - 1`
+…): that sentence stays above too. A break depends only on the text up to the first character after it, so once found it
+never moves. `mlc-ui-chat/tests/settle.rs` cuts thousands of texts and compares what the chat's own parser draws.
 
 ## 5. History
 

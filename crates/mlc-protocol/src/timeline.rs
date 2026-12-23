@@ -6,7 +6,7 @@
 //!
 //! * [`Pos`] / [`Place`] / [`Cut`]: where a message stands in its room and where it was interrupted. Only the daemon (or
 //!   the mock) writes them; they travel on [`Message::place`] and as `Event::MessageCut`.
-//! * [`sink`]: what the daemon does to the running turns when a message lands or another turn ends.
+//! * [`sink`], [`sink_below`]: what the daemon does to the running turns when a message lands or another turn ends.
 //! * [`project`]: messages → [`Segment`]s in the order they are drawn. The only place that decides what is shown where.
 //! * [`RoomPage`]: a page of history together with the turns that reach into it.
 //! * [`settle`]: where a text in progress may be divided.
@@ -148,8 +148,32 @@ impl<'a> Looks<'a> {
 
 // ───────────────────────────── cutting ─────────────────────────────
 
-/// Tools Malachite serves to Claude Code; the ones that post to the chat answer at once.
+/// What Claude Code puts before the names of the tools Malachite serves it.
 const OWN_TOOLS: &str = "mcp__malachite__";
+
+/// The call of a Malachite tool that posted a message ([`sink_below`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Call<'a> {
+    /// Without Claude Code's prefix.
+    pub name: &'a str,
+    pub input: &'a serde_json::Value,
+}
+
+/// Which of the `open` parts of a turn is the call that posted a message of the same agent. Without `call`, the first one
+/// that can: the calls of one answer run one after the other.
+fn poster(parts: &[Part], open: &[usize], call: Option<Call>) -> Option<usize> {
+    let calls = || {
+        open.iter().enumerate().filter_map(|(i, &p)| match &parts[p] {
+            Part::ToolCall { name, input, .. } => Some((i, name.as_str(), input)),
+            _ => None,
+        })
+    };
+    let Some(call) = call else {
+        return calls().find(|(_, name, _)| name.starts_with(OWN_TOOLS) || *name == "post_message").map(|(i, ..)| i);
+    };
+    let named = |name: &str| name.strip_prefix(OWN_TOOLS).unwrap_or(name) == call.name;
+    calls().find(|(_, name, input)| named(name) && *input == call.input).or_else(|| calls().find(|(_, name, _)| named(name))).map(|(i, ..)| i)
+}
 
 impl Message {
     /// Where the turn's newest segment stands (the message itself when it was never cut).
@@ -161,6 +185,11 @@ impl Message {
     ///
     /// `at` must be below [`Message::live_pos`]. Use [`sink`], which finds it and keeps running turns in order.
     pub fn interrupt(&mut self, at: Pos, ms: Millis, own_post: bool, pending: &dyn Fn(DecisionId) -> bool) -> Moved {
+        self.interrupt_for(at, ms, own_post.then_some(None), pending)
+    }
+
+    /// [`Message::interrupt`] with the call that posted the newcomer, where it is known.
+    fn interrupt_for(&mut self, at: Pos, ms: Millis, own_post: Option<Option<Call>>, pending: &dyn Fn(DecisionId) -> bool) -> Moved {
         let parts = &self.parts;
         let (part, offset) = match parts.last() {
             Some(Part::Text { text }) if !text.trim().is_empty() => (parts.len() - 1, text.len()),
@@ -177,8 +206,8 @@ impl Message {
         let live = split(self).pop().unwrap_or_default();
         let shown = || live.iter().filter(|s| s.part < part || offset > 0);
         let mut open: Vec<usize> = shown().map(|s| s.part).filter(|&p| is_open(p)).collect();
-        if own_post
-            && let Some(i) = open.iter().rposition(|&p| matches!(&parts[p], Part::ToolCall { name, .. } if name.starts_with(OWN_TOOLS) || name == "post_message"))
+        if let Some(call) = own_post
+            && let Some(i) = poster(parts, &open, call)
         {
             open.remove(i);
         }
@@ -240,6 +269,11 @@ impl Message {
 /// below everything that is finished, and never change places among themselves. Returns what changed, also the turns that
 /// only moved to stay behind others: persist those messages, then publish an `Event::MessageCut` each.
 pub fn sink(running: &mut [&mut Message], below: Pos, by: Option<Author>, ms: Millis, pending: &dyn Fn(DecisionId) -> bool) -> Vec<Moved> {
+    sink_below(running, below, by, None, ms, pending)
+}
+
+/// [`sink`] for a message that was posted by a tool call of its author: that call, and no other, stays above it.
+pub fn sink_below(running: &mut [&mut Message], below: Pos, by: Option<Author>, call: Option<Call>, ms: Millis, pending: &dyn Fn(DecisionId) -> bool) -> Vec<Moved> {
     let mut n = running.iter().map(|m| m.live_pos()).filter(|p| p.seq == below.seq).map(|p| p.n).fold(below.n, u32::max);
     let mut turns: Vec<&mut Message> = running.iter_mut().map(|m| &mut **m).collect();
     turns.sort_by_key(|m| m.live_pos());
@@ -251,8 +285,8 @@ pub fn sink(running: &mut [&mut Message], below: Pos, by: Option<Author>, ms: Mi
     for (i, m) in turns.into_iter().enumerate() {
         if i < above {
             n += 1;
-            let own = by == Some(m.author);
-            moved.push(m.interrupt(Pos { seq: below.seq, n }, ms, own, pending));
+            let own = (by == Some(m.author)).then_some(call);
+            moved.push(m.interrupt_for(Pos { seq: below.seq, n }, ms, own, pending));
         } else if m.live_pos().seq == below.seq
             && let Some(last) = m.place.cuts.last_mut()
         {

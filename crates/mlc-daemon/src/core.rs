@@ -7,7 +7,7 @@ use mlc_auth::AuthManager;
 use mlc_index::{CodeIndex, IndexWatcher};
 use mlc_llm::Backend;
 use mlc_policy::Policy;
-use mlc_protocol::timeline::{Moved, sink};
+use mlc_protocol::timeline::{Call, Moved, sink, sink_below};
 use mlc_protocol::*;
 use mlc_store::Store;
 use mlc_vcs::{Repo, VcsError, WorkspaceHandle};
@@ -50,6 +50,15 @@ pub(crate) struct AgentRt {
     pub handle: AgentHandle,
     pub ws: WorkspaceHandle,
 }
+
+tokio::task_local! {
+    /// The tool call an agent outside of `mlc-agent` (Claude Code, ADK) is having done by this task: name and input.
+    static CALL: (String, serde_json::Value);
+}
+
+/// Run a tool call of an agent. What it posts in the agent's room is known to come from this call, so that of several open
+/// calls the right one stays above the post ([`Core::publish`]).
+pub(crate) async fn as_call<F: Future>(name: &str, input: &serde_json::Value, f: F) -> F::Output { CALL.scope((name.to_string(), input.clone()), f).await }
 
 pub(crate) struct Core {
     pub cfg: DaemonConfig,
@@ -192,7 +201,10 @@ impl Core {
                     let mut moved = Vec::new();
                     let stored = self.store.insert_message_moving(&kept, |seq| {
                         let by = Some(kept.author);
-                        moved = sink(&mut running.iter_mut().collect::<Vec<_>>(), Pos { seq, n: 0 }, by, now_ms(), &|d| cards.contains(&d));
+                        let mut turns: Vec<&mut Message> = running.iter_mut().collect();
+                        let call = CALL.try_with(Clone::clone).ok();
+                        let call = call.as_ref().map(|(name, input)| Call { name, input });
+                        moved = sink_below(&mut turns, Pos { seq, n: 0 }, by, call, now_ms(), &|d| cards.contains(&d));
                         running.retain(|r| moved.iter().any(|x| x.id == r.id));
                         running
                     });
@@ -824,12 +836,9 @@ mod tests {
         assert_eq!(m.parts, vec![Part::Text { text: "hello world".into() }]);
     }
 
-    /// A turn that ends between two running ones moves both (docs/specs/live-turn.md §3): what clients hear, what is stored
-    /// and what a page shows are the same places, and the order of the running turns stays.
-    #[test]
-    fn every_turn_that_moves_is_stored_and_sent() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = crate::config::DaemonConfig::with_data_dir(dir.path());
+    /// A daemon with one empty room.
+    fn room_of(dir: &std::path::Path) -> (super::Core, CategoryId, Room) {
+        let cfg = crate::config::DaemonConfig::with_data_dir(dir);
         let store = mlc_store::Store::open(cfg.db_path()).unwrap();
         let auth = mlc_auth::AuthManager::new(vec![], std::sync::Arc::new(mlc_auth::MemoryTokenStore::new()));
         let core = super::Core::new(cfg, store, mlc_policy::Policy::new(), auth, Default::default());
@@ -847,7 +856,15 @@ mod tests {
         };
         core.store.insert_category(&category).unwrap();
         core.store.insert_channel(&ch).unwrap();
-        let (category, room) = (category.id, Room::channel(ch.id));
+        (core, category.id, Room::channel(ch.id))
+    }
+
+    /// A turn that ends between two running ones moves both (docs/specs/live-turn.md §3): what clients hear, what is stored
+    /// and what a page shows are the same places, and the order of the running turns stays.
+    #[test]
+    fn every_turn_that_moves_is_stored_and_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, category, room) = room_of(dir.path());
         let post = |author, status: MessageStatus, text: &str| {
             let parts = if text.is_empty() { vec![] } else { vec![Part::Text { text: text.into() }] };
             let m = Message { id: MessageId::new(), category, room, author, created_ms: 1, parts, status, place: Default::default() };
@@ -893,6 +910,26 @@ mod tests {
         assert_eq!(order(&all), [was[0], was[2]]);
         assert_eq!(core.room_page(room, None, 50).unwrap().into_messages(), all);
         assert_eq!(core.store.room_page(room, None, 50).unwrap().into_messages(), all);
+    }
+
+    /// Claude Code asked for two pictures at once, and the first one is in the chat.
+    #[tokio::test]
+    async fn the_call_that_posted_stays_above_its_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, category, room) = room_of(dir.path());
+        let author = Author::Agent(AgentId::new());
+        let post = |status, parts| {
+            let m = Message { id: MessageId::new(), category, room, author, created_ms: 1, parts, status, place: Default::default() };
+            core.publish(Event::MessageCreated(m.clone()));
+            m.id
+        };
+        let input = |path: &str| serde_json::json!({ "path": path });
+        let call = |id: &str| Part::ToolCall { call_id: id.into(), name: "mcp__malachite__send_media".into(), input: input(id) };
+        let turn = post(MessageStatus::Streaming, vec![call("a.png"), call("b.png"), call("c.png")]);
+        super::as_call("send_media", &input("b.png"), async { post(MessageStatus::Complete, vec![Part::Text { text: "b".into() }]) }).await;
+        let all = core.room_page(room, None, 50).unwrap().into_messages();
+        let turn = all.iter().find(|m| m.id == turn).unwrap();
+        assert_eq!(turn.place.cuts[0].open, [0, 2], "the other two still run");
     }
 
     #[test]
