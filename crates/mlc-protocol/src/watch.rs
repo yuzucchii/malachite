@@ -314,7 +314,7 @@ impl Watch {
         match self.kind {
             WatchKind::Goal => {
                 parts.push(format!("Goal: {}", clip(self.goal.as_deref().unwrap_or(""), 60)));
-                parts.push(plural(self.fires, "nudge"));
+                parts.push(crate::plural(self.fires as usize, "nudge"));
                 if let Some(l) = self.last_fired_ms {
                     parts.push(format!("last {}", crate::when::relative_local(l, now)));
                 }
@@ -343,8 +343,6 @@ impl Watch {
         parts.join(" · ")
     }
 }
-
-fn plural(n: u32, unit: &str) -> String { if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") } }
 
 fn clip(s: &str, max: usize) -> String {
     let s = s.trim();
