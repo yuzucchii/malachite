@@ -125,7 +125,7 @@ libc = "0.2"
 unicode-width = "0.2"
 
 # storage
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 # http / auth
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }

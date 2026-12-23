@@ -2134,7 +2134,8 @@ Taken while the parts were put together:
 474. **A provider that is silent for 10 minutes is given up on**, also before its first header.
 475. **The page shortcuts of Settings follow the order of the list.** They kept the numbers of an older order.
 476. **The app on Windows starts its container** when nothing answers, once per run of the app. It never creates one.
-477. **Whether an agent rests is asked again right before its builds are deleted or compressed.** One that worked again meanwhile lost its build.
+477. **Whether an agent rests, and what the settings say, is asked again right before its builds are deleted or compressed.** One that worked
+     again meanwhile lost its build, and a change of the settings came too late for a pass that was under way.
 478. **A run of a command starts, for its files, by the clock that stamps files** (`learn::file_now_ms`). On Linux that clock is up to 10 ms
      behind, so what a command made was often taken for the owner's, and the build was kept.
 479. **`run_code` tells Python to write no `__pycache__`**, which showed up as a change of the project.
@@ -2144,3 +2145,4 @@ Taken while the parts were put together:
 
 481. **gix 0.90, with only what the export to git uses.** All 11 open Dependabot alerts were in gix 0.73. mlc-vcs writes objects and one ref into a
      repository the owner chose, so checkout, the index and revisions are off; submodules and network transports were never used.
+482. **rusqlite 0.41** (SQLite 3.54.1), for RUSTSEC-2026-0459. mlcd opens databases that others wrote: `mlc import t3` does.
