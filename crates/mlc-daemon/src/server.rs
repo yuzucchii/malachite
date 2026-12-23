@@ -29,6 +29,8 @@ pub(crate) struct Subs {
     pragma: bool,
     /// The client's `Hello` lists `storage.v1`: it is sent `Event::StorageChanged`.
     storage: bool,
+    /// The client's `Hello` lists `setting-changed.v1`: it is sent `Event::SettingChanged`.
+    settings: bool,
 }
 
 impl Subs {
@@ -66,6 +68,9 @@ impl Subs {
             return false;
         }
         if matches!(ev, Event::StorageChanged(_)) && !self.storage {
+            return false;
+        }
+        if matches!(ev, Event::SettingChanged { .. }) && !self.settings {
             return false;
         }
         match ev.category() {
@@ -173,6 +178,7 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
                 subs.lock().watch = speaks(build.as_ref(), mlc_protocol::build::caps::WATCH_V1);
                 subs.lock().live_turn = speaks(build.as_ref(), mlc_protocol::build::caps::LIVE_TURN_V1);
                 subs.lock().storage = speaks(build.as_ref(), mlc_protocol::build::caps::STORAGE_V1);
+                subs.lock().settings = speaks(build.as_ref(), mlc_protocol::build::caps::SETTING_CHANGED_V1);
                 subs.lock().pragma = speaks(build.as_ref(), mlc_protocol::build::caps::PRAGMA_V1);
                 hello = true;
                 Some(Ok(Response::Hello {
@@ -339,6 +345,16 @@ mod tests {
         s.subscribe(None);
         assert!(!s.wants(&ev) && s.wants(&Event::Lagged { skipped: 1 }));
         s.storage = true;
+        assert!(s.wants(&ev));
+    }
+
+    #[test]
+    fn a_changed_setting_goes_only_to_clients_that_know_the_event() {
+        let ev = Event::SettingChanged { key: "agents.spawn.enabled".into() };
+        let mut s = Subs::default();
+        s.subscribe(None);
+        assert!(!s.wants(&ev));
+        s.settings = true;
         assert!(s.wants(&ev));
     }
 

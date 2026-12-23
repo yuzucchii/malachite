@@ -1220,6 +1220,8 @@ impl StoreState {
                 self.storage.events = self.storage.events.wrapping_add(1);
                 self.set_storage(status.clone());
             }
+            // Who shows it asks for it (`AppStore::handle_source_events`).
+            Event::SettingChanged { .. } => {}
             Event::UpdateChanged(status) => {
                 self.update_events = self.update_events.wrapping_add(1);
                 self.set_update(status.clone());

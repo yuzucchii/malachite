@@ -378,3 +378,19 @@ async fn approving_the_next_plan_ahead_is_used_once() {
     }
     assert_eq!(f.core.store.get_setting(&key).unwrap(), Some(json!("always")));
 }
+
+/// Whoever shows a setting hears that somebody wrote it; a refused one is no change, and a value is not said.
+#[tokio::test]
+async fn a_written_setting_is_told() {
+    let f = fx();
+    let mut bus = f.core.bus.subscribe();
+    f.set("agents.spawn.enabled", json!(false)).await.unwrap();
+    assert!(f.set("agents.pragma.max_parallel", json!("many")).await.is_err());
+    let mut told = Vec::new();
+    while let Ok(ev) = bus.try_recv() {
+        if let Event::SettingChanged { key } = ev {
+            told.push(key);
+        }
+    }
+    assert_eq!(told, ["agents.spawn.enabled"]);
+}

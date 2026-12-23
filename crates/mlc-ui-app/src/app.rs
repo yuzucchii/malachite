@@ -260,6 +260,7 @@ impl MalachiteRoot {
                     }
                 }
                 StoreEvent::ShowSkills(agent) => this.open_skills(*agent, window, cx),
+                StoreEvent::SettingChanged(key) => this.agents_setting_changed(key, cx),
                 _ => {}
             }
         }));

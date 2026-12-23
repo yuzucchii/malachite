@@ -258,6 +258,25 @@ fn the_timeout_box_suggests_30_minutes(cx: &mut TestAppContext) {
     assert!(!shown(vcx, "permissions:timeout-input"));
 }
 
+/// `mlc setting` in the terminal while the page is open: it shows what holds.
+#[gpui::test]
+fn a_timeout_written_elsewhere_is_shown(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_root, vcx) = open(cx, &daemon);
+    assert!(!shown(vcx, "permissions:timeout-input"));
+    let write = |v: Value| futures::executor::block_on(daemon.mock.call(Request::SetSetting { key: APPROVALS_TIMEOUT.into(), value: v })).unwrap();
+    write(json!("45 minutes"));
+    wait(vcx, "permissions:timeout-input");
+    write(json!("none"));
+    for _ in 0..400 {
+        if !shown(vcx, "permissions:timeout-input") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    panic!("the timeout that was taken away is still shown");
+}
+
 /// Offscreen layout check: in a wide and a small dialog every part of a row and of the timeout box stays inside the
 /// page, and the critical row's lock sits left of its switch.
 #[gpui::test]

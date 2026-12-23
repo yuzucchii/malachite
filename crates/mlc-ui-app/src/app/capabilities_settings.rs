@@ -32,7 +32,7 @@ use mlc_protocol::tuning::settings::IMAGE_MAKER;
 use mlc_protocol::{ModelInfo, ProviderId, Request, Response};
 use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, CapBadge, CapLegend, InputEvent, ListScrollbar, ScrollExt as _, TabItem, Tabs, TabsVariant, TextInput, Tooltip, UniformListScrollExt as _, cap_glyph, icons as ic};
 use mlc_ui_nav::provider_label;
-use mlc_ui_state::{AppStore, CapChip, CapFilter, CapabilitySettings, matches_capability_word};
+use mlc_ui_state::{AppStore, CapChip, CapFilter, CapabilitySettings, StoreEvent, matches_capability_word};
 use mlc_ui_theme::ActiveTheme as _;
 
 use super::super::MalachiteRoot;
@@ -344,6 +344,11 @@ impl ModelsPage {
                 }
             }),
             cx.observe(&store, |p, store, cx| p.store_changed(&store, cx)),
+            cx.subscribe(&store, |p, _, ev: &StoreEvent, cx| {
+                if matches!(ev, StoreEvent::SettingChanged(key) if key == IMAGE_MAKER) {
+                    p.read_image_maker(cx);
+                }
+            }),
         ];
         let (seen, known) = {
             let s = store.read(cx);
@@ -385,22 +390,9 @@ impl ModelsPage {
         let load = self.loads;
         self.note = None;
         let task = self.store.update(cx, |s, cx| s.capability_settings(cx));
-        let image = self.store.read(cx).source().call(Request::GetSetting { key: IMAGE_MAKER.into() });
+        self.read_image_maker(cx);
         cx.spawn(async move |this, cx| {
-            let (result, image) = futures::join!(task, image);
-            let _ = this.update(cx, |p, _| {
-                // An mlcd that does not know the key answers nothing (Automatic); an error leaves what is shown.
-                if p.loads == load
-                    && let Ok(Response::Setting(v)) = image
-                {
-                    let choice = HelperChoice::from_setting(v.as_ref());
-                    if p.writes[Helper::Image.index()] == 0 || p.in_flight == 0 {
-                        p.image.shown = choice.clone();
-                    }
-                    p.image.saved = choice;
-                    p.image.known = true;
-                }
-            });
+            let result = task.await;
             let _ = this.update(cx, |p, cx| {
                 if p.loads != load {
                     return;
@@ -429,6 +421,30 @@ impl ModelsPage {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The page keeps the image maker itself: it asks with the page, and when somebody wrote it.
+    fn read_image_maker(&mut self, cx: &mut Context<Self>) {
+        let call = self.store.read(cx).source().call(Request::GetSetting { key: IMAGE_MAKER.into() });
+        let writes = self.writes[Helper::Image.index()];
+        cx.spawn(async move |this, cx| {
+            // An mlcd that does not know the key answers nothing (Automatic); an error leaves what is shown.
+            let Ok(Response::Setting(v)) = call.await else { return };
+            let _ = this.update(cx, |p, cx| {
+                // Written here while it was read: that is newer.
+                if p.writes[Helper::Image.index()] != writes {
+                    return;
+                }
+                let choice = HelperChoice::from_setting(v.as_ref());
+                if p.in_flight == 0 {
+                    p.image.shown = choice.clone();
+                }
+                p.image.saved = choice;
+                p.image.known = true;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The store moved: follow its helper settings (another window or `mlc helpers` may have changed them) unless

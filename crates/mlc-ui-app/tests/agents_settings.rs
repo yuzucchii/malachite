@@ -183,3 +183,19 @@ fn a_refused_write_leaves_the_value_as_it_was_and_says_so(cx: &mut TestAppContex
     assert!(shown(vcx, "agents:use-automatic"), "and the page still shows the saved custom value");
     assert_eq!(daemon.stored(COMPACT_THRESHOLD), Some(json!(55)));
 }
+
+/// `mlc setting` in the terminal while the page is open.
+#[gpui::test]
+fn a_threshold_written_elsewhere_is_shown(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_root, vcx) = open(cx, &daemon);
+    assert!(!shown(vcx, "agents:use-automatic"));
+    daemon.store(COMPACT_THRESHOLD, json!(40));
+    for _ in 0..400 {
+        if shown(vcx, "agents:use-automatic") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    panic!("the page still says automatic");
+}

@@ -735,16 +735,25 @@ impl MockInner {
             // ── misc ──
             Request::GetSetting { key } => Response::Setting(db.settings.get(&key).cloned()),
             // The helper settings are checked like the daemon checks them (`mock/capabilities.rs`).
-            Request::SetSetting { key, value } if key.starts_with("capabilities.") => self.set_capability_setting(db, key, value)?,
-            Request::SetSetting { key, value } if key.starts_with("storage.clean.") => self.set_storage_setting(db, key, value)?,
-            Request::SetSetting { key, value } if key.starts_with(mlc_protocol::buildstore::SETTINGS_PREFIX) => self.set_builds_setting(db, key, value)?,
+            Request::SetSetting { key, value } => {
+                let of = |prefix: &str| key.starts_with(prefix);
+                let written = Event::SettingChanged { key: key.clone() };
+                let done = if of("capabilities.") {
+                    self.set_capability_setting(db, key, value)?
+                } else if of("storage.clean.") {
+                    self.set_storage_setting(db, key, value)?
+                } else if of(mlc_protocol::buildstore::SETTINGS_PREFIX) {
+                    self.set_builds_setting(db, key, value)?
+                } else {
+                    db.settings.insert(key, value);
+                    Response::Ok
+                };
+                self.emit(written);
+                done
+            }
             Request::Builds(what) => return self.handle_builds(db, what),
             // Only `mlc` asks for them.
             Request::Languages(_) => return Err(rpc_err(ErrorCode::Unavailable, "the demo knows no language presets")),
-            Request::SetSetting { key, value } => {
-                db.settings.insert(key, value);
-                Response::Ok
-            }
             Request::Shutdown => Response::Ok,
             // ── sub-zero ──
             Request::Subzero { request } => Response::Subzero(self.handle_subzero(db, request)?),

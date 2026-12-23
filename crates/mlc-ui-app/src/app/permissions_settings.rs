@@ -29,7 +29,7 @@ use mlc_protocol::tuning::settings::{APPROVALS_TIMEOUT, APPROVALS_TIMEOUT_COMMAN
 use mlc_protocol::tuning::{MIN_TIMEOUT_MINUTES, SUGGESTED_TIMEOUT_MINUTES, TimeoutSetting};
 use mlc_protocol::{CategoryId, PermissionScope, Request, Response};
 use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, InputEvent, ScrollExt as _, Switch, TabItem, Tabs, TabsVariant, TextInput, icons as ic};
-use mlc_ui_state::{AppStore, is_unsupported};
+use mlc_ui_state::{AppStore, StoreEvent, is_unsupported};
 use mlc_ui_theme::ActiveTheme as _;
 use serde_json::Value;
 
@@ -87,6 +87,7 @@ pub(super) struct PermissionsPage {
     store: Entity<AppStore>,
     load: Load,
     loads: u64,
+    timeout_loads: u64,
     /// What the daemon last answered.
     view: PolicyView,
     /// The daemon predates `policy.edit.v1`.
@@ -182,6 +183,12 @@ impl PermissionsPage {
                 InputEvent::Changed => cx.notify(),
             }),
         ];
+        subs.push(cx.subscribe(&store, |p, _, ev: &StoreEvent, cx| {
+            // While one of this page's own writes is out its answer says the same.
+            if matches!(ev, StoreEvent::SettingChanged(key) if key == APPROVALS_TIMEOUT || KINDS.iter().any(|(k, _, _)| k == key)) && p.busy == 0 {
+                p.read_timeouts(cx);
+            }
+        }));
         for k in &kinds {
             let key = k.key;
             subs.push(cx.subscribe_in(&k.input, w, move |p, _, ev: &InputEvent, _, cx| match ev {
@@ -193,6 +200,7 @@ impl PermissionsPage {
             store,
             load: Load::Loading,
             loads: 0,
+            timeout_loads: 0,
             view: PolicyView::default(),
             outdated: false,
             boxes: HashMap::new(),
@@ -221,13 +229,11 @@ impl PermissionsPage {
         let load = self.loads;
         self.note = None;
         self.approvals_note = None;
-        self.timeout_note = None;
         let source = self.store.read(cx).source().clone();
         let policy = source.call(Request::GetPolicy);
-        let timeout = source.call(Request::GetSetting { key: APPROVALS_TIMEOUT.into() });
-        let kinds = futures::future::join_all(KINDS.iter().map(|(key, _, _)| source.call(Request::GetSetting { key: (*key).into() })));
+        self.read_timeouts(cx);
         cx.spawn(async move |this, cx| {
-            let (policy, timeout, kinds) = futures::join!(policy, timeout, kinds);
+            let policy = policy.await;
             let _ = this.update(cx, |p, cx| {
                 if p.loads != load {
                     return;
@@ -250,6 +256,27 @@ impl PermissionsPage {
                         }
                     }
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Ask the daemon for the timeouts: with the page, and when somebody wrote one.
+    fn read_timeouts(&mut self, cx: &mut Context<Self>) {
+        self.timeout_loads += 1;
+        let load = self.timeout_loads;
+        self.timeout_note = None;
+        let source = self.store.read(cx).source().clone();
+        let timeout = source.call(Request::GetSetting { key: APPROVALS_TIMEOUT.into() });
+        let kinds = futures::future::join_all(KINDS.iter().map(|(key, _, _)| source.call(Request::GetSetting { key: (*key).into() })));
+        cx.spawn(async move |this, cx| {
+            let (timeout, kinds) = futures::join!(timeout, kinds);
+            let _ = this.update(cx, |p, cx| {
+                if p.timeout_loads != load {
+                    return;
+                }
                 match timeout {
                     Ok(Response::Setting(v)) => p.show_timeout(v.as_ref(), cx),
                     Ok(_) => {}
@@ -264,7 +291,6 @@ impl PermissionsPage {
             });
         })
         .detach();
-        cx.notify();
     }
 
     /// Show the daemon's answer: the rows' boxes follow it, except a box being edited (its text differs from what
@@ -307,19 +333,23 @@ impl PermissionsPage {
         InsteadBox { input, _sub: sub }
     }
 
+    /// A box being edited (its text differs from what was stored before) keeps its text.
     fn show_timeout(&mut self, value: Option<&Value>, cx: &mut Context<Self>) {
         let setting = TimeoutSetting::parse(value.unwrap_or(&Value::Null), false).unwrap_or(TimeoutSetting::None);
-        self.timeout = setting;
-        self.timeout_on = matches!(setting, TimeoutSetting::Minutes(_));
-        let text = if self.timeout_on { setting.describe() } else { suggested() };
-        self.timeout_input.update(cx, |i, cx| i.set_text(text, cx));
+        let before = std::mem::replace(&mut self.timeout, setting);
+        if !self.timeout_on || self.timeout_input.read(cx).text() == timeout_text(before) {
+            self.timeout_on = matches!(setting, TimeoutSetting::Minutes(_));
+            self.timeout_input.update(cx, |i, cx| i.set_text(timeout_text(setting), cx));
+        }
     }
 
     fn show_kind(&mut self, i: usize, value: Option<&Value>, cx: &mut Context<Self>) {
         let Some(k) = self.kinds.get_mut(i) else { return };
-        k.saved = TimeoutSetting::parse(value.unwrap_or(&Value::Null), true).unwrap_or(TimeoutSetting::Default);
-        let text = kind_text(k.saved);
-        k.input.update(cx, |i, cx| i.set_text(text, cx));
+        let before = std::mem::replace(&mut k.saved, TimeoutSetting::parse(value.unwrap_or(&Value::Null), true).unwrap_or(TimeoutSetting::Default));
+        if k.input.read(cx).text() == kind_text(before) {
+            let text = kind_text(k.saved);
+            k.input.update(cx, |i, cx| i.set_text(text, cx));
+        }
     }
 
     fn disabled(&self) -> bool { self.load != Load::Ready || self.busy > 0 }
@@ -1209,6 +1239,9 @@ pub(crate) fn kind_timeout(text: &str) -> Result<TimeoutSetting, String> {
 }
 
 /// The box's text for a kind's setting.
+/// What the box of the general timeout says: without one, the suggestion.
+fn timeout_text(s: TimeoutSetting) -> String { if matches!(s, TimeoutSetting::Minutes(_)) { s.describe() } else { suggested() } }
+
 fn kind_text(s: TimeoutSetting) -> String {
     match s {
         TimeoutSetting::Default => String::new(),

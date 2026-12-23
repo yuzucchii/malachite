@@ -113,6 +113,21 @@ fn the_limits_of_a_workflow_come_back_as_they_were_written(cx: &mut TestAppConte
     assert_eq!((s.budget_micro_usd, s.builds), (None, None));
 }
 
+/// `mlc setting …` in the terminal: what the open app offers follows.
+#[gpui::test]
+fn a_setting_written_elsewhere_reaches_the_app(cx: &mut TestAppContext) {
+    let (src, store) = start(cx);
+    let atlas = store.read_with(cx, |s, _| agent_named(s, "Atlas"));
+    pump(cx, &store, |s| s.pragma.loaded && s.spawn_on() == Some(true));
+    let write = |key: &str, value: serde_json::Value| futures::executor::block_on(src.call(Request::SetSetting { key: key.into(), value })).unwrap();
+    write(settings::SPAWN_ENABLED, false.into());
+    pump(cx, &store, |s| s.pragma_block(&atlas) == Some(Block::SpawnOff));
+    write(settings::SPAWN_ENABLED, true.into());
+    pump(cx, &store, |s| s.pragma_block(&atlas).is_none());
+    write(settings::PRAGMA_MAX_AGENTS, 77.into());
+    pump(cx, &store, |s| s.pragma.settings.max_agents == 77);
+}
+
 #[gpui::test]
 fn a_workflow_of_an_agent_on_pragma_is_followed_and_cancelled(cx: &mut TestAppContext) {
     let (src, store) = start(cx);

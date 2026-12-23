@@ -80,6 +80,8 @@ pub enum StoreEvent {
     Error(String),
     /// The delivery queue changed ([`AppStore::queue_revision`] moved).
     QueueChanged,
+    /// Somebody wrote this setting, here or elsewhere. What the store keeps of the settings follows by itself.
+    SettingChanged(String),
     /// Somebody (the agents panel, a menu) asks for the Skills panel of this agent: the app shows it.
     ShowSkills(AgentId),
 }
@@ -240,6 +242,7 @@ impl AppStore {
         let mut refetch_subzero = false;
         let mut connected = false;
         let mut services_changed = false;
+        let mut settings: Vec<String> = Vec::new();
         let mut refresh: Vec<(Room, MessageId)> = Vec::new();
         for ev in batch {
             match ev {
@@ -265,6 +268,9 @@ impl AppStore {
                     }
                     self.queue_observe(&ev, cx);
                     services_changed |= crate::capabilities::event_changes_services(&ev);
+                    if let Event::SettingChanged { key } = ev {
+                        settings.push(key);
+                    }
                 }
             }
         }
@@ -276,6 +282,16 @@ impl AppStore {
         // A key, a sign-in or the catalog changed: what Malachite provides may have too (`refetch_all` asks anyway).
         if services_changed && !refetch {
             self.refresh_harness_services(cx);
+        }
+        // Written elsewhere, or here: what holds is asked for either way.
+        if !refetch && settings.iter().any(|k| crate::capabilities::setting_changes_services(k)) {
+            self.capability_settings(cx).detach();
+        }
+        if !refetch && settings.iter().any(|k| mlc_protocol::pragma::PragmaSettings::KEYS.contains(&k.as_str())) {
+            self.refresh_pragma_settings(cx).detach();
+        }
+        for key in settings {
+            cx.emit(StoreEvent::SettingChanged(key));
         }
         // A new connection (the batch may also have lost it again: then the
         // next one probes).

@@ -877,6 +877,12 @@ pub enum Event {
     /// The numbers changed, also while they are being counted. Global. Sent only to clients whose `Hello` lists
     /// `storage.v1`.
     StorageChanged(StorageStatus),
+
+    // ── settings (additive) ──
+    /// Somebody wrote this setting (`Request::SetSetting`: the app, the terminal, another window). Who shows it asks for it;
+    /// the value is not said. Global. Sent only to clients whose `Hello` lists `setting-changed.v1`. Never of an API key,
+    /// which is `AuthChanged`.
+    SettingChanged { key: String },
 }
 
 impl Event {
@@ -906,7 +912,7 @@ impl Event {
             Event::SkillsChanged { category, .. } => *category,
             Event::DecisionChanged(d) => d.category,
             Event::AuthChanged(_) | Event::ProviderChanged(_) | Event::CatalogChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
-            Event::UsageChanged(_) | Event::StorageChanged(_) => return None,
+            Event::UsageChanged(_) | Event::StorageChanged(_) | Event::SettingChanged { .. } => return None,
             Event::WatchChanged(w) => w.category,
             Event::WatchRemoved { category, .. } | Event::WatchFired { category, .. } => *category,
         })

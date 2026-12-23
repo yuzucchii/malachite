@@ -453,6 +453,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                     // The update status embeds these settings: an open Updates page must see the change.
                     crate::updates::publish(core);
                 }
+                core.publish(Event::SettingChanged { key });
             }
             Response::Ok
         }
