@@ -136,6 +136,49 @@ async fn the_last_step_of_a_turn_is_the_report() {
     agent.stop().await;
 }
 
+/// Work that takes hundreds of steps is done in one turn (agents used to stop after 64 and wait to be told to go on).
+/// A message that waits is answered soon all the same.
+#[tokio::test]
+async fn a_long_turn_goes_on_until_a_message_waits() {
+    let mut h = harness();
+    let step = |i: usize| vec![tool_call(&format!("c{i}"), "write_file", json!({"path": "log.txt", "content": format!("{i}")})), done(StopReason::ToolUse)];
+    let report = |t: &str| vec![text(t), done(StopReason::EndTurn)];
+    let mut script: Vec<Vec<ChatEvent>> = (0..150).map(step).collect();
+    script.push(report("All 150 done."));
+    let chat = Arc::new(ScriptedChat::new(script));
+    let opts = AgentOptions { auto_commit: false, ..Default::default() };
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts.clone());
+    agent.user_message("do all of it");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(chat.requests.lock().unwrap().len(), 151);
+    let m = last_agent_message(&h.env);
+    assert!(m.text().contains("All 150 done.") && !m.text().contains("Stopped after"), "{}", m.text());
+    assert!(m.parts.iter().all(|p| !matches!(p, Part::ToolResult { output, .. } if output.contains("[Malachite"))), "no notice while nobody waits");
+    agent.stop().await;
+
+    // The second message comes while the first is worked on, whose script would go on for ever.
+    let mut h = harness();
+    let mut script: Vec<Vec<ChatEvent>> = (0..67).map(step).collect();
+    script.push(report("Got as far as 66."));
+    script.push(report("Here is your answer."));
+    let chat = Arc::new(ScriptedChat::new(script));
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts);
+    agent.user_message("do all of it");
+    agent.user_message("and what about this?");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let reqs = chat.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 69);
+    let result = |r: &ChatRequest| match r.turns.last().and_then(|t| t.content.last()) {
+        Some(Content::ToolResult { output, .. }) => output.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(result(&reqs[64]).contains("a new message waits for you and is your next turn. 3 more steps with tools are left"), "{}", result(&reqs[64]));
+    assert!(result(&reqs[67]).contains("Your next answer is the last one of the turn"), "{}", result(&reqs[67]));
+    assert!(last_agent_message(&h.env).text().contains("Here is your answer."));
+    agent.stop().await;
+}
+
 /// A spawned agent reports with `finish_task`: in the last step of a turn it still runs (and nothing else does).
 #[tokio::test]
 async fn finish_task_still_runs_in_the_last_step() {
@@ -182,6 +225,30 @@ async fn auto_commit_after_turn() {
     let m = last_agent_message(&h.env);
     assert!(matches!(m.parts.iter().rev().find(|p| matches!(p, Part::Commit { .. })), Some(Part::Commit { files_changed: 2, .. })));
     agent.stop().await;
+}
+
+/// A tool typed as a shell command is no program: the agent is told, the owner is not asked.
+#[tokio::test]
+async fn a_tool_typed_as_a_shell_command_is_named_as_a_tool() {
+    let mut h = harness();
+    for sig in ["vcs_status", "cd && vcs_status", "commit", "my_tool"] {
+        h.env.decide(sig, PolicyDecision::Ask { reason: "unknown command".into(), signature: sig.into() });
+    }
+    let ctx = AgentCtx::from_info(&h.info);
+    for cmd in ["vcs_status", "cd && vcs_status"] {
+        let out = invoke_tool(&*h.env, &ctx, "bash", json!({"command": cmd})).await;
+        assert!(out.is_error && out.output.contains("`vcs_status` is one of your tools, not a shell command"), "{}", out.output);
+        assert!(h.perms.try_recv().is_err(), "nobody is asked");
+    }
+    // A program of that name may exist, and one with another name is asked about as before.
+    for cmd in ["commit", "my_tool"] {
+        let (env, ctx) = (h.env.clone(), ctx.clone());
+        let call = tokio::spawn(async move { invoke_tool(&*env, &ctx, "bash", json!({"command": cmd})).await });
+        let (req, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), h.perms.recv()).await.unwrap().unwrap();
+        assert_eq!(req.signature, cmd);
+        reply.send(PermissionResolution::Denied { reason: None }).unwrap();
+        assert!(call.await.unwrap().is_error);
+    }
 }
 
 async fn permission_flow(allow: bool) {
@@ -444,6 +511,8 @@ async fn invoke_tool_collaboration_and_index() {
     assert!(!out.is_error, "{}", out.output);
     let out = invoke_tool(env, &ctx, "read_channel", json!({"channel": "#tasks", "thread": "port parser"})).await;
     assert!(out.output.contains("you: parser API changed"), "{}", out.output);
+    let by_title = invoke_tool(env, &ctx, "read_channel", json!({"channel": "Port parser"})).await;
+    assert!(by_title.output.contains("tasks / \"port parser\"") && by_title.output.contains("you: parser API changed"), "a post named as the channel: {}", by_title.output);
     let out = invoke_tool(env, &ctx, "read_channel", json!({"channel": "tasks"})).await;
     assert!(out.is_error && out.output.contains("forum"));
     let out = invoke_tool(env, &ctx, "read_channel", json!({"channel": "nope"})).await;

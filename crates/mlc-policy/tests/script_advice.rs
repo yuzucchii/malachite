@@ -20,9 +20,12 @@ fn a_script_in_a_file_runs_without_a_question() {
         ".venv/bin/python .scratch/check.py",
         "\"/Users/x/Library/Application Support/malachite/categories/C/work/A/.venv/bin/python\" -I .scratch/check.py",
         "PY=/opt/homebrew/bin/python3; \"$PY\" .scratch/check.py", // the variable is set in the same command
+        "PY=\"$ROOT/.venv/bin/python\"; \"$PY\" .scratch/check.py", // the name is there, the folder does not matter
+        "\"$(which python3)\" .scratch/check.py",
         "node .scratch/check.mjs",
         "ruby .scratch/check.rb",
         "uv run .scratch/check.py",
+        "cd \"$DIR\" && python3 .scratch/check.py", // the sandbox knows where that is
         // the commands `run_code` builds
         "perl .scratch/code/0a1b2c3d4e.pl", "php .scratch/code/0a1b2c3d4e.php", "lua .scratch/code/0a1b2c3d4e.lua",
         "swift .scratch/code/0a1b2c3d4e.swift", "go run .scratch/code/0a1b2c3d4e.go", "python3 .scratch/code/0a1b2c3d4e.py '$(id)' 'a;b'",
@@ -38,9 +41,8 @@ fn a_script_in_a_file_runs_without_a_question() {
 fn what_the_prompts_warn_about_really_does_not_pass() {
     let commands = [
         "\"$PY\" .scratch/check.py",
-        "\"$(which python3)\" .scratch/check.py",
+        "$(which python3) .scratch/check.py", // unquoted: a folder with a space would make another program of it
         "eval \"$CMD\"",
-        "cd \"$DIR\" && python3 .scratch/check.py",
         "python3 -c \"print($X)\"",
         "echo 'print(1)' | python3",
     ];

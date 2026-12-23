@@ -266,6 +266,32 @@ pub const HOME_SECRETS: &[&str] = &[
     "Library/Group Containers/2BUA8C4S2C.com.1password",
 ];
 
+/// The [`HOME_SECRETS`] that the sandbox of a `claude` process leaves readable, because Claude Code reads them itself
+/// (mlc-claude-code `needed_by_claude`; a test of mlc-daemon compares the two). For those the policy is the only guard.
+pub const OPEN_TO_CLAUDE: &[&str] =
+    &[".zshrc", ".zshenv", ".zprofile", ".zlogin", ".claude.json", ".claude/.credentials.json", ".config/claude", "Library/Keychains"];
+
+/// Does the end of a path whose beginning is unknown name one of [`OPEN_TO_CLAUDE`]? By the last component, which is
+/// telling for all but `.config/claude`.
+pub(crate) fn may_be_open_secret(tail: &str) -> bool {
+    let parts: Vec<&str> = tail.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    OPEN_TO_CLAUDE.iter().any(|secret| {
+        let (dir, name) = secret.rsplit_once('/').unwrap_or(("", secret));
+        parts.iter().enumerate().any(|(i, p)| {
+            p.eq_ignore_ascii_case(name) && (name != "claude" || i > 0 && parts[i - 1].eq_ignore_ascii_case(dir))
+        })
+    })
+}
+
+/// Does this program text name one of them?
+pub(crate) fn mentions_open_secret(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    OPEN_TO_CLAUDE.iter().any(|secret| {
+        let name = secret.rsplit('/').next().unwrap_or(secret);
+        text.contains(&if name == "claude" { secret.to_string() } else { name.to_ascii_lowercase() })
+    })
+}
+
 /// Credentials and keys: never readable or writable by agents.
 pub fn secret_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
@@ -289,13 +315,23 @@ pub fn is_secret_path(path: &Path) -> bool {
     real != p && is_secret_path_lexical(&real)
 }
 
+/// `p` in small letters: the disk ignores case, so `~/.ZSHRC` is `~/.zshrc`.
+pub(crate) fn small(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_lowercase())
+}
+
 /// [`is_secret_path`] without symlink resolution.
 pub(crate) fn is_secret_path_lexical(p: &Path) -> bool {
-    let vs = variants(p);
-    if secret_dirs().iter().any(|d| vs.iter().any(|v| v.starts_with(d))) {
+    is_within_secrets(p, &secret_dirs().iter().map(|d| small(d)).collect::<Vec<_>>())
+}
+
+/// Is `p` in one of `secrets` (in small letters), or the database of the daemon?
+pub(crate) fn is_within_secrets(p: &Path, secrets: &[PathBuf]) -> bool {
+    let vs: Vec<PathBuf> = variants(p).iter().map(|v| small(v)).collect();
+    if secrets.iter().any(|d| vs.iter().any(|v| v.starts_with(d))) {
         return true;
     }
-    let db = mlc_protocol::paths::db_path();
+    let db = small(&mlc_protocol::paths::db_path());
     let dbs = db.to_string_lossy();
     vs.iter().any(|v| {
         let s = v.to_string_lossy();

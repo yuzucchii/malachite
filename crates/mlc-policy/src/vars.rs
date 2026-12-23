@@ -6,11 +6,17 @@
 //! as `$NAME`, the assignment is sure to have run before the use (not in a branch, a subshell, the background or
 //! another function), and nothing in the text changes variables behind the parser's back (`eval`, `source`, `read` into
 //! a computed name, …: [`hides_assignments`]; then the text is read again without values). What stays unknown is
-//! treated as before.
+//! treated as before. An assignment that may not have run leaves its value or nothing, so `"$X"` as a program is that
+//! program or none. Of a value like `"$M/bin/python"` with an unknown `$M` the file name is certain, and is kept.
 
-use crate::parse::SimpleCommand;
+use crate::heredoc::Heredoc;
+use crate::parse::{SimpleCommand, Word};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
+
+/// Variables that the sandbox sets for every command, to its headless browser ([`crate::browsers::env`]). The prompts
+/// tell agents to use them.
+const OURS: &[&str] = &["CHROME_PATH", "PUPPETEER_EXECUTABLE_PATH"];
 
 /// Longest value that is carried along.
 const MAX_VALUE: usize = 4096;
@@ -19,7 +25,9 @@ const MAX_VALUE: usize = 4096;
 pub(crate) struct Vars {
     /// Names that are assigned once and mentioned nowhere else.
     single: HashSet<String>,
-    known: HashMap<String, String>,
+    known: HashMap<String, Word>,
+    /// Assigned, but perhaps not run (`cd d && X=v; …`): this file name, or nothing at all.
+    perhaps: HashMap<String, String>,
     /// Names in the order they became known (see [`Vars::mark`]).
     log: Vec<String>,
     /// Every name that was ever known, and whether `export` made it so.
@@ -29,17 +37,18 @@ pub(crate) struct Vars {
 }
 
 impl Vars {
-    pub(crate) fn new(root: Node, src: &str) -> Self {
+    /// `whole`: `src` is all of the command, not a part of it.
+    pub(crate) fn new(root: Node, src: &str, docs: &[Heredoc], whole: bool) -> Self {
         let mut names = HashSet::new();
-        let mut quoted_bodies = Vec::new();
-        scan(root, src, &mut names, &mut quoted_bodies);
-        if names.is_empty() {
+        scan(root, src, &mut names);
+        let ours: Vec<&str> = OURS.iter().copied().filter(|n| whole && src.contains(n)).collect();
+        if names.is_empty() && ours.is_empty() {
             return Self::default();
         }
         // The body of a here-doc with a quoted delimiter is data.
         let mut text = src.as_bytes().to_vec();
-        for r in quoted_bodies {
-            text[r].fill(b' ');
+        for d in docs.iter().filter(|d| d.quoted) {
+            text[d.body.clone()].fill(b' ');
         }
         let text = String::from_utf8_lossy(&text).into_owned();
         // Indirect names and zsh's parameter flags and assignments.
@@ -53,25 +62,41 @@ impl Vars {
             .into_iter()
             .filter(|n| !is_special(n) && a.get(n.as_str()) == Some(&1) && b.get(n.as_str()) == Some(&1))
             .collect();
-        Self { single, ifs: text.contains("IFS"), ..Self::default() }
+        let mut vars = Self { single, ifs: text.contains("IFS"), ..Self::default() };
+        for n in ours.into_iter().filter(|n| !a.contains_key(n) && !b.contains_key(n)) {
+            vars.known.insert(n.to_string(), Word::program(&format!("${n}"), crate::browsers::LAUNCHER, false));
+            vars.ever.insert(n.to_string(), false);
+        }
+        vars
     }
 
     /// `name=value` has run.
-    pub(crate) fn assign(&mut self, name: &str, value: &str, export: bool) {
+    pub(crate) fn assign(&mut self, name: &str, value: &Word, export: bool) {
         // `~` is only a home directory when it was not quoted, which the text does not tell any more.
-        if !self.single.contains(name) || value.is_empty() || value.len() > MAX_VALUE || value.contains('~') {
+        if !self.single.contains(name) || value.text.is_empty() || value.text.len() > MAX_VALUE || value.text.contains('~') {
             return;
         }
-        self.known.insert(name.to_string(), value.to_string());
+        self.known.insert(name.to_string(), value.clone());
         self.log.push(name.to_string());
         self.ever.insert(name.to_string(), export);
     }
 
     /// The value of `$name`. Unquoted, a value that the shell would split or expand is not one word: unknown.
-    pub(crate) fn get(&self, name: &str, quoted: bool) -> Option<&str> {
-        let v = self.known.get(name)?.as_str();
-        let one_word = !self.ifs && !v.contains(|c: char| c.is_whitespace() || matches!(c, '*' | '?' | '[' | ']' | '(' | ')' | '|' | '<' | '>' | '#' | '^'));
-        (quoted || one_word).then_some(v)
+    pub(crate) fn get(&self, name: &str, quoted: bool) -> Option<Word> {
+        let Some(v) = self.known.get(name) else {
+            // Quoted, "nothing" is a command that does not exist; unquoted, the next word would be the command.
+            let found = self.perhaps.get(name).filter(|_| quoted && std::env::var_os(name).is_none())?;
+            return Some(Word::program(&format!("${name}"), found, false));
+        };
+        let one_word = !self.ifs && v.is_static() && !v.text.contains(|c: char| c.is_whitespace() || matches!(c, '*' | '?' | '[' | ']' | '(' | ')' | '|' | '<' | '>' | '#' | '^'));
+        (quoted || one_word).then(|| v.clone())
+    }
+
+    /// The words of an unquoted `$name` whose value has several, where splitting at blanks is all that the shell does.
+    pub(crate) fn words(&self, name: &str) -> Option<impl Iterator<Item = &str>> {
+        let v = self.known.get(name).filter(|v| v.is_static() && !self.ifs)?.text.as_str();
+        let plain = v.trim() == v && v.contains(' ') && !v.contains(|c: char| c.is_control() || "*?[]()|<>#^{}~\\$`'\"".contains(c));
+        plain.then(|| v.split(' ').filter(|w| !w.is_empty()))
     }
 
     pub(crate) fn mark(&self) -> usize {
@@ -81,7 +106,9 @@ impl Vars {
     /// What became known since `mark` may not have run from here on.
     pub(crate) fn forget_since(&mut self, mark: usize) {
         for n in self.log.drain(mark.min(self.log.len())..) {
-            self.known.remove(&n);
+            if let Some(name) = self.known.remove(&n).as_ref().and_then(|v| v.file_name()) {
+                self.perhaps.insert(n, name.to_string());
+            }
         }
     }
 
@@ -152,26 +179,16 @@ fn is_special(n: &str) -> bool {
         )
 }
 
-/// Assigned names, and the byte ranges of here-doc bodies whose delimiter is quoted.
-fn scan(node: Node, src: &str, names: &mut HashSet<String>, bodies: &mut Vec<std::ops::Range<usize>>) {
-    match node.kind() {
-        "variable_assignment" => {
-            if let Some(n) = node.child_by_field_name("name").map(|n| &src[n.byte_range()]).filter(|n| is_name(n)) {
-                names.insert(n.to_string());
-            }
-        }
-        "heredoc_redirect" => {
-            let mut c = node.walk();
-            let kids: Vec<Node> = node.children(&mut c).collect();
-            if kids.iter().any(|k| k.kind() == "heredoc_start" && src[k.byte_range()].contains(['\'', '"', '\\'])) {
-                bodies.extend(kids.iter().filter(|k| k.kind() == "heredoc_body").map(|k| k.byte_range()));
-            }
-        }
-        _ => {}
+/// Assigned names.
+fn scan(node: Node, src: &str, names: &mut HashSet<String>) {
+    if node.kind() == "variable_assignment"
+        && let Some(n) = node.child_by_field_name("name").map(|n| &src[n.byte_range()]).filter(|n| is_name(n))
+    {
+        names.insert(n.to_string());
     }
     let mut c = node.walk();
     for ch in node.named_children(&mut c) {
-        scan(ch, src, names, bodies);
+        scan(ch, src, names);
     }
 }
 

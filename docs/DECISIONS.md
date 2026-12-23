@@ -1827,3 +1827,30 @@ Taken while the parts were put together:
      identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
+418. **An uncertain place is no question, an uncertain program is** (2026-12-22, ruling of the owner's coordinator for
+     full-auto and workspace-write). The sandbox bounds writes by the real path, so a `cd` or path the policy cannot
+     resolve, a link to a working copy of the same project and running in one pass while it encloses the command;
+     without a sandbox and in read-only mode they are judged as before. Programs whose name is certain and only the
+     folder unknown (`"$M/bin/python"`, `"$(command -v node)"`) are judged by the name, and so are the locks, in any
+     letter case. Code that is unknown (`python3 -c "$X"`) is an uncertain program. Files that Claude Code's sandbox has
+     to leave readable (`~/.zshrc`, `~/.claude*`, the keychains) stay a question in an uncertain place. Replaying the
+     6,983 commands with 419 and 420: 219 questions became 105 (of the 366 once asked, 104 became 37), none is new, and
+     read-only mode asks as often as before (3,994).
+419. **Here-docs are read by the shell's rule, before the grammar** (2026-12-22). tree-sitter-bash ended the body of
+     `<<'E'` at any line that begins with `E`, so in a Python script with `EPS = 1` the next `dd = 2` was the disk tool
+     and refused. `mlc-policy/src/heredoc.rs` cuts the bodies out first; what a shell reads is still judged as commands,
+     by what bash or zsh would run. The grammar also joined lines (`ls`, then `\rm x`; `a | b | c`, then `rm x 2>f`) and
+     did not see the program on the second one: they are parted now.
+420. **Converting files of the workspace is no question** (2026-12-22). `python convert.py` ran and `sips`, `ffmpeg`,
+     `djpeg`, `cwebp` and `afconvert` doing the same in the same sandbox asked (40 commands in four days). They are dev
+     tools now and what they write is checked as what `cp` writes is. A question in workspace-write as before: ImageMagick
+     (its files can be programs), `sips --js`, camera, microphone and speakers, a network address, `-f tee` and a format
+     that is unknown. Read-only mode knows none of them, as before. The denied forms stay denied.
+421. **A turn is as long as its work** (2026-12-22). Chat agents stopped after 64 steps in the middle of their work and
+     waited to be told to go on. 64 (Moderate 32) is now where a turn makes way for a message that waits; with none it
+     goes on to 512 (256), under the same spending limits, loop guards and compaction. And they may look at any number
+     of pictures in it: older ones make room, instead of the ninth going to a helper that was busy 118 times.
+422. **An agent stops what it started** (2026-12-22). `kill` stays locked: it reaches every process of the owner. But a
+     preview server left running stayed for hours and agents asked the owner to end it. `stop_process` lists and ends
+     the agent's own programs through sub-zero, which knows whose a process is; never the loop the agent runs in, never
+     another agent's. The refusal of `kill` names it.

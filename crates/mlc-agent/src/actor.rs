@@ -46,7 +46,10 @@ pub enum AgentCommand {
 pub struct AgentOptions {
     /// Override the model context window (tokens). Default: from `ChatBackend::models()`, else 128k.
     pub context_window: Option<u32>,
-    /// Max model steps (requests) per user turn. Default 64.
+    /// Model steps (requests) after which a turn makes way for a message that waits. Default 64. While nothing waits the
+    /// agent goes on with its work.
+    pub share_steps: u32,
+    /// Max model steps (requests) per user turn, a check against a turn that never ends. Default 512.
     pub max_steps: u32,
     /// Compact when estimated prompt tokens exceed this fraction of the window. Default 0.7.
     pub compact_threshold: f32,
@@ -74,7 +77,8 @@ impl Default for AgentOptions {
     fn default() -> Self {
         Self {
             context_window: None,
-            max_steps: 64,
+            share_steps: 64,
+            max_steps: 512,
             compact_threshold: 0.7,
             repo_map_budget: None,
             auto_commit: true,

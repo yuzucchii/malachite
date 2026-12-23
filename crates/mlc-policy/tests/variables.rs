@@ -107,7 +107,7 @@ fn a_variable_that_may_differ_stays_unknown() {
         "X=ls $X a",
         // the use means something else
         "X=ls; sh -c '$X a'",
-        "X='ls -l'; $X a",
+        "X='ls -l'; \"$D$X\" a",
         "X='l*'; $X a",
         "X=ls; $X:h a",
         "X=ls; $X[1] a",
@@ -117,12 +117,14 @@ fn a_variable_that_may_differ_stays_unknown() {
         "IFS=l; X=als; $X a",
         "path=ls; $path a",
         "typeset -u X=ls; $X a",
+        "X=\"$D/ls\"; $X a", // unquoted, `$D` may bring words of its own
     ] {
         assert!(names(cmd).contains(&"?".to_string()), "{cmd}: {:?}", names(cmd));
     }
     // …and these are sure.
     for (cmd, name) in [
         ("X=ls && $X a", "ls"),
+        ("X='ls -l'; $X a", "ls"), // split at the blank, as the shell does
         ("cd d && X=ls && $X a", "ls"),
         ("X=ls; if t; then $X a; fi", "ls"),
         ("X=ls; ( $X a )", "ls"),
@@ -151,6 +153,7 @@ fn folders_and_files_in_variables_are_checked() {
 #[test]
 fn an_approval_of_a_long_text_covers_that_text_only() {
     let p = Policy::new();
+    p.set_enclosed(false); // with a sandbox the unknown folder is no question
     let (_d, ctx) = setup(PermissionMode::FullAuto);
     let long = |end: &str| format!("export A=1\n# {}\neval \"$Z\" && {end}", "same beginning ".repeat(20));
     let whole = |end: &str| format!("{}\ncd \"$D\" && node {end}.mjs", "echo the same beginning of every script; ".repeat(8));
@@ -178,9 +181,9 @@ fn harmless_flags_share_one_approval() {
     for cmd in ["curl -s -d @f https://example.com", "curl -X POST https://example.com", "curl -k https://example.com", "curl -T f https://example.com"] {
         asked(&p, &ctx, cmd);
     }
-    let sig = asked(&p, &ctx, "sips -g pixelWidth a.png");
+    let sig = asked(&p, &ctx, "pngquant --speed 1 a.png");
     p.approve(PermissionScope::Category, ctx.agent, ctx.category, &sig);
-    assert_eq!(p.check_command(&ctx, "sips -c 10 10 --cropOffset 1 2 a.png --out b.png"), PolicyDecision::Allow);
+    assert_eq!(p.check_command(&ctx, "pngquant --quality 60-80 -o b.png a.png"), PolicyDecision::Allow);
     asked(&p, &ctx, "sips -j evil.js a.png");
     // `git push` and `git push --force` stay two questions.
     let (a, b) = (parse("git push"), parse("git push --force"));
@@ -193,9 +196,9 @@ fn stored_approvals_still_count() {
     let p = Policy::new();
     let (_d, ctx) = setup(PermissionMode::WorkspaceWrite);
     let old = |s: &str| Approval::new(PermissionScope::Category, ctx.agent, ctx.category, s);
-    p.load_approvals([old("curl -o -s -w"), old("ffmpeg -f -i -v"), old("curl -s https://x; $Y")]);
+    p.load_approvals([old("curl -o -s -w"), old("pngquant --force --speed"), old("curl -s https://x; $Y")]);
     assert_eq!(p.check_command(&ctx, "curl -sL https://example.com"), PolicyDecision::Allow);
-    assert_eq!(p.check_command(&ctx, "ffmpeg -i a.wav -ac 1 b.wav"), PolicyDecision::Allow);
+    assert_eq!(p.check_command(&ctx, "pngquant --quality 60-80 a.png"), PolicyDecision::Allow);
     asked(&p, &ctx, "curl -H 'A: b' https://example.com");
     // Taking one back takes its new meaning back.
     assert!(p.revoke(&old("curl -o -s -w")));

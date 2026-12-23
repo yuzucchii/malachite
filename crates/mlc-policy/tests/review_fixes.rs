@@ -75,9 +75,15 @@ fn symlink_commands_ask_and_writes_through_links_are_seen() {
     assert!(is_deny(&r), "{r:?}");
     let r = check(&format!("ln -s {}/auth a", mlc_protocol::paths::data_dir().display()));
     assert!(is_deny(&r), "{r:?}");
-    // Dynamic link sources cannot be analyzed: strict even in FullAuto.
-    let r = p.check_command_in(&ctx(PermissionMode::FullAuto), &d, "ln -s \"$X/y\" z");
+    // A link to a name nobody can tell could be a blocked program: strict even in FullAuto. (Only the folder unknown: a
+    // question where no sandbox bounds the writes; with one see `places.rs`.)
+    let full = ctx(PermissionMode::FullAuto);
+    let r = p.check_command_in(&full, &d, "ln -s \"$X\" z");
     assert!(!is_allow(&r), "{r:?}");
+    p.set_enclosed(false);
+    let r = p.check_command_in(&full, &d, "ln -s \"$X/y\" z");
+    assert!(!is_allow(&r), "{r:?}");
+    p.set_enclosed(true);
     // Links inside the workspace are fine.
     for cmd in ["ln -s src/main.rs main.rs", "ln -s ../links-cmds/x sub/y", "ln -s target"] {
         let r = check(cmd);
@@ -218,8 +224,9 @@ fn renamed_hard_locked_binaries_are_denied() {
 }
 
 #[test]
-fn unresolvable_cd_makes_relative_writes_strict() {
+fn unresolvable_cd_makes_relative_writes_strict_without_a_sandbox() {
     let p = Policy::new();
+    p.set_enclosed(false);
     for mode in [PermissionMode::WorkspaceWrite, PermissionMode::FullAuto] {
         let c = ctx(mode);
         for cmd in [

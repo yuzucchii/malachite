@@ -349,7 +349,15 @@ key-carrying request follows a redirect.
 * `parse(command) -> Vec<SimpleCommand { argv, redirects, env }>` uses **tree-sitter-bash**.
   It walks pipelines, lists, subshells, `$(…)`, backticks, `sh|bash|zsh -c '…'` (recursively),
   `env`/`nohup`/`time`/`nice`/`command`/`exec`/`xargs`/`timeout` wrappers, and `find -exec`/`-delete`.
-  argv0 is normalized by basename (`/bin/rm` → `rm`). A dynamic command name (`$X`) or a parse error → Ask.
+  argv0 is normalized by basename (`/bin/rm` → `rm`). A dynamic command name (`$X`) or a parse error → Ask, unless the
+  name is certain: a variable set in the same command (`vars.rs`), a program in an unknown folder (`"$D/bin/python"`),
+  `"$(command -v python3)"`, the harness's own `"$CHROME_PATH"`. The locks go by the same name (`"$D/rm"` is denied), in
+  any letter case (`/bin/RM` is `rm` on this disk).
+  Here-docs are cut out before the grammar sees the text (`heredoc.rs`, by the shell's rule: only a line that *is* the
+  delimiter ends one, and one opened in `<(…)` ends with it). A body is data unless a shell reads it (`bash <<'E'`,
+  `cat <<'E' | sh`, `{ bash; } <<'E'`); of an unquoted one the `$(…)` count as commands. Everything a shell gets as stdin
+  is read, since zsh runs all of it and Claude Code's commands run in the owner's shell. Where the lexer is not sure it
+  says so, which is a parse error. `tests/heredocs.rs` runs such texts in bash and zsh and compares.
 * `Policy` (Arc, Send+Sync): `check_command(&CommandCtx, &str) -> PolicyDecision` and
   `check_write(&CommandCtx, &Path)`. `CommandCtx { agent, category, workdir, mode }`.
   * **Blocked commands (Deny, can't be approved; docs/specs/autonomy.md §4):** one table, `mlc_protocol::locks::
@@ -366,11 +374,20 @@ key-carrying request follows a redirect.
     and custom blocks are `Class::Locked`: no rule relaxes them, they can't be approved, and they deny in FullAuto.
     Copying or linking a blocked binary is denied too. `RuleSet::{blocked, blocked_line, validate_blocks, lock_rows}`,
     `Policy::{is_blocked, set_rules}` (takes effect at once).
-  * Read-only tools, common dev tools (cargo, npm/pnpm/yarn/bun, node, python/uv/pip, go, make,
+  * Read-only tools, common dev tools (cargo, npm/pnpm/yarn/bun, node, python/uv/pip, go, make, sips, ffmpeg,
     git (non-destructive subcommands), rg, ls, cat, sed, …) and writes inside `workdir` → Allow in
     `WorkspaceWrite`/`FullAuto`. In `ReadOnly`, only read-only commands are allowed. Destructive git
     (`push --force`, `reset --hard`, `clean -f`), writes outside workdir, and unknown binaries → Ask.
-    In `FullAuto`, Ask becomes Allow; Deny stays Deny.
+    In `FullAuto`, Ask becomes Allow, except a *strict* one; Deny stays Deny.
+  * **An uncertain place is no question, an uncertain program is** (DECISIONS 418). While the sandbox encloses the
+    commands (`Policy::set_enclosed`, set by the daemon from `DaemonConfig::enclosed`), a `cd` or path that cannot be
+    resolved, a link to another working copy of the project and a dev tool run in one pass in `WorkspaceWrite` and
+    `FullAuto`: Seatbelt bounds writes by the real path (`tests/places.rs` runs them). Still asked: a certain place
+    outside the workspace, `.git/hooks`, `.mcp.json` and `.claude/` after an unknown `cd` (also when the unknown folder is
+    itself `.git` or `.claude`) or through a link, and a link or copy whose file name is unknown (it could be a blocked
+    program). Without a sandbox, and in `ReadOnly`, nothing of this passes; `ReadOnly` also asks for every program in an
+    unknown folder. Claude Code's profile has to leave some secrets readable (`OPEN_TO_CLAUDE`: `~/.zshrc`, `~/.claude*`,
+    the keychains), so a command that names one of them in an unknown place is asked in every mode.
   * **Signatures:** `argv0 [subcommand] [sorted flags]`, e.g. `cargo test`, `git commit -m`.
     Approvals are keyed on the signature and the scope (`Agent`/`Category`/`Global`), so approving
     "always" means you are never asked again. `approve()`, `revoke()`, `load_approvals(iter)`.
@@ -503,14 +520,14 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   + spec prompt + (after it) the repo map the preset allows (announced as `Part::ContextInjected`) + transcript + the
   preset's tools, with `extras` (speed, key slot, route, cache markers) and `session_key` = the agent id. Stream into a
   `Streaming` assistant message (deltas → `Event::MessageDelta`). Every tool call goes through the guard
-  (`before_call`, `after_call`, `clip_result`), then `ToolCall`/`ToolResult` parts; loop until `EndTurn` (max 64
-  steps, 32 for Moderate). Auto-commit after the turn if anything changed (`Part::Commit`). The turn's numbers go to
+  (`before_call`, `after_call`, `clip_result`), then `ToolCall`/`ToolResult` parts; loop until `EndTurn`. After 64
+  steps (Moderate: 32) a turn makes way for a waiting message; while none waits it goes on, up to 512 (256). Auto-commit after the turn if anything changed (`Part::Commit`). The turn's numbers go to
   `AgentEnv::record_stats` (`AgentStats`).
 * **Guardrails, context and compaction** (docs/specs/providers.md §7–§9, DECISIONS 205–209):
   * `preset.rs`: the system prompt per `GuardrailPreset` from `prompts/{basic,moderate}.md` (`@@name` segments, chat
     and `_external` variants for Claude Code); High adds `guide::harness_guide()` (`prompts/high/*.md`, one stable
     block). A pure function of its inputs, so providers can cache it.
-  * `guard.rs`: `CORE_TOOLS` (always offered), `tools_for(eff, defs)`, `max_steps`, `repair_arguments` (lenient JSON
+  * `guard.rs`: `CORE_TOOLS` (always offered), `tools_for(eff, defs)`, `steps`, `repair_arguments` (lenient JSON
     for small models), `before_call` / `after_call` (read before edit, workspace bounds, 400 KiB write limit, loop
     refusal, nudges), `clip_result`. Basic only counts. Not used for Claude Code agents.
   * `inject.rs`: `InjectCache` (the static prompt, rebuilt only when its inputs change), `repo_map_budget` and
@@ -537,7 +554,9 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
     nobody can look at it. `question` and `pages` parameters; over 200 MB refused by size (`fs_size`). A delivered
     message's attachments go the same way for both loops (`attachments_for_turn`); text attachments share 24,000
     characters; files the request has no bytes left for go to the helper. Old media becomes a note
-    (`history_note`) and is never re-sent; compaction counts media by its `tokens`.
+    (`history_note`) and is never re-sent; within a turn older media makes room for newer (`make_room`); compaction counts media by its `tokens`.
+  * `tools/process.rs`: `stop_process` ends (or lists) programs the agent left running, through sub-zero
+    (`mlc-daemon/src/processes.rs`; DECISIONS 422). `kill` stays locked and its refusal names this tool.
   * `limits.rs` (docs/specs/usage.md §4): meters (`ChatEvent::Meter`) go to `AgentEnv::record_meter`. A rate limit
     with a hint over 120 s, or any refusal after this turn's windows said `rejected`, ends the turn Complete with
     a notice ("Paused: Claude's 5-hour limit. Resumes at 2:00 pm.") and calls `AgentEnv::limit_reached`; no retries
@@ -700,7 +719,7 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   5 minutes) give `deadline_ms`; changing them measures pending prompts from the change. A 15 s sweeper takes the
   recommended option (`resolve_permission_by_timeout`, `plans::answer_by_timeout`, `decided_by_timeout`, never in the
   deny memo). `WaitForMe` clears one prompt's deadline. `gate.rs`: a call still waiting after
-  `approvals.detach_after` (2 min) answers `HELD: …` and a later allow sends "run it now" with a one-use ticket (1 h).
+  `approvals.detach_after` (2 min) answers `HELD: …` and a later allow sends the whole call with a one-use ticket (1 h).
   `agent.<id>.plans` = `ask|next|always` approves plans ahead (still posted as cards).
 * Attachments (`attachments.rs`, C4): `AddAttachment` stores a picked file or pasted bytes under
   `<data>/attachments/<2 hex>/<id>`, where the id is BLAKE3 (derive-key mode) of the name and the content

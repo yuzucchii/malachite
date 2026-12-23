@@ -127,6 +127,7 @@ impl Core {
     pub fn new(cfg: DaemonConfig, store: Store, policy: Policy, auth: AuthManager, backends: HashMap<ProviderId, Backend>) -> Self {
         let (bus, _) = broadcast::channel(cfg.bus_capacity.max(16));
         let (shutdown_tx, _) = watch::channel(false);
+        policy.set_enclosed(cfg.enclosed());
         Self {
             cfg,
             store,
@@ -822,6 +823,89 @@ mod tests {
         m.parts[0] = Part::Reasoning { text: "old row".into() };
         scrub_reasoning(&mut m);
         assert_eq!(m.parts, vec![Part::Text { text: "hello world".into() }]);
+    }
+
+    /// An uncertain place is no question only where the sandbox encloses the command (docs/ARCHITECTURE.md, mlc-policy).
+    #[test]
+    fn the_policy_knows_whether_there_is_a_sandbox() {
+        for sandbox in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = crate::config::DaemonConfig { sandbox, ..crate::config::DaemonConfig::with_data_dir(dir.path()) };
+            let store = mlc_store::Store::open(cfg.db_path()).unwrap();
+            let auth = mlc_auth::AuthManager::new(vec![], std::sync::Arc::new(mlc_auth::MemoryTokenStore::new()));
+            let enclosed = cfg.enclosed();
+            assert!(sandbox || !enclosed);
+            let core = super::Core::new(cfg, store, mlc_policy::Policy::new(), auth, Default::default());
+            let ctx = mlc_policy::CommandCtx {
+                agent: AgentId::new(),
+                category: CategoryId::new(),
+                workdir: dir.path().join("w"),
+                mode: PermissionMode::FullAuto,
+            };
+            let decision = core.policy.check_command(&ctx, "cd \"$D\" && echo x > y");
+            assert_eq!(decision == mlc_policy::PolicyDecision::Allow, enclosed, "sandbox {sandbox}: {decision:?}");
+        }
+    }
+
+    /// Claude Code's own shell runs in a wider profile than the daemon's commands. It keeps writes out of another agent's
+    /// working copy just the same, through a link, a hard link or a folder nobody could tell before.
+    #[test]
+    fn claude_codes_profile_encloses_uncertain_places() {
+        if !crate::config::DaemonConfig::default().enclosed() {
+            eprintln!("sandbox-exec not available; skipping");
+            return;
+        }
+        // In the build directory: under `$TMPDIR` and `/tmp` every profile allows writes.
+        let base = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, other) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("f"), "theirs").unwrap();
+        let profile = mlc_claude_code::claude_profile(&mlc_claude_code::ClaudeSandbox { workdir: work.clone(), ..Default::default() });
+        let run = |script: &str| {
+            let script = script.replace("OTHER", &other.display().to_string());
+            let mut c = std::process::Command::new(mlc_claude_code::sandbox::SANDBOX_EXEC);
+            c.args(["-p", &profile, "/bin/bash", "-c", &script]).current_dir(&work).output().unwrap()
+        };
+        assert!(run("echo mine > own").status.success() && work.join("own").exists(), "the profile lets the agent work");
+        for script in [
+            "cd \"$(dirname OTHER/f)\" && echo mine > new",
+            "cd \"$(dirname OTHER/f)\" && echo mine > f",
+            "ln -s OTHER/f l1; echo mine > l1",
+            "ln OTHER/f l2; echo mine > l2; cat l2 > /dev/null; false",
+            "ln -s OTHER l3; echo mine > l3/new",
+        ] {
+            let out = run(script);
+            assert!(!out.status.success(), "{script}: {out:?}");
+            assert_eq!(std::fs::read_to_string(other.join("f")).unwrap(), "theirs", "{script}");
+            assert!(!other.join("new").exists(), "{script}");
+        }
+    }
+
+    /// What Claude Code's profile cannot close is what the policy asks about (`OPEN_TO_CLAUDE`), and nothing else is open.
+    #[test]
+    fn the_policy_guards_what_claude_codes_profile_leaves_open() {
+        let home = std::path::PathBuf::from("/Users/somebody");
+        let open: Vec<&str> = mlc_policy::HOME_SECRETS
+            .iter()
+            .copied()
+            .filter(|name| {
+                let secret = home.join(name);
+                let profile = mlc_claude_code::claude_profile(&mlc_claude_code::ClaudeSandbox {
+                    workdir: "/w".into(),
+                    home: Some(home.clone()),
+                    deny_paths: vec![secret.clone()],
+                    ..Default::default()
+                });
+                let denied = profile.rsplit_once("(deny file-read* file-write*").map(|(_, d)| d).unwrap_or("");
+                !denied.contains(&format!("{:?}", secret.display().to_string()))
+            })
+            .collect();
+        for name in &open {
+            assert!(mlc_policy::OPEN_TO_CLAUDE.iter().any(|o| name.starts_with(o)), "{name} is open to a Claude Code agent and the policy does not know");
+        }
+        assert!(open.contains(&".zshrc") && !open.contains(&".ssh"), "{open:?}");
     }
 
     /// A turn that ends between two running ones moves both (docs/specs/live-turn.md §3): what clients hear, what is stored

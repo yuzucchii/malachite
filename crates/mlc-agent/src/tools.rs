@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// Every tool name, in a stable order.
 pub const ALL_TOOLS: &[&str] = &[
-    "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "run_code", "search_symbols", "grep", "repo_map",
+    "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "run_code", "stop_process", "search_symbols", "grep", "repo_map",
     "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
     "finish_task", "delegate",
     // memory (docs/specs/memory-retrieval.md)
@@ -40,7 +40,7 @@ pub const MEMORY_TOOLS: &[&str] = &["memory_search", "memory_get", "memory_write
 /// its own Read cannot open (attachment handles, audio, office files): a helper
 /// reads those ([`EXTERNAL_READ_FILE`]).
 pub const EXTERNAL_TOOLS: &[&str] = &[
-    "read_file", "delete_file", "run_code", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
+    "read_file", "delete_file", "run_code", "stop_process", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
     "memory_search", "memory_get", "memory_write",
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
@@ -54,6 +54,8 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
 /// `run_code`: programs in a scratchpad.
 mod code;
 pub use code::{SCRATCH_CODE_DIR, SCRATCH_DIR};
+/// `stop_process`: programs the agent left running.
+mod process;
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
 mod merge;
 
@@ -143,13 +145,14 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
             "List a directory of your workspace (non-recursive). Directories end with '/'. Use repo_map for a project overview.",
             obj(json!({ "path": {"type": "string", "description": "Directory relative to the workspace root. Default '.'."} }), &[])),
         def("bash",
-            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Scripts go through run_code: inline code (`python -c`, here-docs) `eval` and a program or `cd` target the policy cannot read (`$(…)`, a variable not set in the same command) wait for approval here. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command.",
+            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Scripts go through run_code: inline code (`python -c`, here-docs), `eval` and a program the policy cannot name (`\"$X\"`, with `X` not set in the same command) may wait for approval here. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command, or stop it later with stop_process.",
             obj(json!({
                 "command": {"type": "string", "description": "The command line."},
                 "cwd": {"type": "string", "description": "Working directory relative to the workspace root. Default '.'."},
                 "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_BASH_TIMEOUT_S, "description": "Timeout in seconds. Default 120."}
             }), &["command"])),
         code::def_run_code(),
+        process::def_stop_process(),
         def("search_symbols",
             "Fuzzy-search code symbols (functions, types, methods…) in the project index. Returns path:line, kind and signature.",
             obj(json!({
@@ -482,6 +485,7 @@ pub(crate) async fn run_tool(
         "list_channels" => list_channels(env, ctx).await,
         "read_channel" => read_channel(env, ctx, &input).await,
         "post_message" => post_message(env, ctx, &input).await,
+        "stop_process" => process::run(env, ctx, &input).await,
         "commit" => commit(env, ctx, &input).await,
         "vcs_status" => vcs_status(env, ctx).await,
         "vcs_diff" => vcs_diff(env, ctx, &input).await,
@@ -828,8 +832,20 @@ async fn bash(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut
     let cwd = resolve_path(&ctx.workdir, opt_s(input, "cwd").unwrap_or("."))?.abs;
     // Judged in the directory it runs in (`cd ..`-free escapes like `touch ../x`).
     let decision = env.check_command_in(ctx, &cwd, &command).await;
+    if let PolicyDecision::Ask { signature, .. } = &decision
+        && let Some(tool) = tool_as_program(signature)
+    {
+        return Err(format!("Not run: `{tool}` is one of your tools, not a shell command. Call the tool."));
+    }
     authorize(env, ctx, decision, PermissionSubject::Command { command: command.clone(), cwd: cwd.clone() }, ui).await?;
     execute(env, ctx, command, cwd, timeout_of(input)).await
+}
+
+/// A tool of the harness written as a shell command (`vcs_status`): the owner would be asked about a program that does
+/// not exist. (`commit` or `outline` may be a real program; a name with `_` is ours.)
+fn tool_as_program(signature: &str) -> Option<&str> {
+    let programs = signature.split(" && ").filter_map(|s| s.split_whitespace().next());
+    programs.map(|p| p.trim_start_matches("mcp__malachite__")).find(|p| p.contains('_') && ALL_TOOLS.contains(p))
 }
 
 fn timeout_of(input: &Value) -> u64 { opt_u(input, "timeout_secs").unwrap_or(DEFAULT_BASH_TIMEOUT_S).clamp(1, MAX_BASH_TIMEOUT_S) }
@@ -966,6 +982,17 @@ async fn resolve_room(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> Resu
     let th_arg = opt_s(input, "thread");
     if ch_arg.is_none() && th_arg.is_none() { return Ok((ctx.room, "your room".into())); }
     let listing = env.list_channels(ctx).await.map_err(|e| format!("{e:#}"))?;
+    // A forum post given as the channel: the rooms of a forum are known by their titles.
+    if let (Some(arg), None) = (ch_arg, th_arg) {
+        let a = arg.trim().trim_start_matches('#');
+        let by_id = a.parse::<ThreadId>().ok();
+        let mut posts = listing.iter().flat_map(|l| l.threads.iter().map(move |t| (l, t))).filter(|(_, t)| Some(t.id) == by_id || t.title.eq_ignore_ascii_case(a));
+        if !listing.iter().any(|l| l.channel.name.eq_ignore_ascii_case(a))
+            && let (Some((l, t)), None) = (posts.next(), posts.next())
+        {
+            return Ok((Room::thread(l.channel.id, t.id), format!("{} / \"{}\"", l.channel.name, t.title)));
+        }
+    }
     let chan = match ch_arg {
         Some(arg) => {
             let a = arg.trim().trim_start_matches('#');

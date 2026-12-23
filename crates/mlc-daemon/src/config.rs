@@ -203,6 +203,10 @@ impl DaemonConfig {
     /// Root of the sandbox's private state (tool caches, per-workdir `$TMPDIR`).
     pub fn sandbox_state_dir(&self) -> PathBuf { self.data_dir.join("sandbox") }
 
+    /// Does Seatbelt enclose everything that agents run: the daemon's commands, `claude` and the ADK runners? The switches
+    /// are [`Self::sandbox`] and `MLC_CLAUDE_SANDBOX=0`.
+    pub fn enclosed(&self) -> bool { self.sandbox && mlc_policy::sandbox::sandbox_available() && mlc_claude_code::sandbox::sandbox_default() }
+
     /// The `mlc` binary path used for Claude Code's MCP bridge.
     pub fn resolved_mlc_binary(&self) -> PathBuf {
         if let Some(p) = &self.mlc_binary {

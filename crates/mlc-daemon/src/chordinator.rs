@@ -291,7 +291,7 @@ pub(crate) async fn ensure(core: &Arc<Core>, category: CategoryId) -> RpcResult<
 }
 
 /// "3 min ago" style age of `ms`.
-fn ago(ms: Millis) -> String {
+pub(crate) fn ago(ms: Millis) -> String {
     let s = now_ms().saturating_sub(ms) / 1000;
     match s {
         0..=59 => "just now".into(),

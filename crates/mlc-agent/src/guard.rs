@@ -33,13 +33,14 @@ pub const CORE_TOOLS: &[&str] = &[
 
 const EXPLORE_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "search_symbols", "outline", "repo_map"];
 const EDIT_TOOLS: &[&str] = &["edit_file", "write_file", "delete_file"];
-const RUN_TOOLS: &[&str] = &["bash", "run_code"];
+const RUN_TOOLS: &[&str] = &["bash", "run_code", "stop_process"];
 const WEB_TOOLS: &[&str] = &["web_search", "web_fetch"];
 
 /// A `write_file` above this is refused for guided presets: small models that rewrite a whole big file lose parts of it.
 const MAX_WRITE_BYTES: usize = 400 * 1024;
-/// Moderate runs at most this many model steps per turn, whatever the configured default.
-const MODERATE_MAX_STEPS: u32 = 32;
+/// Moderate makes way for a waiting message after this many model steps, and runs at most this many per turn, whatever
+/// the configured defaults.
+const MODERATE_STEPS: (u32, u32) = (32, 256);
 /// The same call this many times in a row is refused (the third time).
 const LOOP_IN_A_ROW: usize = 3;
 /// The same call this many times in one turn is refused and counted as a loop.
@@ -171,11 +172,12 @@ fn preset_subset(eff: &EffectiveTuning, defs: Vec<ToolDef>) -> Vec<ToolDef> {
         .collect()
 }
 
-/// Model steps per turn for this preset (`default` is [`crate::AgentOptions::max_steps`]).
-pub(crate) fn max_steps(eff: &EffectiveTuning, default: u32) -> u32 {
+/// Model steps of a turn for this preset: after how many it makes way for a waiting message, and how many it may have at
+/// most ([`crate::AgentOptions::share_steps`], [`crate::AgentOptions::max_steps`]).
+pub(crate) fn steps(eff: &EffectiveTuning, opts: &crate::AgentOptions) -> (u32, u32) {
     match eff.preset {
-        GuardrailPreset::Moderate => default.min(MODERATE_MAX_STEPS),
-        GuardrailPreset::Basic | GuardrailPreset::High => default,
+        GuardrailPreset::Moderate => (opts.share_steps.min(MODERATE_STEPS.0), opts.max_steps.min(MODERATE_STEPS.1)),
+        GuardrailPreset::Basic | GuardrailPreset::High => (opts.share_steps, opts.max_steps),
     }
 }
 
@@ -852,10 +854,11 @@ mod tests {
 
     #[test]
     fn step_budget() {
-        assert_eq!(max_steps(&eff(GuardrailPreset::Basic), 60), 60);
-        assert_eq!(max_steps(&eff(GuardrailPreset::Moderate), 60), 32);
-        assert_eq!(max_steps(&eff(GuardrailPreset::Moderate), 10), 10);
-        assert_eq!(max_steps(&eff(GuardrailPreset::High), 60), 60);
+        let opts = |share_steps, max_steps| crate::AgentOptions { share_steps, max_steps, ..Default::default() };
+        assert_eq!(steps(&eff(GuardrailPreset::Basic), &opts(60, 600)), (60, 600));
+        assert_eq!(steps(&eff(GuardrailPreset::Moderate), &opts(60, 600)), (32, 256));
+        assert_eq!(steps(&eff(GuardrailPreset::Moderate), &opts(60, 10)), (32, 10));
+        assert_eq!(steps(&eff(GuardrailPreset::High), &opts(60, 600)), (60, 600));
     }
 
     #[test]

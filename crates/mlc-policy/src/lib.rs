@@ -21,10 +21,12 @@
 //! (hard locks, credential paths) always stays `Deny`. *Strict* asks — commands
 //! that cannot be analyzed statically (`$X`, `$(…)` as a command name, dynamic
 //! `sh -c`, syntax errors), writes to protected system/dotfile locations, and
-//! explicit `ask` rules — are asked even in `FullAuto`.
+//! explicit `ask` rules — are asked even in `FullAuto`. An uncertain *place* is
+//! no question while the sandbox encloses the commands ([`Policy::set_enclosed`]).
 
 pub mod browsers;
 mod classify;
+mod heredoc;
 pub mod parse;
 mod pathutil;
 mod policy;
@@ -41,7 +43,7 @@ pub mod media;
 pub use classify::is_hard_locked;
 pub use mlc_protocol::{AgentId, CategoryId, PermissionMode, PermissionScope, PolicyDecision};
 pub use parse::{parse, parse_full, Parsed, Redirect, RedirectKind, SimpleCommand};
-pub use pathutil::{is_secret_path, normalize as normalize_path, secret_dirs};
+pub use pathutil::{is_secret_path, normalize as normalize_path, secret_dirs, HOME_SECRETS, OPEN_TO_CLAUDE};
 pub use policy::{Analysis, Approval, CommandCtx, Need, Policy, SIGNATURE_SEPARATOR};
 pub use rules::{Blocked, DefaultsTable, Rule, RuleDecision, RuleSet, RulesError};
 pub use sandbox::{exec, exec_guarded, ExecError, ExecOutput, ExecRequest};

@@ -316,7 +316,8 @@ Claude Code agents get a short variant (`method_external`): their CLI has its ow
   `write_file` over a path that exists but was never read refused once (a path that is not on disk is a new file and
   goes through); a path outside the workspace refused; a `write_file` over 400 KiB refused; loop detection (the same call
   a third time in a row, or a fifth time in one turn, is refused with "change approach" and counted as a loop; a
-  call that failed twice gets a nudge appended to its result); at most 32 model steps per turn; tool results cut to
+  call that failed twice gets a nudge appended to its result); a turn makes way for a waiting message after 32 model
+  steps (the others: 64) and has at most 256 (the others: 512); tool results cut to
   `tool_result_chars` (3,000), head and tail kept. And the cheapest context: a tiny cached prefix, no repository map up
   front (the agent asks for it with `repo_map` and `outline`), at most 24 raw messages of history plus the rolling
   summary. **Differs:** committing a unit of work and the final summary are prompt rules (rules 6 and 9), not checks
