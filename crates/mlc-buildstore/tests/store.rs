@@ -249,6 +249,49 @@ fn a_folder_that_changes_while_it_is_packed_stays() {
     assert_eq!(store.totals().unwrap().distinct, 0);
 }
 
+/// Turn one byte around in the middle of every file of pieces.
+fn spoil(store: &Path) {
+    let mut some = false;
+    for f in std::fs::read_dir(store.join("pieces")).unwrap() {
+        let path = f.unwrap().path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        std::fs::write(&path, bytes).unwrap();
+        some = true;
+    }
+    assert!(some);
+}
+
+#[test]
+fn a_folder_stays_when_what_was_stored_does_not_read_back() {
+    // What was just written.
+    let p = place();
+    build(&p.folder);
+    let before = look(&p.folder);
+    let store = Store::open(&p.store).unwrap();
+    let out = store.pack(&job(&p.folder), &|s| {
+        if s == Step::Written {
+            spoil(&p.store);
+        }
+        true
+    });
+    assert!(matches!(out, Err(Error::Damaged { .. })));
+    assert_eq!((store.has(&p.folder).unwrap(), look(&p.folder)), (false, before));
+
+    // What another pack had stored, and this one relies on.
+    let p = place();
+    let other = p.folder.with_file_name("other");
+    build(&p.folder);
+    build(&other);
+    let before = look(&other);
+    let store = Store::open(&p.store).unwrap();
+    put_away(&store, &p.folder);
+    spoil(&p.store);
+    assert!(matches!(store.pack(&job(&other), &|_| true), Err(Error::Damaged { .. })));
+    assert_eq!((store.has(&other).unwrap(), look(&other)), (false, before));
+}
+
 #[test]
 fn stopping_at_any_step_changes_nothing() {
     let p = place();
