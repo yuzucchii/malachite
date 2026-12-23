@@ -415,7 +415,7 @@ impl Core {
             return Err(already());
         }
         let state = self.effective_state(&target);
-        if !state.lifecycle().is_online() {
+        if !self.can_take(&target, &state) {
             return Err(RpcError::new(
                 ErrorCode::Conflict,
                 format!("{at} is {}: bring it online with agent_on first", state.lifecycle().label()),

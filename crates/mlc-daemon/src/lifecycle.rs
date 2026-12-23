@@ -215,7 +215,8 @@ impl Core {
 
     /// Agents with a running actor that count against the cap (not
     /// built-in, not at work for a workflow, whose own limits count; online or in error), excluding `except`, each with whether
-    /// it may be evicted (idle or in error, nothing waiting in its mailbox).
+    /// it may be evicted (idle or in error, nothing waiting in its mailbox,
+    /// no request of its parent open: that one may wait for a limit).
     pub(crate) fn counted_online(&self, except: Option<AgentId>) -> Vec<(AgentInfo, bool)> {
         let rts: Vec<_> = self.agents.read().values().cloned().collect();
         rts.iter()
@@ -223,7 +224,7 @@ impl Core {
             .map(|rt| (rt.handle.info(), rt.handle.has_pending_input()))
             .filter(|(i, _)| (i.state.lifecycle().is_online() || i.state.lifecycle() == Lifecycle::Error) && !is_builtin(i) && !crate::workflow::room::works(self, i))
             .map(|(i, pending)| {
-                let evictable = !pending && i.state.lifecycle() != Lifecycle::Busy;
+                let evictable = !pending && i.state.lifecycle() != Lifecycle::Busy && !crate::spawn::has_requests(i.id);
                 (i, evictable)
             })
             .collect()
@@ -274,6 +275,7 @@ impl Core {
             if self
                 .agent_rt(info.id)
                 .is_some_and(|rt| rt.handle.has_pending_input() || rt.handle.info().state.lifecycle() == Lifecycle::Busy)
+                || crate::spawn::has_requests(info.id)
             {
                 continue;
             }
@@ -395,6 +397,27 @@ impl Core {
             self.deliver_existing(&info, m);
         }
         Ok(AgentSwitch { status: self.status_entry(&info), outcome: SwitchOutcome::Done { evicted } })
+    }
+
+    /// Bring an agent in error whose actor is gone back for the message that was kept for it
+    /// ([`crate::usage::keep`]). When that does not work `room`, where it was written, is told why.
+    pub(crate) fn revive(&self, id: AgentId, room: Room) {
+        let Some(core) = self.handle() else { return };
+        tokio::spawn(async move {
+            let why = match core.agent_on(&AgentRef::Id { id }, None).await {
+                Ok(AgentSwitch { outcome: SwitchOutcome::Refused { reason }, .. }) => reason,
+                // (Somebody else may have brought it back just before the message was kept.)
+                Ok(_) => return crate::usage::came_online(&core, id),
+                Err(e) => e.message,
+            };
+            let Ok(info) = core.agent_info(id) else { return };
+            if core.is_shutting_down() {
+                return;
+            }
+            let at = at(&info);
+            let text = format!("{at} could not be brought back: {why}. The message is kept: {at} gets it when it is back. Another message to it tries again, and so does `/agent on {at}`.");
+            core.publish(Event::MessageCreated(text_message(info.category, room, Author::System, &text)));
+        });
     }
 
     /// `AgentOff`: take an agent offline (see the module docs).

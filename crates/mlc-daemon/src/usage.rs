@@ -38,7 +38,7 @@ mod caps;
 mod early;
 mod holds;
 
-pub(crate) use holds::{came_online, conversation_cleared, goes_on, park, withdraw};
+pub(crate) use holds::{came_online, conversation_cleared, goes_on, keep, park, withdraw};
 
 /// A provider account: the provider and [`SUBSCRIPTION`] or the key slot.
 type Key = (ProviderId, String);

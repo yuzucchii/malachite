@@ -159,7 +159,7 @@ impl Daemon {
         let backends = backends::build_backends(&cfg, &auth, &backends::load_custom(&store));
 
         let socket = cfg.socket.clone();
-        let core = Arc::new(Core::new(cfg, store, policy, auth, backends));
+        let core = Core::new(cfg, store, policy, auth, backends).shared();
         ops::load_categories(&core).await?;
 
         // ── socket ──

@@ -52,6 +52,8 @@ pub(crate) struct AgentRt {
 }
 
 pub(crate) struct Core {
+    /// This very daemon, for work that goes on in a task of its own ([`Core::shared`]).
+    me: std::sync::Weak<Core>,
     pub cfg: DaemonConfig,
     pub store: Store,
     pub policy: Policy,
@@ -128,6 +130,7 @@ impl Core {
         let (bus, _) = broadcast::channel(cfg.bus_capacity.max(16));
         let (shutdown_tx, _) = watch::channel(false);
         Self {
+            me: Default::default(),
             cfg,
             store,
             policy,
@@ -155,6 +158,12 @@ impl Core {
             usage: Default::default(),
         }
     }
+
+    /// The core as every part of the daemon holds it, which knows itself ([`Core::handle`]).
+    pub fn shared(self) -> Arc<Self> { Arc::new_cyclic(|me| Self { me: me.clone(), ..self }) }
+
+    /// This very daemon, for work that goes on in a task of its own. None while it is being dropped.
+    pub fn handle(&self) -> Option<Arc<Self>> { self.me.upgrade() }
 
     pub fn is_shutting_down(&self) -> bool { self.shutting_down.load(Ordering::SeqCst) }
 
@@ -509,20 +518,6 @@ impl Core {
             crate::tuning::attach_meta(self, a);
         }
         Ok(out)
-    }
-
-    /// Online agents living in `room` (busy or idle). An agent in error
-    /// receives nothing until `/agent on` retries it.
-    pub fn live_agents_in_room(&self, room: Room) -> Vec<Arc<AgentRt>> {
-        self.agents
-            .read()
-            .values()
-            .filter(|rt| rt.handle.is_alive() && {
-                let info = rt.handle.info();
-                info.room == room && info.state.lifecycle().is_online()
-            })
-            .cloned()
-            .collect()
     }
 
     pub fn backend(&self, provider: &ProviderId) -> Option<Backend> { self.backends.read().get(provider).cloned() }

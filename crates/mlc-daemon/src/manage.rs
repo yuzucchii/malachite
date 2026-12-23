@@ -214,6 +214,7 @@ pub(crate) async fn delete_message(core: &Arc<Core>, id: MessageId) -> RpcResult
         }
     }
     core.erase_message(id)?;
+    crate::spawn::request_deleted(core, id);
     // The dispatch ledger keeps the message: a turn still answering it must
     // not hand it to an agent it already reached (bounded, ids never return).
     core.publish(Event::MessageDeleted { id, category: msg.category, room: msg.room });

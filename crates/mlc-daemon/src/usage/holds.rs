@@ -206,8 +206,8 @@ pub(crate) fn goes_on(core: &Core, agent: AgentId) -> Option<Option<Duration>> {
 }
 
 /// Nobody waits for `messages` any more: the hold of `agent` does not hand them over when it ends, and (`paused`) the
-/// agent is not told to go on with the turn that stopped there. The hold itself stays.
-pub(crate) fn withdraw(core: &Core, agent: AgentId, messages: &[MessageId], paused: bool) {
+/// agent is not told to go on with the turn that stopped there. The hold itself stays. False: none of it waited.
+pub(crate) fn withdraw(core: &Core, agent: AgentId, messages: &[MessageId], paused: bool) -> bool {
     let changed = {
         let mut g = inner(core);
         let mut changed = paused && g.owed.remove(&agent);
@@ -237,6 +237,7 @@ pub(crate) fn withdraw(core: &Core, agent: AgentId, messages: &[MessageId], paus
         persist(core, agent);
         publish_agent(core, agent);
     }
+    changed
 }
 
 /// The conversation of `agent` was cleared: the turn a hold stopped is gone with it, and so are the messages that were
@@ -570,7 +571,8 @@ fn wakes(core: &Core, agent: AgentId) -> bool {
 /// The agent's actor runs and may start a turn now (not while mlcd is quiesced).
 fn takes(core: &Core, agent: AgentId) -> Option<Arc<crate::core::AgentRt>> {
     let rt = core.agent_rt(agent).filter(|rt| rt.handle.is_alive())?;
-    (!crate::quiesce::is_quiesced(core) && rt.handle.info().state.lifecycle().is_online()).then_some(rt)
+    let info = core.agent_info(agent).ok()?;
+    (!crate::quiesce::is_quiesced(core) && core.can_take(&info, &info.state)).then_some(rt)
 }
 
 /// Clear the agent's hold; tell it to continue when its work stopped there; deliver what was parked, in order.
@@ -603,6 +605,10 @@ fn resume_agent(core: &Core, agent: AgentId, why: Ended) {
     let Ok(info) = core.agent_info(agent) else { return };
     core.publish_meta(agent);
     let Some(rt) = rt else {
+        // In error, with its actor gone: the messages bring it back.
+        if !hold.queued.is_empty() && core.can_take(&info, &core.effective_state(&info)) {
+            return core.revive(agent, info.room);
+        }
         if owed || !hold.queued.is_empty() {
             post(core, info.category, info.room, &offline_notice(&info.spec.name, why, owed, hold.queued.len()));
             tracing::info!(agent = %agent, queued = hold.queued.len(), owed, "usage: hold ended while the agent is offline; kept for when it comes online");
@@ -675,6 +681,20 @@ pub(crate) fn came_online(core: &Core, agent: AgentId) {
         redeliver(core, &info, *id, parked.iter().find(|p| p.message == *id));
     }
     tracing::info!(agent = %agent, queued = later.len(), owed, "usage: the agent came online and continues after its hold");
+}
+
+/// Keep `msg` for an agent whose actor is gone, until it comes online ([`came_online`]).
+pub(crate) fn keep(core: &Core, agent: AgentId, msg: &Message, text: &str, role: &MentionRole, mentioned: &[MentionedAgent], memory: &[MemoryId]) {
+    {
+        let mut g = inner(core);
+        let later = g.later.entry(agent).or_default();
+        if later.contains(&msg.id) {
+            return;
+        }
+        later.push(msg.id);
+        g.parked.entry(agent).or_default().push(Parked { message: msg.id, text: text.to_string(), role: role.clone(), mentioned: mentioned.to_vec(), memory: memory.to_vec() });
+    }
+    persist(core, agent);
 }
 
 /// Hand a parked message over again, the way it first came.
