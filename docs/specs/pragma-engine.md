@@ -209,10 +209,13 @@ one, what failed and why with the output, what stands, what is still planned, an
 skip), `phases` (replaces every phase of which nothing has started; `[]` ends the plan), `context` (for everybody who starts
 later), `review`. It works at any time, not only when asked. Words of a retry go into the task, so the next agent and a restart
 have them. The orchestrator's uncommitted edits or a merge that waits refuse a call that starts agents, like `run_workflow`
-(not a decision of the owner: he may not know of them).
+(not a decision of the owner: he may not know of them). An answer covers what the question named: a `replan` that an agent
+called meanwhile stays, and is asked next. A task can be decided while a phase is still to be written; the tool's answer then
+says that the phase is still due.
 
 No answer when its turn has ended: two reminders, then the owner is asked (`TaskAsk::owner`, `waiting: owner`). It never runs
-out. A goal on the orchestrator does not nudge it while its workflow runs.
+out. A turn that its provider did not answer is no turn without an answer: the same message (also the reminder of a merge
+that waits) is handed over again at the pace of §10.4, and `waiting: provider` says so. A goal on the orchestrator does not nudge it while its workflow runs.
 
 **The owner** (`Request::SteerWorkflow {id, action}`, `WorkflowAction`): pause, resume, how many at once, the budget, the same
 three decisions for a task, and Cancel as before. A decision by the owner counts like one of the orchestrator, for
@@ -222,6 +225,11 @@ that task: a phase that is to be written and a plan called wrong stay the orches
 * **Pause** cuts every turn, starts, merges and asks nothing, keeps everything, survives a restart. **Resume** has
   everybody who worked wait for a place (§3), and they go on 2 s apart. Paused by itself: over the budget (`Budget`; raise it or remove it, then it goes on),
   a key or sign-in that does not work (`Setup`), less than 5 GB of disk (`Disk`, goes on by itself above 10 GB).
+* **One reason at a time.** The owner's pause takes the place of `Disk` only: the others wait for him anyway, and say what
+  they need. A Resume that is refused leaves what refused it as the reason. A budget that is raised while the disk is full is
+  raised, and the workflow waits for the disk.
+* What agents without a known price cost (`usage::unpriced`: a key, no price in the catalog, none in the answers) is not in the
+  sum: a budget cannot stop them, and a note says so. The terms say it before Pragma is turned on.
 * A worker the owner writes to answers him; its task goes on, and a `finish_task` that answers him does not end the task.
 
 ## 9. The words
@@ -277,7 +285,7 @@ nobody off and are turned off by nobody but their workflow: `room()` and the set
 ### 10.3 Builds and sub-zero
 
 * **Build slots**: `max(1, min(cores / 4, (RAM - 4 GB) / 5 GB))` for heavy commands (cargo, rustc, xcodebuild, swift, make, ninja,
-  cmake, go, gradle, mvn, tsc, npm/pnpm/yarn/bun builds, tests and installs) of workflow agents, their checks included. The
+  cmake, go, gradle, mvn, tsc, npm/pnpm/yarn/bun builds, tests and installs) of workflow agents, run by `bash` or `run_code`, their checks included. The
   wait comes before the command's timeout, shows as `note` ("waits for its turn to build") and counts as a sign of life. A chat agent waits in
   `DaemonEnv::exec`, Claude Code in the answer to its permission request. Other agents of the owner never wait.
 * Workflow agents build with `CARGO_BUILD_JOBS` = cores / slots, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`. Never one shared
@@ -304,6 +312,8 @@ The record is written before each action that must not happen twice (agent, mess
 * What an agent is told is in the record (`Helped::words`, with the id in `Run::after`) in the same write as what it follows from,
   and goes into its room after that: mlcd says it once, whenever it stops. A finish counts only after that message.
 * A `check` that ran is run again. A merge that had landed is "nothing to bring". A conflict round is found in the repository.
+* An agent is written down (`making.<agent>`) before its branch, copy and room are made. What a crash left of one that was
+  never stored is removed at the next start (`Core::unmake_left`), a branch only when it is that agent's.
 * A paused workflow stays paused, an outage keeps its next try, a question is not sent twice.
 * An agent that was replaced is never taken for its task's agent again: `tried` names it.
 * A record of the first engine (`v: 1`) goes on: every new field has a default.

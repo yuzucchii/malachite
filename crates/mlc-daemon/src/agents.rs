@@ -9,6 +9,7 @@ use mlc_agent::{AgentCommand, AgentCtx, spawn_agent_with};
 use mlc_llm::Backend;
 use mlc_protocol::*;
 use mlc_vcs::{MAIN_BRANCH, WorkspaceHandle};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -313,12 +314,12 @@ impl Core {
         // 1. Validate the placement and check the online cap before creating
         //    anything (idle agents are turned off only once the rest worked).
         enum NewRoom {
-            Channel(String),
-            Thread { forum: ChannelId, title: String },
+            Channel(ChannelId, String),
+            Thread { id: ThreadId, forum: ChannelId, title: String },
             Existing(Room),
         }
         let new_room = match placement {
-            AgentPlacement::NewChannel => NewRoom::Channel(ops::free_channel_name(self, category, &slug(&spec.name, 32))?),
+            AgentPlacement::NewChannel => NewRoom::Channel(ChannelId::new(), ops::free_channel_name(self, category, &slug(&spec.name, 32))?),
             AgentPlacement::NewForumThread { forum, title } => {
                 let ch = self.channel(forum)?;
                 if ch.category != category {
@@ -328,7 +329,7 @@ impl Core {
                     return Err(RpcError::bad_request(format!("#{} is not a forum channel", ch.name)));
                 }
                 let title = if title.trim().is_empty() { spec.name.clone() } else { title };
-                NewRoom::Thread { forum, title }
+                NewRoom::Thread { id: ThreadId::new(), forum, title }
             }
             AgentPlacement::Existing { room } => {
                 if self.room_category(room)? != category {
@@ -344,12 +345,19 @@ impl Core {
         }
 
         // 2. Branch + working copy, then the room, then the record; anything
-        //    created is rolled back if a later step fails.
+        //    created is rolled back if a later step fails, or mlcd dies.
         let id = AgentId::new();
         let id_s = id.to_string().to_lowercase();
         let branch = format!("agent/{}-{}", slug(&spec.name, 24), &id_s[id_s.len() - 4..]);
         let workdir = self.cfg.workdir(category, id);
-        let mut undo = SpawnUndo { core: self.clone(), repo: cat_rt.repo.clone(), branch: None, workdir: workdir.clone(), room: None, ws: None };
+        let made_room = match &new_room {
+            NewRoom::Channel(id, _) => Some(Room::channel(*id)),
+            NewRoom::Thread { id, forum, .. } => Some(Room::thread(*forum, *id)),
+            NewRoom::Existing(_) => None,
+        };
+        let made = Making { category, branch: branch.clone(), workdir: workdir.clone(), room: made_room };
+        self.store.set_setting(&making_key(id), &serde_json::to_value(&made).map_err(|e| RpcError::internal(e.to_string()))?)?;
+        let mut undo = SpawnUndo { core: self.clone(), repo: cat_rt.repo.clone(), id, made: Some(made), ws: None };
         {
             let repo = cat_rt.repo.clone();
             let (b, w) = (branch.clone(), workdir.clone());
@@ -359,7 +367,6 @@ impl Core {
                 Ok(())
             })
             .await?;
-            undo.branch = Some(branch.clone());
             blocking(move || std::fs::create_dir_all(&w).map_err(|e| RpcError::internal(format!("create {}: {e}", w.display()))))
                 .await?;
         }
@@ -368,16 +375,8 @@ impl Core {
         let ws = cat_rt.repo.workspace(&branch, &workdir).await.map_err(vcs_err)?;
         undo.ws = Some(ws.clone());
         let room = match new_room {
-            NewRoom::Channel(name) => {
-                let ch = ops::create_channel(self, category, &name, ChannelKind::Text, None)?;
-                undo.room = Some(CreatedRoom::Channel(ch.id));
-                Room::channel(ch.id)
-            }
-            NewRoom::Thread { forum, title } => {
-                let th = ops::create_thread(self, forum, &title, Vec::new())?;
-                undo.room = Some(CreatedRoom::Thread(th.id));
-                Room::thread(forum, th.id)
-            }
+            NewRoom::Channel(id, name) => Room::channel(ops::create_channel_as(self, id, category, &name, ChannelKind::Text, None)?.id),
+            NewRoom::Thread { id, forum, title } => Room::thread(forum, ops::create_thread_as(self, id, forum, &title, Vec::new())?.id),
             NewRoom::Existing(room) => room,
         };
 
@@ -387,8 +386,7 @@ impl Core {
             self.make_room(None).await.map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
         }
 
-        let own_meta = meta != AgentMeta::default();
-        if own_meta {
+        if meta != AgentMeta::default() {
             crate::tuning::update_meta(self, id, |m| *m = meta.clone());
         }
         let info = AgentInfo {
@@ -404,13 +402,8 @@ impl Core {
             created_ms: now_ms(),
             meta,
         };
-        if let Err(e) = self.store.insert_agent(&info) {
-            if own_meta && let Err(e) = self.store.delete_setting(&mlc_protocol::tuning::settings::agent_meta(&id)) {
-                tracing::debug!("forget the meta of an agent that was not stored: {e}");
-            }
-            return Err(e.into());
-        }
-        undo.disarm();
+        self.store.insert_agent(&info)?;
+        undo.done();
         let info = self.start_actor(info, backend, ws);
         self.activity.touch(&self.store, info.id);
         drop(_guard);
@@ -710,71 +703,112 @@ impl Core {
     }
 }
 
-enum CreatedRoom {
-    Channel(ChannelId),
-    Thread(ThreadId),
+/// Setting `making.<agent id>`: [`Making`].
+const MAKING_PREFIX: &str = "making.";
+
+fn making_key(agent: AgentId) -> String { format!("{MAKING_PREFIX}{agent}") }
+
+/// What a spawn creates before its agent is stored. It is written down before any of it is there, so that nothing without
+/// an owner is left behind when mlcd dies in between ([`Core::unmake_left`]).
+#[derive(Clone, Serialize, Deserialize)]
+struct Making {
+    category: CategoryId,
+    branch: String,
+    workdir: PathBuf,
+    /// The room, when one is made for it alone.
+    room: Option<Room>,
 }
 
-/// Rollback of a half-done `spawn_agent` (runs on drop unless disarmed, so
-/// it also covers early `?` returns).
+impl Making {
+    fn remove_room(&self, core: &Core) {
+        let category = self.category;
+        let gone = match self.room {
+            Some(Room { channel: forum, thread: Some(id) }) => core.store.delete_thread(id).map(|was| was.then_some(Event::ThreadDeleted { id, forum, category })),
+            Some(Room { channel: id, thread: None }) => core.store.delete_channel(id).map(|was| was.then_some(Event::ChannelDeleted { id, category })),
+            None => Ok(None),
+        };
+        match gone {
+            Ok(event) => event.into_iter().for_each(|e| core.publish(e)),
+            Err(e) => tracing::warn!("rollback: delete the room of {}: {e}", self.branch),
+        }
+    }
+
+    /// The rest, and then the note itself. Blocks. (The branch only when it was made for this agent: a name can be taken.)
+    fn remove_files(&self, core: &Core, repo: &mlc_vcs::Repo, id: AgentId) {
+        if repo.branch(&self.branch).is_ok_and(|b| b.owner == Some(id))
+            && let Err(e) = repo.delete_branch(&self.branch)
+        {
+            tracing::warn!("rollback: delete branch {}: {e}", self.branch);
+        }
+        let _ = std::fs::remove_dir_all(&self.workdir);
+        for key in [mlc_protocol::tuning::settings::agent_meta(&id), making_key(id)] {
+            if let Err(e) = core.store.delete_setting(&key) {
+                tracing::warn!("rollback: forget {key}: {e}");
+            }
+        }
+    }
+}
+
+impl Core {
+    /// What spawns left behind that the last mlcd did not finish.
+    pub(crate) async fn unmake_left(self: &Arc<Self>) {
+        for (key, value) in self.store.list_settings(MAKING_PREFIX).unwrap_or_default() {
+            let id = key.strip_prefix(MAKING_PREFIX).and_then(|id| id.parse::<AgentId>().ok());
+            let (Some(id), Ok(made)) = (id, serde_json::from_value::<Making>(value)) else { continue };
+            // A project that cannot be read now is cleaned up when it can.
+            let Ok(cat) = self.cat_rt(made.category) else { continue };
+            match self.store.get_agent(id) {
+                Ok(None) => {
+                    tracing::info!("agent {id} was never finished: its branch {} and its room are removed", made.branch);
+                    made.remove_room(self);
+                    let core = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || made.remove_files(&core, &cat.repo, id)).await;
+                }
+                Ok(Some(_)) => {
+                    let _ = self.store.delete_setting(&key);
+                }
+                Err(e) => tracing::warn!("agent {id}: {e}"),
+            }
+        }
+    }
+}
+
+/// Rollback of a half-done `spawn_agent` (runs on drop unless it is done, so it also covers early `?` returns).
 struct SpawnUndo {
     core: Arc<Core>,
     repo: mlc_vcs::Repo,
-    branch: Option<String>,
-    workdir: std::path::PathBuf,
-    room: Option<CreatedRoom>,
+    id: AgentId,
+    made: Option<Making>,
     ws: Option<WorkspaceHandle>,
 }
 
 impl SpawnUndo {
-    fn disarm(&mut self) {
-        self.branch = None;
-        self.room = None;
-        self.ws = None;
+    /// The agent is stored: what was made is its own.
+    fn done(mut self) {
+        self.made = None;
+        if let Err(e) = self.core.store.delete_setting(&making_key(self.id)) {
+            tracing::debug!("forget that agent {} was being made: {e}", self.id);
+        }
     }
 }
 
 impl Drop for SpawnUndo {
     fn drop(&mut self) {
-        let Some(branch) = self.branch.take() else { return };
-        tracing::warn!("spawn_agent failed; rolling back branch {branch}");
-        match self.room.take() {
-            Some(CreatedRoom::Channel(id)) => match self.core.channel(id) {
-                Ok(ch) => {
-                    if let Err(e) = self.core.store.delete_channel(id) {
-                        tracing::warn!("rollback: delete channel {id:?}: {e}");
-                    }
-                    self.core.publish(Event::ChannelDeleted { id, category: ch.category });
-                }
-                Err(e) => tracing::warn!("rollback: channel {id:?}: {e}"),
-            },
-            Some(CreatedRoom::Thread(id)) => {
-                if let Err(e) = self.core.store.delete_thread(id) {
-                    tracing::warn!("rollback: delete thread {id:?}: {e}");
-                }
-            }
-            None => {}
-        }
-        let ws = self.ws.take();
-        let repo = self.repo.clone();
-        let workdir = self.workdir.clone();
+        let Some(made) = self.made.take() else { return };
+        tracing::warn!("spawn_agent failed; rolling back branch {}", made.branch);
+        made.remove_room(&self.core);
+        let (core, repo, id, ws) = (self.core.clone(), self.repo.clone(), self.id, self.ws.take());
         let cleanup = async move {
             if let Some(ws) = ws {
                 let _ = ws.close().await;
             }
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = repo.delete_branch(&branch) {
-                    tracing::warn!("rollback: delete branch {branch}: {e}");
-                }
-                let _ = std::fs::remove_dir_all(&workdir);
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || made.remove_files(&core, &repo, id)).await;
         };
         match tokio::runtime::Handle::try_current() {
             Ok(h) => {
                 h.spawn(cleanup);
             }
-            Err(_) => tracing::warn!("rollback: no runtime; leaving the branch and workdir behind"),
+            Err(_) => tracing::warn!("rollback: no runtime; the next mlcd removes the branch and the workdir"),
         }
     }
 }

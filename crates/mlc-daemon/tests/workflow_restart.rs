@@ -416,6 +416,19 @@ impl Rig {
         }
     }
 
+    /// Branches and posts without an agent.
+    async fn left_over(&self) -> Vec<String> {
+        let (agents, category) = (self.agents().await, self.cat.unwrap());
+        let Response::Branches(b) = self.ask(Request::Branches { category }).await else { panic!() };
+        let mut left: Vec<String> = b.into_iter().map(|b| b.name).filter(|b| b.starts_with("agent/") && !agents.iter().any(|a| a.branch == *b)).collect();
+        let Response::Channels(c) = self.ask(Request::ListChannels { category }).await else { panic!() };
+        for forum in c.into_iter().filter(|c| c.kind == ChannelKind::Forum) {
+            let Response::Threads(t) = self.ask(Request::ListThreads { forum: forum.id }).await else { panic!() };
+            left.extend(t.into_iter().filter(|t| !agents.iter().any(|a| a.room.thread == Some(t.id))).map(|t| format!("post \"{}\"", t.title)));
+        }
+        left
+    }
+
     async fn tool(&self, name: &str, input: Value) {
         match self.ask(Request::InvokeTool { agent: self.boss().id, name: name.into(), input }).await {
             Response::ToolOutput(o) => assert!(!o.is_error, "{name}: {o:?}"),
@@ -458,6 +471,8 @@ impl Rig {
             .map(|a| format!("{} ({:?}, {})", a.spec.name, a.state, a.branch))
             .collect();
         assert!(strays.is_empty(), "agents without a task were left behind: {strays:?}\n{picture}");
+        let left = self.left_over().await;
+        assert!(left.is_empty(), "nobody's: {left:?}\n{picture}");
 
         for (t, a) in &workers {
             assert_eq!(a.state, AgentState::Stopped, "@{t} is off\n{picture}");
@@ -635,6 +650,21 @@ async fn a_crash_in_the_middle_of_making_a_worker() {
             }
         }
         sleep(ms).await;
+        r.restart(Crash).await;
+        r.end().await;
+        r.check().await;
+    })
+    .await;
+}
+
+/// mlcd dies between the branch and the post of a worker and its record: the next mlcd removes them ([`Rig::left_over`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_before_a_worker_is_stored_leaves_nothing() {
+    sweep(&[0; 10], |_| async move {
+        let mut r = Rig::new(&["a b c d"], None, &[]).await;
+        let mut events = r.client().events();
+        r.ask(Request::SendMessage { room: r.boss().room, text: "Run the plan.".into() }).await;
+        while !matches!(events.recv().await.unwrap(), Event::ThreadUpserted(_)) {}
         r.restart(Crash).await;
         r.end().await;
         r.check().await;

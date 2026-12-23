@@ -155,6 +155,11 @@ pub(crate) async fn delete_category(core: &Arc<Core>, id: CategoryId) -> RpcResu
 }
 
 pub(crate) fn create_channel(core: &Core, category: CategoryId, name: &str, kind: ChannelKind, topic: Option<String>) -> RpcResult<Channel> {
+    create_channel_as(core, ChannelId::new(), category, name, kind, topic)
+}
+
+/// [`create_channel`] under an id that was written down before.
+pub(crate) fn create_channel_as(core: &Core, id: ChannelId, category: CategoryId, name: &str, kind: ChannelKind, topic: Option<String>) -> RpcResult<Channel> {
     core.category(category)?;
     let name = name.trim().trim_start_matches('#').trim().to_string();
     if name.is_empty() {
@@ -162,7 +167,7 @@ pub(crate) fn create_channel(core: &Core, category: CategoryId, name: &str, kind
     }
     ensure_channel_name_free(core, category, &name, None)?;
     let ch = Channel {
-        id: ChannelId::new(),
+        id,
         category,
         name,
         kind,
@@ -231,7 +236,10 @@ pub(crate) async fn delete_channel(core: &Arc<Core>, id: ChannelId) -> RpcResult
     Ok(())
 }
 
-pub(crate) fn create_thread(core: &Core, forum: ChannelId, title: &str, tags: Vec<String>) -> RpcResult<ForumThread> {
+pub(crate) fn create_thread(core: &Core, forum: ChannelId, title: &str, tags: Vec<String>) -> RpcResult<ForumThread> { create_thread_as(core, ThreadId::new(), forum, title, tags) }
+
+/// [`create_thread`] under an id that was written down before.
+pub(crate) fn create_thread_as(core: &Core, id: ThreadId, forum: ChannelId, title: &str, tags: Vec<String>) -> RpcResult<ForumThread> {
     let ch = core.channel(forum)?;
     if ch.kind != ChannelKind::Forum {
         return Err(RpcError::bad_request(format!("#{} is not a forum channel", ch.name)));
@@ -241,7 +249,7 @@ pub(crate) fn create_thread(core: &Core, forum: ChannelId, title: &str, tags: Ve
         return Err(RpcError::bad_request("thread title is empty"));
     }
     let now = now_ms();
-    let th = ForumThread { id: ThreadId::new(), channel: forum, category: ch.category, title, tags, created_ms: now, updated_ms: now };
+    let th = ForumThread { id, channel: forum, category: ch.category, title, tags, created_ms: now, updated_ms: now };
     core.store.insert_thread(&th)?;
     core.publish(Event::ThreadUpserted(th.clone()));
     Ok(th)

@@ -1836,3 +1836,9 @@ Taken while the parts were put together:
      only: gone after a restart, and still there when the owner took the approval back. `Policy::act_for` says for whom
      an agent works. Turning an agent off no longer makes the policy forget what the owner always allows it: a restart
      brought that back anyway.
+400. **A budget that cannot count says so, it does not stop the work** (2026-12-22). A model on an API key without a known
+     price adds nothing to what a workflow cost, so the promised pause at $50 never came. Pausing it at once, or guessing a
+     price, would punish models that are free or cheap. The terms name it before Pragma is turned on, and the running
+     workflow has a note.
+401. **An agent that comes online gets everything it is owed as one input** (2026-12-22). Answers and notices went in one by
+     one: its turn began on the first and knew nothing of the rest, which came in later turns.
