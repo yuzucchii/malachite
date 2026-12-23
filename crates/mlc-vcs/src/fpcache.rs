@@ -57,6 +57,8 @@ use std::time::{Duration, SystemTime};
 
 /// Claims left by each repository's last sweep.
 pub(crate) const CLAIMS_DIR: &str = "claims";
+/// Files on their way into a working copy (`<pid>-<n>`): a crash leaves them here, where nobody commits them.
+const PLACING_DIR: &str = "placing";
 const CLAIM_MAGIC: &[u8; 8] = b"MLCFPC01";
 /// Leftover `.tmp-*` / `.del-*` files older than this are removed.
 const LEFTOVER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -111,7 +113,8 @@ pub(crate) enum Placed {
 
 impl FpCache {
     pub(crate) fn open(root: &Path) -> Result<FpCache> {
-        std::fs::create_dir_all(root).at(root)?;
+        let placing = root.join(PLACING_DIR);
+        std::fs::create_dir_all(&placing).at(&placing)?;
         let root = root.canonicalize().at(root)?;
         static OPEN: OnceLock<Mutex<HashMap<PathBuf, Weak<CacheInner>>>> = OnceLock::new();
         let mut open = OPEN.get_or_init(Default::default).lock();
@@ -159,6 +162,11 @@ impl FpCache {
                 h(_at, _fp);
             }
         }
+    }
+
+    fn placing(&self) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        self.0.root.join(PLACING_DIR).join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
     }
 
     pub(crate) fn entry_path(&self, fp: &ObjectId) -> PathBuf {
@@ -278,11 +286,15 @@ impl FpCache {
                 self.ensure(store, &m.hash)?
             };
             self.point("place:ensured", &m.hash);
-            let tmp = if replace { tmp_sibling(dst) } else { dst.to_path_buf() };
+            let tmp = self.placing();
             match fsutil::clone_file(&src, &tmp) {
                 Ok(true) => {
-                    finish_file(&tmp, dst, mode, replace)?;
-                    return Ok(Placed::Cloned);
+                    self.point("place:cloned", &m.hash);
+                    match finish_file(&tmp, dst, mode, replace) {
+                        Ok(()) => return Ok(Placed::Cloned),
+                        Err(e) if other_volume(&e) => break,
+                        Err(e) => return Err(e),
+                    }
                 }
                 Ok(false) => break, // cloning unsupported here: copy
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && !src.exists() => {
@@ -297,18 +309,22 @@ impl FpCache {
                 }
             }
         }
-        // Copy the entry (std's copy clones or copies), else write from the store.
-        let tmp = if replace { tmp_sibling(dst) } else { dst.to_path_buf() };
-        let copied = self.ensure(store, &m.hash).and_then(|src| std::fs::copy(&src, &tmp).map(|_| ()).at(&src));
-        match copied {
-            Ok(()) => finish_file(&tmp, dst, mode, replace)?,
-            Err(e) => {
-                tracing::debug!("copy of {} failed: {e}; writing it", m.hash);
-                let _ = std::fs::remove_file(&tmp);
-                let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
-                fsutil::write_entry(dst, &data, m.exec, false)?;
+        // Copy the entry (std's copy clones or copies), else write from the store. Into another volume nothing can be
+        // moved: there the copy is made beside its place.
+        for tmp in [self.placing(), tmp_sibling(dst)] {
+            let copied = self.ensure(store, &m.hash).and_then(|src| std::fs::copy(&src, &tmp).map(|_| ()).at(&src));
+            match copied.and_then(|()| finish_file(&tmp, dst, mode, replace)) {
+                Ok(()) => return Ok(Placed::Copied),
+                Err(e) if other_volume(&e) => {}
+                Err(e) => {
+                    tracing::debug!("copy of {} failed: {e}; writing it", m.hash);
+                    let _ = std::fs::remove_file(&tmp);
+                    break;
+                }
             }
         }
+        let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
+        fsutil::write_entry(dst, &data, m.exec, false)?;
         Ok(Placed::Copied)
     }
 
@@ -414,8 +430,16 @@ impl FpCache {
             }
             r
         };
-        // 3. Walk the entries.
+        // 3. What another run of this process left on its way.
         let mut freed = 0u64;
+        let mine = format!("{}-", std::process::id());
+        for e in std::fs::read_dir(self.0.root.join(PLACING_DIR)).into_iter().flatten().flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            if !e.file_name().to_string_lossy().starts_with(&mine) && (dry_run || std::fs::remove_file(e.path()).is_ok()) {
+                freed += md.len();
+            }
+        }
+        // 4. Walk the entries.
         let rd = std::fs::read_dir(&self.0.root).at(&self.0.root)?;
         for shard in rd.filter_map(|e| e.ok()) {
             if !is_shard(&shard.file_name().to_string_lossy()) {
@@ -511,18 +535,22 @@ fn tmp_sibling(dst: &Path) -> PathBuf {
     dst.with_file_name(format!(".{name}.mlc-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
+/// Was a file not moved because its place is on another volume?
+fn other_volume(e: &VcsError) -> bool {
+    matches!(e, VcsError::Io { source, .. } if source.kind() == std::io::ErrorKind::CrossesDevices)
+}
+
 /// Give a placed file its mode (and, when it replaces something, the
-/// current mtime) and move it into place.
+/// current mtime) and move it into place. It is gone when that fails.
 fn finish_file(tmp: &Path, dst: &Path, mode: u32, replace: bool) -> Result<()> {
     let done = (|| -> Result<()> {
         std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(mode)).at(tmp)?;
         if replace {
             fsutil::touch_now(tmp)?;
-            std::fs::rename(tmp, dst).at(dst)?;
         }
-        Ok(())
+        std::fs::rename(tmp, dst).at(dst)
     })();
-    if done.is_err() && replace {
+    if done.is_err() {
         let _ = std::fs::remove_file(tmp);
     }
     done
@@ -723,6 +751,46 @@ mod tests {
         assert_eq!(removed.load(Ordering::SeqCst), if cfg!(target_os = "macos") { 2 } else { 1 });
         check(&t.path().join("w"), &want);
         assert!(cache.entry_path(&flat[0].1.hash).exists());
+    }
+
+    /// Whoever dies while files are placed leaves nothing in the working copy that is not a whole file of it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_working_copy_never_has_a_file_on_its_way() {
+        for replace in [false, true] {
+            let (t, repo, flat, want) = unclaimed(9);
+            let (cache, w) = (repo.fp_cache().clone(), t.path().join("w"));
+            if replace {
+                place_all(&repo, &w, &flat);
+            }
+            let (found, dir) = (Arc::new(Mutex::new(Vec::new())), w.clone());
+            let f = found.clone();
+            cache.set_hook(Some(Arc::new(move |at, _| {
+                if at != "place:cloned" {
+                    return;
+                }
+                for d in std::fs::read_dir(&dir).unwrap().flatten() {
+                    for e in std::fs::read_dir(d.path()).unwrap().flatten() {
+                        let name = format!("{}/{}", d.file_name().to_string_lossy(), e.file_name().to_string_lossy());
+                        // (Moved into its place since the folder was read: that is no half file.)
+                        let mode = std::fs::symlink_metadata(e.path()).map_or(0o644, |m| m.permissions().mode() & 0o777);
+                        f.lock().push((name, mode));
+                    }
+                }
+            })));
+            let files: Vec<(&str, FileMeta)> = flat.iter().map(|(p, m)| (p.as_str(), *m)).collect();
+            repo.place_files(&w, &files, replace).unwrap();
+            cache.set_hook(None);
+            let odd: Vec<_> = found.lock().iter().filter(|(n, mode)| !want.contains_key(n) || *mode != 0o644).cloned().collect();
+            assert_eq!(odd, [], "replace: {replace}");
+            check(&w, &want);
+            // What a run that died left is taken away by the next release.
+            let left = t.path().join("cache").join(PLACING_DIR);
+            assert_eq!(std::fs::read_dir(&left).unwrap().count(), 0);
+            std::fs::write(left.join("1-1"), "half").unwrap();
+            release_all(&repo);
+            assert_eq!(std::fs::read_dir(&left).unwrap().count(), 0);
+        }
     }
 
     /// An entry that can be neither cloned nor copied: the file is written

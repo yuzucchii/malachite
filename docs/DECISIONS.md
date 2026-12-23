@@ -2034,3 +2034,6 @@ Taken while the parts were put together:
      picture cannot be made again. A cargo profile with a name of its own makes such a build too.
 444. **The version before can read the state of a working copy.** `away` is written only when it is true. Going back to 2dc2e89 loses
      no packed file, but that version does not show them: restore the builds before going back.
+445. **A file is made outside of the working copy and moved in with one rename** (`cache/fp/placing`). Before, it had a temporary
+     name beside its place, and a crash left that name where the agent's next commit took it into the project. (Found by the
+     swarm whose daemon dies every few seconds.) What a crash leaves there goes with the next clean-up of the history.
