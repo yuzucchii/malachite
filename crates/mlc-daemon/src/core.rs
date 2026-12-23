@@ -883,6 +883,31 @@ mod tests {
         }
     }
 
+    /// What Claude Code's profile cannot close is what the policy asks about (`OPEN_TO_CLAUDE`), and nothing else is open.
+    #[test]
+    fn the_policy_guards_what_claude_codes_profile_leaves_open() {
+        let home = std::path::PathBuf::from("/Users/somebody");
+        let open: Vec<&str> = mlc_policy::HOME_SECRETS
+            .iter()
+            .copied()
+            .filter(|name| {
+                let secret = home.join(name);
+                let profile = mlc_claude_code::claude_profile(&mlc_claude_code::ClaudeSandbox {
+                    workdir: "/w".into(),
+                    home: Some(home.clone()),
+                    deny_paths: vec![secret.clone()],
+                    ..Default::default()
+                });
+                let denied = profile.rsplit_once("(deny file-read* file-write*").map(|(_, d)| d).unwrap_or("");
+                !denied.contains(&format!("{:?}", secret.display().to_string()))
+            })
+            .collect();
+        for name in &open {
+            assert!(mlc_policy::OPEN_TO_CLAUDE.iter().any(|o| name.starts_with(o)), "{name} is open to a Claude Code agent and the policy does not know");
+        }
+        assert!(open.contains(&".zshrc") && !open.contains(&".ssh"), "{open:?}");
+    }
+
     /// A turn that ends between two running ones moves both (docs/specs/live-turn.md §3): what clients hear, what is stored
     /// and what a page shows are the same places, and the order of the running turns stays.
     #[test]

@@ -121,7 +121,8 @@ fn needed_by_claude(p: &Path, home: Option<&Path>) -> bool {
     let Ok(rel) = p.strip_prefix(h) else { return false };
     let s = rel.to_string_lossy();
     // `.z*` startup files: the Bash tool's shell snapshot sources them (the daemon's PATH is launchd's bare one, so
-    // without them `node`, `bun`, … are not found). Agents' own commands to read them are refused by the policy.
+    // without them `node`, `bun`, … are not found). Agents' own commands to read them are refused by the policy, which
+    // has its own list of what stays open here (mlc-policy `OPEN_TO_CLAUDE`).
     s.starts_with(".claude")
         || s.starts_with("Library/Keychains")
         || s.starts_with(".config/claude")
