@@ -453,7 +453,8 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   the agent's own file, the entry and every later copy are on disk once.
   `put_away(to, unsaved)` moves a saved working copy out of the way (`PutAway::{Gone, Uncommitted, NotOnBranch,
   Unsaved}`): only when nothing is uncommitted, its base is on its branch and `unsaved` finds nothing else, looked at
-  again after the move; the next `workspace(..)` lays it out from the branch, with its trash.
+  again after the move; the next `workspace(..)` lays it out from the branch, with its trash. Interrupted, it goes on
+  the next time: until a working copy is laid out, a file missing in it is not a deleted one.
 * **Per-file history:** every file in a tree carries a file version `{contents, parents, change}`, so each file
   has its own history (Mercurial filelog style) and its own common ancestor. Explicit moves
   (`commit_changes(.., moves, ..)`, `WorkspaceHandle::move_file`) and exact-content renames carry history.
@@ -477,7 +478,8 @@ A leaf crate (depends only on `mlc-protocol`; only `mlc-daemon` uses it) that pa
 * `Store::pack` cuts files into pieces by content (`cut.rs`), keeps each once for all agents and projects, compresses about
   1 MB of new ones together (zstd), reads everything back, compares it, and only then records the pack. `Store::swap` takes
   the folder away; `Store::unpack` makes it again: contents, times, permissions, links, attributes, access lists, holes.
-* A crash leaves the folder or its pack whole; what is there wins. Only what is damaged is lost: `repair.rs` saves what can
+* A crash leaves the folder or its pack whole; what somebody put in the place of a packed folder stays, and the packed files come in
+  beside it. A folder that is written to on its way out goes back. Only what is damaged is lost: `repair.rs` saves what can
   be read of a damaged index, `Store::lost` names the rest. `settle` and `tidy` win space back.
 * `presets/*.toml` (one file per language, read by `presets.rs`; the owner's and learned ones in `<data>/languages`) say which
   folders are builds and how they come back, `learn.rs` learns the ones nobody wrote down, `in_use.rs` whether a program uses one, `estimate.rs` what a level would save.

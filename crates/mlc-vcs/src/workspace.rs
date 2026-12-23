@@ -277,9 +277,10 @@ struct StateFile {
     /// edits of the working copy; kept until the next commit.
     #[serde(default)]
     abandoned: Option<ChangesetId>,
-    /// The working copy was put away ([`WorkspaceHandle::put_away`]): a missing or empty folder is laid out again,
-    /// not read as "every file was deleted".
-    #[serde(default)]
+    /// The working copy was put away ([`WorkspaceHandle::put_away`]), or is being laid out: a file that is missing in it
+    /// comes, and does not count as deleted. Written only when it is so, and last: the Malachite before it reads no list
+    /// that is longer than it knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     away: bool,
 }
 
@@ -508,7 +509,8 @@ impl ActorState {
             .filter(|s| s.branch == branch && s.workdir == workdir);
         let exists = workdir.exists();
         let empty = !exists || std::fs::read_dir(&workdir).map(|mut d| d.next().is_none()).unwrap_or(false);
-        let laid_out = exists && !(empty && saved.as_ref().is_some_and(|s| s.away));
+        let away = saved.as_ref().is_some_and(|s| s.away);
+        let laid_out = exists && !away;
         let trash_of = |saved: HashMap<String, (EntryKind, ObjectId, bool)>| -> HashMap<String, FileMeta> {
             saved.into_iter().map(|(k, (kind, hash, exec))| (k, FileMeta::new(kind, hash, exec))).collect()
         };
@@ -546,7 +548,9 @@ impl ActorState {
                 workdir,
                 state_path: sp,
             };
-            if empty {
+            if empty || away {
+                // Written down first: interrupted, it goes on the next time.
+                st.persist_as(true)?;
                 st.materialize()?;
             } else {
                 // Adopt an existing directory: status will hash everything once.
@@ -577,25 +581,25 @@ impl ActorState {
         fsutil::atomic_write(&self.state_path, &data)
     }
 
-    /// Materialize `base` into the (missing or empty) workdir: every file is
-    /// a clone of its entry in the shared fingerprint cache
+    /// Materialize `base` into the workdir, where nothing is or only a part:
+    /// every file is a clone of its entry in the shared fingerprint cache
     /// (`crate::fpcache`), so it shares disk blocks with every other copy.
+    /// What is there stays.
     fn materialize(&mut self) -> Result<()> {
         let repo = self.repo.clone();
         let _busy = repo.porcelain_op();
         let wd = self.workdir.clone();
-        if wd.exists() {
-            let _ = std::fs::remove_dir(&wd);
-        }
         std::fs::create_dir_all(&wd).at(&wd)?;
         let flat = tree_ops::flatten(&repo.inner.store, &self.base_tree)?;
-        let files: Vec<(&str, FileMeta)> = flat.iter().map(|(p, m)| (p.as_str(), *m)).collect();
+        // (Below a file where a folder would be, nothing is missing: somebody put it there.)
+        let missing = |p: &str| std::fs::symlink_metadata(wd.join(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let files: Vec<(&str, FileMeta)> = flat.iter().filter(|(p, _)| missing(p)).map(|(p, m)| (p.as_str(), *m)).collect();
         repo.place_files(&wd, &files, false)?;
         let now = now_ns();
         self.dirstate.clear();
-        for (path, m) in &flat {
+        for (path, m) in files {
             if let Ok(md) = std::fs::symlink_metadata(wd.join(path)) {
-                self.dirstate.insert(path.clone(), dir_entry(&md, m.hash, now));
+                self.dirstate.insert(path.to_string(), dir_entry(&md, m.hash, now));
             }
         }
         self.base_files = flat;
@@ -1207,4 +1211,43 @@ fn collect_files(abs: &Path, rel: &str, out: &mut Vec<(String, PathBuf, bool)>) 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a workspace wrote down before working copies could be put away. The Malachite that came before reads it still,
+    /// when the owner goes back to it: without it, it would forget what was deleted and which merge is waited for.
+    #[derive(Deserialize)]
+    struct Before {
+        branch: String,
+        _workdir: PathBuf,
+        _base: ChangesetId,
+        dirstate: HashMap<String, DirEntry>,
+        trash: HashMap<String, (EntryKind, ObjectId, bool)>,
+        #[serde(default)]
+        _moves: BTreeMap<String, String>,
+        #[serde(default)]
+        _waiting: Option<String>,
+        #[serde(default)]
+        _abandoned: Option<ChangesetId>,
+    }
+
+    #[tokio::test]
+    async fn the_version_before_reads_what_a_workspace_wrote_down() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, wd) = (t.path().join("project"), t.path().join("work/a"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a"), "a").unwrap();
+        let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+        repo.import_dir(&src, "main", Author::Human, "import").unwrap();
+        let ws = repo.workspace("main", &wd).await.unwrap();
+        std::fs::write(wd.join("b"), "b").unwrap();
+        ws.delete_file("b").await.unwrap();
+        ws.close().await.unwrap();
+        let written = std::fs::read(state_path(&repo, &absolutize(&wd).unwrap())).unwrap();
+        let read: Before = rmp_serde::from_slice(&written).unwrap();
+        assert_eq!((read.branch.as_str(), read.dirstate.len(), read.trash.len()), ("main", 1, 1));
+    }
 }

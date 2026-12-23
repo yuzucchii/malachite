@@ -318,6 +318,30 @@ async fn a_working_copy_put_away_comes_back_whole() {
     }
 }
 
+/// The power goes while a working copy is laid out, or somebody writes into its place first: what is missing comes, nothing
+/// counts as deleted, and what is there stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_working_copy_that_was_laid_out_in_part_is_laid_out_further() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let (wd, gone) = (t.path().join("work/a"), t.path().join("gone"));
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    assert_eq!(ws.put_away(&gone, nothing_unsaved()).await.unwrap(), PutAway::Gone);
+    write(&wd, "src/lib.rs", "pub fn a() {}\n");
+    write(&wd, "README.md", "mine\n");
+    write(&wd, "new.png", "new\n");
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    let st = ws.status().await.unwrap();
+    assert_eq!(st.iter().map(|c| (c.path.as_str(), c.kind)).collect::<Vec<_>>(), [("README.md", FileChangeKind::Modified), ("new.png", FileChangeKind::Added)]);
+    assert_eq!((fs::read_to_string(wd.join("README.md")).unwrap(), fs::read_to_string(wd.join("src/util/mod.rs")).unwrap()), ("mine\n".into(), "// util\n".into()));
+    // From then on what is deleted is deleted.
+    fs::remove_file(wd.join("src/util/mod.rs")).unwrap();
+    ws.close().await.unwrap();
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    assert_eq!(ws.status().await.unwrap().len(), 3);
+}
+
 /// An agent that emptied its working copy itself has deleted its files: they do not come back by themselves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_emptied_working_copy_is_not_one_that_was_put_away() {
