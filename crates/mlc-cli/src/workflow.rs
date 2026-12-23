@@ -19,61 +19,6 @@ use std::io::Read;
 /// A spec file is JSON of a few KB; refuse anything absurd before parsing it.
 const MAX_SPEC_BYTES: u64 = 1 << 20;
 
-/// A small valid two-phase spec to start from (`mlc workflow example`). It passes [`WorkflowSpec::validate`].
-pub fn example_spec() -> WorkflowSpec {
-    use mlc_protocol::workflow::{PhaseSpec, TaskSpec};
-    let task = |name: &str, goal: &str, task: &str, acceptance: &str| TaskSpec {
-        name: name.into(),
-        goal: goal.into(),
-        task: task.into(),
-        acceptance: acceptance.into(),
-        ..TaskSpec::default()
-    };
-    WorkflowSpec {
-        name: "audit-todos".into(),
-        goal: "Every TODO in the project is listed with a verdict, and the ones worth doing are fixed.".into(),
-        requirements: vec!["List every TODO with a verdict.".into(), "Do the cheap ones, and say why the others stay.".into()],
-        context: "TODO and FIXME comments both count. The lists live in notes/, one file per source folder.".into(),
-        phases: vec![
-            PhaseSpec {
-                name: "survey".into(),
-                goal: "Each source folder has a written list of its TODO comments.".into(),
-                tasks: vec![
-                    task(
-                        "scan-src",
-                        "The TODO comments under src/ are listed in notes/todos-src.md.",
-                        "Search every file under src/ for TODO and FIXME comments. Write notes/todos-src.md with one line per comment: file, line number, the comment text and whether it looks cheap or costly to do.",
-                        "notes/todos-src.md exists and has one line for each TODO or FIXME found under src/.",
-                    ),
-                    task(
-                        "scan-tests",
-                        "The TODO comments under tests/ are listed in notes/todos-tests.md.",
-                        "Search every file under tests/ for TODO and FIXME comments. Write notes/todos-tests.md with one line per comment: file, line number, the comment text and whether it looks cheap or costly to do.",
-                        "notes/todos-tests.md exists and has one line for each TODO or FIXME found under tests/.",
-                    ),
-                ],
-                ..Default::default()
-            },
-            PhaseSpec {
-                name: "fix".into(),
-                goal: "The cheap TODOs are done and the rest are explained.".into(),
-                tasks: vec![task(
-                    "fix-cheap",
-                    "Every TODO marked cheap in the notes is fixed or has a reason it was left.",
-                    "Read notes/todos-src.md and notes/todos-tests.md. For each item marked cheap, make the change and remove the comment. For the others, add one line below the item saying why it was left alone.",
-                    "Every cheap item is gone from the code, and the project's tests still pass.",
-                )],
-                ..Default::default()
-            },
-        ],
-        on_failure: OnFailure::Ask,
-        ..Default::default()
-    }
-}
-
-/// The text `mlc workflow example` prints: the JSON spec.
-pub fn example_json() -> String { serde_json::to_string_pretty(&example_spec()).unwrap_or_default() }
-
 fn read_spec(file: &str) -> Result<String> {
     let mut buf = String::new();
     if file == "-" {
@@ -159,7 +104,7 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: WorkflowCmd) -> Result<i32> {
             let spec: WorkflowSpec = match serde_json::from_str(&text) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error: not a workflow spec: {e}\nStart from `mlc workflow example`.");
+                    eprintln!("error: not a workflow spec: {e}\n`mlc workflow start --help` says what belongs in one.");
                     return Ok(2);
                 }
             };
@@ -198,7 +143,7 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: WorkflowCmd) -> Result<i32> {
             if ctx.json {
                 out_json(&ws);
             } else if ws.is_empty() {
-                outln("No workflows. Print a spec to start from with `mlc workflow example`.");
+                outln("No workflows. An agent on Pragma starts one by itself, and `mlc workflow start <file>` starts one from a file.");
             } else {
                 out(&ls_table(&ws, now_ms()));
             }

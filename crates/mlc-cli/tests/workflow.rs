@@ -4,7 +4,7 @@
 use mlc_protocol::workflow::faults::{TaskAsk, TaskFault};
 use mlc_protocol::workflow::review::{FindingLine, FindingState, RequirementLine, RequirementState, Severity};
 use mlc_protocol::workflow::steer::{Act, PausedBy, TaskDecision, WorkflowAction, WorkflowPause};
-use mlc_protocol::workflow::{PhaseState, PhaseStatus, TaskRole, TaskStatus, WorkflowSpend};
+use mlc_protocol::workflow::{PhaseSpec, PhaseState, PhaseStatus, TaskRole, TaskSpec, TaskStatus, WorkflowSpend};
 use mlc_protocol::wire::{read_frame, write_frame};
 use mlc_protocol::*;
 use std::path::Path;
@@ -130,13 +130,26 @@ async fn mlc(dir: &Path, args: &[&str]) -> (i32, String, String) {
 async fn a_file_with_a_misspelt_field_starts_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let _w = start(dir.path());
-    let plan = mlc_cli::workflow::example_json();
+    let task = |name: &str| TaskSpec { name: name.into(), goal: format!("The TODO comments of {name} are listed."), task: format!("Search every file of {name} for TODO comments and write notes/{name}.md with one line per comment: file, line and text."), acceptance: format!("notes/{name}.md has one line for each TODO of {name}."), ..Default::default() };
+    let spec = WorkflowSpec {
+        name: "audit-todos".into(),
+        goal: "Every TODO in the project is listed with a verdict.".into(),
+        requirements: vec!["List every TODO with a verdict.".into()],
+        context: "TODO and FIXME comments both count.".into(),
+        phases: vec![PhaseSpec { name: "survey".into(), goal: "Each folder has a list of its TODO comments.".into(), tasks: vec![task("scan-src"), task("scan-tests")], ..Default::default() }],
+        ..Default::default()
+    };
+    let plan = serde_json::to_string_pretty(&spec).unwrap();
     let file = dir.path().join("plan.json");
     std::fs::write(&file, plan.replacen("\"on_failure\"", "\"on_failiure\"", 1).replacen("\"acceptance\"", "\"check\": \"true\", \"chek\": \"true\", \"acceptance\"", 1)).unwrap();
     let (code, out, err) = mlc(dir.path(), &["start", file.to_str().unwrap()]).await;
     assert_eq!((code, out.as_str()), (2, ""), "{err}");
     assert!(err.contains("the workflow: unknown field `on_failiure`") && err.contains("task 1 (\"scan-src\"): unknown field `chek`. The fields are:") && err.contains("`check`"), "{err}");
-    // As it is written, the example is a plan: what is missing here is a project.
+    std::fs::write(&file, "notes").unwrap();
+    let (code, _, err) = mlc(dir.path(), &["start", file.to_str().unwrap()]).await;
+    assert!(code == 2 && err.contains("`mlc workflow start --help` says"), "{err}");
+    assert_eq!(mlc(dir.path(), &["start", "--help"]).await.0, 0);
+    // As it is written it is a plan: what is missing here is a project.
     std::fs::write(&file, plan).unwrap();
     let (code, _, err) = mlc(dir.path(), &["start", file.to_str().unwrap()]).await;
     assert!(code == 1 && !err.contains("unknown field"), "{code} {err}");
