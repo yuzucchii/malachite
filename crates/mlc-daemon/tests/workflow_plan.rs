@@ -319,7 +319,7 @@ async fn a_workflow_of_the_first_engine_goes_on_after_the_update() {
             let r = rec.as_object_mut().unwrap();
             r.insert("v".into(), json!(1));
             r.insert("room_note".into(), json!("1 of 4 agents run at once: it is full."));
-            for new in ["ledger", "base", "past", "from", "asked", "told_ms", "outage", "cut", "at_once"] {
+            for new in ["ledger", "base", "past", "from", "asked", "told_ms", "outage", "at_once"] {
                 r.remove(new);
             }
             // Its tasks ended before their work was merged, and what was reported was only in the status.

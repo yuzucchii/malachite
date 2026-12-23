@@ -1903,3 +1903,20 @@ Taken while the parts were put together:
 406. **An image agent with an open request keeps its place** (2026-12-22). The online cap turned off a child that waited
      for a usage limit, and its request was reported as not done. It now counts as busy. If every place is taken by such
      agents, turning on one more is refused, as with busy ones: the cap is never exceeded.
+398. **The limit of agents at once holds for whatever wakes them** (2026-12-22, the owner's ruling). After a pause, a usage
+     limit, an outage or a restart of mlcd, whoever was stopped in the middle of its work waits for a place
+     (`TaskStatus::queued`, "Waiting" in the card) with its conversation kept, and `workflow/run.rs::start` alone gives
+     places out. When the owner lowers the limit, running turns are not cut: agents finish their turn, then those above
+     the limit wait. His answers to cards of agents that wait are handed over with their place. Only a message to one is
+     answered at once, because a person who writes should not wait an hour for "yes": it is told to answer and to leave
+     its task until it has a place, and that turn counts. It can go over the limit by the agents he writes to.
+399. **An orchestrator's "always allow" is looked up for its agents, not copied** (2026-12-22). The copies were in memory
+     only: gone after a restart, and still there when the owner took the approval back. `Policy::act_for` says for whom
+     an agent works. Turning an agent off no longer makes the policy forget what the owner always allows it: a restart
+     brought that back anyway.
+400. **A budget that cannot count says so, it does not stop the work** (2026-12-22). A model on an API key without a known
+     price adds nothing to what a workflow cost, so the promised pause at $50 never came. Pausing it at once, or guessing a
+     price, would punish models that are free or cheap. The terms name it before Pragma is turned on, and the running
+     workflow has a note.
+401. **An agent that comes online gets everything it is owed as one input** (2026-12-22). Answers and notices went in one by
+     one: its turn began on the first and knew nothing of the rest, which came in later turns.

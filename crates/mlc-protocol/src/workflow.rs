@@ -22,6 +22,7 @@
 //! agents read are `mlc-agent`'s `tools/workflow.rs` and `swarm.rs`.
 
 pub mod faults;
+pub mod fields;
 pub mod graph;
 pub mod review;
 pub mod show;
@@ -802,6 +803,9 @@ pub struct TaskStatus {
     pub item: Option<String>,
     #[serde(default, skip_serializing_if = "TaskStep::is_work")]
     pub step: TaskStep,
+    /// It runs, and its agent has something to repair or to combine, but not yet a place among those that work at once.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub queued: bool,
     /// What it does or waits for right now, in words for people: "waits for `types`", "look 2 of 3", "2nd agent".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -1023,10 +1027,11 @@ impl WorkflowStatus {
 
     pub fn task_mut(&mut self, name: &str) -> Option<&mut TaskStatus> { self.phases.iter_mut().flat_map(|p| &mut p.tasks).find(|t| t.name == name) }
 
-    /// `(finished tasks, all tasks)`, for a progress bar: the tasks of the plan, not what the engine adds to check them.
+    /// `(tasks that are done, all tasks)`: the tasks of the plan, not what the engine adds to check them. What failed, was
+    /// skipped or was stopped has ended, and is not done.
     pub fn progress(&self) -> (usize, usize) {
         let all = || self.tasks().filter(|t| t.role.is_worker());
-        (all().filter(|t| t.is_settled()).count(), all().count())
+        (all().filter(|t| t.is_done()).count(), all().count())
     }
 }
 

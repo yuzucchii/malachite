@@ -280,9 +280,11 @@ async fn the_hold_survives_a_restart_the_answer_resumes_the_agent_and_a_fork_has
     assert_eq!(shelf(&c, agent.id).await.iter().find(|s| s.name == "needy-two").unwrap().state, SkillState::Denied);
     let b3 = b2.clone();
     let before = b3.requests.lock().unwrap().len();
-    // a second answered thing: the owner asks the offline agent to load the skill again
-    c.call(Request::SkillLoad { agent: agent.id, name: "needy-two".into() }).await.unwrap();
-    // bring it online again: both are delivered, the model gets them as one turn (the backend has no script left, so
+    // more that is owed: the owner asks the offline agent to load the skill again, and again
+    for _ in 0..12 {
+        c.call(Request::SkillLoad { agent: agent.id, name: "needy-two".into() }).await.unwrap();
+    }
+    // bring it online again: all is delivered, the model gets it as one turn (the backend has no script left, so
     // it answers with its default; what matters is what it was sent)
     c.call(Request::AgentOn { agent: AgentRef::Id { id: agent.id }, deliver: None }).await.unwrap();
     eventually("both inputs delivered", || {
@@ -293,6 +295,8 @@ async fn the_hold_survives_a_restart_the_answer_resumes_the_agent_and_a_fork_has
     let texts = user_texts(&b3);
     assert!(texts.iter().any(|t| t.contains("DENIED:") && t.contains("not this one")), "{texts:?}");
     assert!(texts.iter().any(|t| t.contains("The owner asked you to load a skill from your shelf")), "{texts:?}");
+    let first: String = b3.requests.lock().unwrap()[before].turns.iter().flat_map(|t| &t.content).filter_map(|c| if let Content::Text { text } = c { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(first.matches("The owner asked you to load a skill from your shelf").count(), 12, "its first turn has all of it: {texts:?}");
     daemon.shutdown().await;
 }
 

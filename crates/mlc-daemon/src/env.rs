@@ -70,7 +70,7 @@ impl DaemonEnv {
             .filter(|a| match a.scope {
                 PermissionScope::Global => true,
                 PermissionScope::Category => a.category == Some(ctx.category),
-                PermissionScope::Agent => a.agent == Some(ctx.agent),
+                PermissionScope::Agent => self.core.policy.is_for(a, ctx.agent),
                 PermissionScope::Once => false,
             })
             // Approved `write <dir>` signatures are literal directories (no globs).

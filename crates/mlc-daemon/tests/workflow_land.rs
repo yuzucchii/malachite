@@ -150,6 +150,34 @@ async fn a_merge_that_is_clean_by_lines_but_red_goes_back_to_its_agent() {
     fx.daemon.shutdown().await;
 }
 
+/// mlcd dies just after the newest state came into the branch of `two`, and before that was written down: both together are
+/// checked all the same before they are merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_after_two_changes_came_together_does_not_spare_the_check() {
+    let lib = b"top\n1\n2\n3\n4\n5\n6\n7\n8\nend\n";
+    let team = Team::new(vec![("one", vec![bash("sed -i '' 's/^top$/NEW/' lib.txt"), finish("Renamed top.")]), ("two", vec![bash("sed -i '' 's/^end$/END/' lib.txt"), finish("Renamed end.").after("two")])], vec![]);
+    let runs = tempfile::NamedTempFile::new().unwrap();
+    let count = || std::fs::read_to_string(runs.path()).unwrap().lines().filter(|l| *l == "both").count();
+    let check = format!("if grep -q NEW lib.txt; then echo both >> {}; sleep 2; fi; grep -q END lib.txt", runs.path().display());
+    let fx = started(team, &[("lib.txt", lib)], plan(vec![phase("p1", vec![task("one"), checked("two", &check)])])).await;
+    fx.until("one is merged", |w| w.task("one").unwrap().is_done()).await;
+    fx.team.open("two");
+    fx.when("both are checked", |_| count() == 1).await;
+    // The record as it was before the end of the merge was written into it.
+    let fx = fx
+        .restart(|rec| {
+            rec["runs"]["two"]["bringing"] = json!(true);
+            let row = rec["status"]["phases"][0]["tasks"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "two").unwrap();
+            (row["step"], row["note"]) = (json!("merge"), json!(null));
+        })
+        .await;
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, count()), (WorkflowState::Done, 2), "{report}");
+    let lib = fx.on("boss", "lib.txt").await.unwrap();
+    assert!(lib.starts_with("NEW\n") && lib.ends_with("END\n"), "{lib}");
+    fx.daemon.shutdown().await;
+}
+
 /// An agent that was to change nothing changed something: nothing of it is merged, and the report says where it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_task_that_only_reports_is_done_and_its_files_are_named() {
@@ -175,5 +203,27 @@ async fn one_that_cannot_combine_asks_and_leaves_no_merge_open() {
     assert!(fx.merges().await.is_empty(), "the merge into its branch is closed");
     assert_eq!(fx.on("boss", "shared.txt").await.as_deref(), Some("left\n"));
     assert_eq!(conflicts(&fx.told_to("right").await), 1);
+    fx.daemon.shutdown().await;
+}
+
+/// The orchestrator's provider does not answer while a merge waits for it. That is not a reminder it ignored: it is told once
+/// more when its provider is back, decides, and the owner is never asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_of_the_orchestrator_does_not_hand_its_merge_to_the_owner() {
+    let decides = || vec![pick("shared.txt", "incoming").down_until("back"), land()];
+    let team = Team::new_without_combining(left_then_right(vec![]), vec![(REMINDER, decides()), (NOTICE, decides())]);
+    let fx = started(team, &[], plan(vec![phase("p1", vec![task("left"), task("right")])])).await;
+    fx.until("left is merged", |w| w.task("left").unwrap().is_done()).await;
+    fx.team.open("right");
+    // More tries than there are reminders.
+    fx.when("its provider is asked again and again", |t| t.turns("boss") >= 5).await;
+    let w = fx.until("it is said why nothing moves", |w| w.waiting.as_ref().is_some_and(|x| x.kind == WaitKind::Provider)).await;
+    assert_eq!(w.waiting.unwrap().text, "@boss has to answer, and its provider does not: it is tried again by itself.");
+    fx.team.open("back");
+    let (w, report) = fx.ended().await;
+    assert_eq!(w.state, WorkflowState::Done, "{report}");
+    assert_eq!(fx.on("boss", "shared.txt").await.as_deref(), Some("right\n"));
+    let told = fx.told().await;
+    assert_eq!((told.iter().filter(|t| t.contains(NOTICE)).count(), told.iter().filter(|t| t.contains(REMINDER)).count()), (1, 1), "{told:#?}");
     fx.daemon.shutdown().await;
 }

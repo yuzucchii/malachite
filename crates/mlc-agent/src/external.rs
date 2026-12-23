@@ -161,7 +161,7 @@ impl ExternalState {
         let pragma = Self::pragma_now(&eff);
         let pragma_new = pragma.clone().filter(|_| resume.is_some() && self.pragma_started.as_ref() != Some(&pragma));
         let mut disallowed: Vec<&str> = if coordinator { COORDINATOR_DISALLOWED_CLAUDE_TOOLS.to_vec() } else { CLAUDE_SKILL_TOOLS.to_vec() };
-        if pragma.is_some() && !coordinator {
+        if !coordinator && (pragma.is_some() || core.env.task_form(&ctx).is_some()) {
             disallowed.extend(PRAGMA_DISALLOWED_CLAUDE_TOOLS);
         }
         let (env, extra_write_paths) = core.env.session_env(&ctx).await;

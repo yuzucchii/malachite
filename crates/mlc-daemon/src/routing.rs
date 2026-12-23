@@ -441,10 +441,13 @@ impl Core {
             return true;
         }
         // `/skill:command args` of a loaded skill becomes the instruction to run it (skills spec §9.2).
-        let mut text = crate::skills::expand_invocation(self, info, msg, text).to_string();
+        let mut text = crate::skills::expand_invocation(self, info, msg, text);
         // Files another agent sent: where they are.
         for note in msg.parts.iter().filter_map(|p| if let Part::FilesSent { sent } = p { Some(sent.note()) } else { None }) {
             text = format!("{}\n\n{note}", text.trim_end()).trim_start().to_string();
+        }
+        if let Some(aside) = crate::workflow::aside(self, info.id, msg) {
+            text = format!("{text}\n\n{aside}");
         }
         let mentioned_by = MentionedBy { author: msg.author, message: msg.id, room: msg.room, mentioned, role, memory };
         let attachments = msg.parts.iter().flat_map(Part::files).cloned().collect();

@@ -25,6 +25,8 @@ const GB: u64 = 1 << 30;
 #[derive(Default)]
 struct Swarm {
     command: Option<Value>,
+    /// It runs that once more.
+    twice: bool,
     /// Workers do not report before this is set.
     open: AtomicBool,
     /// Every request of a worker fails with this error.
@@ -54,7 +56,7 @@ impl Swarm {
             self.refused.lock().unwrap().push((task, Instant::now()));
             return Err(LlmError::Other(e));
         }
-        if let Some(args) = self.command.as_ref().filter(|_| results.is_empty()) {
+        if let Some(args) = self.command.as_ref().filter(|_| results.len() < 1 + usize::from(self.twice)) {
             return Ok(tool("bash", serde_json::from_str(&args.to_string().replace("$TASK", &task)).unwrap()));
         }
         self.outputs.lock().unwrap().extend(results.last().cloned());
@@ -289,6 +291,32 @@ async fn a_mac_without_memory_runs_one_at_a_time_and_says_so() {
     f.ends_done(4).await;
 }
 
+/// Agents finish while nobody new may start: every status that is announced has the number of those that work in it, however
+/// long the engine needs to look at them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_number_at_work_is_true_in_every_status() {
+    let mac = FakeMac::new(64 * GB, 500 * GB);
+    let f = Fx::start(Swarm::default(), |c| c.mac = mac.clone()).await;
+    f.run(30).await;
+    f.until("some work", |w| running(w) >= 8).await;
+    mac.memory.store(GB, Ordering::SeqCst);
+    f.until("it says why no more start", |w| w.pace.as_deref().is_some_and(|p| p.ends_with("this Mac has no memory for more."))).await;
+    let mut events = f.d.subscribe();
+    f.swarm.open.store(true, Ordering::SeqCst);
+    loop {
+        let ev = tokio::time::timeout(WAIT, events.recv()).await.expect("they finish");
+        let Ok(Event::WorkflowChanged(w)) = ev else { continue };
+        if w.state.is_finished() {
+            break;
+        }
+        let at_work = w.tasks().filter(|t| t.state == TaskState::Running && !t.queued && t.step == TaskStep::Work).count();
+        if let Some(p) = &w.pace {
+            assert_eq!(p.split(' ').next(), Some(at_work.to_string().as_str()), "{p}");
+        }
+    }
+    f.ends_done(30).await;
+}
+
 /// Little disk: one at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_disk_holds_a_swarm_back() {
@@ -340,6 +368,28 @@ async fn builds_take_turns_and_the_owners_agents_do_not_wait() {
     f.ends_done(5).await;
 }
 
+/// `run_code` takes its turn for the commands that take one in `bash`: here `go run`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_that_is_compiled_takes_a_turn_to_build() {
+    let f = Fx::start(Swarm::default(), |_| {}).await;
+    f.set(settings::PRAGMA_BUILDS, json!(1)).await;
+    f.run(2).await;
+    let w = f.until("both work", |w| running(w) == 2).await;
+    let agents: Vec<AgentId> = w.tasks().filter_map(|t| t.agent).collect();
+    let home = tempfile::Builder::new().prefix("mlcwrgo").tempdir().unwrap();
+    let (go, log) = (home.path().join("go"), home.path().join("log"));
+    std::fs::write(&go, format!("#!/bin/sh\necho B >> {0}\nsleep 2\necho E >> {0}\n", log.display())).unwrap();
+    std::fs::set_permissions(&go, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |agent: AgentId| f.c.call(Request::InvokeTool { agent, name: "run_code".into(), input: json!({"title": "Try it", "language": "go", "code": "package main", "interpreter": go}) });
+    let waits = f.until("one waits for its turn", |w| w.tasks().filter(|t| t.note.as_deref() == Some("waits for its turn to build")).count() == 1);
+    let (a, b, _) = tokio::join!(run(agents[0]), run(agents[1]), waits);
+    for o in [a, b] {
+        assert!(matches!(&o, Ok(Response::ToolOutput(o)) if !o.is_error), "{o:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "B\nE\nB\nE\n", "one after the other");
+    f.ends_done(2).await;
+}
+
 /// Claude Code asks before it runs a command: the answer comes when it may build. A turn it never used comes back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claude_code_waits_for_its_turn_in_the_answer() {
@@ -355,6 +405,32 @@ async fn claude_code_waits_for_its_turn_in_the_answer() {
     assert!(began.elapsed() < Duration::from_secs(5));
     let (second, _) = tokio::join!(ask(agents[1], "cargo test"), f.until("the second waits", |w| w.tasks().filter(|t| t.note.is_some()).count() == 1));
     assert!(allowed(second) && began.elapsed() > Duration::from_secs(5), "it did not wait: {:?}", began.elapsed());
+    f.ends_done(2).await;
+}
+
+/// Nobody sees the end of a command that Claude Code runs. When its agent does not leave the tool, the turn comes back after
+/// `SwarmTimes::build_slot`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_lent_to_claude_code_comes_back_when_the_command_never_ends() {
+    let busy = Swarm { command: Some(json!({"command": "echo busy; sleep 14"})), ..Swarm::default() };
+    let f = Fx::start(busy, |cfg| cfg.swarm.build_slot = Duration::from_secs(4)).await;
+    f.set(settings::PRAGMA_BUILDS, json!(1)).await;
+    f.run(2).await;
+    let w = f.until("both work", |w| running(w) == 2).await;
+    let agents: Vec<AgentId> = w.tasks().filter_map(|t| t.agent).collect();
+    let runs = async || f.agents().await.iter().filter(|a| agents.contains(&a.id) && matches!(a.state, AgentState::RunningTool { .. })).count();
+    let since = Instant::now();
+    while runs().await < 2 {
+        assert!(since.elapsed() < WAIT, "{:#?}", f.agents().await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ask = |agent: AgentId, command: &'static str| f.c.call(Request::AuthorizeTool { agent, name: "Bash".into(), input: json!({"command": command}) });
+    let allowed = |r: Result<Response, _>| matches!(r, Ok(Response::Authorization { allow: true, .. }));
+    let began = Instant::now();
+    assert!(allowed(ask(agents[0], "cargo build").await));
+    assert!(allowed(ask(agents[1], "cargo test").await));
+    assert!(began.elapsed() > Duration::from_secs(3), "it did not wait: {:?}", began.elapsed());
+    assert_eq!(runs().await, 2, "the first one is still in its tool after {:?}", began.elapsed());
     f.ends_done(2).await;
 }
 
@@ -402,6 +478,32 @@ async fn an_outage_survives_a_restart() {
     *f.swarm.broken.lock().unwrap() = None;
     f.until("all four work", |w| running(w) == 4 && w.waiting.is_none()).await;
     f.ends_done(4).await;
+}
+
+/// The owner lowers the limit while the provider does not answer: when it answers again no more than two go on, and the
+/// others after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_an_outage_only_as_many_go_on_as_may() { two_go_on_after_an_outage(false).await; }
+
+/// The same when mlcd restarts during the outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_an_outage_and_a_restart_only_as_many_go_on_as_may() { two_go_on_after_an_outage(true).await; }
+
+async fn two_go_on_after_an_outage(restart: bool) {
+    let f = Fx::start(Swarm { command: Some(json!({"command": "sleep 2 && echo $TASK"})), twice: true, ..Swarm::default() }, |c| c.swarm.probe_after_ms = |_| 1_000).await;
+    f.run(6).await;
+    f.until("all six were asked", |_| f.swarm.calls.lock().unwrap().len() == 6).await;
+    *f.swarm.broken.lock().unwrap() = Some("API Error: 529 overloaded".into());
+    let w = f.until("it waits for the provider", |w| running(w) == 6 && w.waiting.as_ref().is_some_and(|w| w.kind == WaitKind::Provider)).await;
+    f.c.call(Request::SteerWorkflow { id: w.id, action: WorkflowAction::Limits { max_parallel: Some(2), budget_micro_usd: None } }).await.unwrap();
+    let f = if restart { f.restart().await } else { f };
+    *f.swarm.broken.lock().unwrap() = None;
+    let at_work = |f: &Fx| f.swarm.outputs.lock().unwrap().len();
+    f.until("two go on", |_| at_work(&f) >= 2).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let w = f.workflow().await;
+    assert_eq!((at_work(&f), w.tasks().filter(|t| t.queued).count(), w.waiting), (2, 4, None));
+    f.ends_done(6).await;
 }
 
 /// A key that is refused: it pauses at once, for the owner. When he has set it right the same agents go on.

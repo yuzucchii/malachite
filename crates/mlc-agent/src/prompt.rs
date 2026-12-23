@@ -218,8 +218,9 @@ pub const COORDINATOR_DISALLOWED_CLAUDE_TOOLS: &[&str] = &[
     "NotebookRead", "Task", "Agent", "WebFetch", "WebSearch", "Skill", "SlashCommand",
 ];
 
-/// Claude Code's own ways to start agents, switched off while an agent is on Pragma: the owner follows and stops the
-/// workers of Malachite's workflows, and cannot see a swarm inside a session (docs/specs/pragma.md §3).
+/// Claude Code's own ways to start agents, switched off for an agent on Pragma and for the workers of a workflow: the owner
+/// follows and stops those of Malachite's workflows, and no limit counts, and nobody sees, a swarm inside a session
+/// (docs/specs/pragma.md §3).
 pub const PRAGMA_DISALLOWED_CLAUDE_TOOLS: &[&str] = &["Task", "Agent", "Workflow"];
 
 /// The Chordinator's role prompt as Malachite ships it. mlcd writes it to

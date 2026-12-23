@@ -219,3 +219,30 @@ async fn a_restart_at_each_step_starts_nothing_twice() {
     assert_eq!(fx.told_to("api").await.iter().filter(|t| t.contains("tried to prove your work")).count(), 1);
     fx.daemon.shutdown().await;
 }
+
+/// mlcd restarts while an agent repairs what the review of the whole result found, with half of it done: the same agent goes
+/// on from there, nobody repairs it a second time, and the next look rules on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_while_one_repairs_the_whole_result() {
+    let team = Team::new(
+        vec![
+            ("all", vec![bash("echo bad > a.txt; echo bad > b.txt"), finish("Wrote a and b.")]),
+            ("break-it-in-every-way", vec![look(), found(vec![finding("a is bad", "a.txt:1", "blocker"), finding("a and b disagree", "a.txt:1, b.txt:1", "blocker")])]),
+            ("fix-a", vec![put("a.txt", "good\n"), put("b.txt", "good\n").after("repair"), answers(&[("F1", "fixed"), ("F2", "fixed")])]),
+            ("break-it-in-every-way-2", vec![look(), rules(&[("F1", "fixed"), ("F2", "fixed")])]),
+        ],
+        vec![],
+    );
+    let fx = project(team, &[]).await;
+    fx.start(whole(vec![task("all")])).await.unwrap();
+    fx.when("it repairs", |t| !t.results("fix-a").is_empty()).await;
+    let fx = fx.restart(|_| {}).await;
+    fx.team.open("repair");
+    let (w, report) = fx.ended().await;
+    assert_eq!(w.state, WorkflowState::Done, "{report}");
+    assert_eq!(w.phases.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["p1", "review", "repair", "review-2"], "{report}");
+    assert_eq!((fx.workers().await.len(), w.spend.agents), (4, 4), "{report}");
+    assert_eq!((fx.on("boss", "a.txt").await.as_deref(), fx.on("boss", "b.txt").await.as_deref()), (Some("good\n"), Some("good\n")));
+    assert_eq!(fx.team.briefs("fix-a").len(), 1, "it was given its work once");
+    fx.daemon.shutdown().await;
+}

@@ -6,6 +6,7 @@
 
 use super::faults::{TaskAsk, TaskFault, TaskTry};
 use super::graph::{first_unstarted, follow, replan, to_plan};
+use super::review::ReviewState;
 use super::{MAX_CONTEXT_CHARS, PhaseSpec, ReviewSpec, TaskRole, TaskState, TaskStatus, TaskStep, WorkflowSpec, WorkflowStatus, clip, one_line, say, shown};
 use crate::Millis;
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,13 @@ impl Steer {
 
     /// Check the answer against the plan as it is now, and carry it out in the plan and its status, or change nothing.
     /// `by`: who decides, as `@name`. The engine then stops agents whose task no longer runs, and starts what is ready.
-    pub fn apply(&self, spec: &mut WorkflowSpec, status: &mut WorkflowStatus, by: &str, now: Millis) -> Result<(), String> {
+    pub fn apply(&self, spec: &mut WorkflowSpec, status: &mut WorkflowStatus, by: &str, now: Millis) -> Result<(), String> { self.carry_out(spec, status, by, now, true) }
+
+    /// [`Steer::apply`] for a person's decision about tasks. It answers nothing else: a phase that is still to be written and
+    /// a plan that was called wrong stay the orchestrator's to answer.
+    pub fn decide(&self, spec: &mut WorkflowSpec, status: &mut WorkflowStatus, by: &str, now: Millis) -> Result<(), String> { self.carry_out(spec, status, by, now, false) }
+
+    fn carry_out(&self, spec: &mut WorkflowSpec, status: &mut WorkflowStatus, by: &str, now: Millis, answers: bool) -> Result<(), String> {
         let mut wrong = Vec::new();
         for (i, d) in self.tasks.iter().enumerate() {
             if self.tasks[..i].iter().any(|x| x.task == d.task) {
@@ -83,9 +90,10 @@ impl Steer {
         }
         match &self.phases {
             Some(p) => plan = replan(&plan, status, p.clone())?,
-            // Nothing new, and the next phase is still to be written: that is what it was asked for.
+            // Nothing at all, and the next phase is still to be written: that is what it was asked for. (A decision about a task
+            // counts, and the phase stays open.)
             None => {
-                if let Some(i) = to_plan(&plan, status) {
+                if let Some(i) = to_plan(&plan, status).filter(|_| answers && self.tasks.is_empty()) {
                     return Err(format!("phase \"{}\" has no tasks yet, and everything before it has ended: give `phases`, everything that should still run ([] when nothing more should).", shown(&plan.phases[i].name)));
                 }
                 // The phases stand as they are; only the words for the whole workflow are new.
@@ -95,7 +103,7 @@ impl Steer {
         for d in &self.tasks {
             carry_out(&mut plan, status, d, by, now);
         }
-        for t in status.phases.iter_mut().flat_map(|p| &mut p.tasks) {
+        for t in status.phases.iter_mut().flat_map(|p| &mut p.tasks).filter(|_| answers) {
             t.replan = None;
         }
         *spec = plan;
@@ -133,8 +141,12 @@ fn may(status: &WorkflowStatus, d: &TaskDecision) -> Result<(), String> {
 fn carry_out(spec: &mut WorkflowSpec, status: &mut WorkflowStatus, d: &TaskDecision, by: &str, now: Millis) {
     let note = d.note.trim();
     let effort = d.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_lowercase);
+    if d.act != Act::Accept {
+        end_looks(status, &d.task, by, now);
+    }
     let Some(row) = status.task_mut(&d.task) else { return };
     let ask = row.ask.take();
+    row.queued = false;
     match d.act {
         Act::Retry => {
             if let Some(t) = spec.task_mut(&d.task) {
@@ -168,6 +180,19 @@ fn carry_out(spec: &mut WorkflowSpec, status: &mut WorkflowStatus, d: &TaskDecis
     }
 }
 
+/// The work of `task` is replaced or left out: whoever still looks at it, or was to, ends. What they would find is about
+/// work that nobody wants any more.
+fn end_looks(status: &mut WorkflowStatus, task: &str, by: &str, now: Millis) {
+    for t in status.phases.iter_mut().flat_map(|p| &mut p.tasks).filter(|t| t.role == TaskRole::Checker && t.of.as_deref() == Some(task) && !t.state.is_finished()) {
+        t.state = TaskState::Cancelled;
+        t.finished_ms = Some(now);
+        t.note = Some(format!("{by} no longer wants the work it looked at"));
+    }
+    if let Some(r) = status.task_mut(task).and_then(|t| t.review.as_mut()).filter(|r| matches!(r.state, ReviewState::Looking | ReviewState::Fixing)) {
+        r.state = ReviewState::Unchecked;
+    }
+}
+
 fn decided(what: &str, by: &str, why: &str) -> String {
     let why = clip(&one_line(why), 200);
     if why.is_empty() { format!("{what} by {by}") } else { format!("{what} by {by}: {why}") }
@@ -179,6 +204,7 @@ pub fn ask(status: &mut WorkflowStatus, task: &str, fault: TaskFault, why: &str,
     let why = clip(why, super::MAX_STATUS_TEXT);
     t.state = TaskState::Failed { error: why.clone() };
     t.step = TaskStep::Work;
+    t.queued = false;
     t.finished_ms = Some(now);
     t.note = None;
     t.ask = Some(TaskAsk { fault, why, owner, since_ms: now });

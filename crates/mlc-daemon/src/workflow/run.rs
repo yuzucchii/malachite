@@ -1,8 +1,11 @@
 //! The loop of one workflow (docs/specs/pragma-engine.md §13): look at the record and at the agents, do the next thing,
 //! wait for an event.
 //!
-//! * One look goes through the parts in the order of §13. A part that changed something ends it, and the next look begins:
-//!   nothing is decided from what was true before.
+//! * One look goes through the parts in the order of §13, and each part reads the record as it is then. When a part changed
+//!   something the next look begins at once after it, but only after every part had its turn: a row of merges, or of checks
+//!   that end, does not hold up those that can start.
+//! * A look that says that something changed, while the record says that nothing did, again and again, is taken for one that
+//!   found nothing ([`SPINS`]).
 //! * All tasks are looked at, whatever their phase: what may start, what never can and how it ends is said by
 //!   `mlc_protocol::workflow::graph`.
 //! * [`look`] decides from what is true now (the record, the agents' states, the repository), never from the event that
@@ -21,6 +24,7 @@ use crate::routing::at_name;
 use crate::spawn::{NoWorker, WorkerSpec, spawn_worker};
 use mlc_agent::AgentCtx;
 use mlc_agent::swarm::{Closing, ticked};
+use mlc_protocol::lifecycle::Lifecycle;
 use mlc_protocol::mention::MentionRole;
 use mlc_protocol::workflow::faults::{TaskFault, nth_agent, shared_failure};
 use mlc_protocol::workflow::graph;
@@ -66,6 +70,8 @@ pub(super) const BURST: Duration = Duration::from_millis(30);
 pub(super) const BRIEF: Duration = Duration::from_millis(100);
 /// Agents started in one look: then the others are looked at again.
 const STARTS: usize = 4;
+/// Looks one after the other that change nothing and say that they did: more, and the next one waits for an event.
+const SPINS: usize = 20;
 /// The longest the end waits for a finished worker that is neither at rest nor busy.
 const BETWEEN: Duration = Duration::from_secs(10);
 /// How long the stop of a turn that waits for a permission may take before the permission is denied.
@@ -96,7 +102,8 @@ pub(super) struct Mem {
     pub since: Millis,
     /// Why nothing moves, for `WorkflowStatus::waiting`: filled by the parts, cleared at the start of a look.
     pub waits: Vec<Wait>,
-    /// Tasks that ran when mlcd stopped and were not looked at since.
+    /// Tasks whose agents were stopped by mlcd, a pause or their provider, not by themselves or a person, and were not looked
+    /// at since they may go on.
     pub restart: HashSet<String>,
     /// Since when an agent is idle, and after which of its turns.
     pub idle: HashMap<AgentId, (u64, Instant)>,
@@ -172,7 +179,7 @@ pub(super) fn closing(core: &Core) -> bool { core.is_shutting_down() || *core.sh
 
 pub(super) async fn drive(core: &Arc<Core>, live: &Live, mut events: Receiver<Event>, restarted: bool) {
     let mut shutdown = core.shutdown_tx.subscribe();
-    let restart = if restarted { live.read(|r| r.status.tasks().filter(|t| t.state == TaskState::Running).map(|t| t.name.clone()).collect()) } else { HashSet::new() };
+    let restart = if restarted { live.read(|r| r.status.tasks().filter(|t| r.works(t)).map(|t| t.name.clone()).collect()) } else { HashSet::new() };
     let mut mem = Mem { since: now_ms(), restart, ..Mem::default() };
     loop {
         if closing(core) {
@@ -211,9 +218,16 @@ pub(super) async fn drive(core: &Arc<Core>, live: &Live, mut events: Receiver<Ev
 // ───────────────────────────────── one look ─────────────────────────────────
 
 async fn look(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Next {
+    let (mut seen, mut spins) = (live.changes(), 0);
     loop {
         if closing(core) {
             return Next::After(SAFETY);
+        }
+        spins = if live.changes() == seen { spins + 1 } else { 0 };
+        seen = live.changes();
+        if spins > SPINS {
+            tracing::warn!("workflow {}: {SPINS} looks in a row changed nothing; the next one waits", live.id);
+            return Next::After(SETTLE);
         }
         let (ended, cancelling, owner) = live.read(|r| (r.status.state.is_finished(), r.cancelling, r.owner));
         if ended {
@@ -235,7 +249,7 @@ async fn look(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Next {
                     r.cancelling = true;
                     r.cancelled_why.get_or_insert_with(|| why.to_string());
                 });
-                stop(core, live, false).await;
+                stop(core, live, mem, false).await;
                 continue;
             }
         };
@@ -243,7 +257,7 @@ async fn look(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Next {
             return Next::After(SAFETY);
         }
         if cancelling {
-            stop(core, live, crate::pragma::is_on(core, &owner)).await;
+            stop(core, live, mem, crate::pragma::is_on(core, &owner)).await;
             continue;
         }
 
@@ -253,40 +267,31 @@ async fn look(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Next {
             // Checks that run are stopped too: they run again after it.
             mem.judge = judge::Memo::default();
             // Who is no longer needed (a decision during the pause) is turned off all the same.
-            release(core, live).await;
+            release(core, live, mem).await;
             return Next::After(d);
-        }
-        // Those a pause has cut go on, one after the other.
-        if pause::go_on(core, live, mem).again(&mut soon) {
-            continue;
         }
 
         // What runs: the agents, what they reported, its reviews, its way into the orchestrator's branch.
-        let step = hands::watch(core, live, mem, &owner).await;
+        let mut again = hands::watch(core, live, mem, &owner).await.again(&mut soon);
         // What was seen while the agents were being stopped is not about their work.
         if closing(core) {
             return Next::After(SAFETY);
         }
-        let left = release(core, live).await;
-        if step.again(&mut soon) {
-            continue;
-        }
+        let left = release(core, live, mem).await;
         soon = soon.min(left.unwrap_or(SAFETY));
         // A key that is refused, or the owner, has paused it since: nothing is judged, merged or started.
         if paused(live) {
             continue;
         }
-        if judge::step(core, live, mem, &owner).await.again(&mut soon) || reviews::step(core, live).again(&mut soon) || land::step(core, live, mem, &owner).await.again(&mut soon) {
-            continue;
-        }
+        again |= judge::step(core, live, mem, &owner).await.again(&mut soon);
+        again |= reviews::step(core, live).again(&mut soon);
+        again |= land::step(core, live, mem, &owner).await.again(&mut soon);
         if closing(core) {
             return Next::After(SAFETY);
         }
 
         // What follows from it: what can never start, lists that are complete, a failure that ends the rest.
-        if follow(core, live) {
-            continue;
-        }
+        again |= follow(core, live);
         let (step, hold) = ask::step(core, live, mem, &owner).await;
         if step.again(&mut soon) || pause::check(core, live, mem).again(&mut soon) || room::outage(core, live, mem).await.again(&mut soon) {
             continue;
@@ -302,6 +307,15 @@ async fn look(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Next {
                 None
             }
         };
+
+        // Whoever could start has started; now the rest of what is going on.
+        if again {
+            // It moves again: what it waited for before is not so any more.
+            if waits_for(live, std::mem::take(&mut mem.waits), full).is_none() {
+                set_waiting(core, live, None);
+            }
+            continue;
+        }
 
         // Nothing is left to do: the review of the whole result, or the end.
         if let Some(state) = live.read(over) {
@@ -349,12 +363,8 @@ fn over(r: &Record) -> Option<WorkflowState> {
 fn waits_for(live: &Live, waits: Vec<Wait>, full: Option<Full>) -> Option<Wait> {
     let stands = |a: Option<AgentId>| a.is_some_and(|a| waits.iter().any(|w| w.agent == Some(a)));
     let moves = live.read(|r| {
-        r.status.tasks().filter(|t| t.state == TaskState::Running && !stands(t.agent)).any(|t| match t.step {
-            // Who looks at it is a task of its own.
-            TaskStep::Review => false,
-            TaskStep::Merge => r.runs.get(&t.name).is_some_and(|x| x.combining.is_some()),
-            _ => true,
-        })
+        // (Who looks at one in review is a task of its own.)
+        r.status.tasks().filter(|t| !stands(t.agent)).any(|t| r.works(t) || (t.state == TaskState::Running && t.step == TaskStep::Check))
     });
     if moves {
         return None;
@@ -434,11 +444,20 @@ fn held(spec: &WorkflowSpec, status: &WorkflowStatus) -> Option<usize> { Questio
 
 /// The list of `template` is complete: one agent per item. `places`: agents that may still be added, its own place included.
 fn count_out(r: &mut Record, template: &str, places: usize) {
-    let mut items = Vec::new();
-    for source in graph::sources(&r.spec, &r.status, template) {
-        let reported = r.runs.get(&source).and_then(|x| x.report.as_ref()).and_then(|x| x.items.as_ref());
-        items.extend(reported.into_iter().flatten().map(|i| (source.clone(), i.clone())));
+    // A result can be accepted without the report that has the list.
+    let (sources, without): (Vec<String>, Vec<String>) = graph::sources(&r.spec, &r.status, template).into_iter().partition(|s| r.list_of(s).is_some());
+    if sources.is_empty() && !without.is_empty() {
+        // That is not an empty list.
+        let of = r.task_spec(template).and_then(|t| t.each_from.clone()).unwrap_or_default();
+        tracing::warn!("workflow {}: {of} is done and gave no list for {template}", r.status.id);
+        graph::without_list(&mut r.status, template, &format!("`{of}` is done, and gave no list"));
+        r.status.notes.push(format!("Nobody did \"{template}\": one agent per entry of the list of `{of}` was planned, and that is done without a list."));
+        return;
     }
+    if !without.is_empty() {
+        r.status.notes.push(format!("{} gave no list, so nobody did what \"{template}\" had to do for it.", ticked(&without, 10)));
+    }
+    let items: Vec<(String, String)> = sources.iter().flat_map(|s| r.list_of(s).into_iter().flatten().map(|i| (s.clone(), i.clone()))).collect();
     let made = r.replan(|spec, status| graph::count_out(spec, status, template, &items, places));
     tracing::info!("workflow {}: {} agents for the list of {template}, {} entries left out", r.status.id, made.made, made.left_out.len());
     if let Some(t) = r.task_mut(template).filter(|t| t.state.is_finished()) {
@@ -462,7 +481,6 @@ fn finish(r: &mut Record, orchestrator: &str, state: WorkflowState, late: Vec<St
     leave_merge(r);
     r.asked = None;
     r.outage = None;
-    r.cut.clear();
     r.late = late;
     r.report_message = Some(MessageId::new());
     r.status.report = Some(closing_words(r, orchestrator, pragma));
@@ -490,12 +508,12 @@ fn closing_words(r: &Record, orchestrator: &str, pragma: bool) -> String {
 }
 
 /// It is being cancelled: nothing starts, nothing more is merged, the workers stop; what they committed stays.
-async fn stop(core: &Arc<Core>, live: &Live, pragma: bool) {
+async fn stop(core: &Arc<Core>, live: &Live, mem: &mut Mem, pragma: bool) {
     live.change(core, |r| {
         r.replan(graph::stop_rest);
         r.status.waiting = None;
     });
-    release(core, live).await;
+    release(core, live, mem).await;
     let late = late(core, &live.read(Record::clone)).await;
     let name = core.agent_info(live.read(|r| r.owner)).map(|i| i.spec.name).unwrap_or_default();
     if !closing(core) {
@@ -515,35 +533,82 @@ enum Started {
     Full(Full),
 }
 
-/// Start the tasks that are ready, as many as there is room for (§4, §10.2). `hold`: nothing of this phase or a later one.
+/// Give out the places that are free, as many as there is room for (§4, §10.2): first to agents that were stopped in the
+/// middle of their work, one after the other, then to those that have to repair or combine what they did, then to the tasks
+/// that are ready. Nobody else begins a turn of an agent that has no place. `hold`: nothing of this phase or a later one starts.
 async fn start(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, hold: Option<usize>) -> Started {
     let most = crate::pragma::max_parallel(core);
-    let (ready, working, at_once, shown, provider) = live.read(|r| {
-        // It works, or combines its work with what was merged before it. One that waits for its check, its review or its
-        // merge takes no place.
-        let works = |t: &&TaskStatus| t.state == TaskState::Running && (matches!(t.step, TaskStep::Work | TaskStep::Other) || r.runs.get(&t.name).is_some_and(|x| x.combining.is_some()));
-        let at_once = r.at_once.unwrap_or_else(|| r.spec.max_parallel.map_or(most, |n| n.min(most))).max(1);
+    let (back, ready, mut working, at_once, shown, provider) = live.read(|r| {
         let stuck = stuck(r);
         let ready: Vec<String> = graph::ready(&r.spec, &r.status, hold).into_iter().filter(|t| !stuck.contains(t)).collect();
-        (ready, r.status.tasks().filter(works).count(), at_once, r.status.max_parallel, r.provider.clone())
+        // Nobody can be told anything while mlcd waits for an update.
+        let told = !crate::quiesce::is_quiesced(core);
+        let queued = r.status.tasks().filter(|t| told && t.queued && t.state == TaskState::Running);
+        let back: Vec<Back> = queued.filter_map(|t| r.runs.get(&t.name).map(|x| Back { task: t.name.clone(), agent: x.agent, told: x.helped.is_owed(), stood_ms: x.stood_ms })).collect();
+        (back, ready, r.working(), r.at_once(most), r.status.max_parallel, r.provider.clone())
     });
-    if shown != Some(at_once) {
-        live.change(core, |r| r.status.max_parallel = Some(at_once));
+    if shown.map(usize::from) != Some(at_once) {
+        live.change(core, |r| r.status.max_parallel = Some(at_once as u8));
     }
     mem.unstarted.retain(|t, _| ready.contains(t));
     // While one waits for the limit of the account another one would only wait there too.
-    if ready.is_empty() || mem.waits.iter().any(|w| w.account && w.kind == WaitKind::Limit) {
+    if (back.is_empty() && ready.is_empty()) || mem.waits.iter().any(|w| w.account && w.kind == WaitKind::Limit) {
         set_pace(core, live, None);
         return Started::None(SAFETY);
     }
     let (mut n, mut soon) = (0, SAFETY);
-    for task in ready {
+    // One that is in a turn (it answers the owner, or its turn is still ending) is at work: it takes a place. What it is to be
+    // told it gets now, and it goes on when it rests.
+    let (at_work, mut back): (Vec<Back>, Vec<Back>) = back.into_iter().partition(|b| core.agent_rt(b.agent).is_some_and(|rt| rt.handle.is_alive() && !rt.handle.at_rest()));
+    working += at_work.len();
+    let mut told = false;
+    for b in at_work {
+        if b.told && working <= at_once {
+            go_back(core, live, mem, &b);
+            told = true;
+        } else {
+            soon = soon.min(if core.agent_info(b.agent).is_ok_and(|i| core.effective_state(&i).lifecycle() == Lifecycle::Busy) { SETTLE } else { BRIEF });
+        }
+    }
+    if told {
+        return Started::Some;
+    }
+    // Who had a place last goes on first: a restart gives nobody the place of another.
+    back.sort_by_key(|b| (b.told, std::cmp::Reverse(b.stood_ms)));
+    let comes_back = back.len();
+    // Places of those that go on a little later: nobody else gets them.
+    let mut kept = 0;
+    for (i, task) in back.iter().map(|b| b.task.clone()).chain(ready).enumerate() {
         if closing(core) || n == STARTS || paused(live) {
             break;
         }
-        if working + n >= usize::from(at_once) {
+        if working + n + kept >= at_once {
             set_pace(core, live, None);
-            return if n > 0 { Started::Some } else { Started::Full(Full { why: None, after: soon }) };
+            return match (n, kept) {
+                (0, 0) => Started::Full(Full { why: None, after: soon }),
+                (0, _) => Started::None(soon),
+                _ => Started::Some,
+            };
+        }
+        // Agents that all go on again begin one after the other.
+        if back.get(i).is_some_and(|b| !b.told)
+            && let Some(left) = mem.hands.next.map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
+        {
+            kept += 1;
+            soon = soon.min(left);
+            continue;
+        }
+        // It goes on from the work of an agent that is still being stopped: what that one had not committed comes first.
+        let before = live.read(|r| r.past.iter().find(|(t, x)| i >= comes_back && *t == task && !x.released && r.from.contains_key(t)).map(|(_, x)| (x.agent, at_name(&x.name))));
+        if let Some((agent, who)) = before {
+            match mem.hands.stays.get(&agent) {
+                Some((why, _)) => {
+                    let text = format!("{who} cannot be turned off ({}), and the next agent of {task} goes on from its work: that is tried again.", why.trim_end_matches('.'));
+                    mem.waits.push(Wait { kind: WaitKind::Room, text, agent: None, merge: None, account: false });
+                }
+                None => soon = soon.min(BRIEF),
+            }
+            continue;
         }
         if let Some((_, due)) = mem.unstarted.get(&task).filter(|(_, due)| *due > Instant::now()) {
             soon = soon.min(due.duration_since(Instant::now()));
@@ -553,6 +618,11 @@ async fn start(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
         let alone = working + n == 0;
         let full = match room::room(core, live, mem, &provider, alone) {
             Err(full) => full,
+            Ok(()) if i < comes_back => {
+                go_back(core, live, mem, &back[i]);
+                n += 1;
+                continue;
+            }
             Ok(()) => match start_one(core, live, mem, owner, &task).await {
                 Ok(()) => {
                     n += 1;
@@ -571,12 +641,40 @@ async fn start(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
                 }
             },
         };
-        // With nobody at work the wait itself says it.
-        set_pace(core, live, room::pace(working + n, at_once.into(), &full).filter(|_| working + n > 0));
+        set_pace(core, live, room::pace(working + n, at_once, &full));
         return Started::Full(Full { after: full.after.min(soon), ..full });
     }
     set_pace(core, live, None);
     if n > 0 { Started::Some } else { Started::None(soon) }
+}
+
+/// A task whose agent waits for a place.
+struct Back {
+    task: String,
+    agent: AgentId,
+    /// There is something to tell it (`Record::send_back`); else it goes on where it stopped (`Record::stand`).
+    told: bool,
+    /// When it lost its place ([`Record::stand`]).
+    stood_ms: Option<Millis>,
+}
+
+/// There is a place for this agent again: it is told what it has to repair or to combine, or to go on. One that is off, or
+/// has an error, is brought back by who watches it, and gets it then.
+fn go_back(core: &Core, live: &Live, mem: &mut Mem, b: &Back) {
+    live.change(core, |r| r.give_place(&b.task));
+    mem.idle.remove(&b.agent);
+    // What a usage limit that ended meanwhile has kept for it.
+    crate::usage::came_online(core, b.agent);
+    if b.told {
+        hands::post(core, live, &b.task);
+    }
+    // The owner's answers to its cards.
+    crate::plans::deliver_pending(core, b.agent);
+    if b.told {
+        return;
+    }
+    mem.hands.next = Some(Instant::now() + core.cfg.swarm.apart);
+    mem.restart.insert(b.task.clone());
 }
 
 /// Tasks of a phase in which several failed alike while nothing of it is done: the cause is asked about once, and nobody
@@ -597,7 +695,7 @@ fn not_started(core: &Core, live: &Live, mem: &mut Mem, task: &str, why: &str) -
         return false;
     }
     mem.unstarted.remove(task);
-    hands::fault(core, live, task, TaskFault::NotStarted, &format!("its agent could not be started: {why}"));
+    hands::fault(core, live, task, None, TaskFault::NotStarted, &format!("its agent could not be started: {why}"));
     true
 }
 
@@ -677,7 +775,7 @@ pub(super) async fn head_of(core: &Arc<Core>, category: CategoryId, branch: &str
 /// The workflow has ended: its report is read, and its last workers are turned off. A finished one that was asked for
 /// more goes on until that is done, and is waited for here (another workflow can start meanwhile).
 async fn report(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Next {
-    let workers = release(core, live).await;
+    let workers = release(core, live, mem).await;
     let read = if live.read(|r| r.reported) { None } else { hand_over(core, live, mem).await };
     match (read, workers) {
         (None, None) => Next::End,

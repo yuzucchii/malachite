@@ -3,8 +3,8 @@
 //! Nothing here blocks. `submit_plan` and `ask_user` create a persisted [`Decision`], publish it, answer the tool at
 //! once with `HELD:` and a `Part::Decision` pointing at the card. The owner's answer ([`answer`]) is stored, published
 //! and delivered to the agent as a system input, so it resumes by itself ([`deliver_outcome`]). An agent that is
-//! offline gets its answer when it comes online ([`deliver_pending`]); a restart loses nothing because the card and
-//! the `delivered` flag are persisted.
+//! offline, or that its workflow has wait, gets its answer when it comes online or goes on ([`deliver_pending`]); a
+//! restart loses nothing because the card and the `delivered` flag are persisted.
 //!
 //! Approval timeouts (docs/specs/autonomy.md §5): every plan and question card carries its recommended option and,
 //! when a timeout is set, a deadline (`crate::approvals` takes the option then, [`answer_by_timeout`]). Plans can be
@@ -460,9 +460,10 @@ fn can_take(core: &Core, agent: AgentId) -> Option<Arc<crate::core::AgentRt>> {
     Some(rt)
 }
 
-/// Hand `text` to the agent as a system input (it starts or queues a turn). False when it cannot take it now.
+/// Hand `text` to the agent as a system input (it starts or queues a turn). False when it cannot take it now, or its
+/// workflow has it wait (which calls [`deliver_pending`] when it goes on).
 fn send_input(core: &Core, agent: AgentId, text: &str, message: Option<MessageId>) -> bool {
-    can_take(core, agent).is_some_and(|rt| rt.handle.send(AgentCommand::UserMessage { text: text.to_string(), author: Author::System, message }))
+    can_take(core, agent).filter(|_| !crate::workflow::stands(core, agent)).is_some_and(|rt| rt.handle.send(AgentCommand::UserMessage { text: text.to_string(), author: Author::System, message }))
 }
 
 /// A system message in the agent's room for the owner to read, and `agent_text` for the agent: now when it is
@@ -503,7 +504,8 @@ fn mark_delivered(core: &Core, agent: AgentId, id: DecisionId) {
     });
 }
 
-/// An agent came online (or the daemon started): deliver the answers it was owed, then its notices, in order.
+/// An agent came online (or the daemon started, or its workflow has it go on): deliver the answers it was owed, then its
+/// notices, in order. All in one input: its turn would begin on the first of several, and know nothing of the others.
 pub(crate) fn deliver_pending(core: &Core, agent: AgentId) {
     if can_take(core, agent).is_none() {
         return;
@@ -513,20 +515,14 @@ pub(crate) fn deliver_pending(core: &Core, agent: AgentId) {
         .into_iter()
         .filter(|d| !d.delivered && !matches!(d.state, DecisionState::Pending | DecisionState::Expired { .. }))
         .collect();
-    for d in owed {
-        let text = outcome_for(core, &d);
-        if !text.is_empty() && !send_input(core, agent, &text, None) {
-            return;
-        }
-        mark_delivered(core, agent, d.id);
+    let notices = crate::skills::notices_take(core, agent);
+    let texts: Vec<String> = owed.iter().map(|d| outcome_for(core, d)).filter(|t| !t.is_empty()).chain(notices.iter().cloned()).collect();
+    if !texts.is_empty() && !send_input(core, agent, &texts.join("\n\n"), None) {
+        // Not taken: kept for the next time.
+        notices.iter().for_each(|n| crate::skills::notices_push(core, agent, n));
+        return;
     }
-    for (i, n) in crate::skills::notices_take(core, agent).into_iter().enumerate() {
-        if !send_input(core, agent, &n, None) {
-            // Not taken: keep it (and the rest) for the next time.
-            crate::skills::notices_push(core, agent, &n);
-            tracing::debug!("notice {i} for {agent} kept");
-        }
-    }
+    owed.iter().for_each(|d| mark_delivered(core, agent, d.id));
 }
 
 #[cfg(test)]

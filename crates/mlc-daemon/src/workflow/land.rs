@@ -16,15 +16,16 @@
 
 use super::hands::{self, Off, failed, has_cards, online, say};
 use super::run::{BRIEF, Mem, SAFETY, SETTLE, Step, Wait, closing};
-use super::{Combining, LeftMerge, Live, Merging, Record, Run};
+use super::{Combining, LeftMerge, Live, Merging, Record, Run, ask};
 use crate::core::{Core, RpcResult, blocking, vcs_err};
 use crate::merges::{self, Brought, WorkerMerge};
 use crate::routing::at_name;
 use mlc_agent::swarm;
 use mlc_protocol::lifecycle::Lifecycle;
+use mlc_protocol::mention::MentionRole;
 use mlc_protocol::workflow::MAX_STATUS_TEXT;
 use mlc_protocol::workflow::clip;
-use mlc_protocol::workflow::faults::TaskFault;
+use mlc_protocol::workflow::faults::{TaskFault, Trouble, trouble_of};
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -37,6 +38,8 @@ const MAX_NUDGES: u8 = 2;
 const ROUND_WORDS: &str = "Your work is finished, but others were merged first";
 /// How the change on a worker's branch begins that brings the newest state of the orchestrator's.
 const COMBINE: &str = "Combine with what was merged before";
+/// What a task shows while it is checked with what others changed meanwhile.
+const TOGETHER: &str = "checked again together with what was merged before";
 /// Changes of a worker's branch in which that one is looked for.
 const RECENT: usize = 60;
 
@@ -127,7 +130,24 @@ fn in_merge(t: &TaskStatus) -> bool { t.state == TaskState::Running && t.step ==
 /// Merge the work of `task`, or send it to who combines it.
 async fn bring_in(core: &Arc<Core>, live: &Live, owner: &AgentInfo, r: &Record, task: &str) {
     let open = r.task(task).is_some_and(in_merge);
-    let Some(run) = r.runs.get(task) else { return hands::fault(core, live, task, TaskFault::NotMerged, "its agent is not known") };
+    let Some(run) = r.runs.get(task) else {
+        hands::fault(core, live, task, None, TaskFault::NotMerged, "its agent is not known");
+        return;
+    };
+    // mlcd went away while the newest state was merged into its branch, and what came of that was not written down. When it
+    // is there, both together are checked first, as they would have been.
+    if open && run.bringing {
+        let conflicts = pending(core, owner.category, "", &run.branch, None).await.is_some();
+        live.change(core, |r| {
+            if let Some(x) = r.runs.get_mut(task) {
+                x.bringing = false;
+            }
+            if let Some(t) = r.task_mut(task).filter(|_| !conflicts) {
+                (t.step, t.note) = (TaskStep::Check, Some(TOGETHER.into()));
+            }
+        });
+        return;
+    }
     let head = heads(core, owner.category, vec![run.branch.clone()]).await.remove(&run.branch);
     if open && r.task_spec(task).is_some_and(TaskSpec::reports_only) {
         return live.change(core, |r| {
@@ -264,7 +284,7 @@ fn refused(core: &Core, live: &Live, r: &Record, task: &str, worker: &AgentInfo,
         owner.branch,
         e.message.trim_end_matches('.'),
     );
-    not_merged(core, live, task, &why, head, r.runs.get(task).is_some_and(|x| x.merged));
+    not_merged(core, live, task, Some(worker.id), &why, head, r.runs.get(task).is_some_and(|x| x.merged));
 }
 
 fn forgive(id: &str, task: &str) {
@@ -281,10 +301,14 @@ fn due_in(id: &str, task: &str) -> Option<Duration> {
     at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
 }
 
-/// The work of a finished task, `head` of its branch, did not get into the orchestrator's branch. `again`: its task had,
+/// The work of `agent` for a task, `head` of its branch, did not get into the orchestrator's branch. `again`: its task had,
 /// and this is what its worker did after it.
-fn not_merged(core: &Core, live: &Live, task: &str, why: &str, head: Option<ChangesetId>, again: bool) {
+fn not_merged(core: &Core, live: &Live, task: &str, agent: Option<AgentId>, why: &str, head: Option<ChangesetId>, again: bool) {
     let open = live.change(core, |r| {
+        // Another agent has the task by now (a decision of the owner).
+        if !r.has(task, agent) {
+            return false;
+        }
         if r.merge.as_ref().is_some_and(|m| m.task == task) {
             r.merge = None;
         }
@@ -306,7 +330,7 @@ fn not_merged(core: &Core, live: &Live, task: &str, why: &str, head: Option<Chan
     });
     if open {
         let said = live.read(|r| r.runs.get(task).and_then(|x| x.report.as_ref()).map(|x| format!(" It had reported: {}", x.summary.trim())));
-        hands::fault(core, live, task, TaskFault::NotMerged, &format!("{why}{}", said.unwrap_or_default()));
+        hands::fault(core, live, task, agent, TaskFault::NotMerged, &format!("{why}{}", said.unwrap_or_default()));
     }
 }
 
@@ -339,13 +363,25 @@ async fn meets_others(core: &Arc<Core>, owner: &AgentInfo, worker: &AgentInfo) -
 /// Bring the newest state of the orchestrator's branch into the worker's. Clean: its check runs again on both together.
 /// Else it decides the files. False: its branch has all of it already.
 async fn combine(core: &Arc<Core>, live: &Live, owner: &AgentInfo, task: &str, worker: &AgentInfo) -> RpcResult<bool> {
-    let (got, change) = merges::bring(core, worker, &owner.branch, format!("{COMBINE} ({})", owner.branch)).await?;
+    let bringing = |on: bool| {
+        live.change(core, |r| {
+            if let Some(x) = r.runs.get_mut(task) {
+                x.bringing = on;
+            }
+        })
+    };
+    bringing(true);
+    let brought = merges::bring(core, worker, &owner.branch, format!("{COMBINE} ({})", owner.branch)).await;
+    if !matches!(brought, Ok((Brought::Combined | Brought::Waits(_), _))) {
+        bringing(false);
+    }
+    let (got, change) = brought?;
     forgive(&live.id, task);
     // From here on its own changes are what differs from this state.
     let begins = |r: &mut Record, combining: Option<Combining>| {
         if let Some(x) = r.runs.get_mut(task) {
             x.base = Some(change);
-            x.combining = combining;
+            (x.combining, x.bringing) = (combining, false);
         }
     };
     match got {
@@ -356,7 +392,7 @@ async fn combine(core: &Arc<Core>, live: &Live, owner: &AgentInfo, task: &str, w
                 begins(r, None);
                 if let Some(t) = r.task_mut(task) {
                     t.step = TaskStep::Check;
-                    t.note = Some("checked again together with what was merged before".into());
+                    t.note = Some(TOGETHER.into());
                 }
             });
             Ok(true)
@@ -364,17 +400,18 @@ async fn combine(core: &Arc<Core>, live: &Live, owner: &AgentInfo, task: &str, w
         Brought::Waits(m) => {
             let round = rounds(core, worker) + 1;
             tracing::info!("workflow {}: {task} combines {} file(s) with what was merged before (merge {}, round {round})", live.id, m.files.len(), m.id);
+            let words = swarm::conflict(&m.id, &whose(core, &m));
             live.change(core, |r| {
                 begins(r, Some(Combining { merge: m.id.clone(), rounds: round, nudges: 0, since_ms: now_ms() }));
-                if let Some(t) = r.task_mut(task) {
-                    t.note = Some(format!("combines its work with what was merged before ({})", swarm::ticked(&m.undecided().map(|f| f.path.clone()).collect::<Vec<_>>(), 3)));
-                }
+                r.send_back(task, words, &combines(&m));
             });
-            hands::tell(core, live, task, &swarm::conflict(&m.id, &whose(core, &m)));
             Ok(true)
         }
     }
 }
+
+/// What a task shows while its agent decides this merge.
+fn combines(m: &PendingMerge) -> String { format!("combines its work with what was merged before ({})", swarm::ticked(&m.undecided().map(|f| f.path.clone()).collect::<Vec<_>>(), 3)) }
 
 /// The files to decide, and who changed each one on the other side.
 fn whose(core: &Core, m: &PendingMerge) -> Vec<(String, String)> {
@@ -398,14 +435,16 @@ fn whose(core: &Core, m: &PendingMerge) -> Vec<(String, String)> {
 async fn combining(core: &Arc<Core>, live: &Live, mem: &mut Mem, r: &Record, task: &str, run: &Run, c: &Combining) -> Step {
     match state_of(core, r.status.category, &c.merge).await {
         MergeState::Open => {
-            // mlcd went away between the merge and the words about it.
-            if let Ok(info) = core.agent_info(run.agent)
-                && !closing(core)
-                && !crate::quiesce::is_quiesced(core)
+            // It waits for a place, or the words about it are on their way (`Helped::untold`). Else its room has them, or
+            // they went lost.
+            if !r.task(task).is_some_and(|t| t.queued)
+                && !run.helped.is_owed()
+                && let Ok(info) = core.agent_info(run.agent)
                 && !merges::was_asked(core, info.room, &c.merge)
                 && let Some(m) = pending(core, info.category, &c.merge, &run.branch, None).await
             {
-                hands::tell(core, live, task, &swarm::conflict(&m.id, &whose(core, &m)));
+                let words = swarm::conflict(&m.id, &whose(core, &m));
+                live.change(core, |r| r.send_back(task, words, &combines(&m)));
                 return Step::Changed;
             }
             Step::Idle
@@ -425,8 +464,7 @@ async fn combining(core: &Arc<Core>, live: &Live, mem: &mut Mem, r: &Record, tas
                     x.combining = None;
                 }
                 if let Some(t) = r.task_mut(task).filter(|t| in_merge(t)) {
-                    t.step = TaskStep::Check;
-                    t.note = None;
+                    (t.step, t.queued, t.note) = (TaskStep::Check, false, None);
                 }
             });
             Step::Changed
@@ -438,6 +476,9 @@ async fn combining(core: &Arc<Core>, live: &Live, mem: &mut Mem, r: &Record, tas
                 if let Some(x) = r.runs.get_mut(task) {
                     x.combining = None;
                     x.base = base.or(x.base);
+                }
+                if let Some(t) = r.task_mut(task) {
+                    (t.queued, t.note) = (false, None);
                 }
             });
             Step::Changed
@@ -515,17 +556,18 @@ fn reminder(workflow: &str, worker: &str, merge: &str, files: &[String]) -> Stri
 async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, r: &Record, m: &Merging) -> Look {
     match state_of(core, owner.category, &m.id).await {
         MergeState::Finished => {
+            mem.ask.tries = 0;
             live.change(core, |r| landed(r, &m.task, m.head));
             return Look::Again;
         }
         MergeState::Abandoned => {
-            not_merged(core, live, &m.task, "Its merge into your branch was abandoned, so its work is only on its own branch.", m.head, m.again);
+            not_merged(core, live, &m.task, r.runs.get(&m.task).map(|x| x.agent), "Its merge into your branch was abandoned, so its work is only on its own branch.", m.head, m.again);
             return Look::Again;
         }
         MergeState::Open => {}
     }
     let Some(run) = r.runs.get(&m.task) else {
-        not_merged(core, live, &m.task, "Its agent is not known.", m.head, m.again);
+        not_merged(core, live, &m.task, None, "Its agent is not known.", m.head, m.again);
         return Look::Again;
     };
     let waiting = pending(core, owner.category, &m.id, &owner.branch, Some(&run.branch)).await;
@@ -538,15 +580,22 @@ async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
         n => format!("Merging {} into your branch needs a decision on {n} files.", at_name(&run.name)),
     };
     let wait = |kind: WaitKind, after: Duration| Look::Waits(Wait { kind, text: words.clone(), agent: Some(run.agent), merge: Some(shown.clone()), account: false }, after);
+    let state = core.effective_state(owner);
+    let down = matches!(&state, AgentState::Failed { error } if trouble_of(error) == Trouble::Provider);
     // It was told twice: only the owner moves it now. When the owner has decided the last file it is told
     // once more, since finishing the merge is all that is left.
-    if m.nudges >= MAX_NUDGES && (!decided || m.told_decided) {
+    if !down && !mem.ask.merge_excused && m.nudges >= MAX_NUDGES && (!decided || m.told_decided) {
         return wait(WaitKind::Owner, SAFETY);
     }
     if crate::quiesce::is_quiesced(core) {
         return wait(WaitKind::Merge, SAFETY);
     }
-    match core.effective_state(owner).lifecycle() {
+    // Its provider does not answer: that is tried at its own pace, and nothing it was told counts as ignored.
+    if down {
+        let next = ask::reach(core, live, mem, owner).await;
+        return wait(WaitKind::Merge, if let Err(Step::Soon(d)) = next { d } else { BRIEF });
+    }
+    match state.lifecycle() {
         Lifecycle::Busy => return wait(WaitKind::Merge, SAFETY),
         Lifecycle::OnlineIdle => {
             let Some(rt) = core.agent_rt(owner.id) else { return wait(WaitKind::Merge, SETTLE) };
@@ -585,16 +634,24 @@ async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
     if closing(core) {
         return wait(WaitKind::Merge, SAFETY);
     }
+    mem.idle.remove(&owner.id);
+    let Ok(o) = core.agent_info(owner.id) else { return wait(WaitKind::Merge, SAFETY) };
+    // The same reminder once more, when an outage was in the way of it.
+    if std::mem::take(&mut mem.ask.merge_excused)
+        && let Some((_, id)) = mem.ask.merge_told.as_ref().filter(|(merge, _)| *merge == m.id)
+        && let Ok(Some(msg)) = core.store.get_message(*id)
+    {
+        core.dispatched.release(msg.id, o.id);
+        mem.ask.merge_excused = !core.deliver(&o, &msg, &msg.text(), MentionRole::Routed, Vec::new(), Vec::new());
+        return wait(WaitKind::Merge, if mem.ask.merge_excused { SETTLE } else { SAFETY });
+    }
     live.change(core, |r| {
         if let Some(m) = &mut r.merge {
             m.nudges = m.nudges.saturating_add(1);
             m.told_decided |= decided;
         }
     });
-    mem.idle.remove(&owner.id);
-    if let Ok(o) = core.agent_info(owner.id) {
-        say(core, &o, &reminder(&r.spec.name, &run.name, &shown, &files));
-    }
+    mem.ask.merge_told = Some((m.id.clone(), say(core, &o, &reminder(&r.spec.name, &run.name, &shown, &files))));
     wait(WaitKind::Merge, SAFETY)
 }
 

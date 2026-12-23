@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use mlc_agent::*;
+use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, Backend, LlmResult};
 use mlc_protocol::workflow::review::{Severity, Verdict};
 use mlc_protocol::workflow::steer::Act;
 use mlc_protocol::*;
@@ -248,7 +249,7 @@ async fn status_is_compact_text_with_phases_task_states_and_summaries() {
     let (is_err, text) = call(&env, "workflow_status", json!({})).await;
     assert!(!is_err, "{text}");
     assert!(text.find("wf_b").unwrap() < text.find("wf_a").unwrap(), "newest first: {text}");
-    assert!(text.contains("[running] 2/3 tasks done"), "{text}");
+    assert!(text.contains("[running] 1/3 tasks done"), "{text}");
     assert!(text.contains("phase 1 \"survey\" [done]") && text.contains("phase 2 \"fix\" [running] <- now") || text.contains("phase 2 \"fix\" [running]"), "{text}");
     assert!(text.contains("- auth-notes [done]: Wrote notes/auth-notes.md with 12 functions"), "summaries are one line: {text}");
     assert!(text.contains("- billing-notes [failed]: tests would not compile"), "{text}");
@@ -429,6 +430,14 @@ async fn an_answer_to_a_waiting_workflow_is_checked_and_says_what_comes() {
     *env.running.lock() = Some(running());
     let (is_err, text) = call(&env, "steer_workflow", json!({"phases": [], "decisions": [{"task": "billing-notes", "do": "skip", "note": "Not needed."}]})).await;
     assert!(!is_err && text.contains("Nothing more is planned"), "{text}");
+    // Only the task is decided, and a phase is due: that is still its own to write.
+    let (mut spec, mut st) = running();
+    spec.phases.truncate(1);
+    spec.phases.push(PhaseSpec { name: "last".into(), goal: "The rest.".into(), ..Default::default() });
+    workflow::graph::follow(&spec, &mut st);
+    *env.running.lock() = Some((spec, st));
+    let (is_err, text) = call(&env, "steer_workflow", json!({"decide": {"task": "billing-notes", "do": "skip", "note": "Not needed."}})).await;
+    assert!(!is_err && text.contains("Phase \"last\" is still yours to write") && !text.contains("End your turn now"), "{text}");
 
     let before = env.steered.lock().len();
     let bad: Vec<(Value, &[&str])> = vec![
@@ -529,4 +538,49 @@ async fn who_works_reports_lists_and_a_wrong_plan_and_everybody_else_is_asked_fo
     assert_eq!(d, tool_defs(false).into_iter().find(|d| d.name == "finish_task").unwrap());
     let (is_err, _) = call(&env, "finish_task", json!({"summary": "Done."})).await;
     assert!(!is_err && env.reports.lock().len() == 2, "no workflow, no report");
+}
+
+/// Remembers what its sessions were started with.
+#[derive(Default)]
+struct Claude(Mutex<Vec<AgentSessionConfig>>);
+
+struct Answers;
+
+#[async_trait::async_trait]
+impl AgentBackend for Claude {
+    fn provider(&self) -> ProviderId { ProviderId::ClaudeCode }
+    async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(vec![]) }
+    async fn start(&self, cfg: AgentSessionConfig) -> LlmResult<Box<dyn AgentSession>> {
+        self.0.lock().push(cfg);
+        Ok(Box::new(Answers))
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentSession for Answers {
+    async fn send(&self, _: String) -> LlmResult<futures::stream::BoxStream<'static, LlmResult<AgentEvent>>> { Ok(Box::pin(futures::stream::iter([Ok(AgentEvent::TurnDone { error: None })]))) }
+    async fn interrupt(&self) -> LlmResult<()> { Ok(()) }
+    async fn shutdown(&self) -> LlmResult<()> { Ok(()) }
+}
+
+/// Claude Code's own ways to start agents are closed to the agents of a workflow: no limit would count those, and nobody
+/// would see them.
+#[tokio::test]
+async fn an_agent_of_a_workflow_has_no_agents_of_its_own() {
+    let own = async |form: Option<TaskForm>| {
+        let (env, backend, me) = (std::sync::Arc::new(WfEnv::default()), std::sync::Arc::new(Claude::default()), ctx());
+        *env.form.lock() = form;
+        let spec = AgentSpec { name: me.name, provider: ProviderId::ClaudeCode, model: "opus".into(), system_prompt: None, permission_mode: me.mode, reasoning_effort: None, tuning: Default::default() };
+        let info = AgentInfo { id: me.agent, category: me.category, room: me.room, spec, state: AgentState::Idle, branch: me.branch, workdir: me.workdir, input_tokens: 0, output_tokens: 0, created_ms: 0, meta: Default::default() };
+        let agent = spawn_agent(info, Backend::Agent(backend.clone()), env);
+        agent.user_message("hi");
+        while backend.0.lock().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        agent.stop().await;
+        let off = backend.0.lock()[0].disallowed_tools.clone();
+        ["Task", "Agent", "Workflow"].iter().filter(|t| !off.iter().any(|o| o == *t)).count()
+    };
+    assert_eq!(own(Some(TaskForm { role: TaskRole::Worker, items: false })).await, 0);
+    assert_eq!(own(None).await, 3, "everybody else keeps them");
 }

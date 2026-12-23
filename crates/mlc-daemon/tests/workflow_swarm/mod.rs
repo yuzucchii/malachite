@@ -6,7 +6,7 @@
 use futures::stream::BoxStream;
 use mlc_client::Client;
 use mlc_daemon::{Daemon, DaemonConfig, DaemonHandle};
-use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmResult, Role, StopReason};
+use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason};
 use mlc_protocol::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -23,14 +23,16 @@ pub const WAIT: Duration = Duration::from_secs(45);
 pub struct Step {
     /// It thinks until the test opens this gate.
     pub gate: Option<&'static str>,
+    /// Its provider does not answer until the test opens this gate.
+    pub down: Option<&'static str>,
     /// Tool calls (`$MERGE` in the arguments is the merge the message names), else `say` ends the turn.
     pub calls: Vec<(&'static str, Value)>,
     pub say: String,
 }
 
-pub fn calls(calls: Vec<(&'static str, Value)>) -> Step { Step { gate: None, calls, say: String::new() } }
+pub fn calls(calls: Vec<(&'static str, Value)>) -> Step { Step { gate: None, down: None, calls, say: String::new() } }
 pub fn call(name: &'static str, args: Value) -> Step { calls(vec![(name, args)]) }
-pub fn say(text: &str) -> Step { Step { gate: None, calls: Vec::new(), say: text.into() } }
+pub fn say(text: &str) -> Step { Step { gate: None, down: None, calls: Vec::new(), say: text.into() } }
 pub fn write(path: &str, content: &str) -> Step { call("write_file", json!({"path": path, "content": content})) }
 /// Replace a file the agent has not read (`write_file` would refuse that).
 pub fn put(path: &str, content: &str) -> Step { bash(&format!("printf '%s\\n' '{}' > {path}", content.trim_end())) }
@@ -48,6 +50,11 @@ pub fn land() -> Step { call("finish_merge", json!({"merge": "$MERGE"})) }
 impl Step {
     pub fn after(mut self, gate: &'static str) -> Step {
         self.gate = Some(gate);
+        self
+    }
+
+    pub fn down_until(mut self, gate: &'static str) -> Step {
+        self.down = Some(gate);
         self
     }
 }
@@ -68,11 +75,33 @@ pub struct Team {
     open: Mutex<HashSet<&'static str>>,
     /// Every model call: who, and is it the first of a turn.
     asked: Mutex<Vec<(String, bool)>>,
+    /// The message each turn answers.
+    heard: Mutex<Vec<(String, String)>>,
     /// Results of the tools each agent ran.
     results: Mutex<Vec<(String, String)>>,
     briefs: Mutex<HashMap<String, Vec<String>>>,
     /// How many of its steps each agent has played: a conversation that was built again after a restart does not tell.
     played: Mutex<HashMap<String, usize>>,
+    /// The workers whose model thinks now, and the most there were at once.
+    thinking: Mutex<(HashSet<String>, usize)>,
+}
+
+/// A worker's model thinks as long as this lives: until its answer is there, or its turn is cut.
+struct Thinks(Arc<Team>, String);
+
+impl Thinks {
+    fn new(team: &Arc<Team>, who: &str) -> Self {
+        if who != "boss" {
+            let mut t = team.thinking.lock().unwrap();
+            t.0.insert(who.to_string());
+            t.1 = t.1.max(t.0.len());
+        }
+        Self(team.clone(), who.to_string())
+    }
+}
+
+impl Drop for Thinks {
+    fn drop(&mut self) { self.0.thinking.lock().unwrap().0.remove(&self.1); }
 }
 
 pub const NOTICE: &str = "waits for a decision on";
@@ -82,6 +111,11 @@ pub const REPORT: &str = "Workflow \"";
 impl Team {
     pub fn new(workers: Vec<(&'static str, Vec<Step>)>, boss: Vec<(&'static str, Vec<Step>)>) -> Arc<Team> {
         Arc::new(Team { workers: workers.into_iter().collect(), boss, ..Team::default() })
+    }
+
+    /// [`Team::new`], and a conflict goes to the orchestrator at once.
+    pub fn new_without_combining(workers: Vec<(&'static str, Vec<Step>)>, boss: Vec<(&'static str, Vec<Step>)>) -> Arc<Team> {
+        Arc::new(Team { workers: workers.into_iter().collect(), boss, combines: Some(0), ..Team::default() })
     }
 
     pub fn ruled(rule: impl Fn(&str, usize, &str) -> Option<Step> + Send + Sync + 'static) -> Arc<Team> { Arc::new(Team { rule: Some(Box::new(rule)), ..Team::default() }) }
@@ -95,13 +129,34 @@ impl Team {
 
     pub fn total(&self) -> usize { self.asked.lock().unwrap().len() }
 
+    /// How many workers' models think now.
+    pub fn thinking(&self) -> usize { self.thinking.lock().unwrap().0.len() }
+
+    /// Whose they are, sorted.
+    pub fn who_thinks(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.thinking.lock().unwrap().0.iter().cloned().collect();
+        all.sort();
+        all
+    }
+
+    /// The most that did at once since the last [`Team::count_anew`].
+    pub fn most(&self) -> usize { self.thinking.lock().unwrap().1 }
+
+    pub fn count_anew(&self) {
+        let mut t = self.thinking.lock().unwrap();
+        t.1 = t.0.len();
+    }
+
     pub fn turns(&self, who: &str) -> usize { self.asked.lock().unwrap().iter().filter(|(w, first)| w == who && *first).count() }
+
+    /// The messages the turns of an agent answered, as its model got them.
+    pub fn heard(&self, who: &str) -> Vec<String> { self.heard.lock().unwrap().iter().filter(|(w, _)| w == who).map(|(_, m)| m.clone()).collect() }
 
     pub fn results(&self, who: &str) -> Vec<String> { self.results.lock().unwrap().iter().filter(|(w, _)| w == who).map(|(_, r)| r.clone()).collect() }
 
     /// The task of the agent that got this brief: `api`, and `api#2` for the second agent of it.
     fn role(&self, brief: &str) -> Option<String> {
-        let line = brief.lines().find(|l| l.contains("Task from @boss (workflow"))?;
+        let line = brief.lines().find(|l| l.contains("Task from @") && l.contains(" (workflow"))?;
         let task = line.split("task \"").nth(1)?.split('"').next()?.to_string();
         let mut all = self.briefs.lock().unwrap();
         let of = all.entry(task.clone()).or_default();
@@ -139,6 +194,9 @@ impl Team {
             self.results.lock().unwrap().extend(t.content.iter().filter_map(|c| if let Content::ToolResult { output, .. } = c { Some((who.clone(), output.clone())) } else { None }));
         }
         let message = text(&req.turns[at]);
+        if answered(at) == 0 {
+            self.heard.lock().unwrap().push((who.clone(), message.clone()));
+        }
         let mut step = match worker {
             Some(n) => match self.workers.get(n.as_str()) {
                 _ if self.rule.is_some() => self.rule.as_ref().and_then(|f| f(&n, answered(0), &brief)).or_else(|| looks(answered(0))),
@@ -171,8 +229,12 @@ impl ChatBackend for Model {
     async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(mlc_llm::mock::mock_models(&self.provider())) }
     async fn stream(&self, req: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> {
         let (who, step) = self.0.answer(&req);
+        let _thinks = Thinks::new(&self.0, &who);
         while step.gate.is_some_and(|g| !self.0.is_open(g)) {
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if step.down.is_some_and(|g| !self.0.is_open(g)) {
+            return Err(LlmError::Other("HTTP 503: the service is overloaded".into()));
         }
         *self.0.played.lock().unwrap().entry(who).or_default() += 1;
         let mut out: Vec<ChatEvent> = Vec::new();
@@ -232,6 +294,7 @@ pub fn config(dir: &std::path::Path, team: &Arc<Team>) -> DaemonConfig {
     cfg.swarm.gather = ms(300);
     cfg.swarm.not_merged = [ms(200), ms(400)];
     cfg.swarm.owner_turn = ms(500);
+    cfg.swarm.probe_after_ms = |_| 300;
     cfg.swarm.combines = team.combines.unwrap_or(cfg.swarm.combines);
     cfg.claude_binary = Some(dir.join("no-claude-here"));
     if let Some(f) = TWEAK.get() {

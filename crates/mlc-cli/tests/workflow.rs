@@ -125,6 +125,23 @@ async fn mlc(dir: &Path, args: &[&str]) -> (i32, String, String) {
     (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into(), String::from_utf8_lossy(&o.stderr).into())
 }
 
+/// A misspelt field would be left out of the plan without a word: the file is refused, with the place and the right names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_with_a_misspelt_field_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let _w = start(dir.path());
+    let plan = mlc_cli::workflow::example_json();
+    let file = dir.path().join("plan.json");
+    std::fs::write(&file, plan.replacen("\"on_failure\"", "\"on_failiure\"", 1).replacen("\"acceptance\"", "\"check\": \"true\", \"chek\": \"true\", \"acceptance\"", 1)).unwrap();
+    let (code, out, err) = mlc(dir.path(), &["start", file.to_str().unwrap()]).await;
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    assert!(err.contains("the workflow: unknown field `on_failiure`") && err.contains("task 1 (\"scan-src\"): unknown field `chek`. The fields are:") && err.contains("`check`"), "{err}");
+    // As it is written, the example is a plan: what is missing here is a project.
+    std::fs::write(&file, plan).unwrap();
+    let (code, _, err) = mlc(dir.path(), &["start", file.to_str().unwrap()]).await;
+    assert!(code == 1 && !err.contains("unknown field"), "{code} {err}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn show_says_what_the_card_shows() {
     let dir = tempfile::tempdir().unwrap();

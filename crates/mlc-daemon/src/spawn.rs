@@ -559,6 +559,13 @@ pub(crate) enum NoWorker {
     Failed(String),
 }
 
+/// What the owner always allows an orchestrator, the agents of its workflow may too: he is not asked once for each of forty.
+pub(crate) fn act_for_orchestrator(policy: &mlc_policy::Policy, agent: &AgentInfo) {
+    if let (Some(_), Some(orchestrator)) = (&agent.meta.workflow, agent.meta.parent) {
+        policy.act_for(agent.id, orchestrator);
+    }
+}
+
 /// Create the worker of a workflow task: a thread in the "spawned" forum and a branch made from the orchestrator's
 /// branch. It is recorded as that task's worker and gets no message here (the engine saves who it is first). It may
 /// not start agents, and no limit but the workflow's counts it (`workflow::room`, asked before this).
@@ -617,12 +624,20 @@ pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec
         ErrorCode::Conflict => NoWorker::Room(e.message),
         _ => NoWorker::Failed(e.message),
     })?;
+    act_for_orchestrator(&core.policy, &worker);
     tracing::info!("workflow {}: {} ({:?}) is the worker of task {}, on {}:{}", w.workflow, worker.spec.name, worker.id, w.task, worker.spec.provider, worker.spec.model);
     Ok(worker)
 }
 
-/// The summary of the last task `info` finished, as its room has it (with `after`: since that message).
+/// This message is in its room (or that cannot be read now). One that was chosen and not posted yet is not.
+pub(crate) fn was_posted(core: &Core, message: MessageId) -> bool { !matches!(core.store.get_message(message), Ok(None)) }
+
+/// The summary of the last task `info` finished, as its room has it (with `after`: since that message, so none while that
+/// is not posted).
 pub(crate) fn last_finish(core: &Core, info: &AgentInfo, after: Option<MessageId>) -> Option<String> {
+    if after.is_some_and(|a| !was_posted(core, a)) {
+        return None;
+    }
     let msgs = core.history(info.room, None, 100).ok()?;
     let m = msgs.iter().rev().take_while(|m| Some(m.id) != after).find(|m| m.author == Author::Agent(info.id) && m.text().starts_with(FINISH_PREFIX))?;
     m.text().strip_prefix(FINISH_PREFIX).map(|s| clip(s.trim(), MAX_RELAY_CHARS))

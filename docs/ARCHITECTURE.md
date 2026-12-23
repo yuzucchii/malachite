@@ -834,7 +834,9 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     the model has it, compaction policy from the preset + `agents.compaction.*` + the agent's override, spawn limits,
     `web` availability, the window, key slot, routing pin); effort normalization when a model is chosen (`clamp_spec`,
     `UpdateAgent`); `AgentMeta` (parent, depth, fired, stats) under the setting `agent.<id>.meta`; `record_stats`
-    (called by the chat loop only, so Claude Code agents keep zero statistics).
+    (called by the chat loop only, so Claude Code agents keep zero statistics). A new agent is noted as `making.<id>`
+    before its branch, copy and room exist, and the note goes when it is stored: `unmake_left` removes at the start
+    what a crash in between left.
     `AgentTuning` is part of `AgentSpec`, so it is persisted with the agent.
   * `guardrails.rs`: `resolve` → the preset and where it came from (the agent, `agents.guardrails.default`, the system
     category, the model's intelligence from the table or the guess; Claude Code counts as 60).

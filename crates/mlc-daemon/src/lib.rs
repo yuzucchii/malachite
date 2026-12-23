@@ -140,6 +140,9 @@ impl Daemon {
             category: a.category,
             signature: a.signature,
         }));
+        for a in store.list_agents(None)? {
+            spawn::act_for_orchestrator(&policy, &a);
+        }
 
         // ── auth + backends ──
         let token_store: Arc<dyn TokenStore> = match &cfg.token_store {
@@ -173,6 +176,7 @@ impl Daemon {
             let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
         }
 
+        core.unmake_left().await;
         core.restore_agents().await;
         // C2: default routing.toml / agents/chordinator.md (written if missing, kept current), then every project's @chordinator.
         chordinator::write_defaults(&core.cfg);

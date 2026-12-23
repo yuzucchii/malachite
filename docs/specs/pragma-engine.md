@@ -76,26 +76,44 @@ Waiting ───────────► Running/Work ───────�
 `note` says it in words for people. `summary` and `error` in the status hold the first 300 characters (`MAX_STATUS_TEXT`),
 because the whole status goes to every client; the full report stays in the record (`Run::report`) and in the room.
 
+**Work that goes back** (a red check, findings, a conflict) waits for a place like a task that starts: `TaskStatus::queued`, shown
+as "Waiting" with the note "waits for a place, then repairs its work (1 of 2)". Its agent is told when there is one.
+An agent that was stopped in the middle of its work (a pause, a restart, a provider that broke off, a limit that was lowered)
+waits the same way, with its conversation kept (`Record::stand`), and is told to go on when there is a place. Of these, who
+had a place last goes first: a restart gives nobody the place of another. One that is turned off meanwhile is not brought back.
+
+**The limit of agents at once is never exceeded, whatever wakes them**: `run::start` gives out every place. When the owner
+lowers it, agents finish the turn they are in, then those above it wait. A usage limit that ends wakes nobody without a place
+(`workflow::stands`): what it owes the agent is handed over when it gets one, and so is the owner's answer to a card of an agent
+that waits, or whose workflow is paused. Only a message is answered at once, places or not: with it the agent is told that its
+task stands still, that it answers now and goes on when it is told to (`workflow::aside`, `swarm::STANDS_STILL`). That turn
+counts as one at work, so nobody else starts for it. When it ends its task in that turn, its report is checked and kept like any
+other (`Record::may_report`); a finish that only answered the owner is none, and it reports again when it has a place.
+
 **Settled** = ended and nobody has to decide (`TaskStatus::is_settled`). Whatever waits for a task waits until it is
-settled. A **need** is met when all of it is settled and at least one is done, or all of it was waived; it is lost when all
+settled. A **need** is met when all of it is settled and at least one is done, or all of it was waived, or it is a review or a repair the engine added; otherwise it is lost when all
 of it is settled and nothing is done. A failure travels only along needs: a task whose need is lost is `Skipped` with the
 reason. A phase in which nothing started stays `Waiting`; the phase ends `Done` when something of it is done.
 
 ## 4. What starts when
 
 `graph::settle` after every change, then `graph::ready(spec, status, hold)` in this order: checkers, then fixers and
-reviewers, then the plan in its order. Finishing begun work comes before starting new work.
+reviewers, then the plan in its order. Before all of them come agents that were stopped in the middle of their work,
+2 s apart, then those whose work went back to them (§3). Finishing begun work
+comes before starting new work.
 
 * **Lists.** `graph::due_templates`: the task `each_from` names has ended completely. Its agents' `items` go to
   `graph::count_out`: the same thing twice is one item, no item is work done, what finds no room is named in a note. The
-  agents take the place of the template; whoever needs the template needs all of them.
+  agents take the place of the template; whoever needs the template needs all of them. A list that was never made is not an
+  empty one: when no source is done, or none of them gave a list (its result was accepted without one), the template is
+  `Skipped` and waived, with the reason. `steer_workflow` refuses new `phases` with an `each_from` on a task that is done without a list.
 * **Where a copy starts.** Workers, fixers, reviewers: the orchestrator's branch as it is at that moment. A second agent that
-  goes on from the first one's work: that branch. A checker: the branch of the work it looks at. So a task surely sees what
+  goes on from the first one's work: that branch, once what the first one had not committed is on it. A checker: the branch of the work it looks at. So a task surely sees what
   it needs, and may see other finished work; it never sees work that still runs.
 * **Hold.** Nothing of a phase that has not begun starts while an agent's `replan` is unanswered (`Questions::hold`), or
   while the orchestrator is in a turn (at most 10 minutes): the owner may just have changed the request.
-* **How many.** `min(spec, setting)` workers, or the number the owner gave this workflow, and `room()` (§10) says yes. Counted are tasks whose agent works; one that waits
-  for its check, its review or its merge takes no slot.
+* **How many.** `min(spec, setting)` workers, or the number the owner gave this workflow, and `room()` (§10) says yes. Counted are tasks whose agent works or combines; one that waits
+  for its check, its review, its merge or a place takes no slot.
 
 ## 5. Merging
 
@@ -108,7 +126,8 @@ Tasks in `Merge` go in plan order.
 3. **Conflict: whoever comes second combines, on its own branch,** because it knows its change and still has its context. The
    waiting merge is given up at once (nobody is asked), the orchestrator's branch is merged into the worker's, and the worker
    gets `swarm::conflict`. It decides the files, finishes that merge, runs its check and reports again; then `Check` runs
-   again and the merge is tried again. Other tasks go on merging meanwhile. Two rounds.
+   again and the merge is tried again. Other tasks go on merging meanwhile. Two rounds. `Run::bringing` is written before the
+   newest state is brought in: when mlcd stops before the outcome is written down, the check runs on both together all the same.
 4. After two rounds, or when the worker is gone: the merge waits for the orchestrator, as before (`merge_conflicts`,
    `finish_merge`, two reminders, then the owner). It holds up only what needs this task.
 5. Refused (not a conflict): again after 30 s and 2 minutes, then a question (`NotMerged`).
@@ -126,7 +145,7 @@ restart, a sleeping Mac, a pause, a turn that ended because its steps were used 
 | `CheckFailed`, `NoChange` | the same agent gets the output, twice (`MAX_FIXES`) | a fresh agent from the orchestrator's branch, one effort level higher, told why |
 | `Crashed` | the same agent is brought back after 20 s | a fresh agent on the same branch, told why |
 | `NoReport` | two reminders while nothing moves; "go on" as often as it gets further, 40 turns at most | the same |
-| `Silent` (20 min awake without a sign of life; 45 min in `delegate`), `Looping` (6 equal calls, no edit between) | its turn is cut and it is told what was seen | the same |
+| `Silent` (20 min awake without a sign of life; 45 min in `delegate`), `Looping` (6 equal calls, no edit between; or 6 reports that `finish_task` refused, in whatever words) | its turn is cut and it is told what was seen | the same |
 | `GaveUp` ("FAILED:"), `Refuted` (findings stand) | — | a question: a second agent would not know better |
 | `NotStarted` | again after 30 s, 2 min, 10 min | a question |
 | `NotMerged` | §5 | a question |
@@ -136,7 +155,10 @@ A task gets two agents by itself (`AUTO_AGENTS`), a workflow `max(3, tasks / 3)`
 Three tasks of a phase that fail alike while nothing of it is done have one cause (`faults::shared_failure`): no more second
 agents, no more starts in that phase, one question about the cause. After that `on_failure` decides: `ask` asks, `continue`
 gives up (and merges what only findings stand against), `stop_all` ends the rest. Checkers, reviewers and fixers never ask:
-what they did not do is said in the report.
+what they did not do is said in the report. What a repair claimed that was given up is void: those defects are open.
+
+What was seen of an agent counts only while it still has the task (`Record::has`): a Retry meanwhile is not undone by it. An agent
+that is replaced and cannot be turned off is tried again every 30 s; the next one starts after that, and `waiting` names it.
 
 Before an agent is turned off for any reason but Done, what it had not committed is committed to its own branch.
 
@@ -150,8 +172,12 @@ while the call runs (`TaskForm::check`): evidence of at least 20 characters, eve
 what a fresh agent confirmed. A refusal says what is missing, in the same turn. An agent that looks and has made no other call
 in this turn is refused: "You have not opened a file or run a command: what you report is what you saw yourself."
 
-**The ledger.** open → claimed (its author says fixed or not real) → fixed | refuted (a fresh agent says so) | open again. A
-blocker stands while it is open. The same defect in the same file is one finding; one that is found again after it was
+**The ledger.** open → claimed (its author says fixed or not real) → fixed | refuted (a fresh agent says so) | open again; or left
+out, when the task it is about is skipped, stopped or given up: it is no defect of the result, and nobody rules on it or repairs it. A
+blocker stands while it is open. A claim settles nothing: a blocker that is only claimed is never merged as proved. When
+another agent takes the task, the claims of the one before it are void, and who repairs in the place of another gets the same
+findings. The same defect in the same file is one finding, of one task: two tasks that fail alike have one each, and only who looks
+at the whole result finds one of a task again. One that is found again after it was
 settled is open again. One that was still there twice after a repair gets no more agents. 20 findings per report, 200 per
 workflow. A requirement is an item that is open until a fresh agent has seen it met.
 
@@ -160,15 +186,18 @@ workflow. A requirement is an item that is open until a fresh agent has seen it 
 Look 1: one checker per angle (default `TASK_ANGLE`), on the worker's branch, with the task, its report and the diff as
 `WORKFLOW_CHANGES.diff`. No blocker: merged. Else the **same worker** gets the evidence (`View::send_back`) and answers each
 finding; then fresh checkers of the angles that found something look again. At most `rounds` looks (3), and never an unseen
-repair at the end. Every checker failed: merged and marked "nobody could look at it".
+repair at the end. A checker failed that had to rule on a proved blocker: others look again while there are rounds and
+agents, and then it stands (§6, `Refuted`). Every checker failed and nothing was proved: merged and marked "nobody could look at
+it"; only some of them: it holds, and a note says so. A task that is retried or skipped ends the looks at its old work.
 
 ### 7.2 The whole result
 
 When every phase has ended well and something was merged, `close` adds the phase `review`: one reviewer per angle (default
 `RESULT_ANGLES`: use it like the owner; break it) and one that rules on every requirement not yet shown to be met. What stands
 goes to the phase `repair`: at most 8 fixers, grouped so that no two share a file, unmet requirements on their own. Their work
-is checked and merged like any other. Then `review-2` with new agents, until nothing stands or the rounds are used up. What
-still stands heads the report as OPEN.
+is checked and merged like any other. Then `review-2` with new agents, until nothing stands or the rounds are used up. When who
+had to look at a repair failed, new ones look, as long as there are rounds. What
+still stands heads the report as OPEN; what is only said to be fixed is named as that.
 
 Efforts: checkers `xhigh`, reviewers `max`, fixers `high`, or `max` for what came back. The owner's `review_rounds` caps both;
 0 turns them off, and a note that starts with `review::REVIEWS_OFF` says so. When `max_agents` is reached the rest is marked "not looked at", never "passed".
@@ -184,17 +213,27 @@ one, what failed and why with the output, what stands, what is still planned, an
 skip), `phases` (replaces every phase of which nothing has started; `[]` ends the plan), `context` (for everybody who starts
 later), `review`. It works at any time, not only when asked. Words of a retry go into the task, so the next agent and a restart
 have them. The orchestrator's uncommitted edits or a merge that waits refuse a call that starts agents, like `run_workflow`
-(not a decision of the owner: he may not know of them).
+(not a decision of the owner: he may not know of them). An answer covers what the question named: a `replan` that an agent
+called meanwhile stays, and is asked next. A task can be decided while a phase is still to be written; the tool's answer then
+says that the phase is still due.
 
 No answer when its turn has ended: two reminders, then the owner is asked (`TaskAsk::owner`, `waiting: owner`). It never runs
-out. A goal on the orchestrator does not nudge it while its workflow runs.
+out. A turn that its provider did not answer is no turn without an answer: the same message (also the reminder of a merge
+that waits) is handed over again at the pace of §10.4, and `waiting: provider` says so. A goal on the orchestrator does not nudge it while its workflow runs.
 
 **The owner** (`Request::SteerWorkflow {id, action}`, `WorkflowAction`): pause, resume, how many at once, the budget, the same
-three decisions for a task, and Cancel as before. A decision by the owner counts like one of the orchestrator.
+three decisions for a task, and Cancel as before. A decision by the owner counts like one of the orchestrator, for
+that task: a phase that is to be written and a plan called wrong stay the orchestrator's to answer. The workflow does not end while a
+`replan` is unanswered, also one of the last agent; when the orchestrator does not answer it, the plan goes on as it was and a note says so.
 
-* **Pause** cuts every turn, starts, merges and asks nothing, keeps everything, survives a restart. **Resume** tells each
-  agent that was cut to go on, 2 s apart. Paused by itself: over the budget (`Budget`; raise it or remove it, then it goes on),
+* **Pause** cuts every turn, starts, merges and asks nothing, keeps everything, survives a restart. **Resume** has
+  everybody who worked wait for a place (§3), and they go on 2 s apart. Paused by itself: over the budget (`Budget`; raise it or remove it, then it goes on),
   a key or sign-in that does not work (`Setup`), less than 5 GB of disk (`Disk`, goes on by itself above 10 GB).
+* **One reason at a time.** The owner's pause takes the place of `Disk` only: the others wait for him anyway, and say what
+  they need. A Resume that is refused leaves what refused it as the reason. A budget that is raised while the disk is full is
+  raised, and the workflow waits for the disk.
+* What agents without a known price cost (`usage::unpriced`: a key, no price in the catalog, none in the answers) is not in the
+  sum: a budget cannot stop them, and a note says so. The terms say it before Pragma is turned on.
 * A worker the owner writes to answers him; its task goes on, and a `finish_task` that answers him does not end the task.
 
 ## 9. The words
@@ -250,7 +289,7 @@ nobody off and are turned off by nobody but their workflow: `room()` and the set
 ### 10.3 Builds and sub-zero
 
 * **Build slots**: `max(1, min(cores / 4, (RAM - 4 GB) / 5 GB))` for heavy commands (cargo, rustc, xcodebuild, swift, make, ninja,
-  cmake, go, gradle, mvn, tsc, npm/pnpm/yarn/bun builds, tests and installs) of workflow agents, their checks included. The
+  cmake, go, gradle, mvn, tsc, npm/pnpm/yarn/bun builds, tests and installs) of workflow agents, run by `bash` or `run_code`, their checks included. The
   wait comes before the command's timeout, shows as `note` ("waits for its turn to build") and counts as a sign of life. A chat agent waits in
   `DaemonEnv::exec`, Claude Code in the answer to its permission request. Other agents of the owner never wait.
 * Workflow agents build with `CARGO_BUILD_JOBS` = cores / slots, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`. Never one shared
@@ -270,9 +309,15 @@ starts again. It never gives up.
 Everything above is decided from the record, the agents' states and the repository, and doing it twice changes nothing.
 The record is written before each action that must not happen twice (agent, message, merge, question, report).
 
-* `restore_agents` starts workflow agents without counting them; `resume::continue_cut_short` leaves them out, and the engine
-  sends `GO_ON` one by one through `room()`: 64 CLIs never start at once.
+* `restore_agents` starts workflow agents without counting them; `resume::continue_cut_short` leaves them out. Whoever
+  had not reported waits for a place (§3), and is told `GO_ON` when it gets one: 64 CLIs never start at once.
+* What the owner always allows an orchestrator, its agents may too, for the `check` of a task as well. It is no copy
+  (`Policy::act_for`, set when the agent is made and when mlcd starts): taken back from the orchestrator, it is gone for them.
+* What an agent is told is in the record (`Helped::words`, with the id in `Run::after`) in the same write as what it follows from,
+  and goes into its room after that: mlcd says it once, whenever it stops. A finish counts only after that message.
 * A `check` that ran is run again. A merge that had landed is "nothing to bring". A conflict round is found in the repository.
+* An agent is written down (`making.<agent>`) before its branch, copy and room are made. What a crash left of one that was
+  never stored is removed at the next start (`Core::unmake_left`), a branch only when it is that agent's.
 * A paused workflow stays paused, an outage keeps its next try, a question is not sent twice.
 * An agent that was replaced is never taken for its task's agent again: `tried` names it.
 * A record of the first engine (`v: 1`) goes on: every new field has a default.
@@ -294,7 +339,8 @@ The card in the orchestrator's chat (`pragma.md` §8), for 3 tasks and for 200:
 
 ## 13. The engine's parts (`mlc-daemon/src/workflow/`)
 
-One look, in this order; each part answers whether it changed something (then look again), or when to look next:
+One look, in this order; each part answers whether it changed something (then look again, after every part up to `start` had its
+turn), or when to look next. After 20 looks in a row that changed nothing and say that they did, the next one waits:
 
 ```text
 closing · finished → report · orchestrator gone / cancelling → stop · paused → pause::hold
@@ -304,7 +350,7 @@ reviews::step    review::step → send back / Refuted; the diff file for who loo
 land::step       the next task in Merge
 graph::settle, count_out; stops → stop_rest
 ask::step        questions, reminders → hold
-start            graph::ready(hold), room::room, spawn, brief (at most 4, then look again)
+start            who waits for a place, then graph::ready(hold); room::room, spawn, brief (at most 4, then look again)
 verdict → reviews::close → finish → report
 waiting, pace, sleep
 ```
@@ -333,7 +379,6 @@ struct Record { /* … */
     asked: Option<Asked>,               // the question that was sent
     told_ms: Millis,                    // View::ask's `since`
     outage: Option<Outage>,
-    cut: Vec<String>,                   // tasks whose turn a pause cut
     at_once: Option<u8>,                // the owner's number for this workflow: it wins over the plan and the setting
 }
 struct Asked { message: MessageId, delivered: bool, nudges: u8, since_ms: Millis, tasks: Vec<String>, plan: Option<String>, replan: Vec<String> }
@@ -347,7 +392,8 @@ struct Run { /* … */
     fixes: u8,                          // sent back by the judge
     head: Option<ChangesetId>,          // at the last "go on": it got further when the head moved
     combining: Option<Combining>,       // { merge: String, rounds: u8, nudges: u8, since_ms: Millis }
-    helped: hands::Helped,              // go-ons, cuts, posts, whether the owner stopped it and had it go on
+    bringing: bool,                     // the orchestrator's newest state is just being merged into its branch (§5)
+    helped: hands::Helped,              // go-ons, cuts, posts, refused reports, what it was not told yet, whether the owner stopped it and had it go on
 }
 ```
 
@@ -435,12 +481,12 @@ Files: `workflow/hands.rs`, `workflow/judge.rs`, `spawn.rs` from the watcher dow
    worker, in its copy, 20 minutes, its build dir kept (`release_task` returns early while the task is not settled); the policy is asked again for the concrete
    command, and one that is not allowed is not run (a note says so). Red: `swarm::check_failed`, twice, then `fault(CheckFailed)`. Green: `review::after_check`.
 4. **Ladder**: `fault` = `next_step` with `spare_agents`, `shared_failure`; `Fresh`: `TaskTry`, the run to `past`, `from` when it keeps the branch, `faults::stronger` with the
-   levels of the worker model, `nth_agent` as note. `Ask` = `steer::ask`. A checker, reviewer or fixer that gives up: `ledger.release`.
+   levels of the worker model, `nth_agent` as note. `Ask` = `steer::ask`. A checker, reviewer or fixer that gives up: `ledger.replaced`, then `ledger.release`.
 5. **Going on**: a turn that ended without a report: the branch head moved, or it made a call it had not made: `CONTINUE`, at most 40; else `NUDGE`, twice, then
    `NoReport`. The same call six times without an edit: cut, `looped`; again: `Looping`. Silent: cut, `GO_ON`; again: `Silent`. An error: `room::trouble` first; the agent's own: back after
    20 s once, then `Crashed`. A person's stop or turning it off: `Stopped`, only that task waits for him; his next message or Retry goes on.
 6. Before an agent is turned off for any reason but Done its uncommitted work is committed (`save_unfinished`). A worker's posts wake nobody, the 11th is refused with
-   `POSTS_OVER`. It gets the "always allow" approvals its orchestrator has.
+   `POSTS_OVER`. What its orchestrator is always allowed, it may too (`Policy::act_for`).
 
 Must be tested: 5 turns of 64 steps end Done; finish without a commit; red, fixed, green; red three times: a second agent one level up that reads why; then a question;
 "FAILED:" asks at once; 6 tasks with the same wrong check ask one question and start no more; the owner stops one of four, three go on; the clock jumps 8 hours;
@@ -475,8 +521,8 @@ Files: `workflow/ask.rs`, `workflow/pause.rs`, one condition in `watch/eval.rs`,
    questions are sent as a new message only when something new is in them. Answers `Questions::hold`, and the first phase that has not begun while the orchestrator is in a turn, at most
    10 minutes per phase.
 2. `waiting` for a question while nothing runs: `WaitKind::Plan`, "@atlas decides about api: its check fails." / "@atlas writes the tasks of phase \"fix\"."
-3. `pause.rs`: `hold` cuts the turns of all agents that work once (uncommitted work stays in their copies), remembers them in `cut`, stops running checks; `Resume` clears it and sends `GO_ON` 2 s apart
-   through `room()`. `check`: `spend` from the agents' `meta.spend` and tokens (past ones too, at most every 2 s); over the budget → `Budget`; the disk → `Disk`. `Resume` while over the budget is
+3. `pause.rs`: `hold` cuts the turns of all agents that work once (uncommitted work stays in their copies), stops running checks; `Resume` has all who worked wait for a place
+   (`Record::stand`), which `start` gives out, 2 s apart. Who answers the owner then has one. `check`: `spend` from the agents' `meta.spend` and tokens (past ones too, at most every 2 s); over the budget → `Budget`; the disk → `Disk`. `Resume` while over the budget is
    refused with what to do. `act` = the four actions; `Decide` goes to E1's `steer` with "the owner".
 4. `watch/eval.rs`: an agent whose workflow runs is not idle for a goal or a nudge. `mcp.rs`: `run_workflow` and `steer_workflow` carry `"_meta": {"anthropic/alwaysLoad": true}` in `tools/list`.
 
@@ -496,7 +542,7 @@ Files: `workflow/room.rs`, `build_slots.rs`, `lifecycle.rs`, `agents.rs` (restor
    the slot back when the agent's state leaves the tool, when it stops, or after 15 minutes. `note` while it waits; that counts as a sign of life. The three cargo variables for workflow agents.
 4. `trouble` and `outage` of §10.4 with `faults::{trouble_of, probe_after_ms}`; `Setup` → `pause` (E4). 0 to 30 % random extra on the pauses of `mlc-agent/src/chat.rs`, so that a swarm does not come back at
    once.
-5. `resume.rs`: workflow agents are not told to continue; the engine does it through `room()`.
+5. `resume.rs`: workflow agents are not told to continue; the engine does it when there is a place.
 6. sub-zero `violations`: an agent's memory share counts only while the whole tree is over 85 % of its budget; a CPU share that is exceeded deprioritizes and never escalates to TERM; the whole-tree check and
    the core pool stay as they are.
 
@@ -515,7 +561,7 @@ Files: `mlc-ui-chat/src/chat/workflow_card.rs`, `mlc-ui-state/src/{workflows.rs,
    and `paused`: warning.
 4. A worker's chat: "Works for @atlas: csv-reports, import-api", for a checker "Checks the work of import-api for @atlas".
 5. The mock plays it: a list, a checker that proves something, a question with all three answers, an open phase, pause, budget, a finding that stands, requirements; `step_workflow` walks through.
-6. CLI: `workflow show` prints what §12 shows as text; `workflow pause|resume <id>`, `workflow limit <id> [--at-once N] [--budget USD|none]`, `workflow decide <id> <task> retry|accept|skip [--note …] [--effort …]`. No banned
+6. CLI: `workflow show` prints what §12 shows as text; `workflow pause|resume <id>`, `workflow limit <id> [--at-once N] [--budget USD|none]` (lowered: agents finish their turn, then those above it wait), `workflow decide <id> <task> retry|accept|skip [--note …] [--effort …]`. No banned
    word in a command name (`tests/porcelain_terms.rs`).
 
 ### U2 — settings, terms, folded workers

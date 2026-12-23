@@ -108,7 +108,7 @@ Claude Code and ADK sessions (`external.rs`):
 * A session started with `--resume` while Pragma is on and `pragma_started` is not known to be the same block also gets
   `preset::pragma_block` in front of the turn's first message (a `ContextInjected` part "Pragma"), once. After an idle stop
   of the same actor it is not repeated.
-* While Pragma is on, Claude Code is started with `Task`, `Agent` and `Workflow` added to `disallowed_tools` (const
+* While Pragma is on, and for every worker of a workflow, Claude Code is started with `Task`, `Agent` and `Workflow` added to `disallowed_tools` (const
   `PRAGMA_DISALLOWED_CLAUDE_TOOLS` in `prompt.rs`): a swarm the owner cannot see is not possible.
 
 Tools: `AgentEnv::workflows_offered(ctx)` gates `run_workflow`, `workflow_status`, `cancel_workflow` in
@@ -363,7 +363,8 @@ uses the composer's `popover` and scrolls in a small window. With `ask` off Prag
 > To stop: Cancel on the running workflow in the chat. Moving the slider back starts no new swarms.
 
 (Line 2 by case: a preset says "the model chosen in Settings"; "It costs $0.6 in and $2.2 out per million tokens, billed
-to your API key."; "That model is free to use."; "Its price is not known here.")
+to your API key."; "That model is free to use."; "Its price is not known here.", and line 3 then says that
+a budget pauses a workflow only if the provider says what each answer costs.)
 
 Every other GUI place that can set Pragma (the picker, the dialogs that create and edit agents) shows the same terms before
 it stores it, unless `ask` is off or the agent already is on Pragma.
@@ -404,7 +405,8 @@ Pragma chooses how hard each of its agents thinks." An mlcd without `pragma.v1`:
 `update_agent` refuses a blocked Pragma like mlcd. CLI: `mlc agent set @x --effort pragma` (after checking `pragma.v1` and
 `pragma::block`; prints the terms' facts in two lines, no prompt, because it was typed), `--effort` help and `choices_text`
 list it, a switch of the model keeps it; `mlc workflow start <file> [project] --agent @x` (without it: the one agent of the
-project that is on Pragma, else an error that names the flag); `workflow show` / `ls` print `waiting`, the worker model and
+project that is on Pragma, else an error that names the flag; a field the contract does not know, `workflow::fields`, is
+refused with its place, like in `run_workflow`); `workflow show` / `ls` print `waiting`, the worker model and
 the notes. No banned word in a command name (`tests/porcelain_terms.rs`).
 
 After all five: decisions for `docs/DECISIONS.md` and the crate sections of `docs/ARCHITECTURE.md` are the integrator's.

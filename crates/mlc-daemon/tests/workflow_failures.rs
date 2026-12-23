@@ -9,8 +9,9 @@
 use futures::stream::BoxStream;
 use mlc_client::Client;
 use mlc_daemon::{Daemon, DaemonConfig, DaemonHandle};
-use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason};
+use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason};
 use mlc_protocol::workflow::faults::TaskFault;
+use mlc_protocol::workflow::steer::{Act, TaskDecision, WorkflowAction};
 use mlc_protocol::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
@@ -105,6 +106,7 @@ impl Team {
         self.asks.lock().unwrap().iter().filter(|a| a.who == "boss" && a.last.contains(&format!("Workflow \"{FLOW}\" ("))).count()
     }
     fn open(&self, name: &'static str) { self.open.send_modify(|o| { o.insert(name); }); }
+    fn is_open(&self, name: &str) -> bool { self.open.borrow().contains(name) }
 }
 
 struct Mock(Arc<Team>);
@@ -152,6 +154,27 @@ impl ChatBackend for Mock {
     }
 }
 
+/// An agent whose program takes its time to go away: until the test opens "gone".
+struct Slow(Arc<Team>);
+
+#[async_trait::async_trait]
+impl AgentBackend for Slow {
+    fn provider(&self) -> ProviderId { ProviderId::Custom("slow".into()) }
+    async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(mlc_llm::mock::mock_models(&self.provider())) }
+    async fn start(&self, _: AgentSessionConfig) -> LlmResult<Box<dyn AgentSession>> { Ok(Box::new(Slow(self.0.clone()))) }
+}
+
+#[async_trait::async_trait]
+impl AgentSession for Slow {
+    async fn send(&self, _: String) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> { Ok(Box::pin(futures::stream::iter([Ok(AgentEvent::TextDelta { text: "ok".into() }), Ok(AgentEvent::TurnDone { error: None })]))) }
+    async fn interrupt(&self) -> LlmResult<()> { Ok(()) }
+    async fn shutdown(&self) -> LlmResult<()> {
+        self.0.open.send_modify(|o| { o.insert("going"); });
+        let _ = self.0.open.subscribe().wait_for(|o| o.contains("gone")).await;
+        Ok(())
+    }
+}
+
 // ───────────────────────────────── the project ─────────────────────────────────
 
 fn home() -> &'static Path {
@@ -195,7 +218,7 @@ fn phases(names: &[&[&str]]) -> WorkflowSpec {
 impl World {
     async fn daemon(dir: &Path, team: &Arc<Team>) -> (DaemonHandle, Client) {
         let mut cfg = DaemonConfig::with_data_dir(dir.join("h"));
-        cfg.extra_backends = vec![Backend::Chat(Arc::new(Mock(team.clone())))];
+        cfg.extra_backends = vec![Backend::Chat(Arc::new(Mock(team.clone()))), Backend::Agent(Arc::new(Slow(team.clone())))];
         cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
         cfg.index_watch = false;
         cfg.sandbox = false;
@@ -389,6 +412,60 @@ world_test!(a_worker_that_errors_is_brought_back_once_and_finishes, |a| match (a
     assert!(r.contains("is done: 2 of 2 tasks done"), "{r}");
     assert_eq!((w.team.asked("good"), w.team.asked("bad"), w.workers().await.len()), (2, 3, 2), "{}", w.dump().await);
     assert_eq!(w.files(&w.boss.branch).await, set(&["good", "bad"]));
+});
+
+// While mlcd is about to bring an agent back after an error, the owner wants another one for its task. That bringing back
+// fails then is about the old one: the new one starts, and nobody is asked again.
+world_test!(a_retry_while_a_crashed_agent_is_brought_back_is_not_lost, |a| match a.who.as_str() {
+    "boss" => boss(a),
+    "bad" if a.nth == 0 => gate("fail", Play::Fail("the key was refused")),
+    _ => works(a),
+}, |w| {
+    let spec = AgentSpec { name: "slow".into(), provider: ProviderId::Custom("slow".into()), model: "mock-vision".into(), system_prompt: None, permission_mode: PermissionMode::FullAuto, reasoning_effort: None, tuning: Default::default() };
+    let Response::Agent(slow) = w.call(Request::SpawnAgent { category: w.cat, spec, placement: AgentPlacement::NewChannel, initial_prompt: Some("hello".into()) }).await else { panic!() };
+    w.until("the slow one has answered", async |w| w.history(slow.room).await.iter().any(|m| m.author == Author::Agent(slow.id) && m.status == MessageStatus::Complete)).await;
+    let id = w.start(WorkflowSpec { on_failure: OnFailure::Ask, ..phases(&[&["bad"]]) }).await;
+    w.asked("bad", 1).await;
+    // Nobody is turned on or off before it has gone.
+    let (c, dir) = (Client::connect(w.daemon.socket_path(), "off").await.unwrap(), w.worker("bad").await.unwrap().workdir);
+    let off = tokio::spawn(async move { c.call(Request::AgentOff { agent: AgentRef::Id { id: slow.id }, confirm_busy: true }).await });
+    w.until("it goes away", async |w| w.team.is_open("going")).await;
+    w.team.open("fail");
+    w.until("it has failed", async |w| w.worker("bad").await.is_some_and(|a| a.state.lifecycle() == lifecycle::Lifecycle::Error)).await;
+    // Its copy cannot be opened again.
+    std::fs::rename(&dir, dir.with_extension("away")).unwrap();
+    std::fs::write(&dir, "not a folder").unwrap();
+    // Longer than an error stands before the agent is brought back.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let decide = WorkflowAction::Decide { tasks: vec![TaskDecision { task: "bad".into(), act: Act::Retry, note: String::new(), effort: None }] };
+    w.call(Request::SteerWorkflow { id, action: decide }).await;
+    w.team.open("gone");
+    off.await.unwrap().unwrap();
+    w.ends(WorkflowState::Done).await;
+    let f = w.flow().await;
+    assert_eq!((f.task("bad").unwrap().tried.len(), w.workers().await.len()), (1, 2), "{}", w.dump().await);
+    assert_eq!(w.files(&w.boss.branch).await, set(&["bad"]));
+});
+
+// The agent that is replaced cannot be turned off: the card says whom the next one waits for and why, and it starts as
+// soon as that works.
+world_test!(who_waits_for_a_replaced_agent_that_stays_on_is_said, |a| match a.who.as_str() {
+    "boss" => boss(a),
+    "bad" if a.nth < 2 => gate("fail", Play::Fail("the key was refused")),
+    _ => works(a),
+}, |w| {
+    w.start(phases(&[&["bad"]])).await;
+    w.asked("bad", 1).await;
+    let db = rusqlite::Connection::open(w.dir.join("h").join("malachite.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let id = w.worker("bad").await.unwrap().id;
+    db.execute_batch(&format!("CREATE TRIGGER stays BEFORE UPDATE ON agents WHEN OLD.id = '{id}' AND NEW.info LIKE '%\"stopped\"%' BEGIN SELECT RAISE(ABORT, 'the disk says no'); END;")).unwrap();
+    w.team.open("fail");
+    w.until("it says for whom it waits", async |w| w.flow().await.waiting.is_some_and(|x| x.text.contains("@bad ") && x.text.contains("the disk says no"))).await;
+    assert_eq!(w.workers().await.len(), 1, "{}", w.dump().await);
+    db.execute_batch("DROP TRIGGER stays;").unwrap();
+    w.ends(WorkflowState::Done).await;
+    assert_eq!(w.files(&w.boss.branch).await, set(&["bad"]));
 });
 
 world_test!(a_worker_that_errors_twice_ends_the_workflow, |a| match a.who.as_str() {

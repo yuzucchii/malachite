@@ -179,6 +179,9 @@ fn the_terms_name_the_limits_the_model_and_who_pays(cx: &mut TestAppContext) {
     assert_eq!(line(&state, &ProviderId::OpenRouter, "glm"), "The agents run on GLM (OpenRouter), a copy of @atlas's own model. It costs $0.6 in and $2.2 out per million tokens, billed to your API key.");
     assert!(line(&state, &ProviderId::OpenRouter, "free").ends_with("That model is free to use."));
     assert!(line(&state, &ProviderId::OpenRouter, "odd").ends_with("Its price is not known here."));
+    // No pause is promised that may never come.
+    let l = state.pragma_terms("Atlas", &ProviderId::OpenRouter, "odd").lines[2].clone();
+    assert!(l.contains("pauses at $50 (Settings) only if OpenRouter says what each answer costs; your spend caps"), "{l}");
     // A subscription: no dollars, even when the list has a price.
     assert!(line(&state, &ProviderId::ClaudeCode, "opus").ends_with("Their work counts against the plan you are signed in with."));
     // The preset model of Settings replaces the copy.

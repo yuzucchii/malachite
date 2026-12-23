@@ -10,6 +10,7 @@ use crate::{out, out_json, outln};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::Client;
 use mlc_protocol::usage::{format_usd, parse_usd};
+use mlc_protocol::workflow::{TaskStep, fields};
 use mlc_protocol::workflow::show::{self, Entry, Line};
 use mlc_protocol::workflow::steer::{Act, PausedBy, TaskDecision, WorkflowAction};
 use mlc_protocol::*;
@@ -162,6 +163,11 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: WorkflowCmd) -> Result<i32> {
                     return Ok(2);
                 }
             };
+            let unknown = fields::unknown(&serde_json::from_str(&text)?);
+            if !unknown.is_empty() {
+                eprintln!("error: nothing was started:\n{}", unknown.iter().map(|w| format!("  {w}")).collect::<Vec<_>>().join("\n"));
+                return Ok(2);
+            }
             // Same check the daemon makes, so the teaching message arrives before anything is sent.
             if let Err(why) = spec.validate() {
                 eprintln!("error: this workflow is not ready to start: {why}");
@@ -280,10 +286,15 @@ async fn steer(ctx: &Ctx, c: &Client, id: &str, action: WorkflowAction) -> Resul
             .collect::<Vec<_>>()
             .join("\n"),
     };
+    let working = w.tasks().filter(|t| t.state == TaskState::Running && !t.queued && matches!(t.step, TaskStep::Work | TaskStep::Other)).count();
+    let lowered = matches!(&action, WorkflowAction::Limits { max_parallel: Some(n), .. } if usize::from(*n) < working);
     match c.call(Request::SteerWorkflow { id: w.id.clone(), action }).await? {
         Response::Workflow(w) if ctx.json => out_json(&w),
         Response::Workflow(w) => {
             outln(&said);
+            if lowered {
+                outln(&dim("agents above that finish their turn, then wait, and go on as places get free"));
+            }
             if let Some(p) = &w.paused {
                 outln(&dim(&format!("it is paused: {}", one_line(&p.why))));
             }
@@ -459,7 +470,7 @@ fn entry_text(s: &mut String, e: &Entry, by: &str, checks: bool, pad: &str, now:
         _ if !e.checkers.is_empty() && !checks => more.push(if e.checkers.len() == 1 { "1 look".into() } else { format!("{} looks", e.checkers.len()) }),
         _ => {}
     }
-    s.push_str(&format!("{pad}{} {}  {word}{}\n", glyph(&t.state), bold(&t.name), dim(&more.iter().map(|m| format!(" · {m}")).collect::<String>())));
+    s.push_str(&format!("{pad}{} {}  {word}{}\n", if t.queued { dim("·") } else { glyph(&t.state) }, bold(&t.name), dim(&more.iter().map(|m| format!(" · {m}")).collect::<String>())));
     let about = truncate(&show::about(t), 160);
     s.push_str(&format!("{pad}    {}\n", if matches!(t.state, TaskState::Failed { .. }) && t.ask.is_none() { red(&about) } else { about }));
     if checks {

@@ -4,14 +4,14 @@
 //! * [`pause`] writes it down and cuts every turn of its agents; [`hold`] (the first thing of a look) keeps it so: a turn that
 //!   the engine had just begun, or that a queued message of the engine begins, is cut too. An agent the owner writes to
 //!   meanwhile answers him.
-//! * [`resume`] ends it. The agents that were cut (`Record::cut`) go on one after the other ([`go_on`]).
+//! * [`resume`] ends it. The agents that worked wait for a place each (`Record::stand`), and go on one after the other as
+//!   places are given out (`run.rs`): never more of them than may work at once.
 //! * [`check`] adds up what the agents used and looks at the disk.
 
 use super::hands::has_cards;
 use super::run::{BRIEF, CANCELLED, Mem, SAFETY, Step};
-use super::{Live, Record, conflict, room};
-use crate::core::{Core, RpcResult};
-use mlc_protocol::lifecycle::Lifecycle;
+use super::{Live, Record, Run, conflict};
+use crate::core::{AgentRt, Core, RpcResult};
 use mlc_protocol::pragma::{MAX_MAX_PARALLEL, MIN_MAX_PARALLEL};
 use mlc_protocol::usage::format_usd;
 use mlc_protocol::*;
@@ -36,31 +36,26 @@ struct Used {
     last: bool,
 }
 
-/// What this process knows of a workflow's money and of the way out of a pause.
+/// What this process knows of a workflow's money.
 #[derive(Default)]
 pub(super) struct Mind {
     added_up: Option<Instant>,
     used: HashMap<AgentId, Used>,
     /// What agents used that are gone since before this process: in the stored sum, and nowhere else.
     lost: Option<Used>,
-    /// When the next agent that was cut goes on.
-    next: Option<Instant>,
 }
 
 // ───────────────────────────────── standing still ─────────────────────────────────
 
-/// The workflow stands still from now on. `why`: one sentence for people. The owner's own pause takes the place of another
-/// one (it does not end by itself), nothing takes the place of the owner's.
+/// The workflow stands still from now on. `why`: one sentence for people. The owner's own pause takes the place of the one
+/// that ends by itself (the disk's); every other one waits for him already, and says what it needs.
 pub(super) fn pause(core: &Core, live: &Live, by: PausedBy, why: &str) {
     let new = live.change(core, |r| {
-        let old = r.status.paused.as_ref().map(|p| p.by);
-        if r.cancelling || r.status.state.is_finished() || old == Some(by) || old == Some(PausedBy::Owner) {
+        let stays = r.status.paused.as_ref().is_some_and(|p| p.by != PausedBy::Disk || by != PausedBy::Owner);
+        if r.cancelling || r.status.state.is_finished() || stays {
             return false;
         }
-        let since_ms = now_ms();
-        r.status.paused = Some(WorkflowPause { by, why: why.to_string(), since_ms });
-        r.status.waiting = Some(WorkflowWait { kind: WaitKind::Paused, text: why.to_string(), merge: None, agent: None, since_ms });
-        r.status.pace = None;
+        stand_still(r, by, why);
         true
     });
     if new {
@@ -70,27 +65,33 @@ pub(super) fn pause(core: &Core, live: &Live, by: PausedBy, why: &str) {
     }
 }
 
-/// Cut the turns of the agents that work, and remember whose: they go on where they stopped. `which`: the agent's run, and
-/// the message its turn answers.
-fn cut(core: &Core, live: &Live, which: impl Fn(&super::Run, Option<MessageId>) -> bool) -> Vec<AgentId> {
-    let at_work: Vec<(String, AgentId)> = live.read(|r| {
-        let runs = r.runs.iter().filter(|(t, _)| r.status.task(t).is_some_and(|t| t.state == TaskState::Running));
-        runs.filter(|(_, x)| core.agent_rt(x.agent).is_some_and(|rt| rt.handle.is_alive() && !rt.handle.at_rest() && which(x, rt.handle.current_input()))).map(|(t, x)| (t.clone(), x.agent)).collect()
-    });
-    if at_work.is_empty() {
-        return Vec::new();
-    }
-    live.change(core, |r| {
-        for (t, _) in &at_work {
-            if !r.cut.contains(t) {
-                r.cut.push(t.clone());
-            }
-        }
-    });
-    for rt in at_work.iter().filter_map(|(_, a)| core.agent_rt(*a)) {
+/// It stands still for this. Since when does not change when one pause takes the place of another.
+fn stand_still(r: &mut Record, by: PausedBy, why: &str) {
+    let since_ms = r.status.paused.as_ref().map_or_else(now_ms, |p| p.since_ms);
+    r.status.paused = Some(WorkflowPause { by, why: why.to_string(), since_ms });
+    r.status.waiting = Some(WorkflowWait { kind: WaitKind::Paused, text: why.to_string(), merge: None, agent: None, since_ms });
+    r.status.pace = None;
+}
+
+/// Cut the turns of the agents that work. `which`: the agent's run, and the message its turn answers. True: there was one.
+fn cut(core: &Core, live: &Live, which: impl Fn(&Run, Option<MessageId>) -> bool) -> bool {
+    let at_work: Vec<Arc<AgentRt>> = running(live, |_| true).into_iter().filter_map(|(_, x)| core.agent_rt(x.agent).filter(|rt| rt.handle.is_alive() && !rt.handle.at_rest() && which(&x, rt.handle.current_input()))).collect();
+    for rt in &at_work {
         rt.handle.cancel();
     }
-    at_work.into_iter().map(|(_, a)| a).collect()
+    !at_work.is_empty()
+}
+
+/// The tasks that run, with what their agents were given.
+fn running(live: &Live, which: impl Fn(&Run) -> bool) -> Vec<(String, Run)> {
+    live.read(|r| r.runs.iter().filter(|(t, x)| r.status.task(t).is_some_and(|t| t.state == TaskState::Running) && which(x)).map(|(t, x)| (t.clone(), x.clone())).collect())
+}
+
+/// It is in a turn that somebody else than the engine has begun since the pause: it answers him, and nobody cuts that.
+fn answers(core: &Core, x: &Run, since: Millis) -> bool {
+    let of_others = |m: &MessageId| *m != x.message && Some(*m) != x.after;
+    let input = core.agent_rt(x.agent).filter(|rt| rt.handle.is_alive()).and_then(|rt| rt.handle.current_input()).filter(of_others);
+    input.and_then(|m| core.store.get_message(m).ok().flatten()).is_some_and(|m| m.created_ms >= since)
 }
 
 /// It is paused: every turn is cut and nothing starts. `Some`: look again after this.
@@ -112,7 +113,7 @@ pub(super) async fn hold(core: &Arc<Core>, live: &Live) -> Option<Duration> {
     let cut = cut(core, live, |x, input| input.is_some_and(|m| m == x.message || Some(m) == x.after));
     // One that waits for a permission ends its turn on the cancel. Its question goes away: it asks again when it goes on.
     let asks = |a: &AgentId| core.agent_rt(*a).is_some_and(|rt| matches!(rt.handle.info().state, AgentState::AwaitingPermission { .. }));
-    let stopped: Vec<AgentId> = live.read(|r| r.cut.iter().filter_map(|t| r.runs.get(t)).map(|x| x.agent).collect());
+    let stopped: Vec<AgentId> = running(live, |x| asks(&x.agent)).into_iter().filter(|(_, x)| !answers(core, x, p.since_ms)).map(|(_, x)| x.agent).collect();
     let till = Instant::now() + CANCELLED;
     while stopped.iter().any(asks) && Instant::now() < till {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -120,74 +121,72 @@ pub(super) async fn hold(core: &Arc<Core>, live: &Live) -> Option<Duration> {
     for info in stopped.iter().filter(|a| asks(a)).filter_map(|a| core.agent_info(*a).ok()).filter(|i| has_cards(core, i)) {
         core.deny_pending_of(info.category, &[info.id], "the workflow is paused");
     }
-    Some(if cut.is_empty() { SAFETY } else { BRIEF })
+    Some(if cut { BRIEF } else { SAFETY })
 }
 
+/// It goes on. Everybody who worked waits for a place, also one whose key was refused or whose limit ended meanwhile. Only who
+/// answers the owner has one, and goes on with its task after that.
 fn end(core: &Core, live: &Live) {
-    room::set_right(core, live);
+    let since = live.read(|r| r.status.paused.as_ref().map(|p| p.since_ms)).unwrap_or_default();
+    let stand = running(live, |_| true).into_iter().filter(|(_, x)| !answers(core, x, since));
+    let stand: Vec<String> = stand.map(|(t, _)| t).collect();
     live.change(core, |r| {
+        r.stand(&stand);
         r.status.paused = None;
         if r.status.waiting.as_ref().is_some_and(|w| w.kind == WaitKind::Paused) {
             r.status.waiting = None;
         }
     });
+    super::hand_kept(core, live);
     live.wake.notify_one();
-}
-
-/// The agents a pause has cut go on, one after the other and only while there is room: [`super::hands::watch`] tells one
-/// that is in `Mem::restart` to go on, like one that a stop of mlcd has cut.
-pub(super) fn go_on(core: &Core, live: &Live, mem: &mut Mem) -> Step {
-    let Some(first) = live.read(|r| r.cut.first().cloned()) else { return Step::Idle };
-    let agent = live.read(|r| r.status.task(&first).filter(|t| t.state == TaskState::Running).and_then(|_| r.runs.get(&first)).filter(|x| !x.released).map(|x| x.agent));
-    let Some(agent) = agent else {
-        live.change(core, |r| r.cut.retain(|t| *t != first));
-        return Step::Changed;
-    };
-    if let Some(left) = mem.pause.next.map(|n| n.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero()) {
-        return Step::Soon(left);
-    }
-    // Its turn is still ending.
-    if core.agent_rt(agent).is_some_and(|rt| rt.handle.is_alive() && !rt.handle.at_rest()) {
-        let busy = core.agent_rt(agent).is_some_and(|rt| rt.handle.info().state.lifecycle() == Lifecycle::Busy);
-        // The owner wrote to it during the pause: it works, and is told nothing.
-        if busy && mem.pause.next.is_some() {
-            live.change(core, |r| r.cut.retain(|t| *t != first));
-            return Step::Changed;
-        }
-        return Step::Soon(BRIEF);
-    }
-    let (provider, alone) = live.read(|r| (r.provider.clone(), !r.runs.values().any(|x| core.agent_rt(x.agent).is_some_and(|rt| rt.handle.info().state.lifecycle() == Lifecycle::Busy))));
-    if let Err(full) = room::room(core, live, mem, &provider, alone) {
-        mem.full = true;
-        return Step::Soon(full.after);
-    }
-    mem.pause.next = Some(Instant::now() + core.cfg.swarm.apart);
-    mem.restart.insert(first.clone());
-    mem.idle.remove(&agent);
-    live.change(core, |r| r.cut.retain(|t| *t != first));
-    Step::Changed
 }
 
 // ───────────────────────────────── money and disk ─────────────────────────────────
 
 /// Does it have to pause for what it cost, or for the disk?
 pub(super) fn check(core: &Core, live: &Live, mem: &mut Mem) -> Step {
-    if let Some(free) = core.cfg.mac.disk_free(&core.cfg.data_dir).filter(|f| *f < DISK_FULL) {
-        pause(core, live, PausedBy::Disk, &format!("Only {} GB of the disk are free. It goes on by itself when there are more than {}.", free / GB, DISK_ROOM / GB));
+    if let Some((_, why)) = disk_full(core) {
+        pause(core, live, PausedBy::Disk, &why);
         return Step::Changed;
     }
     if let Some(left) = mem.pause.added_up.map(|at| ADD_UP.saturating_sub(at.elapsed())).filter(|l| !l.is_zero()) {
         return Step::Soon(left);
     }
     add_up(core, live, &mut mem.pause);
-    let (spent, budget) = live.read(|r| (r.status.spend.micro_usd, r.status.budget_micro_usd));
-    match budget {
-        Some(b) if spent >= b => {
-            pause(core, live, PausedBy::Budget, &format!("It has cost {}, and it may cost {}.", format_usd(spent), format_usd(b)));
+    not_counted(core, live);
+    match live.read(over_budget) {
+        Some((_, why)) => {
+            pause(core, live, PausedBy::Budget, &why);
             Step::Changed
         }
-        _ => Step::Idle,
+        None => Step::Idle,
     }
+}
+
+/// A budget over agents whose price nobody told stops nothing: that is said, once.
+fn not_counted(core: &Core, live: &Live) {
+    let note = live.read(|r| {
+        let model = r.status.worker_model.as_deref().unwrap_or("the workers' model");
+        let note = format!("What {model} costs is not known, so its work is not in the sum, and the budget cannot stop it.");
+        let new = r.status.budget_micro_usd.is_some() && !r.status.notes.contains(&note) && r.runs.values().any(|x| crate::usage::unpriced(core, x.agent));
+        new.then_some(note)
+    });
+    if let Some(note) = note {
+        live.change(core, |r| r.status.notes.push(note));
+    }
+}
+
+/// The disk is nearly full: how much is free, and why the workflow stands still for that.
+fn disk_full(core: &Core) -> Option<(u64, String)> {
+    let free = core.cfg.mac.disk_free(&core.cfg.data_dir).filter(|f| *f < DISK_FULL)? / GB;
+    Some((free, format!("Only {free} GB of the disk are free. It goes on by itself when there are more than {}.", DISK_ROOM / GB)))
+}
+
+/// It has cost what it may: what it may, and why it stands still for that.
+fn over_budget(r: &Record) -> Option<(u64, String)> {
+    let spent = r.status.spend.micro_usd;
+    let budget = r.status.budget_micro_usd.filter(|b| spent >= *b)?;
+    Some((budget, format!("It has cost {}, and it may cost {}.", format_usd(spent), format_usd(budget))))
 }
 
 /// What all agents of the workflow have used, replaced ones too. It never goes down: an agent that is removed has cost what
@@ -251,16 +250,20 @@ pub(crate) fn act(core: &Core, live: &Live, action: WorkflowAction) -> RpcResult
     }
 }
 
+/// What keeps it from going on is what it is paused for from then on: the owner is shown what helps, and one that waits for
+/// room on the disk goes on by itself.
 fn resume(core: &Core, live: &Live) -> RpcResult<()> {
-    let (paused, spent, budget) = live.read(|r| (r.status.paused.is_some(), r.status.spend.micro_usd, r.status.budget_micro_usd));
-    if !paused {
+    if live.read(|r| r.status.paused.is_none()) {
         return Ok(());
     }
-    if let Some(b) = budget.filter(|b| spent >= *b) {
-        return Err(conflict(format!("it has cost {} and may cost {}: raise its budget or take the limit away, then it goes on", format_usd(spent), format_usd(b))));
+    if let Some((budget, why)) = live.read(over_budget) {
+        live.change(core, |r| stand_still(r, PausedBy::Budget, &why));
+        let spent = live.read(|r| r.status.spend.micro_usd);
+        return Err(conflict(format!("it has cost {} and may cost {}: raise its budget or take the limit away, then it goes on", format_usd(spent), format_usd(budget))));
     }
-    if let Some(free) = core.cfg.mac.disk_free(&core.cfg.data_dir).filter(|f| *f < DISK_FULL) {
-        return Err(conflict(format!("only {} GB of the disk are free, and builds fill it fast: make room first (it goes on by itself above {})", free / GB, DISK_ROOM / GB)));
+    if let Some((free, why)) = disk_full(core) {
+        live.change(core, |r| stand_still(r, PausedBy::Disk, &why));
+        return Err(conflict(format!("only {free} GB of the disk are free, and builds fill it fast: make room first (it goes on by itself above {})", DISK_ROOM / GB)));
     }
     tracing::info!("workflow {} goes on after its pause", live.id);
     end(core, live);
@@ -287,7 +290,11 @@ fn limits(core: &Core, live: &Live, at_once: Option<u8>, budget: Option<Option<u
         }
     });
     if budget.is_some() && live.read(|r| r.status.paused.as_ref().is_some_and(|p| p.by == PausedBy::Budget)) {
-        return resume(core, live);
+        match disk_full(core) {
+            // The budget is changed, and that is what was asked for. It goes on by itself when there is room.
+            Some((_, why)) => live.change(core, |r| stand_still(r, PausedBy::Disk, &why)),
+            None => end(core, live),
+        }
     }
     live.wake.notify_one();
     Ok(())

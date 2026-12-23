@@ -5,7 +5,7 @@
 use futures::stream::BoxStream;
 use mlc_client::Client;
 use mlc_daemon::{Daemon, DaemonConfig, DaemonHandle};
-use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason};
+use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason, Usage};
 use mlc_protocol::workflow::steer::Act;
 use mlc_protocol::*;
 use serde_json::{Value, json};
@@ -44,8 +44,12 @@ enum Play {
     Tool(&'static str, Value),
     Say(&'static str),
     Fail(&'static str),
+    /// Its provider does not answer.
+    Down,
     /// It cost this many millionths of a dollar on a key; then the answer.
     Cost(u64, Box<Play>),
+    /// It used tokens, and nobody says what they cost; then the answer.
+    Unpriced(Box<Play>),
     /// Wait until the test opens this gate, then answer.
     Gate(&'static str, Box<Play>),
 }
@@ -135,10 +139,19 @@ impl ChatBackend for Mock {
                 play = *then;
             }
             let send = |e| drop(tx.unbounded_send(e));
-            if let Play::Cost(micro, then) = play {
-                send(Ok(ChatEvent::Meter(UsageMeter::Metered { input_tokens: 10, output_tokens: 1, cached_tokens: 0, spent_micro_usd: Some(micro), cost_source: CostSource::Provider, credits_left_micro_usd: None, credit_limit_micro_usd: None })));
-                play = *then;
-            }
+            let meter = |spent_micro_usd, cost_source| Ok(ChatEvent::Meter(UsageMeter::Metered { input_tokens: 10, output_tokens: 1, cached_tokens: 0, spent_micro_usd, cost_source, credits_left_micro_usd: None, credit_limit_micro_usd: None }));
+            play = match play {
+                Play::Cost(micro, then) => {
+                    send(meter(Some(micro), CostSource::Provider));
+                    *then
+                }
+                Play::Unpriced(then) => {
+                    send(meter(None, CostSource::None));
+                    send(Ok(ChatEvent::Usage(Usage { input_tokens: 10, output_tokens: 1, ..Default::default() })));
+                    *then
+                }
+                p => p,
+            };
             match play {
                 Play::Tool(name, args) => {
                     send(Ok(ChatEvent::ToolCall { call_id: format!("c{nth}-{name}"), name: name.into(), arguments: args.to_string() }));
@@ -149,7 +162,8 @@ impl ChatBackend for Mock {
                     send(Ok(ChatEvent::Done { stop: StopReason::EndTurn }));
                 }
                 Play::Fail(t) => send(Err(LlmError::Unauthorized(t.into()))),
-                Play::Gate(..) | Play::Cost(..) => unreachable!(),
+                Play::Down => send(Err(LlmError::Other("HTTP 503: the service is overloaded".into()))),
+                Play::Gate(..) | Play::Cost(..) | Play::Unpriced(..) => unreachable!(),
             }
         });
         Ok(Box::pin(rx))
@@ -557,6 +571,26 @@ async fn a_restart_before_the_question_is_sent_asks_once() { restarted(false).aw
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_while_the_question_is_read_asks_once() { restarted(true).await }
 
+world_test!(an_orchestrator_whose_provider_is_down_answers_when_it_is_back, {
+    let down = AtomicUsize::new(0);
+    move |a: &Ask| match a.who.as_str() {
+        // Four times nobody answers, more often than it may leave a question open.
+        "boss" if a.said.contains("needs you:") && down.fetch_add(1, Ordering::SeqCst) < 4 => Play::Down,
+        "boss" if a.said.contains("needs you:") && a.results == 0 => decide("broken", "skip", "not needed"),
+        "boss" => boss(a),
+        "broken" => gives_up("there is nothing to look at"),
+        _ => works(a),
+    }
+}, |w| {
+    w.start(phases(&[&["broken", "fine"], &["later"]])).await;
+    w.until("it is said why nothing moves", async |w| w.flow().await.waiting.is_some_and(|x| x.kind == WaitKind::Provider && x.text == "@boss has to answer, and its provider does not: it is tried again by itself.")).await;
+    let r = w.ends(WorkflowState::Done).await;
+    assert!(r.contains("skipped"), "{r}");
+    let d = w.dump().await;
+    assert_eq!((w.questions().await.len(), w.reminders().await.len()), (1, 0), "nobody is reminded for that\n{d}");
+    assert!(w.flow().await.tasks().all(|t| t.ask.as_ref().is_none_or(|a| !a.owner)), "{d}");
+});
+
 world_test!(a_busy_orchestrator_holds_the_next_phase_and_not_the_running_one, |a| match a.who.as_str() {
     "boss" if a.last.contains("Wait, I am thinking") => gate("said", Play::Say("Go on.")),
     "boss" => boss(a),
@@ -648,6 +682,27 @@ world_test!(a_pause_cuts_every_turn_and_resume_goes_on, hangs, |w| {
     w.all_done().await;
 });
 
+// What is changed while it stands still (from a terminal, say) reaches every client at once.
+world_test!(a_change_during_a_pause_is_announced, hangs, |w| {
+    w.hangs().await;
+    w.act(WorkflowAction::Pause).await.unwrap();
+    w.stands().await;
+    let mut events = w.daemon.subscribe();
+    w.act(WorkflowAction::Limits { max_parallel: Some(7), budget_micro_usd: Some(Some(9_000_000)) }).await.unwrap();
+    let seen = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::WorkflowChanged(f) = events.recv().await.unwrap() {
+                break f;
+            }
+        }
+    });
+    let f = seen.await.expect("the change is announced");
+    assert!(f.paused.is_some() && (f.max_parallel, f.budget_micro_usd) == (Some(7), Some(9_000_000)), "{f:#?}");
+    w.team.open("go");
+    w.act(WorkflowAction::Resume).await.unwrap();
+    w.all_done().await;
+});
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pause_survives_a_restart() {
     let w = World::new(hangs).await;
@@ -698,6 +753,53 @@ world_test!(the_budget_pauses_and_a_raised_one_goes_on, |a| match a.who.as_str()
     let f = w.flow().await;
     assert_eq!((f.spend.micro_usd, f.paused, f.budget_micro_usd), (1_400_000, None, None));
     assert_eq!(w.workers().await.len(), 2);
+});
+
+// The model has no price and nobody says what an answer cost: the budget cannot stop it, and the workflow says so once.
+world_test!(a_budget_that_cannot_count_says_so, |a| match a.who.as_str() {
+    "boss" => boss(a),
+    _ if a.results == 0 => Play::Unpriced(Box::new(works(a))),
+    _ => gate("go", works(a)),
+}, |w| {
+    w.start(phases(&[&["one", "two"]])).await;
+    let says = |f: &WorkflowStatus| f.notes.iter().filter(|n| n.contains("custom:mock:mock-vision costs is not known") && n.contains("the budget cannot stop it")).count();
+    w.until("it is said", async |w| says(&w.flow().await) == 1).await;
+    w.team.open("go");
+    let report = w.ends(WorkflowState::Done).await;
+    let f = w.flow().await;
+    assert_eq!((says(&f), f.spend.micro_usd, f.spend.tokens), (1, 0, 22), "{f:#?}");
+    assert!(report.contains("the budget cannot stop it"), "{report}");
+});
+
+// Paused for its cost and then by the owner: what is needed stays on the card, and what it needs is what ends it.
+world_test!(a_pause_on_top_of_the_budget_leaves_what_helps, |a| match a.who.as_str() {
+    "boss" => boss(a),
+    _ if a.results == 0 => Play::Cost(700_000, Box::new(works(a))),
+    _ => gate(if a.who == "one" { "go" } else { "two" }, works(a)),
+}, |w| {
+    let by = async |w: &World| w.flow().await.paused.map(|p| p.by);
+    let budget = |b: Option<u64>| WorkflowAction::Limits { max_parallel: None, budget_micro_usd: Some(b) };
+    w.start(phases(&[&["one"], &["two"]])).await;
+    w.until("the first cost is there", async |w| w.flow().await.spend.micro_usd == 700_000).await;
+    w.act(budget(Some(1_000_000))).await.unwrap();
+    w.team.open("go");
+    w.until("it is paused", async |w| by(w).await == Some(PausedBy::Budget)).await;
+    let since = w.flow().await.paused.unwrap().since_ms;
+    let f = w.act(WorkflowAction::Pause).await.unwrap();
+    assert_eq!(f.paused.map(|p| (p.by, p.since_ms)), Some((PausedBy::Budget, since)), "it says still what it needs");
+    // The disk is full too: the budget is raised, nothing says that it failed, and it waits for the room alone.
+    w.team.disk.store(4, Ordering::SeqCst);
+    let f = w.act(budget(Some(51_000_000))).await.unwrap();
+    assert_eq!((f.budget_micro_usd, f.paused.map(|p| (p.by, p.since_ms))), (Some(51_000_000), Some((PausedBy::Disk, since))));
+    w.stands().await;
+    // The owner's pause takes the place of one that would end by itself. Resumed too early, that one is back.
+    w.act(WorkflowAction::Pause).await.unwrap();
+    assert_eq!(by(&w).await, Some(PausedBy::Owner));
+    let no = w.act(WorkflowAction::Resume).await.unwrap_err();
+    assert!(no.contains("make room first") && by(&w).await == Some(PausedBy::Disk), "{no}");
+    w.team.open("two");
+    w.team.disk.store(20, Ordering::SeqCst);
+    w.ends(WorkflowState::Done).await;
 });
 
 // ───────────────────────────────── the disk ─────────────────────────────────
