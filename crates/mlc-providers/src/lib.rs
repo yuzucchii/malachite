@@ -31,6 +31,7 @@ use mlc_auth::{AuthManager, ProviderAuthConfig};
 use mlc_llm::Backend;
 use mlc_protocol::{ModelInfo, ProviderId};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(crate) fn http_client() -> reqwest::Client {
@@ -39,6 +40,15 @@ pub(crate) fn http_client() -> reqwest::Client {
         .user_agent(concat!("malachite/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_default()
+}
+
+/// An id for a tool call the model gave none. A turn is many responses, and the results of all of them are found by id: it
+/// must not come again in any of them.
+pub(crate) fn own_call_id(prefix: &str) -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+    format!("{prefix}{t:x}_{n}")
 }
 
 /// OpenAI (ChatGPT subscription), xAI and OpenRouter. Providers reached with their own key are

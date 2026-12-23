@@ -226,6 +226,25 @@ data: [DONE]
     );
 }
 
+/// Some gateways and local servers give a call no id. The turn finds the result of a call by its id, over all its responses.
+#[test]
+fn calls_without_an_id_never_share_one() {
+    let s = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"ls","arguments":"{}"}},{"index":1,"id":"","function":{"name":"ls","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..3 {
+        for e in ok(map_all(ChatCompletionsMapper::new(), s.as_bytes())) {
+            if let ChatEvent::ToolCall { call_id, .. } = e {
+                assert!(!call_id.is_empty() && seen.insert(call_id), "{seen:?}");
+            }
+        }
+    }
+    assert_eq!(seen.len(), 6);
+}
+
 #[test]
 fn compat_stream_variants() {
     // No [DONE] but a finish_reason: finalized at EOF.
