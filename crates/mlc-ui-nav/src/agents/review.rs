@@ -65,7 +65,7 @@ impl AgentsWidget {
                     div()
                         .text_size(t.metrics.text_xs)
                         .text_color(c.text_muted)
-                        .child(p.reason.clone()),
+                        .child(p.why()),
                 )
             })
             .child(

@@ -44,6 +44,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 pub enum ClientError {
     #[error("cannot connect to mlcd at {path}: {source} (is the daemon running? try `mlc daemon`)")]
     Connect { path: PathBuf, source: std::io::Error },
+    #[error("cannot connect to sub-zero at {path}: {source}")]
+    ConnectSubzero { path: PathBuf, source: std::io::Error },
     #[error("wire: {0}")]
     Wire(#[from] WireError),
     #[error(transparent)]

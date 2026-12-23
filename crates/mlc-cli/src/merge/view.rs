@@ -1,8 +1,9 @@
 //! The merge screen as lines of text. [`draw`] gives a whole screen for a size: every line fits, and what does not fit
 //! in height is counted and can be scrolled to. Colour is only added: without it every side has its name and letter.
 
-use super::session::{File, Mode, Session, Side, Whole, plural};
+use super::session::{File, Mode, Session, Side, Whole};
 use crate::format::printable;
+use mlc_protocol::plural;
 use mlc_protocol::{CandidateKind, CandidateSide, ConflictPart, FileChange, FileChangeKind, PartPick};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 

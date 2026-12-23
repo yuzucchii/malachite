@@ -437,6 +437,11 @@ pub struct PermissionRequest {
     pub decided_by_timeout: bool,
 }
 
+impl PermissionRequest {
+    /// The reason for a place that shows no Markdown: without the marks around code.
+    pub fn why(&self) -> String { self.reason.trim().replace('`', "") }
+}
+
 /// Result of evaluating a policy without user interaction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "decision")]

@@ -11,6 +11,7 @@ use crate::{out, out_json};
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand};
 use mlc_client::Client;
+use mlc_protocol::plural;
 use mlc_protocol::buildstore::disk_size;
 use mlc_protocol::storage::settings;
 use mlc_protocol::*;
@@ -204,7 +205,7 @@ async fn counted(ctx: &Ctx, c: &Client, refresh: bool) -> Result<StorageStatus> 
     let show = !ctx.json && std::io::stderr().is_terminal();
     while let Some(now) = st.counting {
         if show {
-            eprint!("\r{}", dim(&format!("Calculating… {} files, {} so far", now.files, disk_size(st.bytes))));
+            eprint!("\r{}", dim(&format!("Calculating… {}, {} so far", plural(now.files as usize, "file"), disk_size(st.bytes))));
         }
         st = loop {
             match events.recv().await {
@@ -290,7 +291,7 @@ fn holders(shares: &[StorageShare]) -> String {
     let mut s = String::new();
     for h in shares.iter().take(LINES) {
         let of = if h.category.is_some() { format!(" {}", dim(&format!("in {}", h.project))) } else { String::new() };
-        s += &format!("{}{of}  {}  {}\n", bold(&h.name), disk_size(h.bytes), dim(&format!("{} files", h.files)));
+        s += &format!("{}{of}  {}  {}\n", bold(&h.name), disk_size(h.bytes), if h.files == 0 { String::new() } else { dim(&plural(h.files as usize, "file")) });
         for i in h.items.iter().take(5) {
             s += &format!("  {:>9}  {}{}\n", disk_size(i.bytes), i.name, if i.folder { "/" } else { "" });
         }

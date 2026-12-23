@@ -135,7 +135,7 @@ As built:
   together) and is mirrored on each affected agent's `AgentMeta.hold`; a cap hold is per agent. A held agent's
   deliveries are parked (`queued`, bounded 64) with one system notice; nothing fails.
 * **Timer.** One task polls the wall clock at least every 30 s (macOS monotonic time stops during sleep: never one
-  long sleep until T). At `until + 60 s` holds resume, staggered 2 s per agent, posting "The limit reset; continuing."
+  long sleep until T). At `until + 60 s` (at `until` when mlcd chose the time itself, `HoldReason::Other`) holds resume, staggered 2 s per agent, posting "The limit reset; continuing."
   and redelivering queued messages in order. Holds are re-armed at mlcd start and resume at once if T passed. A
   provider that rejects again re-holds; after 3 automatic re-holds the agent waits for the owner. Quiesce wins over
   resume (resume is deferred while quiesced; messages kept meanwhile are handed over at `Resume`). A 7-day reset still resumes by itself (owner decision 3).

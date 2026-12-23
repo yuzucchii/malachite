@@ -69,7 +69,7 @@ pub async fn cmd(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             if waiting == 0 {
                 outln(&dim(&format!("every file is decided; land it with: mlc vcs finish {project}{}", merge_flag(&list, &m))));
             } else {
-                outln(&dim(&format!("{waiting} file(s) still wait for a decision")));
+                outln(&dim(&format!("{} for a decision", if waiting == 1 { "1 file still waits".into() } else { format!("{waiting} files still wait") })));
             }
         }
         VcsCmd::Show { project, file, version, merge } => {

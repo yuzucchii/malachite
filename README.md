@@ -345,11 +345,10 @@ Keys: `cmd-k` jump to any room or agent, `cmd-n` new agent, `cmd-shift-n` new pr
   unmerged edits are not in it until they reach the directory (merge + export, or your own checkout).
 * Creating a project imports the directory synchronously, so very large trees make that first
   request slow. Indexing runs in the background.
-* The VCS has no garbage collection yet. `vcs export` writes one commit per export; git history
-  is not imported.
-* `policy.toml` is read only when the daemon starts. Sandboxed commands may use the network by
+* `vcs export` writes one commit per export; git history is not imported.
+* What you change in `policy.toml` by hand is read when the daemon starts; blocked commands changed in Settings act at
+  once. Sandboxed commands may use the network by
   default (`mlcd --no-network` turns that off).
-* UI: no syntax highlighting, markdown text cannot be selected with the mouse (code blocks have a
-  copy button), the sidebar has no arrow-key navigation (use `cmd-k`), and there is no editor:
+* UI: the sidebar has no arrow-key navigation (use `cmd-k`), and there is no editor: files can be looked at, and
   symbol results copy `path:line`.
 * `mlc chat` reads plain lines: no line editing or history.

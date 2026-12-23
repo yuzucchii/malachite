@@ -156,3 +156,6 @@ pub fn now_ms() -> Millis {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+
+/// A count with its word: `1 file`, `3 files`.
+pub fn plural(n: usize, one: &str) -> String { if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") } }

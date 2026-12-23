@@ -290,7 +290,7 @@ impl View<'_> {
         }
         rows.sort_by_key(|r| r.is_done());
         let each = PASSED_LINE_CHARS.min(PASSED_ALL_CHARS / rows.len());
-        format!("One line each ({} agents). Claims, not facts: check what you rely on. {whole}\n{}", rows.len(), rows.iter().map(|r| line(r, each, true)).collect::<Vec<_>>().join("\n"))
+        format!("One line each ({}). Claims, not facts: check what you rely on. {whole}\n{}", mlc_protocol::plural(rows.len(), "agent"), rows.iter().map(|r| line(r, each, true)).collect::<Vec<_>>().join("\n"))
     }
 
     /// The task somebody did, and what it says about it.
@@ -467,7 +467,7 @@ Then check your whole task against its acceptance again, and call finish_task wi
         let (done, all) = self.status.progress();
         let sp = &self.status.spend;
         let cost = if sp.micro_usd > 0 { format!(", {}{}", format_usd(sp.micro_usd), if sp.estimated { " (est.)" } else { "" }) } else { String::new() };
-        format!("{done} of {all} tasks done, {} agents, {}{cost}", sp.agents, took(now.saturating_sub(self.status.created_ms)))
+        format!("{done} of {all} tasks done, {}, {}{cost}", mlc_protocol::plural(sp.agents as usize, "agent"), took(now.saturating_sub(self.status.created_ms)))
     }
 
     /// Why the orchestrator is needed, one short clause each.

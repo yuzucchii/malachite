@@ -1,5 +1,6 @@
 //! Error type of the VCS.
 
+use mlc_protocol::ChangesetId;
 use std::path::PathBuf;
 
 /// Every fallible VCS operation returns this error.
@@ -44,14 +45,17 @@ pub enum VcsError {
     /// Undo has nothing left on the branch (creation, deletion or the history window).
     #[error("nothing more to undo on {0}")]
     NothingToUndo(String),
+    /// The branch has nothing of this change any more: it was undone before.
+    #[error("{branch} has nothing of change {} any more", .change.short())]
+    AlreadyUndone { branch: String, change: ChangesetId },
     /// A change cannot be undone on its own: later changes built on these files.
-    #[error("later changes built on {} file(s) of it: {}", .0.len(), .0.join(", "))]
+    #[error("later changes built on files of it: {}", .0.join(", "))]
     BuiltOn(Vec<String>),
     /// The deleted branch is outside the history window (or was never deleted).
     #[error("{0} can no longer be recovered")]
     NotRecoverable(String),
     /// A pending merge cannot land yet: these files still need a decision.
-    #[error("{} file(s) still need a decision: {}", .0.len(), .0.join(", "))]
+    #[error("files that still need a decision: {}", .0.join(", "))]
     Unresolved(Vec<String>),
     /// Somebody merges `from` into `into` and has chosen something in that
     /// waiting merge already: it is theirs to finish.

@@ -22,9 +22,10 @@ use crate::style::*;
 use crate::{merges, out, out_json, outln};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::{Client, ClientError};
+use mlc_protocol::plural;
 use mlc_protocol::*;
 use serde_json::json;
-use session::{Act, File, Mode, Session, Side, Whole, plural};
+use session::{Act, File, Mode, Session, Side, Whole};
 use std::path::{Path, PathBuf};
 use tty::{Input, Keys, Raw};
 
@@ -410,7 +411,7 @@ impl Place<'_> {
 
     /// `picks`: the person named files to decide.
     async fn start(&self, from: String, into: String, picks: bool) -> Result<Started> {
-        let (files, note) = self.preview(&into, Some(&from)).await?.pop().map(|b| (b.files, b.note)).unwrap_or_default();
+        let (files, note, taken_off) = self.preview(&into, Some(&from)).await?.pop().map(|b| (b.files, b.note, b.taken_off)).unwrap_or_default();
         let r = self.c.call(Request::Merge { category: self.cat.id, branch: from.clone(), into: Some(into.clone()) }).await?;
         let Response::Merged { head, merge, .. } = r else { return Err(unexpected(&r)) };
         if let Some(id) = merge {
@@ -421,10 +422,14 @@ impl Place<'_> {
             outln("Nothing was in conflict, so there was nothing to choose.");
         }
         if files.is_empty() {
+            let back = taken_off.map(|undo| vcs::undo_command(&self.cat.name, &into, &undo));
             if self.ctx.json {
-                out_json(&json!({ "merged": false, "up_to_date": true, "from": from, "into": into, "head": head, "note": note }));
+                out_json(&json!({ "merged": false, "up_to_date": back.is_none(), "from": from, "into": into, "head": head, "note": note, "bring_back": back }));
             } else {
-                outln(&format!("{} already has everything from {}.", bold(&into), bold(&from)));
+                match &back {
+                    Some(back) => outln(&format!("{} was merged into {} and undone there, so merging it again brings nothing.\nBring it back: {back}", bold(&from), bold(&into))),
+                    None => outln(&format!("{} already has everything from {}.", bold(&into), bold(&from))),
+                }
                 if let Some(note) = &note {
                     outln(&yellow(note));
                 }
@@ -463,7 +468,7 @@ impl Place<'_> {
 
     fn say_landed(&self, from: &str, into: &str, l: &Landed) {
         let head = l.head;
-        let undo = format!("mlc vcs undo {}{} --change {}", vcs::word(&self.cat.name), if into == MAIN { String::new() } else { format!(" {}", vcs::word(into)) }, head.short());
+        let undo = vcs::undo_command(&self.cat.name, into, &head);
         if self.ctx.json {
             out_json(&json!({ "merged": true, "from": from, "into": into, "head": head, "files": l.files, "newer": l.newer, "note": l.note, "undo": undo }));
             return;
@@ -513,7 +518,7 @@ impl Place<'_> {
             outln(&format!("  {}{}", printable(&f.path), dim(&format!("  {}", two_sides(f, &m.into, &self.incoming(m))))));
         }
         outln(&dim(&format!(
-            "Resolve on a terminal:  {}\nOr choose a file each:  {}\nOr leave it to an agent: {}\nOr give it up:          {}",
+            "Resolve on a terminal:   {}\nOr choose file by file:  {}\nOr leave it to an agent: {}\nOr give it up:           {}",
             self.command(&handle),
             self.command(&format!("{handle} --current|--incoming|--both <path> … --continue")),
             self.command(&format!("{handle} --agent")),

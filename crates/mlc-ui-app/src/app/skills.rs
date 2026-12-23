@@ -1129,8 +1129,8 @@ impl SkillsPanel {
                 // The scan.
                 let total = d.scan.total_findings.max(d.scan.findings.len() as u32);
                 view = view.child(heading("SCAN")).child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(format!(
-                    "{} files, {}, scanned statically (nothing was run). {} finding{}.",
-                    d.scan.files,
+                    "{}, {}, scanned statically (nothing was run). {} finding{}.",
+                    mlc_protocol::plural(d.scan.files as usize, "file"),
                     human_bytes(d.scan.bytes),
                     total,
                     if total == 1 { "" } else { "s" }

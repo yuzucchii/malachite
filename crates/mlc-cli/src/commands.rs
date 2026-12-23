@@ -9,6 +9,7 @@ use crate::{chat, daemon, mcp, out, out_json, outln, subzero, update, version};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::subzero::SzClient;
 use mlc_client::{Client, ClientError};
+use mlc_protocol::plural;
 use mlc_protocol::subzero::{SzRequest, SzResponse};
 use mlc_protocol::*;
 use serde_json::json;
@@ -242,9 +243,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
             if ctx.json {
                 out_json(&v);
             } else {
-                for a in &v {
-                    outln(&auth_line(a));
-                }
+                auth_lines(&v).iter().for_each(|l| outln(l));
             }
             Ok(0)
         }
@@ -417,10 +416,10 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
                 out_json(&s);
             } else {
                 outln(&format!(
-                    "{}  {} files · {} symbols · {} · indexed {}{}",
+                    "{}  {} · {} · {} · indexed {}{}",
                     bold(&cat.name),
-                    s.files,
-                    s.symbols,
+                    plural(s.files as usize, "file"),
+                    plural(s.symbols as usize, "symbol"),
                     bytes(s.bytes),
                     ago(s.last_indexed_ms, now_ms()),
                     if refresh {
@@ -740,8 +739,8 @@ async fn cmd_status(ctx: &Ctx, sz: SzClient) -> Result<i32> {
             ))
         }
     ));
-    for a in &auth {
-        s.push_str(&auth_line(a));
+    for l in auth_lines(&auth) {
+        s.push_str(&l);
         s.push('\n');
     }
     for l in usage::status_lines(usage_status.as_ref(), &agents, now_ms(), usage::Zone::Local) {
@@ -845,7 +844,7 @@ async fn cmd_login(
             if ctx.json {
                 out_json(&v)
             } else {
-                v.iter().for_each(|a| outln(&auth_line(a)))
+                auth_lines(&v).iter().for_each(|l| outln(l))
             }
             return Ok(0);
         }
@@ -1756,7 +1755,7 @@ async fn cmd_perm(ctx: &Ctx, c: &Client, cmd: PermCmd) -> Result<i32> {
                     "{} allowed {} ({})",
                     green("✓"),
                     subject_summary(&p.subject),
-                    scope_name(scope)
+                    scope_words(scope)
                 ));
             }
         }
@@ -1884,7 +1883,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                     names.author(&e.author),
                     headline(&e.message, 72),
                     merge,
-                    dim(&format!("[{}] {} files", e.branch, e.files_changed)),
+                    dim(&format!("[{}] {}", e.branch, plural(e.files_changed as usize, "file"))),
                 ));
             }
             if entries.is_empty() {
@@ -1977,10 +1976,10 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             } else {
                 // The merge waits for a decision per file; `target` did not move.
                 outln(&yellow(&format!(
-                    "merging {} into {} waits for a decision on {} file(s); {} is unchanged:",
+                    "merging {} into {} waits for a decision on {}; {} is unchanged:",
                     bold(&branch),
                     bold(&target),
-                    conflicts.len(),
+                    plural(conflicts.len(), "file"),
                     bold(&target)
                 )));
                 for f in &conflicts {
@@ -1999,7 +1998,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             let cat = resolve_category(c, &project).await?;
             let b = branch.clone().unwrap_or_else(|| "main".into());
             let what = change.as_ref().map_or_else(|| "the last change".to_string(), |c| format!("change {c}"));
-            let category = cat.id;
+            let (category, project_name, named) = (cat.id, cat.name, change.is_some());
             let request = match change {
                 Some(change) => Request::UndoChange { category, branch, change },
                 None => Request::VcsUndo { category, branch },
@@ -2022,6 +2021,9 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                     yellow(&head.id.short()),
                     headline(&head.message, 72)
                 ));
+                if named {
+                    outln(&dim(&format!("Bring it back: {}", vcs::undo_command(&project_name, &b, &head.id))));
+                }
             }
         }
         VcsCmd::Deleted { project } => {

@@ -16,7 +16,7 @@ use crate::env::{GeneratedMedia, ReplyState};
 use mlc_protocol::capability::{Capability, Resolution};
 use mlc_protocol::media::input_kind;
 use mlc_protocol::skills::hold;
-use mlc_protocol::{AgentId, AgentState, Author, EffectiveTuning, Message, MessageId, MessageStatus, Part, ToolDef};
+use mlc_protocol::{AgentId, AgentState, Author, EffectiveTuning, FileChangeKind, Message, MessageId, MessageStatus, Part, ToolDef};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -1027,7 +1027,7 @@ async fn answer(core: &Core, st: &mut ChatState, input: &UserInput, cancel: &Can
     }
 
     if !matches!(outcome, Outcome::Cancelled) && core.opts.auto_commit {
-        auto_commit(core, &mut w, &input.text).await;
+        auto_commit(core, &mut w, &input).await;
     }
     // After the turn: mask old tool results, persist the rolling summary, and report what the agent did.
     compaction::end_of_turn(core, st, &eff).await;
@@ -1179,8 +1179,9 @@ fn finish_turn(core: &Core, w: &mut MessageWriter, usage: Usage, outcome: Outcom
     finish_message(core, w, usage, status, more);
 }
 
-/// Commit leftover changes after a turn and show a `Part::Commit`.
-pub(crate) async fn auto_commit(core: &Core, w: &mut MessageWriter, request: &str) {
+/// Commit leftover changes after a turn and show a `Part::Commit`. It is named after what was asked; a turn that began on
+/// a notice of the system ("go on where you stopped") after the files.
+pub(crate) async fn auto_commit(core: &Core, w: &mut MessageWriter, input: &UserInput) {
     let ctx = core.ctx();
     let changes = match core.env.vcs_status(&ctx).await {
         Ok(c) => c,
@@ -1190,8 +1191,21 @@ pub(crate) async fn auto_commit(core: &Core, w: &mut MessageWriter, request: &st
         }
     };
     if changes.is_empty() { return; }
-    let mut summary: String = first_line(request).chars().take(72).collect();
-    if summary.is_empty() { summary = "Work in progress".into(); }
+    let mut summary: String = if input.author == Author::System { String::new() } else { first_line(&input.text).chars().take(72).collect() };
+    if summary.is_empty() {
+        let c = &changes[0];
+        let did = match c.kind {
+            FileChangeKind::Added => "Add",
+            FileChangeKind::Removed => "Remove",
+            _ => "Change",
+        };
+        let more = match changes.len() - 1 {
+            0 => String::new(),
+            1 => " and 1 more file".into(),
+            n => format!(" and {n} more files"),
+        };
+        summary = format!("{did} {}{more}", c.path);
+    }
     let mut message = format!("{summary}\n\nAuto-committed by {} at the end of its turn.\n", ctx.name);
     for c in changes.iter().take(50) {
         message.push_str(&format!("\n{:?} {}", c.kind, c.path));

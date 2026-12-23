@@ -460,7 +460,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
         w.text(&limits::notice_text(&w.msg.text(), &limits::notice(req, mlc_protocol::now_ms())));
     }
     if (!cancelled || waiting) && core.opts.auto_commit {
-        auto_commit(core, &mut w, &input.text).await;
+        auto_commit(core, &mut w, &input).await;
     }
     // Before the turn ends, so the hold is in place when the agent goes idle.
     if let Some(req) = held {

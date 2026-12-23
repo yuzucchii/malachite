@@ -11,10 +11,11 @@
 use super::{authorize, def, err, is_secret_path, obj, ok, opt_s, opt_u, resolve_path, s_arg, PermissionUi, TResult};
 use crate::env::{AgentCtx, AgentEnv, BroughtIn, Landed, Landing, LandingPlan};
 use mlc_protocol::{
-    Author, CandidateKind, CandidateRef, CandidateSide, ConflictChoice, ConflictFile, ConflictPart, ConflictParts, ConflictPick, PartPick,
+    AgentId, Author, CandidateKind, CandidateRef, CandidateSide, ConflictChoice, ConflictFile, ConflictPart, ConflictParts, ConflictPick, PartPick,
     PendingMerge, PermissionSubject, ToolDef,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 /// Tool names, in their stable order (appended to `ALL_TOOLS`).
 pub(crate) const MERGE_TOOLS: [&str; 5] = ["merge_branch", "merge_conflicts", "show_version", "resolve_conflict", "finish_merge"];
@@ -84,7 +85,7 @@ pub(crate) async fn run(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: &
 /// Most names of files (and changes) an answer lists; the rest is counted.
 const NAMES: usize = 20;
 
-fn files(n: usize) -> String { if n == 1 { "1 file".into() } else { format!("{n} files") } }
+pub(super) fn files(n: usize) -> String { mlc_protocol::plural(n, "file") }
 
 fn names(list: &[String]) -> String {
     let more = list.len().saturating_sub(NAMES);
@@ -118,13 +119,13 @@ async fn merge_branch(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Opt
 
 async fn bring(env: &dyn AgentEnv, ctx: &AgentCtx, branch: &str) -> TResult {
     let b = env.bring_branch(ctx, branch).await.map_err(|e| hint(format!("{e:#}")))?;
-    let mut run = ok(brought(&b, ctx));
+    let mut run = ok(brought(&b, &People::of(env, ctx).await));
     run.commit = b.saved;
     Ok(run)
 }
 
 /// What a branch that was brought in did, as the agent reads it.
-fn brought(b: &BroughtIn, ctx: &AgentCtx) -> String {
+fn brought(b: &BroughtIn, people: &People) -> String {
     let mut out = String::new();
     if let Some(s) = &b.saved {
         out.push_str(&format!("Your uncommitted edits are committed first ({}).\n", s.id.short()));
@@ -134,7 +135,7 @@ fn brought(b: &BroughtIn, ctx: &AgentCtx) -> String {
             "{} and your branch changed the same lines. Nothing has moved yet: decide {}, then finish_merge.\n\n{}",
             b.from,
             files(m.undecided().count()),
-            render(m, ctx)
+            render(m, people)
         ));
     } else if b.up_to_date {
         out.push_str(&format!("Your branch already has everything {} has.", b.from));
@@ -150,7 +151,7 @@ fn brought(b: &BroughtIn, ctx: &AgentCtx) -> String {
         if !b.changes.is_empty() {
             out.push_str("\nWhat came with it, newest first:");
             for c in &b.changes {
-                out.push_str(&format!("\n- {} by {}: {}", c.id.short(), who(&c.author, ctx), super::first_line(&c.message)));
+                out.push_str(&format!("\n- {} by {}: {}", c.id.short(), people.who(&c.author), super::first_line(&c.message)));
             }
         }
         if !b.combined.is_empty() {
@@ -164,15 +165,15 @@ fn brought(b: &BroughtIn, ctx: &AgentCtx) -> String {
 }
 
 /// The target had moved; what came from it is the agent's to look at before anything lands.
-fn first(b: &BroughtIn, ctx: &AgentCtx, into: &str) -> String {
+fn first(b: &BroughtIn, people: &People, into: &str) -> String {
     let next = if b.waiting.is_some() { "decide the files, finish_merge, run your check" } else { "run your check on the combined files" };
-    format!("Not landed yet: {into} has new work, and it touches the same files as yours. First {next}, then call merge_branch with into = \"{into}\" again.\n\n{}", brought(b, ctx))
+    format!("Not landed yet: {into} has new work, and it touches the same files as yours. First {next}, then call merge_branch with into = \"{into}\" again.\n\n{}", brought(b, people))
 }
 
 async fn land(env: &dyn AgentEnv, ctx: &AgentCtx, into: &str, ui: Option<&mut dyn PermissionUi>) -> TResult {
     let plan = match env.plan_landing(ctx, into).await.map_err(|e| hint(format!("{e:#}")))? {
         LandingPlan::Nothing => return Ok(ok(format!("{into} already has everything on your branch."))),
-        LandingPlan::First(b) => return Ok(err(first(&b, ctx, into))),
+        LandingPlan::First(b) => return Ok(err(first(&b, &People::of(env, ctx).await, into))),
         LandingPlan::Ready(plan) => plan,
     };
     let Landing { branch, into, files: changed, removed, decision } = plan;
@@ -180,7 +181,7 @@ async fn land(env: &dyn AgentEnv, ctx: &AgentCtx, into: &str, ui: Option<&mut dy
     let subject = PermissionSubject::Tool { name: "merge_branch".into(), input: json!({ "branch": branch, "into": into, "files": changed, "removed": removed }) };
     authorize(env, ctx, decision, subject, ui).await?;
     Ok(match env.land(ctx, &into).await.map_err(|e| format!("{e:#}"))? {
-        Landed::First(b) => err(first(&b, ctx, &into)),
+        Landed::First(b) => err(first(&b, &People::of(env, ctx).await, &into)),
         Landed::Done { change, undo, export } => ok(format!(
             "Your branch is on {into} now ({}): {} changed ({}){}. The room says so already. The owner's project folder is as it was: that is a step of theirs, `{export}`. To take it back: `{undo}` (theirs too).",
             change.id.short(),
@@ -195,12 +196,26 @@ async fn land(env: &dyn AgentEnv, ctx: &AgentCtx, into: &str, ui: Option<&mut dy
 
 fn side_word(s: CandidateSide) -> &'static str { s.label() }
 
-fn who(a: &Author, ctx: &AgentCtx) -> String {
-    match a {
-        Author::Human => "a person".into(),
-        Author::System => "Malachite".into(),
-        Author::Agent(id) if *id == ctx.agent => "you".into(),
-        Author::Agent(id) => format!("agent {id}"),
+/// Who the changes are from, for the agent that reads: names, where the project still has the agent.
+pub(crate) struct People {
+    me: AgentId,
+    names: HashMap<AgentId, String>,
+}
+
+impl People {
+    async fn of(env: &dyn AgentEnv, ctx: &AgentCtx) -> People {
+        // Without the list only the names are missing.
+        let agents = env.list_agents(ctx).await.unwrap_or_default();
+        People { me: ctx.agent, names: agents.into_iter().map(|a| (a.id, format!("@{}", mlc_protocol::mention::handle(&a.spec.name)))).collect() }
+    }
+
+    fn who(&self, a: &Author) -> String {
+        match a {
+            Author::Human => "a person".into(),
+            Author::System => "Malachite".into(),
+            Author::Agent(id) if *id == self.me => "you".into(),
+            Author::Agent(id) => self.names.get(id).cloned().unwrap_or_else(|| "an agent that is gone".into()),
+        }
     }
 }
 
@@ -212,16 +227,16 @@ fn title(m: &PendingMerge) -> String {
 }
 
 /// One merge as the agent reads it (no contents).
-pub(crate) fn render(m: &PendingMerge, ctx: &AgentCtx) -> String {
+pub(crate) fn render(m: &PendingMerge, people: &People) -> String {
     let what = title(m);
     let left = m.undecided().count();
-    let mut out = format!("merge {} — {what}: {} file(s), {left} undecided", m.id, m.files.len());
+    let mut out = format!("merge {} — {what}: {}, {left} undecided", m.id, files(m.files.len()));
     if left == 0 {
         out.push_str(" (ready: call finish_merge)");
     }
     out.push('\n');
     for f in &m.files {
-        render_file(&mut out, f, ctx);
+        render_file(&mut out, f, people);
     }
     if !m.combined.is_empty() {
         out.push_str(&format!("  combined line by line automatically: {}\n", m.combined.join(", ")));
@@ -229,7 +244,7 @@ pub(crate) fn render(m: &PendingMerge, ctx: &AgentCtx) -> String {
     out
 }
 
-fn render_file(out: &mut String, f: &ConflictFile, ctx: &AgentCtx) {
+fn render_file(out: &mut String, f: &ConflictFile, people: &People) {
     let status = match &f.decision {
         None => "UNDECIDED".to_string(),
         Some(d) => {
@@ -237,7 +252,7 @@ fn render_file(out: &mut String, f: &ConflictFile, ctx: &AgentCtx) {
                 ConflictPick::Side { side } => side_word(side).to_string(),
                 ConflictPick::Combined => "combined".to_string(),
             };
-            format!("decided: {pick} by {} — {}", who(&d.by, ctx), d.why)
+            format!("decided: {pick} by {} — {}", people.who(&d.by), d.why)
         }
     };
     out.push_str(&format!("  {} [{status}]\n", f.path));
@@ -251,7 +266,7 @@ fn render_file(out: &mut String, f: &ConflictFile, ctx: &AgentCtx) {
             Some(cs) => format!(
                 "{} by {}: {}",
                 cs.id.short(),
-                who(&cs.author, ctx),
+                people.who(&cs.author),
                 super::first_line(&cs.message)
             ),
             None => "change unknown".to_string(),
@@ -261,7 +276,7 @@ fn render_file(out: &mut String, f: &ConflictFile, ctx: &AgentCtx) {
     if f.decision.is_none()
         && let Some(q) = &f.question
     {
-        out.push_str(&format!("    asked by {}: {}\n", who(&q.by, ctx), q.text));
+        out.push_str(&format!("    asked by {}: {}\n", people.who(&q.by), q.text));
     }
 }
 
@@ -308,13 +323,14 @@ async fn merge_conflicts(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> T
         return Ok(ok(render_parts(&p, opt_u(input, "from").unwrap_or(1).max(1) as usize)));
     }
     if named("merge") {
-        return Ok(ok(render(&waiting(env, ctx, input).await?, ctx)));
+        return Ok(ok(render(&waiting(env, ctx, input).await?, &People::of(env, ctx).await)));
     }
     let all = env.pending_merges(ctx).await.map_err(|e| format!("{e:#}"))?;
     if all.is_empty() {
         return Ok(ok("No merge into your branch waits for decisions."));
     }
-    Ok(ok(all.iter().map(|m| render(m, ctx)).collect::<Vec<_>>().join("\n")))
+    let people = People::of(env, ctx).await;
+    Ok(ok(all.iter().map(|m| render(m, &people)).collect::<Vec<_>>().join("\n")))
 }
 
 /// Settled lines shown around a conflict.
@@ -518,6 +534,7 @@ mod tests {
     #[test]
     fn renders_changes_not_contents() {
         let c = ctx();
+        let (ann, gone) = (AgentId::new(), AgentId::new());
         let cs = |b: u8, msg: &str, author: Author| ChangesetInfo {
             id: ChangesetId([b; 32]),
             parents: vec![],
@@ -542,6 +559,7 @@ mod tests {
                     candidates: vec![
                         ConflictCandidate { side: CandidateSide::Ours, kind: CandidateKind::File, change: Some(cs(0xaa, "Fix pager\n\nbody", Author::Human)) },
                         ConflictCandidate { side: CandidateSide::Theirs, kind: CandidateKind::Missing, change: Some(cs(0xbb, "Remove pager", Author::Agent(c.agent))) },
+                        ConflictCandidate { side: CandidateSide::Ancestor, kind: CandidateKind::File, change: Some(cs(0xcc, "Add pager", Author::Agent(ann))) },
                     ],
                     decision: None,
                     question: Some(ConflictQuestion { by: Author::Agent(c.agent), text: "keep the pager?".into(), asked_ms: 0 }),
@@ -561,7 +579,10 @@ mod tests {
             ],
             combined: vec!["Cargo.toml".into()],
         };
-        let s = render(&m, &c);
+        let people = People { me: c.agent, names: HashMap::from([(ann, "@ann".into())]) };
+        let s = render(&m, &people);
+        assert!(s.contains("cccccccccccc by @ann: Add pager") && s.contains(": 2 files, 1 undecided"), "{s}");
+        assert_eq!(people.who(&Author::Agent(gone)), "an agent that is gone");
         assert!(s.contains("agent/a into main") && s.contains("1 undecided") && !s.contains("ready"), "{s}");
         assert!(s.contains("aaaaaaaaaaaa by a person: Fix pager") && !s.contains("body"), "{s}");
         assert!(s.contains("bbbbbbbbbbbb by you: Remove pager (deleted)"), "{s}");

@@ -223,7 +223,9 @@ fn an_undone_landing_does_not_come_back_with_the_next_one() {
     assert_eq!((repo.head("main").unwrap(), repo.changeset(&undo).unwrap().parents), (undo, vec![a]));
     assert_eq!((read(&repo, "main", "f").as_deref(), read(&repo, "main", "bad")), (Some("f\n"), None));
     assert_eq!(repo.head("A").unwrap(), a, "the branch it was made on is left alone");
-    assert!(matches!(repo.undo_change("main", &a, Author::Human), Err(VcsError::NothingToUndo(_))));
+    assert!(matches!(repo.undo_change("main", &a, Author::Human), Err(VcsError::AlreadyUndone { change, .. }) if change == a));
+    // Merging A would do nothing, and the reason is known.
+    assert_eq!((repo.preview_merge(&a, "main").unwrap(), repo.taken_off(&a, "main").unwrap()), (None, Some(undo)));
     // A goes on and lands something else.
     let a2 = commit(&repo, "A", "good", "g\n");
     assert!(repo.land(&a2, "A", "main", "land").unwrap().is_none(), "main has something A has not: the undo");
@@ -244,7 +246,10 @@ fn an_undone_merge_does_not_come_back_either() {
     commit(&repo, "A", "bad", "bad\n");
     commit(&repo, "main", "m", "m\n");
     let m = repo.merge("A", "main").unwrap().head;
-    repo.undo_change("main", &m, Author::Human).unwrap();
+    let a = repo.head("A").unwrap();
+    assert_eq!(repo.taken_off(&a, "main").unwrap(), None);
+    let undo = repo.undo_change("main", &m, Author::Human).unwrap();
+    assert_eq!((repo.taken_off(&a, "main").unwrap(), repo.taken_off(&repo.changeset(&m).unwrap().parents[0], "main").unwrap()), (Some(undo), None), "only what came with it");
     commit(&repo, "A", "good", "g\n");
     assert!(!repo.merge("A", "main").unwrap().is_pending());
     assert_eq!((read(&repo, "main", "bad"), read(&repo, "main", "good").as_deref(), read(&repo, "main", "m").as_deref()), (None, Some("g\n"), Some("m\n")));
@@ -266,14 +271,17 @@ fn an_older_landing_is_taken_out_from_under_later_work() {
     assert_eq!(read(&repo, "main", "f").as_deref(), Some("1\n2\n3\n4\n5\n6\n7\n8\n9\nTEN\n"));
     assert_eq!(repo.list_files(&undo).unwrap(), ["f", "gone", "img", "later", "old"]);
     assert_eq!(read(&repo, "main", "img").as_deref(), Some("\u{1}a"));
-    assert!(matches!(repo.undo_change("main", &a, Author::Human), Err(VcsError::NothingToUndo(_))));
+    assert!(matches!(repo.undo_change("main", &a, Author::Human), Err(VcsError::AlreadyUndone { .. })));
+    assert_eq!(repo.taken_off(&a, "main").unwrap(), Some(undo));
     // A branch that had it takes the undo in, not the change back.
     repo.create_branch("C", "A", None).unwrap();
     assert!(!repo.merge("main", "C").unwrap().is_pending());
     assert_eq!(read(&repo, "C", "add"), None);
     // Undo the undo.
-    repo.undo_change("main", &undo, Author::Human).unwrap();
-    assert_eq!(read(&repo, "main", "add").as_deref(), Some("new\n"));
+    let back = repo.undo_change("main", &undo, Author::Human).unwrap();
+    let says = |id: &ChangesetId| repo.changeset(id).unwrap().message;
+    assert!(says(&undo).starts_with("undo \"") && says(&back).starts_with("bring back \""), "{} / {}", says(&undo), says(&back));
+    assert_eq!((read(&repo, "main", "add").as_deref(), repo.taken_off(&a, "main").unwrap()), (Some("new\n"), None));
     assert_eq!(read(&repo, "main", "f").as_deref(), Some("1\nA\n3\n4\n5\n6\n7\n8\n9\nTEN\n"));
     assert_sound(&repo);
 }

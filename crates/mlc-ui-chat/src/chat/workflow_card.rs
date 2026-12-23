@@ -627,7 +627,7 @@ impl ChatWidget {
         let count = if narrow { format!("{done}/{all}") } else { format!("{done} of {all}") };
         let time = elapsed_text(w.finished_ms.unwrap_or(now).saturating_sub(w.created_ms));
         let cost = show::cost_words(w, false).filter(|_| !narrow);
-        let mut tip = format!("{}\n{done} of {all} tasks done, {} agents so far.", w.goal, w.spend.agents);
+        let mut tip = format!("{}\n{done} of {all} tasks done, {}{}.", w.goal, mlc_protocol::plural(w.spend.agents as usize, "agent"), if w.state.is_finished() { "" } else { " so far" });
         if let Some(c) = show::cost_words(w, true) {
             tip.push_str(&format!(" {c}."));
         }

@@ -152,8 +152,6 @@ pub struct Session {
     marked: Option<Marked>,
 }
 
-pub fn plural(n: usize, one: &str) -> String { if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") } }
-
 impl Session {
     pub fn new(into: String, from: String, files: Vec<File>, agent: Option<String>, others: usize) -> Session {
         let mut s = Session { into, from, files, at: Stop { file: 0, conflict: 0 }, mode: Mode::Conflict, scroll: 0, note: None, agent, others, made: vec![], marked: None };

@@ -227,6 +227,27 @@ async fn auto_commit_after_turn() {
     agent.stop().await;
 }
 
+/// A turn the system began ("go on where you stopped") has no request to name the work after: the commit names the files.
+#[tokio::test]
+async fn an_auto_commit_is_not_named_after_a_notice() {
+    let mut h = harness();
+    let write = |id: &str, path: &str| tool_call(id, "write_file", json!({"path": path, "content": "x"}));
+    let chat = Arc::new(ScriptedChat::new(vec![
+        vec![write("c1", "notes/a.md"), done(StopReason::ToolUse)],
+        vec![text("ok"), done(StopReason::EndTurn)],
+        vec![write("c2", "b.txt"), write("c3", "c.txt"), done(StopReason::ToolUse)],
+        vec![text("ok"), done(StopReason::EndTurn)],
+    ]));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat), h.env.clone());
+    for _ in 0..2 {
+        agent.send(AgentCommand::UserMessage { text: "You are back after an interruption. Go on.".into(), author: Author::System, message: None });
+        assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    }
+    let named: Vec<String> = h.env.commits.lock().iter().map(|c| c.message.lines().next().unwrap().to_string()).collect();
+    assert_eq!(named, ["Add notes/a.md", "Add b.txt and 1 more file"]);
+    agent.stop().await;
+}
+
 /// A tool typed as a shell command is no program: the agent is told, the owner is not asked.
 #[tokio::test]
 async fn a_tool_typed_as_a_shell_command_is_named_as_a_tool() {

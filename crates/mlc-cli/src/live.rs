@@ -835,7 +835,7 @@ mod tests {
             ..req.clone()
         };
         let s = r.on_event(&Event::PermissionResolved(done.clone()));
-        assert_eq!(s, "  ✓ run `docker ps` · allowed (category)\n");
+        assert_eq!(s, "  ✓ run `docker ps` · allowed (always, in this project)\n");
         assert!(r.pending_permission().is_none());
         assert_eq!(r.on_event(&Event::PermissionResolved(done)), "");
         // other agents' permissions are out of scope

@@ -1,6 +1,7 @@
 //! The stable Malachite tool set (also exported over MCP to Claude Code).
 
 use crate::env::{new_permission_request, AgentCtx, AgentEnv, DelegateRequest, ExecRequest, PermissionPeek, ReplyState, ToolReply};
+use mlc_protocol::plural;
 use mlc_protocol::skills::hold;
 use mlc_protocol::{
     Attachment, Author, ChangesetInfo, ChannelId, ChannelKind, Event, FileChangeKind, Message, MessageStatus, Part,
@@ -726,7 +727,7 @@ fn text_answer(text: &str, input: &Value) -> TResult {
     let limit = opt_u(input, "limit").map(|l| l as usize).unwrap_or(DEFAULT_READ_LINES).max(1);
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
-    if offset > total { return Err(format!("offset {offset} is past the end of the file ({total} lines)")); }
+    if offset > total { return Err(format!("offset {offset} is past the end of the file ({})", plural(total, "line"))); }
     let end = (offset - 1 + limit).min(total);
     let mut out = String::with_capacity(text.len().min(MAX_TOOL_OUTPUT) + 64);
     for (i, line) in lines[offset - 1..end].iter().enumerate() {
@@ -754,7 +755,7 @@ async fn write_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Optio
     env.fs_write(ctx, &r.abs, content.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
     let shown = r.rel.clone().unwrap_or_else(|| r.abs.display().to_string());
     let unrecorded = unrecorded_note(env, ctx, r.rel.as_deref()).await;
-    Ok(ok(format!("{} {} ({} bytes, {} lines){unrecorded}", if existed { "Overwrote" } else { "Created" }, shown, content.len(), content.lines().count())))
+    Ok(ok(format!("{} {} ({}, {}){unrecorded}", if existed { "Overwrote" } else { "Created" }, shown, plural(content.len(), "byte"), plural(content.lines().count(), "line"))))
 }
 
 /// What a write to a file no commit records has to say: the agent would take it for part of its result.
@@ -1061,7 +1062,7 @@ fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap
             }
             Part::Commit { changeset, summary, files_changed } => {
                 if !body.is_empty() { body.push('\n'); }
-                body.push_str(&format!("[committed {} — {summary} ({files_changed} files)]", changeset.short()));
+                body.push_str(&format!("[committed {} — {summary} ({})]", changeset.short(), merge::files(*files_changed as usize)));
             }
             Part::FilesSent { sent } => {
                 if !body.is_empty() { body.push('\n'); }
@@ -1148,7 +1149,7 @@ async fn commit(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     match committed {
         None => Ok(ok("Nothing to commit: the workspace has no changes.")),
         Some(cs) => {
-            let mut run = ok(format!("Committed {} on {} ({} files changed): {}", cs.id.short(), cs.branch, cs.files_changed, first_line(&cs.message)));
+            let mut run = ok(format!("Committed {} on {} ({} changed): {}", cs.id.short(), cs.branch, merge::files(cs.files_changed as usize), first_line(&cs.message)));
             run.commit = Some(cs);
             Ok(run)
         }
@@ -1232,7 +1233,7 @@ async fn finish_task(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResu
     }
     let cs = do_commit(env, ctx, &finish_commit_message(summary)).await.map_err(|e| format!("commit failed, the task is not finished: {e:#}"))?;
     let committed = match &cs {
-        Some(cs) => format!("Committed {} on {} ({} files changed).", cs.id.short(), cs.branch, cs.files_changed),
+        Some(cs) => format!("Committed {} on {} ({} changed).", cs.id.short(), cs.branch, merge::files(cs.files_changed as usize)),
         None => "Nothing to commit.".to_string(),
     };
     let mut run = ok(format!(

@@ -12,6 +12,7 @@
 
 use super::{def, obj, ok, TResult};
 use crate::env::{AgentCtx, AgentEnv};
+use mlc_protocol::plural;
 use mlc_protocol::usage::format_usd;
 use mlc_protocol::workflow::review::REVIEWS_OFF;
 use mlc_protocol::workflow::steer::{Act, MAX_NOTE_CHARS};
@@ -191,7 +192,6 @@ async fn run_workflow(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TRes
     Ok(ok(render_started(&status, &spec)))
 }
 
-fn plural(n: usize, one: &str) -> String { format!("{n} {one}{}", if n == 1 { "" } else { "s" }) }
 
 /// The plan as it was written: a list is one line.
 fn render_started(status: &WorkflowStatus, spec: &WorkflowSpec) -> String {

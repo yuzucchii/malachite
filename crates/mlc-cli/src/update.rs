@@ -977,8 +977,8 @@ async fn wait_until_idle(ctx: &Ctx) -> Result<()> {
                 eprintln!(
                     "{}",
                     dim(&format!(
-                        "waiting for {} busy agent(s): {}",
-                        busy.len(),
+                        "waiting for {}: {}",
+                        mlc_protocol::plural(busy.len(), "busy agent"),
                         busy.join(", ")
                     ))
                 );

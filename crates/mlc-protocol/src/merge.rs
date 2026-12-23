@@ -373,6 +373,10 @@ pub struct MergeableBranch {
     /// (`Request::SettleMerge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settling: Option<String>,
+    /// The target had the work and somebody undid it there: this change did, and undoing it brings the work back (merging
+    /// does nothing). Only looked up when one branch was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_off: Option<crate::ids::ChangesetId>,
     /// What is not in the branch yet, in a sentence ("@ann has 1 file it has not committed"). Only looked up when one
     /// branch was asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]

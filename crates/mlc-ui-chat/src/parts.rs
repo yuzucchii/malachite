@@ -894,7 +894,7 @@ pub fn permission_card(
                                 .text_size(t.metrics.text_sm)
                                 .text_color(c.text_muted)
                                 .line_height((t.metrics.text_sm * 1.5).round())
-                                .child(select::words("reason", request.reason.clone())),
+                                .child(select::words("reason", request.why())),
                         )
                     })
                     .when(pending && actionable && (note.holding || note.repeats > 0), |d| {
