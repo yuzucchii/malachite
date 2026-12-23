@@ -1,35 +1,30 @@
-# Fingerprints, the depot, and simple conflict resolution
+# File history, merging and working copies
 
-Status: **F0–F3 implemented** (branch `feat/fingerprints`; as built in §2.1, §4.1, §5.1 and §6.1, review
-follow-ups in §5.2). F4 (the depot process) and F5 (CI) are still a plan. Owner decisions 2026-12-17. Builds on
-`docs/VCS_GC_PLAN.md`. Its §0 constraints apply here too: people touch only porcelain, and storage words never
-reach them.
+Status: **F0 to F3 are built** (file history, merge engine, settling, shared file cache). **F4 (a storage process of its own)
+and F5 (CI) are not built**: sections 3 and 7 are plans. The sections "as built" (2.1, 4.1, 5.1, 5.2, 6.1) describe the code.
+The section before each of them is the short design; where the two differ, "as built" is right. The constraints of
+`VCS_GC_PLAN.md` §0 hold here too: people touch only porcelain, and words of the storage never reach them.
 
 ## 0. Principles
 
 1. **Every file version has a fingerprint:** the BLAKE3 id of its contents. Same contents means the same fingerprint,
    everywhere, forever. This is what mlc-vcs blob ids already are. The plan turns them into the unit of
    distribution, caching and merging.
-2. **A simple conflict engine.** A person sees a conflict as *which file*, and for each candidate version *what
-   change made it, who made it, and why* (commit, author, message). **Code is never shown by default.** "Pull code"
-   shows contents on request.
+2. **A conflict is first about changes, then about lines.** For each version of a file one sees *what change made it, who made
+   it, and why* (commit, author, message). The contents are shown when somebody asks for them.
 3. **Resolve like Mercurial.** Per-file history, and a premerge that combines non-overlapping edits. What remains is
-   an explicit per-file *unresolved → resolved* state, like `hg resolve`. Resolving means picking a version, i.e.
-   a fingerprint.
-4. **Move only what's missing.** Agents, mlcd and (later) CI ask for fingerprints they don't have; nothing is
-   cloned twice.
+   an explicit per-file *unresolved → resolved* state, like `hg resolve`. Resolving means picking a version, or combining
+   both into a new one.
+4. **Move only what's missing.** Nothing is written to the disk twice.
 5. "Fingerprint" is an internal word, like the §0 plumbing words. People see *versions* of a file, labeled by
    change, author and message.
 
-## 1. What exists today
+## 1. The base
 
-- Blobs, per-directory trees and changesets are content-addressed (BLAKE3); identical subtrees share ids.
-- Every working copy is an APFS `clonefile` of a pristine checkout per base changeset under `<repo>/checkouts/`.
-  Each checkout extracts the whole tree again, so the checkout cache outgrew the object store (21 MB vs 8.8 MB).
-  *(Replaced by F3, §4.1.)*
-- `merge.rs`: one tree-level 3-way merge from a single project-wide merge base, `diffy` inside files. Conflicts write
-  markers into the file and land in the merge commit's `conflicts` list. There's no resolve state and no
-  per-file ancestry.
+- File contents, folders and changes are stored under the BLAKE3 id of what they contain. Folders that are the same have the
+  same id.
+- mlcd owns the storage of every project (`categories/<id>/vcs`) and one cache of file contents for all projects
+  (`cache/fp`). Every other program goes through mlcd.
 
 ## 2. Per-file history (Mercurial filelog analogue)
 
@@ -86,9 +81,9 @@ Where it differs from the sketch above, the code wins, for these reasons:
   decoded). With sidecars: ~62 ms → ~195 ms. Seeded incremental: ~31 ms → ~70 ms. Store throughput benches are
   unchanged. A repo with few files per change pays about one small record per changed file.
 
-## 3. The depot (separate process)
+## 3. The depot (separate process): not built
 
-`mlc-depot` is a new crate and binary, run by sub-zero as an enabled daemon (`daemons/depot.bash`), on its own
+The plan: `mlc-depot`, a crate and binary of its own, run by sub-zero as an enabled daemon (`daemons/depot.bash`), on its own
 socket `$MLC_HOME/depot.sock`. It owns, per category:
 
 - the object store, refs and op log (moved out of mlcd; GC runs here, same scheduler rules);
@@ -105,25 +100,23 @@ Requests (depot protocol, additive like the others):
 | `Missing { have: changeset or fingerprint summary, want: changeset }` | the fingerprints the caller lacks (for CI) |
 | `Put { files }` / `Commit {...}` / `Merge {...}` / `Resolve {...}` | writes. Only mlcd calls these, on behalf of agents and people |
 
-mlcd becomes a client: workspace actors stay in mlcd, but read and write through the depot. Agents never talk to the
+mlcd would become a client: workspace actors stay in mlcd, but read and write through the depot. Agents never talk to the
 depot directly; they keep using mlcd's tools. When the depot is down, mlcd reports "history is unavailable", and
 sub-zero restarts it.
 
 ## 4. Working copies from the shared cache
 
 - An agent's working copy is still the **whole tree**. Each file is a `clonefile` of its fingerprint in the shared
-  cache, so it shares disk blocks with every other copy and is never extracted twice. `checkouts/` goes away.
+  cache, so it shares disk blocks with every other copy and is never extracted twice.
 - Moving a workspace to a new head re-links only the paths whose fingerprint changed (diff of two maps, with
   identical subtrees skipped by hash).
-- The cache is plain files keyed by content. Entries no map references are released by the depot's GC on its usual
-  schedule; nobody browses the cache.
+- The cache is plain files keyed by content. The cleaning removes entries that nothing uses; nobody browses the cache.
 
 ### 4.1 F3 as built (`crates/mlc-vcs/src/fpcache.rs`, `workspace.rs`)
 
-This lands inside today's process: mlcd owns the cache until F4 moves it to the depot. Where it differs from
-the sketch above, the code wins. Decisions made without the owner are marked **(decided)**.
+mlcd owns the cache. Decisions made without the owner are marked **(decided)**.
 
-- **Layout.** `<root>/<aa>/<fingerprint>` (64 hex), plus `<root>/claims/`. The daemon uses one root for every
+- **Layout.** `<root>/<aa>/<fingerprint>` (64 hex), plus `<root>/claims/` and `<root>/placing/`. The daemon uses one root for every
   category, `$MLC_HOME/cache/fp` (`RepoOptions::fp_cache`, `DaemonConfig::fp_cache_dir`). The library default is
   `<repo>/cache/fp`. One live cache instance per root per process, shared by every `Repo` using it.
 - **Entries** are written once: the blob is read from the store and its fingerprint re-checked, then it goes to a
@@ -143,7 +136,12 @@ the sketch above, the code wins. Decisions made without the owner are marked **(
   trusted at once. Symlinks are written from the store. **Fallbacks:** if the entry vanished between the lookup
   and the clone, the clone is retried, up to 3 times, rewriting the entry. If cloning is unsupported (other OS,
   filesystem or volume), the entry is copied (`std::fs::copy`, which clones where it can). If that fails too, the
-  file is written from the store. `checkouts/` is gone.
+  file is written from the store.
+- **A file is made outside of the working copy** (`<root>/placing/`) and moved in with one rename. So a crash never leaves half
+  a file or a temporary name where the agent's next commit would take it into the project. What a crash leaves in `placing/` is
+  removed by the next cleaning, once it is a day old.
+- **Put away** (`WorkspaceHandle::put_away`). A working copy whose every file is on its branch can be removed from the disk
+  and is laid out again when it is needed. If something in it is saved nowhere, it stays as it is.
 - **Transitions** (reconcile, sync, a commit merged with a moved branch) diff the two trees and skip identical
   subtrees by id. They remove the paths that went away first, so a file↔folder swap has room, then re-link only
   the changed files. Each new clone is renamed over the old file atomically and **gets the current mtime
@@ -181,8 +179,8 @@ the sketch above, the code wins. Decisions made without the owner are marked **(
     heads' entries survive, fsck clean)
 
   Mutation check: making a lost entry fail the clone instead of retrying fails three of these tests.
-- **Old data dirs.** The first sweep removes `checkouts/` entirely: every cache, `.tmp-*`/`.gc-del-*` older than
-  a day, then the empty folder. Nothing reads it any more, and working copies cloned from it keep their blocks.
+- **Old data dirs.** Before this, each repository had whole folders under `checkouts/`. The first sweep removes them; nothing
+  reads them, and working copies that were cloned from them keep their blocks.
   (`tests/gc_sweep.rs::old_checkouts_are_removed_by_the_first_sweep`.)
 
 **Numbers** (`tests/working_copies_bench.rs`, release, 10-core laptop, other builds running). The tree is 3,000
@@ -196,8 +194,8 @@ files, 37.5 MB. Disk is the drop in free space after `sync(2)`, so it is accurat
 | of 20 different changes: disk | **904 MB** | **27–33 MB** |
 | moving all 20 to the newest change: time | 1.24 s | 0.45 s |
 
-Disk now grows with the distinct contents plus per-file metadata, about 0.5 KB per file per working copy, and no
-longer with the number of distinct bases. Per-file cloning costs about 40 µs a file on APFS (≈90 µs
+Disk grows with the distinct contents plus per-file metadata, about 0.5 KB per file per working copy, not with the
+number of distinct bases. Per-file cloning costs about 40 µs a file on APFS (≈90 µs
 single-threaded; parallel threads give ≈2×). So a working copy of an *already cached change* is slower than one
 directory clone. A cache of cloned folders keyed by tree id would win that back (not built).
 
@@ -209,7 +207,7 @@ Per file, in order:
 2. **Only one side changed it** since the file's own common ancestor, found in that file's history (§2) rather than
    the project's: take that side. Criss-cross histories resolve per file, as in Mercurial.
 3. **One side's version descends from the other's:** take the descendant.
-4. **Premerge:** a line merge (`diffy`) of the file ancestor with both sides. If it's clean, write a new version
+4. **Premerge:** a line merge (`lines.rs`) of the file ancestor with both sides. If it's clean, write a new version
    (new fingerprint) with both sides as parents. Its author is the merge, and its message names both changes.
 5. **Otherwise the file is unresolved.** The merge record lists the candidate versions (ours, theirs, the ancestor).
    Each candidate is presented as the change that introduced it: commit, author, message, time.
@@ -219,7 +217,7 @@ markers are written into anyone's files. It lands once every file is resolved.
 
 ### 5.1 F1 as built (`crates/mlc-vcs/src/merge.rs`, `pending.rs`)
 
-Where this differs from the sketch above, the code wins. Decisions made without the owner are marked **(decided)**.
+Decisions made without the owner are marked **(decided)**.
 
 - **Tree walk.** `merge_trees` walks the base, ours and theirs trees from the project merge base. A whole subtree
   that is unchanged on one side is taken from the other without descending. A file both sides changed goes to the
@@ -238,7 +236,7 @@ Where this differs from the sketch above, the code wins. Decisions made without 
   against an empty file, except when one side was last written before file versions existed (its history is
   missing, not unrelated): then the project base's file is the ancestor (§5.2).
 - **Premerge** (rule 4) runs only when both sides and the ancestor are text (not `is_binary`, valid UTF-8, each
-  under `MAX_DIFF_INPUT`) and `diffy` merges them cleanly. It writes a blob and a version with parents
+  under `MAX_DIFF_INPUT`) and the line merge has no conflict. It writes a blob and a version with parents
   `[ours, theirs]` whose change key is the merge changeset's, so `file_version_change` names the merge. Binary
   files therefore never line-merge: one side or a decision.
 - **Modify/delete.** If the surviving side's contents equal the base's, the deletion wins. Otherwise **moves are
@@ -251,7 +249,7 @@ Where this differs from the sketch above, the code wins. Decisions made without 
   move with edits is a modify/delete.
 - **File/folder clash:** the path waits, with candidates `File` and `Folder` (`MergeContent`). Picking the folder
   keeps the merged folder. Picking the file replaces it, along with any decisions nested under it.
-- **No conflict markers anywhere.** `FileChangeKind::Conflicted` is no longer produced by merges.
+- **No conflict markers** are written into a file by the engine.
 
 **Pending merges** are records at `<repo>/merges/<id>.merge` (rmp, `format: 1`, written atomically, and durably
 when `fsync` is on). The id is 16 hex characters of the merge's change key. A record holds `into`, `ours` (the
@@ -266,8 +264,7 @@ of the changeset that finally lands.
 - `Repo::merge_changeset` / `Repo::merge`: if anything waits, the outcome has `pending: Some(id)`, `head` equal to
   the **unchanged** target head, and `conflicts` listing the waiting paths. Asking for the same merge again
   (`into`, `theirs`) returns the same pending merge **(decided)**. Merging the same branch (`from`) into the same
-  target again, after either moved, **replaces** the waiting merge (§5.2). The protocol shape is unchanged
-  (`Merged { head, conflicts }`). The daemon does not announce a waiting merge as `Committed`. The CLI says the
+  target again, after either moved, **replaces** the waiting merge (§5.2). The daemon does not announce a waiting merge as `Committed`. The CLI says the
   merge waits and exits 2.
 - `resolve_merge_file(id, path, MergeChoice::Side(side) | Contents(bytes), by, why)`: choosing a side that is a
   file writes a version with both sides as parents (`merge_version`). Combined contents are a new blob and
@@ -306,8 +303,8 @@ workspaces), `crates/mlc-vcs/tests/merge_followups.rs` (§5.2) and `crates/mlc-d
 
 ### 5.2 Review follow-ups
 
-A review of F0–F3 found these; each has a regression test that fails without its fix
-(`crates/mlc-vcs/tests/merge_followups.rs` unless noted).
+Cases that are easy to get wrong. Each has a test that fails without its fix (`crates/mlc-vcs/tests/merge_followups.rs`
+unless noted).
 
 - **An abandoned raced commit lost the agent's work.** The workspace followed the branch head and dropped the
   commit's files. Now it steps back to the commit's parent and keeps everything as uncommitted edits (see
@@ -343,26 +340,25 @@ A review of F0–F3 found these; each has a regression test that fails without i
 
 ## 6. Who resolves: the guideline
 
-The agent doing the merge proposes a resolution for each unresolved file; a person sees it and can change it.
+Agents settle conflicts themselves and do not ask the owner which version to keep. The words they get are
+`prompt::MERGE_GUIDELINE`:
 
-- **Pick a side** when one change's stated intent (its message) covers the other, e.g. a revert, a rename that
-  supersedes, or a fix built on the other side.
-- **Write a combined version** when both intents are needed. It is a new version, with both sides as parents and
-  a message saying why. It goes through the agent's normal sandboxed edit and commit path.
-- **Leave it unresolved and ask** when the intents contradict (two different fixes for the same bug). The person
-  decides.
-- Every resolution records **who** chose (agent or person) and **why** (one line). A person sees, per file: the
-  chosen version (change, author, why) and the alternatives, with "pull code" to see contents. "Choose another"
-  swaps the pick. Picks can be undone like any change.
+- **Read both sides** and what each change was for (its message).
+- **Combine them** by default. The result is a new version with both sides as parents and one line that says why.
+- **When they contradict,** follow the owner's newest words, else the side that was checked.
+- Run the narrowest check of the result, and name contradictions in the report.
+
+A merge that a person starts belongs to the person: they decide in `mlc merge`, or leave it to an agent there. Every decision
+records **who** chose and **why**, and can be changed until the merge lands.
 
 Surfaces (porcelain only): `PendingMerges`, `Conflicts { merge }`, `ResolveFile { merge, path, pick, why }`,
-`FinishMerge`. CLI: `mlc merge` (§6.1), and its single steps `mlc vcs conflicts <project>`,
+`FinishMerge`, `SettleMerge`. CLI: `mlc merge` (§6.1), and its single steps `mlc vcs conflicts <project>`,
 `mlc vcs pick <project> <file> <change>`, `mlc vcs show <project> <file> <change>` (pull code). The app offers none of
 this (§6.1, UI).
 
 ### 6.1 F2 as built
 
-Where this differs from the sketch above, the code wins. Decisions made without the owner are marked **(decided)**.
+Decisions made without the owner are marked **(decided)**.
 
 **Engine additions** (`mlc-vcs`, `pending.rs`; records stay `format: 1`, new fields default):
 - a pending merge keeps the branch merged in (`from`; `None` for a commit that raced its own branch, and for
@@ -396,8 +392,8 @@ some still open), `to_agent` and `file` (contents mlcd reads from a path, for wh
 byte `offset` on, in pieces of `MAX_VERSION_PIECE`), `MergeResult`, and `MergeableBranches { category, into, branch }`. Each candidate is shown as a `ChangesetInfo` (author, message),
 never as contents. **ShowVersion, VersionText, ConflictParts and MergeResult are the only requests that carry contents:**
 UTF-8 text up to `MAX_VERSION_TEXT` (1 MiB, then `truncated`; `VersionText` gives the rest), and `text: None` for binary
-files. `Merged` gained an optional
-`merge` naming the waiting merge. This updates §5.1, where the shape was unchanged. Events: `MergePending` (a
+files. `Merged` has an optional
+`merge` naming the waiting merge. Events: `MergePending` (a
 merge started waiting), `MergeResolved` (one decision), and `MergeFinished` (landed
 with `landed: Some(changeset)`, also announced as `Committed`, or abandoned or replaced by a newer merge, with
 `None`). When a person abandons the merge of an agent's raced commit, the agent is told that its changes are
@@ -486,9 +482,9 @@ screens are in `tests/snapshots/merge`, at 80 and 140 columns, with and without 
 (`merges_track_events_and_rooms`), `crates/mlc-ui-chat` (`a_merge_that_waits_is_one_quiet_line_with_its_command`,
 `a_branch_shows_the_command_that_merges_it`), plus unit tests in `mlc-protocol`, `mlc-agent` and `mlc-cli`.
 
-## 7. CI (later)
+## 7. CI: not built
 
-A CI runner keeps its own fingerprint cache. Each run sends `Missing { have: <last built change>, want: <change> }`,
+The plan: a CI runner keeps its own fingerprint cache. Each run sends `Missing { have: <last built change>, want: <change> }`,
 then receives the map and only the missing fingerprints, and links the full tree from its cache. Refs aren't
 cloned and nothing unchanged is transferred.
 
@@ -497,12 +493,8 @@ cloned and nothing unchanged is transferred.
 | M | Scope |
 |---|---|
 | F0 (built) | File versions with parents (format, migration, GC edges); per-file ancestor; tests on criss-cross histories |
-| F1 (built) | Merge engine §5 with pending merges and resolve state, in-process; premerge; replaces conflict markers |
+| F1 (built) | Merge engine §5 with pending merges and resolve state; premerge |
 | F2 (built) | Guideline §6 in the agent prompt and tools; porcelain requests and CLI |
-| F3 (built) | Shared fingerprint cache and per-file `clonefile` working copies (§4); remove `checkouts/` (§4.1) |
-| F4 | `mlc-depot` process: move store, refs, op log, GC and the map behind its socket; mlcd becomes a client; sub-zero daemon script |
-| F5 | `Missing` for CI; a `mlc-depot` client library for runners |
-
-F0–F3 land inside today's architecture, each one green on its own. F4 moves the storage behind the process
-boundary once its shape is proven. This order keeps every step shippable, and the process split is mechanical by
-then.
+| F3 (built) | Shared fingerprint cache and per-file `clonefile` working copies (§4) |
+| F4 (not built) | `mlc-depot` process: move store, refs, op log, GC and the map behind its socket; mlcd becomes a client; sub-zero daemon script |
+| F5 (not built) | `Missing` for CI; a `mlc-depot` client library for runners |
