@@ -3,7 +3,6 @@
 //! "The daemon" is the mock behind a wrapper that records what was asked. Finder is never opened: the test platform has no
 //! `reveal_path`; `open_with_system` it records.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
@@ -22,7 +21,8 @@ mod geist;
 struct Daemon {
     mock: MockSource,
     asked: Mutex<Vec<Request>>,
-    old: AtomicBool,
+    /// Without this capability.
+    without: Mutex<Option<&'static str>>,
 }
 
 impl DataSource for Daemon {
@@ -35,14 +35,15 @@ impl DataSource for Daemon {
     fn name(&self) -> &'static str { "mock" }
     fn daemon_build(&self) -> Option<BuildInfo> {
         self.mock.daemon_build().map(|mut b| {
-            b.caps.retain(|c| !self.old.load(Ordering::SeqCst) || c != build::caps::STORAGE_V1);
+            b.caps.retain(|c| *self.without.lock().unwrap() != Some(c.as_str()));
             b
         })
     }
 }
 
 impl Daemon {
-    fn new(old: bool) -> Arc<Self> { Arc::new(Self { mock: MockSource::new(), asked: Mutex::default(), old: old.into() }) }
+    fn new(old: bool) -> Arc<Self> { Self::without(old.then_some(build::caps::STORAGE_V1)) }
+    fn without(cap: Option<&'static str>) -> Arc<Self> { Arc::new(Self { mock: MockSource::new(), asked: Mutex::default(), without: cap.into() }) }
     fn count(&self, what: impl Fn(&Request) -> bool) -> usize { self.asked.lock().unwrap().iter().filter(|r| what(r)).count() }
 }
 
@@ -300,6 +301,59 @@ fn the_keyboard_goes_from_row_to_row_and_returns(cx: &mut TestAppContext) {
     assert_ne!(vcx.update(|w, cx| w.focused(cx)), Some(first));
 }
 
+/// How much the builds of agents may take is chosen here, and only there where the daemon has a build store.
+#[gpui::test]
+fn the_space_of_builds_is_chosen_on_the_page(cx: &mut TestAppContext) {
+    let daemon = Daemon::new(false);
+    let (_root, _store, vcx) = open(cx, &daemon, SettingsPage::Storage);
+    let asked = |what: &str| daemon.count(|r| matches!(r, Request::Builds(_)) && format!("{r:?}").contains(what));
+    assert!(shown(vcx, "storage:builds") && shown(vcx, "builds:about:small"), "with what each level would take");
+    click(vcx, "builds:choose:small");
+    assert_eq!(daemon.count(|r| matches!(r, Request::SetSetting { key, value } if key == buildstore::LEVEL_SETTING && value == "small")), 1);
+    // It is part of the overview: it goes with it, and looks again when the page opens again.
+    click(vcx, "storage:info:builds");
+    assert!(!shown(vcx, "builds:row"));
+    vcx.simulate_keystrokes("escape");
+    assert!(shown(vcx, "builds:row"));
+    let before = asked("Status");
+    vcx.simulate_keystrokes("secondary-8");
+    vcx.simulate_keystrokes("secondary-9");
+    assert!(shown(vcx, "builds:row") && asked("Status") > before);
+}
+
+#[gpui::test]
+fn a_daemon_without_a_build_store_has_the_rest_of_the_page(cx: &mut TestAppContext) {
+    let daemon = Daemon::without(Some(build::caps::BUILDS_V1));
+    let (_root, _store, vcx) = open(cx, &daemon, SettingsPage::Storage);
+    assert!(shown(vcx, "storage:disk") && shown(vcx, "storage:auto") && !shown(vcx, "storage:builds"));
+    assert_eq!(daemon.count(|r| matches!(r, Request::Builds(_))), 0);
+}
+
+#[gpui::test]
+fn the_keyboard_reaches_the_choices_about_builds(cx: &mut TestAppContext) {
+    let daemon = Daemon::new(false);
+    let (_root, _store, vcx) = open(cx, &daemon, SettingsPage::Storage);
+    vcx.simulate_resize(size(px(1200.), px(630.)));
+    click(vcx, "storage:info:other");
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let in_view = |vcx: &mut VisualTestContext, name: &'static str| {
+        let (control, dialog) = (vcx.debug_bounds(name).unwrap(), vcx.debug_bounds("settings-dialog").unwrap());
+        control.bottom() <= dialog.bottom() && control.top() >= dialog.top() + px(68.)
+    };
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        for name in ["builds:choose:fastest", "builds:choose:smallest", "builds:unfold", "storage:auto"] {
+            if in_view(vcx, name) && !seen.contains(&name) {
+                seen.push(name);
+            }
+        }
+    }
+    assert_eq!(seen, ["builds:choose:fastest", "builds:choose:smallest", "builds:unfold", "storage:auto"]);
+}
+
 #[gpui::test]
 fn scratch_files_are_only_shown(cx: &mut TestAppContext) {
     let daemon = Daemon::new(false);
@@ -350,6 +404,9 @@ fn no_part_is_cut_off_at_any_size(cx: &mut TestAppContext) {
                     let info = rig.region(&kind.replace("row", "info")).unwrap();
                     found.inside(&case, &info, row);
                 }
+                let builds = rig.region("storage:builds").unwrap();
+                across(&mut found, &builds, &disk);
+                found.inside(&case, &rig.region("builds:row").unwrap(), &builds);
                 for advice in ["builds", "look", "caches"] {
                     let (row, button) = (rig.region(&format!("storage:advice:{advice}")).unwrap(), rig.region(&format!("storage:do:{advice}")).unwrap());
                     across(&mut found, &row, &disk);

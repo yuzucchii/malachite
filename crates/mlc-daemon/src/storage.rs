@@ -4,7 +4,8 @@
 //!   go first, and keeps them in `<data>/cache/storage`. The next look reads only the folders in which something changed
 //!   (`changes`), also after a restart. There is never more than one. In memory stays only the result.
 //! * **Numbers** (`sum`): each block once, at the smallest place that holds everybody who shares it.
-//! * **What a file or folder is** (`kind`): pure functions of names.
+//! * **What a file is** (`kind`): pure functions of names. **What is a build**: the language presets, as for the build store
+//!   (`crate::builds`), which also deletes it.
 //! * **Cleaning** (`clean`): a list first, then item by item, each checked again when its turn comes.
 
 mod changes;
@@ -18,6 +19,7 @@ use crate::core::{Core, RpcResult};
 use disk::Manners;
 use index::{Index, SoFar, Stop};
 use kind::Spot;
+use crate::builds::Known;
 use mlc_protocol::storage::settings;
 use mlc_protocol::*;
 use parking_lot::Mutex;
@@ -70,11 +72,21 @@ struct Kept {
     format: u32,
     mark: Option<changes::Mark>,
     whole_ms: Millis,
+    /// What was known about builds then ([`says`]).
+    says: u64,
     index: Index,
 }
 
 /// Changes with the shape of [`Kept`] or [`Counted`], and with what [`kind`] says about the same names.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
+
+/// Another number when the presets are others: the shipped ones, the owner's or what was learned.
+fn says(known: &Known) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    known.presets.all().iter().for_each(|l| (&l.preset.name, &l.text).hash(&mut h));
+    h.finish()
+}
 
 fn keep<T: Serialize>(dir: &Path, name: &str, value: &T) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -91,50 +103,70 @@ fn kept<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
 }
 
 /// One look, on the calling thread: read what changed (or everything), add it up, keep it.
-fn look(data: &Path, tell: index::Tell) -> Result<(Index, Counted), Stop> {
+fn look(known: &Known, data: &Path, tell: index::Tell) -> Result<(Index, Counted), Stop> {
     let room = data.join("cache").join("storage");
     // Taken before anything is read: what changes meanwhile is read again next time.
     let mark = disk::Folder::open(data).and_then(|f| f.device()).ok().and_then(changes::mark);
-    let now = now_ms();
-    let before = kept::<Kept>(&room, "index").filter(|k| k.format == FORMAT && now.saturating_sub(k.whole_ms) < WHOLE_AGAIN_MS);
+    let (now, says) = (now_ms(), says(known));
+    let before = kept::<Kept>(&room, "index").filter(|k| k.format == FORMAT && k.says == says && now.saturating_sub(k.whole_ms) < WHOLE_AGAIN_MS);
     let mut again = None;
     if let Some(mut k) = before
         && let Some(then) = &k.mark
     {
         let changed = changes::since(data, then, &room);
-        if k.index.again(data, changed, tell)? {
+        if k.index.again(known, data, changed, tell)? {
             again = Some((k.index, k.whole_ms));
         }
     }
     let (index, whole_ms) = match again {
         Some(a) => a,
-        None => (Index::all(data, Spot::Root, tell)?, now),
+        None => (Index::all(known, data, Spot::Root, tell)?, now),
     };
     let mut counted = sum::count(&index, now);
-    find_ours(data, &mut counted.tools);
+    judge(known, data, &mut counted.tools, last(data).as_ref().map_or(&[], |c| &c.tools));
     if let Some(one) = counted.unread.first() {
         tracing::warn!("storage: {} folders cannot be read, so the numbers are too small: {one}", counted.unread.len());
     }
-    let k = Kept { format: FORMAT, mark, whole_ms, index };
+    let k = Kept { format: FORMAT, mark, whole_ms, says, index };
     if let Err(e) = keep(&room, "index", &k).and_then(|()| keep(&room, "result", &(FORMAT, &counted))) {
         tracing::warn!("storage: cannot keep what was counted: {e}");
     }
     Ok((k.index, counted))
 }
 
-/// Look for files of the project in what looks like a build ([`Tool::ours`]).
-fn find_ours(data: &Path, tools: &mut [Tool]) {
+/// What the last look found, also one of another run of mlcd.
+fn last(data: &Path) -> Option<Counted> { kept::<(u32, Counted)>(&data.join("cache/storage"), "result").filter(|(f, _)| *f == FORMAT).map(|(_, c)| c) }
+
+/// Find out which of the builds can go: how each comes back, whether files of the project are in it ([`Tool::ours`]), and
+/// what in it is finished and stays. `before`: what the last look said.
+fn judge(known: &Known, data: &Path, tools: &mut [Tool], before: &[Tool]) {
+    let before: HashMap<&str, &Tool> = before.iter().map(|t| (t.path.as_str(), t)).collect();
     let mut by_copy: HashMap<(CategoryId, AgentId), Vec<&mut Tool>> = HashMap::new();
-    for t in tools.iter_mut().filter(|t| t.again.is_some()) {
-        by_copy.entry((t.category, t.agent)).or_default().push(t);
+    for t in tools {
+        let copy = data.join(format!("categories/{}/work/{}", t.category, t.agent));
+        let kind = if t.room { known.presets.cargo().cloned() } else { known.made_again(&copy, &t.category.to_string(), &t.agent.to_string(), &t.name) };
+        let Some(kind) = kind else { continue };
+        t.again = kind.again.as_deref().map(sentence);
+        // Every file in it is asked for, so only when something changed.
+        t.results = match before.get(t.path.as_str()).filter(|b| b.mark == t.mark && b.again == t.again) {
+            Some(b) => b.results,
+            None => kind.results_in(&data.join(&t.path)).1,
+        };
+        if !t.room {
+            by_copy.entry((t.category, t.agent)).or_default().push(t);
+        }
     }
-    for ((category, agent), mut tools) in by_copy {
-        let copy = format!("categories/{category}/work/{agent}");
-        // Next to the copy there are only builds.
-        tools.retain(|t| t.path.starts_with(&copy));
-        let found = mlc_vcs::recorded_in(&data.join(copy), &tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>());
-        tools.iter_mut().zip(found).for_each(|(t, ours)| t.ours = ours);
+    for ((category, agent), tools) in by_copy {
+        let copy = data.join(format!("categories/{category}/work/{agent}"));
+        let found = mlc_vcs::recorded_in(&copy, &tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>());
+        tools.into_iter().zip(found).for_each(|(t, ours)| t.ours = ours);
     }
+}
+
+/// `cargo builds it again` as one.
+fn sentence(words: &str) -> String {
+    let mut c = words.trim_end_matches('.').chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).chain(['.']).collect())
 }
 
 impl Core {
@@ -157,7 +189,7 @@ impl Core {
             }
             core.storage_changed();
             let mut told = Instant::now();
-            let r = look(&core.cfg.data_dir, &mut |so_far| {
+            let r = look(&core.known_builds(), &core.cfg.data_dir, &mut |so_far| {
                 if told.elapsed() >= TELL {
                     told = Instant::now();
                     core.storage.inner.lock().now = Some((StorageCounting { files: so_far.files, ..counting }, *so_far));
@@ -230,7 +262,7 @@ impl Core {
     fn storage_counted(&self) -> Option<Arc<Counted>> {
         let mut s = self.storage.inner.lock();
         if !std::mem::replace(&mut s.loaded, true) {
-            s.counted = kept::<(u32, Counted)>(&self.cfg.data_dir.join("cache/storage"), "result").filter(|(f, _)| *f == FORMAT).map(|(_, c)| Arc::new(c));
+            s.counted = last(&self.cfg.data_dir).map(Arc::new);
         }
         s.counted.clone()
     }
@@ -326,7 +358,7 @@ impl Core {
         let free = |a: AgentId| names.agents.get(&a).is_none_or(|i| self.at_work(i).is_none());
         let builds = |idle_ms: Millis| {
             let rested = |a: AgentId| names.agents.get(&a).is_none_or(|i| now_ms().saturating_sub(self.activity.last_active(i)) >= idle_ms);
-            c.tools.iter().filter(|t| t.goes() && free(t.agent) && rested(t.agent)).map(|t| t.sum.bytes).sum::<u64>()
+            c.tools.iter().filter(|t| free(t.agent) && rested(t.agent)).map(Tool::frees).sum::<u64>()
         };
         clean(
             CleanWhat::Builds,
@@ -362,7 +394,7 @@ impl Core {
             });
         }
         let short = st.disk.as_ref().is_some_and(|d| d.free < 2 * u64::from(st.auto.below_gb) * GB);
-        let all = c.tools.iter().filter(|t| t.goes()).map(|t| t.sum.bytes).sum::<u64>();
+        let all = c.tools.iter().map(Tool::frees).sum::<u64>();
         if !st.auto.on && (short || all >= 5 * MUCH) {
             out.push(StorageAdvice {
                 action: AdviceAction::CleanByItself,
@@ -428,6 +460,7 @@ pub(crate) fn start(core: &Arc<Core>) { clean::start(core) }
 
 /// Before any agent is there: what a crash caught between two places goes back to where it was.
 pub(crate) use clean::put_back;
+pub(crate) use clean::{locked_in, not_ignored};
 
 #[cfg(test)]
 mod cleaning;

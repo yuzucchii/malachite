@@ -9,6 +9,7 @@ use super::kind::Spot;
 use super::sum::{Copy, Counted, SHELF, Sum, freed, total};
 use super::{GB, ITSELF, Names};
 use crate::core::{Core, RpcResult, blocking, vcs_err};
+use crate::builds::{self, Known};
 use mlc_agent::AgentCtx;
 use mlc_protocol::*;
 use mlc_vcs::PutAway;
@@ -46,9 +47,8 @@ pub(super) fn old_releases(data: &Path) -> Vec<String> {
 
 impl Core {
     /// Why nothing of this agent may be touched now. `None`: it does nothing.
-    pub(super) fn at_work(&self, info: &AgentInfo) -> Option<&'static str> {
-        let rt = self.agent_rt(info.id).filter(|rt| rt.handle.is_alive());
-        if self.effective_state(info).lifecycle() == Lifecycle::Busy || rt.is_some_and(|rt| rt.handle.has_pending_input()) {
+    pub(crate) fn at_work(&self, info: &AgentInfo) -> Option<&'static str> {
+        if self.effective_state(info).lifecycle() == Lifecycle::Busy || builds::at_work(self, info.id) {
             return Some("The agent is working.");
         }
         crate::workflow::room::works(self, info).then_some("The agent works for a workflow that goes on.")
@@ -65,7 +65,8 @@ pub(super) async fn plan(core: &Arc<Core>, what: Vec<CleanWhat>, agents: Vec<Age
             let old = old_releases(&c.cfg.data_dir);
             let paths = away_whole(&c, counted, &old, &asked.0, &asked.1);
             let dirs: Vec<u32> = paths.iter().map(|p| index.find(p)).filter(|(_, known)| *known).map(|(d, _)| d).collect();
-            (counted.clone(), old, freed(index, &dirs).bytes)
+            let results: u64 = counted.tools.iter().filter(|t| paths.contains(&t.path)).map(|t| t.results).sum();
+            (counted.clone(), old, freed(index, &dirs).bytes.saturating_sub(results))
         })
         .await?;
     let all = |a: AgentId| agents.is_empty() || agents.contains(&a);
@@ -90,8 +91,8 @@ pub(super) async fn plan(core: &Arc<Core>, what: Vec<CleanWhat>, agents: Vec<Age
             CleanWhat::Builds => {
                 for t in counted.tools.iter().filter(|t| all(t.agent)) {
                     let info = names.agents.get(&t.agent);
-                    let kept = match (t.again, &t.ours) {
-                        (None, _) => Some("It looks like a build, but something may be in it that is nowhere else.".to_string()),
+                    let kept = match (&t.again, &t.ours) {
+                        (None, _) => Some("Something may be in it that is nowhere else: a finished result, or files that nobody knows how to make again.".to_string()),
                         (Some(_), Some(file)) => Some(not_ignored(file)),
                         (Some(_), None) => info.and_then(|i| core.at_work(i)).map(String::from),
                     };
@@ -99,9 +100,14 @@ pub(super) async fn plan(core: &Arc<Core>, what: Vec<CleanWhat>, agents: Vec<Age
                         plan.kept.push(KeptItem { owner: names.owner(t.agent, t.category), agent: Some(t.agent), path: data.join(&t.path), bytes: t.sum.bytes, reason });
                         continue;
                     }
-                    let mut i = line(*w, names.owner(t.agent, t.category), &t.path, &t.name, t.sum, t.again.map_or("", |a| a.sentence()));
+                    let again = t.again.clone().unwrap_or_default() + if t.results > 0 { " Finished results in it stay." } else { "" };
+                    let mut i = line(*w, names.owner(t.agent, t.category), &t.path, &t.name, Sum { bytes: t.frees(), ..t.sum }, &again);
                     (i.category, i.agent, i.last_active_ms) = (Some(t.category), Some(t.agent), info.map(|i| core.activity.last_active(i)));
                     plan.items.push(i);
+                }
+                if agents.is_empty() {
+                    let reason = "Builds of agents at rest, compressed already. How much space they may take is chosen under Builds of agents, and `mlc storage builds delete` deletes them.".into();
+                    plan.kept.push(KeptItem { owner: ITSELF.into(), agent: None, path: data.join("builds"), bytes: counted.compressed.bytes, reason });
                 }
             }
             CleanWhat::Caches if agents.is_empty() => {
@@ -215,6 +221,7 @@ pub(super) async fn saved(core: &Arc<Core>, info: &AgentInfo) -> RpcResult<Optio
     }
     let ctx = AgentCtx::from_info(info);
     let ws = core.workspace_for(&ctx).await?;
+    let c = core.clone();
     let r = async {
         let changed = ws.status().await.map_err(vcs_err)?;
         if !changed.is_empty() {
@@ -222,10 +229,10 @@ pub(super) async fn saved(core: &Arc<Core>, info: &AgentInfo) -> RpcResult<Optio
         }
         let head = ws.head().await.map_err(vcs_err)?;
         let repo = core.cat_rt(info.category)?.repo.clone();
-        let dir = info.workdir.clone();
+        let (dir, info) = (info.workdir.clone(), info.clone());
         blocking(move || {
             let files: HashSet<String> = repo.list_files(&head).map_err(vcs_err)?.into_iter().collect();
-            let left = unsaved(&dir, &|p| files.contains(p));
+            let left = unsaved(&of_project(&c, &info), &info.id.to_string(), &dir, &|p| files.contains(p));
             Ok((!left.is_empty()).then(|| only_here(left)))
         })
         .await
@@ -242,16 +249,20 @@ fn names_of(mut files: Vec<String>) -> String {
     if more > 0 { format!("{names} and {more} more") } else { names }
 }
 
-fn not_ignored(file: &str) -> String { format!("The project does not ignore it, so what is in it counts as work: {file}.") }
+pub(crate) fn not_ignored(file: &str) -> String { format!("The project does not ignore it, so what is in it counts as work: {file}.") }
 
 fn uncommitted(files: Vec<String>) -> String { format!("Not committed: {}.", names_of(files)) }
 
 fn only_here(files: Vec<String>) -> String { format!("Saved nowhere else: {}.", names_of(files)) }
 
-/// Files of a working copy that are neither in the version history nor in a folder that can be made again. What cannot be
-/// read counts as unsaved. What `run_code` keeps for itself is emptied with every task anyway.
-fn unsaved(copy: &Path, saved: &dyn Fn(&str) -> bool) -> Vec<String> {
-    let index = match Index::all(copy, Spot::Copy, &mut |_| true) {
+/// What is known about builds, for one working copy wherever it is just now.
+fn of_project<'a>(core: &'a Core, info: &AgentInfo) -> Known<'a> { Known { project: Some(info.category.to_string()), ..core.known_builds() } }
+
+/// Files of a working copy that are neither in the version history nor in a build that can be made again, and finished
+/// results in such a build. What cannot be read counts as unsaved. What `run_code` keeps for itself is emptied with every
+/// task anyway.
+fn unsaved(known: &Known, agent: &str, copy: &Path, saved: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let index = match Index::all(known, copy, Spot::Copy, &mut |_| true) {
         Ok(i) => i,
         Err(Stop::Failed(e)) => return vec![e],
         Err(Stop::Asked) => return vec![copy.display().to_string()],
@@ -261,11 +272,14 @@ fn unsaved(copy: &Path, saved: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut buf = Vec::new();
     while let Some(d) = stack.pop() {
         let it = &index.dirs[d as usize];
-        if it.made.flatten().is_some() {
+        let path = index.path(d);
+        if it.made == Some(true)
+            && let Some(kind) = known.made_again(copy, known.project.as_deref().unwrap_or_default(), agent, &path)
+        {
+            out.extend(kind.results_in(&copy.join(&path)).0.iter().map(|r| join(&path, r)).filter(|f| !saved(f)));
             continue;
         }
         stack.extend(&it.dirs);
-        let path = index.path(d);
         if path == mlc_agent::SCRATCH_CODE_DIR {
             continue;
         }
@@ -368,48 +382,22 @@ async fn remove(core: &Arc<Core>, i: &CleanItem) -> Result<(), Stays> {
 
 async fn remove_build(core: &Arc<Core>, i: &CleanItem) -> Result<(), Stays> {
     let (Some(agent), Some(category)) = (i.agent, i.category) else { return Err("It belongs to no agent.".into()) };
-    let copy = core.cfg.workdir(category, agent);
-    // Asked before and after the move: an agent may start to work at any moment.
-    let working = {
-        let core = core.clone();
-        move || core.agent_info(agent).ok().and_then(|info| core.at_work(&info)).map(String::from)
-    };
-    if let Some(reason) = working() {
-        return Err(reason.into());
-    }
-    let history = match (core.agent_info(agent), core.cat_rt(category)) {
-        (Ok(info), Ok(cat)) => Some((cat.repo.clone(), info.branch)),
-        _ => None,
-    };
-    let (data, path, room) = (core.cfg.data_dir.clone(), i.path.clone(), core.cfg.target_dir(category, agent));
-    slowly(move || -> Result<(), Stays> {
-        if path != room {
-            let rel = path.strip_prefix(&copy).ok().and_then(|r| r.to_str()).ok_or("It is not in the agent's folder.")?;
-            if !Index::can_be_made(&copy, rel) {
-                return Err("It is no longer a folder that can be made again.".into());
-            }
-            let (repo, branch) = history.ok_or("Its agent is gone, so nobody can tell whether it is saved.")?;
-            let files = repo.head(&branch).and_then(|h| repo.list_files(&h)).map_err(|e| vcs_err(e).message)?;
-            if files.iter().any(|f| f.strip_prefix(rel).is_some_and(|r| r.starts_with('/'))) {
-                return Err("Files in it are part of the project.".into());
-            }
-            if let Some(Some(file)) = mlc_vcs::recorded_in(&copy, &[rel]).pop() {
-                return Err(not_ignored(&file).into());
-            }
+    let (c, path, bytes) = (core.clone(), i.path.clone(), i.bytes);
+    slowly(move || {
+        if let Ok(info) = c.agent_info(agent) {
+            // What could not be erased is on its way out in the build store, which finishes that when mlcd starts.
+            return builds::delete_one(&c, &info, &path).map_err(|reason| {
+                if path.exists() { Stays::There(reason) } else { Stays::Rest { path: c.cfg.builds_dir().join("making"), bytes, reason } }
+            });
         }
-        // A build works in the agent's folder also when it writes to the one next to it.
-        if programs().iter().any(|p| p.folder.starts_with(&copy) || p.folder.starts_with(&path) || p.file.starts_with(&path)) {
-            return Err("A program still runs there.".into());
+        if path != c.cfg.target_dir(category, agent) {
+            return Err("Its agent is gone, so nobody can tell whether it is saved.".into());
         }
-        may_be_erased(&path)?;
-        let gone = move_away(&data, &path).map_err(|e| e.to_string())?;
-        if let Some(reason) = working()
-            && !path.exists()
-            && std::fs::rename(&gone, &path).is_ok()
-        {
-            return Err(reason.into());
-        }
-        erase(&gone)
+        // A build works in the agent's files also when it writes to the folder next to them.
+        not_used(&c.cfg.workdir(category, agent))?;
+        not_used(&path)?;
+        locked_in(&path)?;
+        erase(&move_away(&c.cfg.data_dir, &path).map_err(|e| e.to_string())?)
     })
     .await
 }
@@ -441,10 +429,8 @@ async fn remove_cache(core: &Arc<Core>, i: &CleanItem) -> Result<(), Stays> {
         return Err("Agents are working and may use it.".into());
     }
     slowly(move || -> Result<(), Stays> {
-        if programs().iter().any(|p| p.file.starts_with(&path) || p.folder.starts_with(&path)) {
-            return Err("A program still runs there.".into());
-        }
-        may_be_erased(&path)?;
+        not_used(&path)?;
+        locked_in(&path)?;
         let gone = move_away(&data, &path).map_err(|e| e.to_string())?;
         std::fs::create_dir(&path).map_err(|e| e.to_string())?;
         erase(&gone)
@@ -463,12 +449,12 @@ async fn remove_copy(core: &Arc<Core>, i: &CleanItem) -> Result<(), Stays> {
     if crate::workflow::room::works(core, &info) {
         return Err("The agent works for a workflow that goes on.".into());
     }
+    // A build in it that is just being compressed or restored would be left between two places.
+    let _builds = builds::alone(core, agent).await;
     let dir = info.workdir.clone();
     let look = move || -> Result<(), Stays> {
-        if programs().iter().any(|p| p.folder.starts_with(&dir) || p.file.starts_with(&dir)) {
-            return Err("A program still runs there.".into());
-        }
-        may_be_erased(&dir)
+        not_used(&dir)?;
+        Ok(locked_in(&dir)?)
     };
     slowly(look).await?;
     if !info.workdir.is_dir() {
@@ -478,7 +464,8 @@ async fn remove_copy(core: &Arc<Core>, i: &CleanItem) -> Result<(), Stays> {
     let room = core.cfg.data_dir.join(CHECKING);
     std::fs::create_dir_all(&room).map_err(|e| e.to_string())?;
     let to = room.join(format!("{}.{agent}", info.category));
-    let r = ws.put_away(&to, Box::new(|dir, saved| unsaved(dir, saved))).await;
+    let (c, whose) = (core.clone(), info.clone());
+    let r = ws.put_away(&to, Box::new(move |dir, saved| unsaved(&of_project(&c, &whose), &whose.id.to_string(), dir, saved))).await;
     if !matches!(r, Ok(PutAway::Gone)) {
         let _ = ws.close().await;
     }
@@ -525,13 +512,13 @@ fn move_away(data: &Path, path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Something somebody locked (in the Finder: Get Info, "Locked") is to stay, and what is around it with it.
-fn may_be_erased(dir: &Path) -> Result<(), Stays> {
+pub(crate) fn locked_in(dir: &Path) -> Result<(), String> {
     let top = Folder::open(dir).map_err(|e| e.to_string())?;
     let (mut stack, mut buf) = (vec![String::new()], Vec::new());
     while let Some(at) = stack.pop() {
         for e in top.descend(&at).and_then(|f| f.read(&mut buf)).map_err(|e| format!("{at}: {e}"))? {
             if e.locked {
-                return Err(format!("Somebody locked {} in it.", join(&at, &e.name)).into());
+                return Err(format!("Somebody locked {} in it.", join(&at, &e.name)));
             }
             if e.what == What::Folder {
                 stack.push(join(&at, &e.name));
@@ -581,43 +568,16 @@ fn erase(dir: &Path) -> Result<(), Stays> {
     if !dir.exists() {
         return Ok(());
     }
-    let bytes = Index::all(dir, Spot::All(StorageKind::Other), &mut |_| true).map_or(0, |i| total(&super::sum::Totals::of(&i, None).below[0]).bytes);
+    let bytes = Index::all(&Known::default(), dir, Spot::All(StorageKind::Other), &mut |_| true).map_or(0, |i| total(&super::sum::Totals::of(&i, None).below[0]).bytes);
     Err(Stays::Rest { path: dir.to_path_buf(), bytes, reason: first.unwrap_or_else(|| "Something came into it meanwhile.".into()) })
 }
 
-struct Program {
-    folder: PathBuf,
-    file: PathBuf,
-}
-
-/// The user's programs: the folder each works in, and the file it is.
-#[cfg(target_os = "macos")]
-fn programs() -> Vec<Program> {
-    use std::os::unix::ffi::OsStrExt;
-    let text = |b: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]));
-    let mut pids = vec![0i32; 16 * 1024];
-    // SAFETY: every buffer is as long as said and lives through its call; `vinfo` is plain data.
-    unsafe {
-        let n = libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32);
-        pids.truncate(usize::try_from(n).unwrap_or(0));
-        pids.into_iter()
-            .map(|pid| {
-                let mut file = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-                let n = libc::proc_pidpath(pid, file.as_mut_ptr().cast(), file.len() as u32);
-                let mut v: libc::proc_vnodepathinfo = std::mem::zeroed();
-                let size = size_of::<libc::proc_vnodepathinfo>() as i32;
-                let got = libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut v).cast(), size);
-                let path = std::slice::from_raw_parts((&raw const v.pvi_cdir.vip_path).cast::<u8>(), libc::MAXPATHLEN as usize);
-                Program { folder: if got == size { text(path) } else { PathBuf::new() }, file: if n > 0 { text(&file) } else { PathBuf::new() } }
-            })
-            .collect()
+/// Does a program work in `dir`, run from it or have a file in it open?
+fn not_used(dir: &Path) -> Result<(), Stays> {
+    match mlc_buildstore::in_use(&[dir]) {
+        Some(_) => Err("A program still runs there.".into()),
+        None => Ok(()),
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn programs() -> Vec<Program> {
-    let link = |p: &Path, n: &str| std::fs::read_link(p.join(n)).unwrap_or_default();
-    std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|e| Program { folder: link(&e.path(), "cwd"), file: link(&e.path(), "exe") }).collect()
 }
 
 // ───────────────────────────────── by itself ─────────────────────────────────

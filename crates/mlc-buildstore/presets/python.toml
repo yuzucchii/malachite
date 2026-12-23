@@ -20,7 +20,7 @@ sources = [
   "https://docs.conda.io/projects/conda/en/latest/commands/clean.html",
   "https://python-poetry.org/docs/configuration/",
 ]
-note = "An environment is deleted only when a list of its packages is beside it: otherwise nobody wrote down what was installed. A setuptools build folder may be what an editable install points to, so it is never deleted."
+note = "An environment is deleted only when a list of its packages is beside it: otherwise nobody wrote down what was installed. Nor when something else lies in it: that is the work of somebody who made an environment of their own folder (python -m venv .). A setuptools build folder may be what an editable install points to, so it is never deleted."
 project = ["pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "uv.lock", "Pipfile", "poetry.lock", "pdm.lock"]
 
 [[folder]]
@@ -31,6 +31,7 @@ inside = ["pyvenv.cfg"]
 speed = ["**/__pycache__"]
 again = "made again from the project's list of packages (uv sync, pip install)"
 again_needs = ["pyproject.toml", "requirements.txt", "setup.py", "uv.lock", "Pipfile", "poetry.lock", "pdm.lock"]
+only = ["bin", "include", "lib", "lib64", "share", "etc", "man", "Include", "Lib", "Scripts", "pyvenv.cfg", ".gitignore", "CACHEDIR.TAG", ".lock", ".DS_Store"]
 
 [[folder]]
 path = "*"

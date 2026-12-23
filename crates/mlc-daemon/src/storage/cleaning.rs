@@ -184,7 +184,9 @@ async fn builds_of_resting_agents_go_and_everything_else_stays() {
     assert!(!there(&rests, "target") && !there(&rests, "web/node_modules"));
     assert!(["web/package.json", "out/film.mov", ".scratch/frames/1.png"].iter().all(|p| there(&rests, p)));
     assert!(["target/debug/app", "web/node_modules/lib/index.js"].iter().all(|p| there(&works, p)));
-    assert_eq!(std::fs::read_dir(d.data().join(".removing")).unwrap().count(), 0);
+    // Nothing is left on its way out, neither here nor in the build store.
+    let left = |p: &str| std::fs::read_dir(d.data().join(p)).map_or(0, |d| d.count());
+    assert_eq!((left(".removing"), left("builds/making")), (0, 0));
     assert_eq!(d.status().await.last_clean.unwrap().removed, 3);
     let again = d.c.call(Request::CleanStorage { plan: plan.id, items: vec![] }).await;
     assert!(again.unwrap_err().to_string().contains("make a new one"), "one yes, one cleaning");
@@ -250,6 +252,44 @@ async fn work_in_what_looks_like_a_build_stays() {
     assert!(r.removed == 0 && r.kept[0].reason.contains("does not ignore"), "{r:?}");
     assert!(["build/src/main/java/App.java", "tool/lib/x.py", "ignored/main.py", "target/debug/app"].iter().all(|p| at(p).exists()));
     d.daemon.shutdown().await;
+}
+
+/// A program somebody built is what the build was for: it stays, the list does not promise its space, and the files of its
+/// agent are not put away while only they have it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_results_in_a_build_stay() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Demo::new().await;
+    let a = d.agent("a", "custom:mock").await;
+    let at = |p: &str| a.workdir.join(p);
+    fill(&at("target/debug/app"), 3 * MB);
+    std::fs::set_permissions(at("target/debug/app"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    fill(&at("target/debug/deps/x.rlib"), 2 * MB);
+    let plan = d.plan(&[CleanWhat::Builds]).await;
+    assert_eq!((plan.items.len(), plan.bytes / MB as u64), (1, 2), "{plan:?}");
+    assert!(plan.items[0].again.contains("Finished results in it stay"), "{plan:?}");
+    let r = d.clean(&plan, &[]).await;
+    assert_eq!((r.removed, r.bytes / MB as u64), (1, 2), "{r:?}");
+    assert!(at("target/debug/app").exists() && !at("target/debug/deps").exists());
+
+    d.off(&a).await;
+    let plan = d.plan(&[CleanWhat::WorkingCopies]).await;
+    let why = plan.kept.iter().find(|k| k.path == a.workdir).map(|k| k.reason.as_str());
+    assert_eq!((plan.items.len(), why), (0, Some("Saved nowhere else: target/debug/app.")));
+    d.daemon.shutdown().await;
+}
+
+/// Compressed builds have a control of their own (docs/specs/build-store.md): the list says where, and takes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compressed_builds_are_named_and_stay() {
+    let d = Demo::new().await;
+    let pack = d.data().join("builds/packs/x");
+    fill(&pack, 2 * MB);
+    let plan = d.plan(&[CleanWhat::Builds]).await;
+    let kept = plan.kept.iter().find(|k| k.path == d.data().join("builds")).map(|k| k.reason.as_str()).unwrap_or_default();
+    assert!(plan.items.is_empty() && kept.contains("mlc storage builds delete"), "{plan:?}");
+    d.daemon.shutdown().await;
+    assert!(pack.exists());
 }
 
 /// A build an agent left running works in its folder and writes to the one next to it (`CARGO_TARGET_DIR`).

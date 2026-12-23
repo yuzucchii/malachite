@@ -1,6 +1,5 @@
 //! The numbers, on folders made for it. Cleaning with real agents: `cleaning`.
 
-use super::kind::Again;
 use super::*;
 use std::fs;
 use std::path::PathBuf;
@@ -39,13 +38,14 @@ impl Folder {
     }
     fn whole(&self) -> (Index, Counted) {
         settle();
-        let i = Index::all(self.0.path(), Spot::Root, &mut |_| true).unwrap();
-        let c = sum::count(&i, 0);
+        let i = Index::all(&Known::shipped(), self.0.path(), Spot::Root, &mut |_| true).unwrap();
+        let mut c = sum::count(&i, 0);
+        judge(&Known::shipped(), self.0.path(), &mut c.tools, &[]);
         (i, c)
     }
     fn look(&self) -> (Index, Counted) {
         settle();
-        look(self.0.path(), &mut |_| true).unwrap()
+        look(&Known::shipped(), self.0.path(), &mut |_| true).unwrap()
     }
 }
 
@@ -192,32 +192,79 @@ fn folders_of_tools_are_found_in_any_language() {
         ("web/package.json", "web/node_modules/left/target/index.js"),
         ("py/requirements.txt", "py/env/pyvenv.cfg"),
         ("py/requirements.txt", "py/env/lib/site.py"),
+        ("py/main.py", "py/__pycache__/main.pyc"),
         ("notes/target/plan.md", "notes/target/goal.md"),
-        ("film/dist/film.mov", "film/render.py"),
+        // `dist` of a JavaScript project is a finished result; what else is left out nobody knows.
+        ("site/package.json", "site/dist/index.js"),
+        ("film/render.py", "film/dist/film.mov"),
+        // Nobody knows the folder, but what is in it.
+        ("work/a/Cargo.toml", "work/a/target/debug/a"),
+        ("work/b.txt", "work/c.txt"),
+        // The project keeps it: it is no result, whatever it is called.
+        ("lib/package.json", "lib/build/index.js"),
     ] {
         f.file(&format!("{w}/{manifest}"), 1);
         f.file(&format!("{w}/{inside}"), 1);
     }
-    f.text(&format!("{w}/.gitignore"), b"dist/\n");
+    f.text(&format!("{w}/.gitignore"), b"dist/\n__pycache__/\n/work\n");
     f.file(&format!("categories/{PROJECT}/target/{A}/debug/x"), 1);
     let (_, c) = f.whole();
-    let mut found: Vec<(&str, Option<Again>)> = c.tools.iter().map(|t| (t.name.as_str(), t.again)).collect();
-    found.sort_by_key(|(n, _)| *n);
+    let mut found: Vec<(&str, Option<&str>)> = c.tools.iter().map(|t| (t.name.as_str(), t.again.as_deref())).collect();
+    found.sort();
     assert_eq!(
         found,
         [
-            ("Build folder", Some(Again::Build)),
+            ("Build folder", Some("Cargo builds it again.")),
             ("film/dist", None),
-            ("py/env", Some(Again::Install)),
-            ("rust/target", Some(Again::Build)),
-            ("web/node_modules", Some(Again::Install)),
+            ("py/__pycache__", Some("Python makes it again.")),
+            ("py/env", Some("Made again from the project's list of packages (uv sync, pip install).")),
+            ("rust/target", Some("Cargo builds it again.")),
+            ("site/dist", None),
+            ("web/node_modules", Some("The package manager installs it again (npm ci).")),
+            ("work/a/target", Some("Cargo builds it again.")),
         ]
     );
+    // What nobody knows is counted as what its files are.
+    let kinds = share(&c, Some(A), None).items_kinds(&c);
+    assert_eq!((blocks(&kinds, StorageKind::Video), blocks(&kinds, StorageKind::Builds)), (1, 8));
     let copy = f.at(&w);
-    assert!(["py/env", "rust/target", "web/node_modules"].iter().all(|p| Index::can_be_made(&copy, p)));
-    assert!(!["film/dist", "notes/target", "web", "web/node_modules/left", "none"].iter().any(|p| Index::can_be_made(&copy, p)));
+    let again = |p: &str| Known::shipped().made_again(&copy, PROJECT, A, p).is_some();
+    assert!(["py/env", "rust/target", "web/node_modules"].iter().all(|p| again(p)));
+    assert!(!["film/dist", "notes/target", "web", "web/node_modules/left", "none"].iter().any(|p| again(p)));
     fs::remove_file(f.at(&format!("{w}/rust/Cargo.toml"))).unwrap();
-    assert!(!Index::can_be_made(&copy, "rust/target"), "it is asked again");
+    assert!(!again("rust/target"), "it is asked again");
+}
+
+/// What a folder is depends on what is beside it: that comes and goes without anything happening in the folder itself.
+#[test]
+fn a_folder_becomes_a_build_when_its_project_does() {
+    let f = Folder::new();
+    let w = format!("categories/{PROJECT}/work/{A}");
+    f.file(&format!("{w}/app/target/debug/x"), 5);
+    let builds = |c: &Counted| blocks(&c.kinds, StorageKind::Builds);
+    assert_eq!(builds(&f.look().1), 0);
+    f.file(&format!("{w}/app/Cargo.toml"), 1);
+    let (i, c) = f.look();
+    assert_eq!((builds(&c), c.tools.len()), (5, 1), "look {}", i.look);
+    fs::remove_file(f.at(&format!("{w}/app/Cargo.toml"))).unwrap();
+    let (i, c) = f.look();
+    assert_eq!((builds(&c), c.tools.len()), (0, 0), "look {}", i.look);
+}
+
+/// What was learned or written about a tool holds for the folders that were looked at before.
+#[test]
+fn a_new_preset_is_asked_about_everything() {
+    let f = Folder::new();
+    f.file(&format!("categories/{PROJECT}/work/{A}/kout/x"), 5);
+    let own = tempfile::tempdir().unwrap();
+    let now = || Known { presets: Arc::new(mlc_buildstore::Presets::load(own.path())), ..Known::shipped() };
+    let builds = |known: &Known| {
+        settle();
+        blocks(&look(known, f.0.path(), &mut |_| true).unwrap().1.kinds, StorageKind::Builds)
+    };
+    assert_eq!(builds(&now()), 0);
+    fs::write(own.path().join("kc.toml"), "name = \"kc\"\ntitle = \"K\"\n[[folder]]\npath = \"kout\"\nis = \"build\"\ninside = [\"x\"]\n").unwrap();
+    assert_eq!(builds(&now()), 5);
 }
 
 #[test]
@@ -300,7 +347,7 @@ fn a_second_look_sees_what_a_first_one_would() {
         let there = |c: &Counted| {
             let k = c.projects.iter().find(|(p, _)| p.is_some()).map(|(_, k)| *k);
             let shares: std::collections::BTreeMap<_, _> = c.shares.iter().filter(|s| s.category.is_some()).map(|s| (format!("{:?}{:?}", s.agent, s.kind), s.sum)).collect();
-            let mut tools: Vec<_> = c.tools.iter().map(|t| (t.path.clone(), t.again, t.sum)).collect();
+            let mut tools: Vec<_> = c.tools.iter().map(|t| (t.path.clone(), t.again.clone(), t.ours.is_some(), t.results, t.sum)).collect();
             tools.sort_by(|a, b| a.0.cmp(&b.0));
             (k, shares, tools)
         };
@@ -338,7 +385,7 @@ fn a_name_that_went_is_noticed_though_another_folder_is_reported() {
     let (mut i, _) = f.whole();
     let mut images = |reported: &str| {
         settle();
-        assert_eq!(i.again(f.0.path(), changes::Changed::Folders(vec![(reported.into(), false)]), &mut |_| true), Ok(true));
+        assert_eq!(i.again(&Known::shipped(), f.0.path(), changes::Changed::Folders(vec![(reported.into(), false)]), &mut |_| true), Ok(true));
         let k = sum::count(&i, 0).kinds[StorageKind::Images as usize];
         (k.files, k.bytes / 4096)
     };
@@ -357,6 +404,7 @@ pub(super) fn many_files(dir: &Path) {
         let p = if i % 5 < 3 { w.join(format!("web/node_modules/p{}/lib/f{i}.js", i / 20)) } else { w.join(format!("src/m{}/f{i}.rs", i / 30)) };
         if !p.parent().unwrap().exists() {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(w.join("web/package.json"), "{}").unwrap();
         }
         fs::write(p, [1u8; 100]).unwrap();
     }
@@ -387,7 +435,7 @@ fn measure() {
     disk::behave(Manners::Waited);
     let before = peak();
     let t = Instant::now();
-    let i = Index::all(&dir, Spot::Root, &mut |_| true).unwrap();
+    let i = Index::all(&Known::shipped(), &dir, Spot::Root, &mut |_| true).unwrap();
     let read = t.elapsed();
     let c = sum::count(&i, 0);
     println!("everything: read {read:?}, added up {:?}; {} files, {} folders", t.elapsed() - read, total(&c.kinds).files, i.dirs.len());
@@ -403,7 +451,7 @@ fn measure() {
     }
     for what in ["first", "second, nothing changed"] {
         let t = Instant::now();
-        let (i, _) = look(&dir, &mut |_| true).unwrap();
+        let (i, _) = look(&Known::shipped(), &dir, &mut |_| true).unwrap();
         println!("{what}: {:?} (look {}); memory {:.0} MB", t.elapsed(), i.look, peak());
     }
     for n in 0..500 {
@@ -411,7 +459,7 @@ fn measure() {
     }
     settle();
     let t = Instant::now();
-    let (i, c) = look(&dir, &mut |_| true).unwrap();
+    let (i, c) = look(&Known::shipped(), &dir, &mut |_| true).unwrap();
     println!("after 500 new files: {:?} (look {}, {} files)", t.elapsed(), i.look, total(&c.kinds).files);
     println!("kept on disk: {:.1} MB", fs::metadata(dir.join("cache/storage/index")).unwrap().len() as f64 / 1e6);
 }

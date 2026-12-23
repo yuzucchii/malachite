@@ -2,7 +2,7 @@
 //! details are chosen per language, a refusal is said, and nothing leaves the row in a narrow window.
 
 use futures::channel::mpsc;
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, point, px};
+use gpui::{AppContext as _, Entity, Modifiers, ScrollHandle, TestAppContext, point, px};
 use mlc_protocol::buildstore::*;
 use mlc_protocol::{BuildInfo, BuildLevel, BuildRule, BuildsRequest, BuildsStatus, Request, Response};
 use mlc_ui_kit::sweep::{Findings, Rig, mount_pane};
@@ -75,7 +75,7 @@ fn pick(rig: &mut Rig<'_>, detail: &str, keys: &str) {
 #[gpui::test]
 fn a_level_is_chosen_with_its_estimate_in_view(cx: &mut TestAppContext) {
     let (daemon, store) = start(cx);
-    let (mut rig, _row) = mount_pane(cx, false, |_, cx| cx.new(|cx| BuildSpace::new(store.clone(), cx)));
+    let (mut rig, _row) = mount_pane(cx, false, |_, cx| cx.new(|cx| BuildSpace::new(store.clone(), &ScrollHandle::new(), cx)));
     rig.resize(760., 900.);
     // It was not asked for: the row does, before anything is chosen.
     let e = daemon.status().estimate.expect("an estimate");
@@ -105,7 +105,7 @@ fn a_level_is_chosen_with_its_estimate_in_view(cx: &mut TestAppContext) {
 #[gpui::test]
 fn details_are_chosen_for_all_builds_and_for_one_language(cx: &mut TestAppContext) {
     let (daemon, store) = start(cx);
-    let (mut rig, _row) = mount_pane(cx, false, |_, cx| cx.new(|cx| BuildSpace::new(store.clone(), cx)));
+    let (mut rig, _row) = mount_pane(cx, false, |_, cx| cx.new(|cx| BuildSpace::new(store.clone(), &ScrollHandle::new(), cx)));
     rig.resize(760., 1200.);
     assert!(rig.region("builds:detail:Limit").is_none(), "folded away");
     click(&mut rig, "builds:details");
@@ -128,7 +128,7 @@ fn details_are_chosen_for_all_builds_and_for_one_language(cx: &mut TestAppContex
 #[gpui::test]
 fn nothing_leaves_the_row(cx: &mut TestAppContext) {
     let (_daemon, store) = start(cx);
-    let (mut rig, _row) = mount_pane(cx, false, |_, cx| cx.new(|cx| BuildSpace::new(store.clone(), cx)));
+    let (mut rig, _row) = mount_pane(cx, false, |_, cx| cx.new(|cx| BuildSpace::new(store.clone(), &ScrollHandle::new(), cx)));
     rig.resize(760., 1600.);
     click(&mut rig, "builds:details");
     let mut found = Findings::default();

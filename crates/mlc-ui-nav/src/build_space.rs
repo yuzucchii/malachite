@@ -3,23 +3,26 @@
 //! builds, one language or one project.
 //!
 //! * The row is an entity of its own: a page makes it when it opens ([`BuildSpace::new`]) and drops it when it closes. It
-//!   asks the daemon for the state then, after every change, and every two seconds while the store works on something.
+//!   asks the daemon for the state then, after every change (also one made in the terminal), and every two seconds while the store works on something.
 //! * A number a level would take is an estimate from a sample of the real files and says so. The daemon is asked for one
 //!   when it has none, or one older than a day.
 //! * A refused choice is shown as it was, with the reason in one line (`builds:note`).
+//! * Sizes are written in this Mac's region. What is read can be selected.
+//! * A control that the Tab key reaches comes into view: the row scrolls the page it stands on.
 //! * An mlcd without `builds.v1` has no row ([`BuildSpace::available`]).
 
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Window, div, px,
 };
-use mlc_protocol::buildstore::{BuildScope, LIMIT_SETTING, disk_size};
+use mlc_protocol::buildstore::{BuildScope, LIMIT_SETTING, SETTINGS_PREFIX};
 use mlc_protocol::{BuildEstimate, BuildLevel, BuildRule, BuildState, BuildStoreSettings, BuildsRequest, BuildsStatus, CategoryId, now_ms};
-use mlc_ui_kit::{Button, ButtonSize, Collapsible, Radio, Select, SelectEvent, SelectOption, Spinner};
-use mlc_ui_state::AppStore;
+use mlc_ui_kit::region::size;
+use mlc_ui_kit::{Button, ButtonSize, Collapsible, Radio, Select, SelectEvent, SelectOption, Spinner, Stop, select};
+use mlc_ui_state::{AppStore, StoreEvent};
 use mlc_ui_theme::ActiveTheme as _;
 use serde_json::Value;
 
@@ -86,6 +89,8 @@ pub struct BuildSpace {
     note: Option<SharedString>,
     scope: BuildScope,
     open: bool,
+    /// What the page scrolls with.
+    scroll: ScrollHandle,
     details: [Entity<Select>; 6],
     /// Another look is due (only one at a time).
     looking: bool,
@@ -96,9 +101,9 @@ impl BuildSpace {
     /// Whether the daemon has a build store.
     pub fn available(store: &AppStore) -> bool { store.can_compress_builds() }
 
-    pub fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<AppStore>, scroll: &ScrollHandle, cx: &mut Context<Self>) -> Self {
         let details = Detail::ALL.map(|d| cx.new(|cx| Select::new(Vec::new(), cx).field(d.title())));
-        let subscriptions = Detail::ALL
+        let mut subscriptions: Vec<Subscription> = Detail::ALL
             .iter()
             .zip(&details)
             .map(|(d, select)| {
@@ -109,7 +114,12 @@ impl BuildSpace {
                 })
             })
             .collect();
-        let mut this = Self { store, status: None, work: None, note: None, scope: BuildScope::All, open: false, details, looking: false, _subscriptions: subscriptions };
+        subscriptions.push(cx.subscribe(&store, |this: &mut Self, _, ev: &StoreEvent, cx| {
+            if matches!(ev, StoreEvent::SettingChanged(key) if key.starts_with(SETTINGS_PREFIX)) {
+                this.look(cx);
+            }
+        }));
+        let mut this = Self { store, status: None, work: None, note: None, scope: BuildScope::All, open: false, scroll: scroll.clone(), details, looking: false, _subscriptions: subscriptions };
         this.look(cx);
         this
     }
@@ -259,9 +269,10 @@ impl BuildSpace {
 
     // ── what is drawn ──
 
-    fn line(&self, id: &'static str, text: impl Into<SharedString>, cx: &App) -> Div {
-        let t = cx.theme();
-        div().min_w_0().text_size(t.metrics.text_xs).line_height(t.metrics.text_xs * 1.5).text_color(t.colors.text_muted).debug_selector(move || id.into()).child(text.into())
+    fn line(&self, id: impl Into<SharedString>, text: impl Into<SharedString>, cx: &App) -> Div {
+        let (t, id) = (cx.theme(), id.into());
+        let name = id.to_string();
+        div().min_w_0().text_size(t.metrics.text_xs).line_height(t.metrics.text_xs * 1.5).text_color(t.colors.text_muted).debug_selector(move || name).child(select::words(id, text))
     }
 
     fn head(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -285,7 +296,9 @@ impl BuildSpace {
             .child(words)
             .when(something || compressing, |d| {
                 d.child(
-                    div().flex_none().debug_selector(|| "builds:compress".into()).child(
+                    Stop::new(
+                        "builds:compress",
+                        &self.scroll,
                         Button::subtle("builds-compress", if compressing { "Compressing…" } else { "Compress now" })
                             .size(ButtonSize::Sm)
                             .disabled(self.work.is_some())
@@ -319,17 +332,21 @@ impl BuildSpace {
                     .gap_x(gap)
                     .child(
                         div().flex_1().min_w(px(200.)).child(
-                            Radio::new(("builds-level", i), chosen == Some(level))
-                                .label(level.label())
-                                .detail(level.blurb())
-                                .disabled(self.status.is_none() || self.work == Some(Work::Save))
-                                .on_select(move |_, cx| {
-                                    let _ = me.update(cx, |this, cx| this.choose_level(level, cx));
-                                }),
+                            Stop::new(
+                                format!("builds:choose:{level}"),
+                                &self.scroll,
+                                Radio::new(("builds-level", i), chosen == Some(level))
+                                    .label(level.label())
+                                    .detail(level.blurb())
+                                    .disabled(self.status.is_none() || self.work == Some(Work::Save))
+                                    .on_select(move |_, cx| {
+                                        let _ = me.update(cx, |this, cx| this.choose_level(level, cx));
+                                    }),
+                            ),
                         ),
                     )
                     .when_some(estimate, |d, e| {
-                        d.child(div().flex_none().pl(px(30.)).text_size(sm).text_color(muted).debug_selector(move || format!("builds:about:{level}")).child(format!("about {}", disk_size(e.bytes[i]))))
+                        d.child(div().flex_none().pl(px(30.)).text_size(sm).text_color(muted).debug_selector(move || format!("builds:about:{level}")).child(format!("about {}", size(e.bytes[i]))))
                     })
             }))
             .into_any_element()
@@ -352,14 +369,17 @@ impl BuildSpace {
                 .gap(gap)
                 .child(self.line("builds:estimate", text, cx).flex_1().min_w(px(180.)))
                 .child(if running {
-                    div().flex_none().child(Spinner::new("builds-estimating").label("Estimating…"))
+                    div().flex_none().child(Spinner::new("builds-estimating").label("Estimating…")).into_any_element()
                 } else {
-                    div().flex_none().debug_selector(|| "builds:estimate-again".into()).child(
+                    Stop::new(
+                        "builds:estimate-again",
+                        &self.scroll,
                         Button::ghost("builds-estimate", "Estimate again")
                             .size(ButtonSize::Sm)
                             .disabled(self.work.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.run(Work::Estimate, BuildsRequest::Estimate, cx))),
                     )
+                    .into_any_element()
                 })
                 .into_any_element(),
         )
@@ -367,7 +387,7 @@ impl BuildSpace {
 
     fn details(&self, cx: &mut Context<Self>) -> AnyElement {
         let me = cx.entity().downgrade();
-        let mut rows = div().flex().flex_col().gap(px(12.)).pt(px(8.));
+        let mut rows = div().flex().flex_col().gap(px(12.)).pt(px(12.));
         for (d, select) in Detail::ALL.into_iter().zip(&self.details) {
             let shown = match d {
                 Detail::Scope => true,
@@ -395,26 +415,26 @@ impl BuildSpace {
                             .flex()
                             .flex_col()
                             .child(div().text_size(base).child(d.title()))
-                            .child(self.line("builds:detail:text", d.text(), cx)),
+                            .child(self.line(format!("builds:detail:{d:?}:text"), d.text(), cx)),
                     )
-                    .child(div().w(px(CONTROL_W)).max_w_full().flex_none().child(select.clone())),
+                    .child(div().w(px(CONTROL_W)).max_w_full().flex_none().child(Stop::new(format!("builds:choose:{d:?}"), &self.scroll, select.clone()))),
             );
         }
         let base = cx.theme().metrics.text_base;
         div()
             .debug_selector(|| "builds:details".into())
             .text_size(base)
-            .child(
-                Collapsible::text("builds-details", "Limits, times and projects")
-                    .open(self.open)
-                    .on_toggle(move |open, _, cx| {
-                        let _ = me.update(cx, |this, cx| {
-                            this.open = *open;
-                            cx.notify();
-                        });
-                    })
-                    .child(rows),
-            )
+            .child(Stop::new(
+                "builds:unfold",
+                &self.scroll,
+                Collapsible::text("builds-details", "Limits, times and projects").open(self.open).on_toggle(move |open, _, cx| {
+                    let _ = me.update(cx, |this, cx| {
+                        this.open = *open;
+                        cx.notify();
+                    });
+                }),
+            ))
+            .when(self.open, |d| d.child(rows))
             .into_any_element()
     }
 }
@@ -443,9 +463,9 @@ fn summary(st: &BuildsStatus) -> SharedString {
     if st.builds.is_empty() {
         return "No agent has a build.".into();
     }
-    let mut s = format!("They take {} now.", disk_size(st.bytes()));
+    let mut s = format!("They take {} now.", size(st.bytes()));
     if st.compressed_from > 0 {
-        s += &format!(" Compressed: {} instead of {}, so {} saved.", disk_size(st.compressed_to), disk_size(st.compressed_from), disk_size(st.saved()));
+        s += &format!(" Compressed: {} instead of {}, so {} saved.", size(st.compressed_to), size(st.compressed_from), size(st.saved()));
     }
     if let Some(d) = &st.doing {
         s += &format!(" Malachite {d}.");
@@ -462,7 +482,7 @@ fn kept_words(kept: &[String]) -> Option<SharedString> {
 fn estimate_words(e: &BuildEstimate) -> String {
     format!(
         "Estimates from {} of the real files, {}, with every agent at rest. What an agent uses is always there in full.",
-        disk_size(e.sampled),
+        size(e.sampled),
         format_relative_long(now_ms(), e.at_ms)
     )
 }

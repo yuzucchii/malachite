@@ -209,10 +209,17 @@ fn a_folder_can_be_asked_about_by_names_alone() {
 #[test]
 fn a_folder_is_deleted_only_with_what_it_is_made_from_beside_it() {
     let t = tempfile::tempdir().unwrap();
-    lay(t.path(), "a/uv.lock a/.venv/pyvenv.cfg b/.venv/pyvenv.cfg");
+    lay(t.path(), "a/uv.lock a/.venv/pyvenv.cfg a/.venv/bin/python b/.venv/pyvenv.cfg c/uv.lock c/tool/pyvenv.cfg c/tool/main.py");
     let all = Presets::shipped();
     let deletable: Vec<(String, bool)> = found(t.path(), all).into_iter().map(|(f, k)| (f.clone(), k.deletable(&t.path().join(f)))).collect();
-    assert_eq!(deletable, [("a/.venv".to_string(), true), ("b/.venv".to_string(), false)]);
+    // `python -m venv .` in a folder of one's own: what else is in it nobody makes again, compressed or not.
+    assert_eq!(deletable, [("a/.venv".to_string(), true), ("b/.venv".to_string(), false), ("c/tool".to_string(), false)]);
+    let store = Store::open(&t.path().join("store")).unwrap();
+    for (f, is) in deletable {
+        let (folder, kind) = (t.path().join(&f), kinds::one(t.path(), all, "p", &f).unwrap());
+        put_away(&store, &folder, &kind);
+        assert_eq!(store.deletable(&folder, &kind).unwrap(), is, "{f}");
+    }
 }
 
 /// Put `folder` into the store, without its parts for speed.
@@ -238,7 +245,7 @@ fn a_packed_folder_is_what_it_was() {
             let deletable = before.deletable(&folder);
             put_away(&store, &folder, &before);
             let now = store.what_is(&folder, &root, all, "p").unwrap().unwrap_or_else(|| panic!("{}: {f} is nothing", p.preset));
-            assert_eq!((&now, now.deletable(&folder)), (&before, deletable), "{}: {f}", p.preset);
+            assert_eq!((&now, store.deletable(&folder, &now).unwrap()), (&before, deletable), "{}: {f}", p.preset);
             store.unpack(&folder, 2).unwrap().unwrap();
         }
     }
@@ -256,7 +263,7 @@ fn what_was_learned_in_one_project_does_not_delete_a_packed_folder_of_another() 
     let store = Store::open(&t.path().join("store")).unwrap();
     let folder = root.join("kout");
     put_away(&store, &folder, &presets.what_is("p2", "kout", &|_, _| false).unwrap());
-    let again = |project: &str| store.what_is(&folder, &root, &presets, project).unwrap().map(|k| k.deletable(&folder));
+    let again = |project: &str| store.what_is(&folder, &root, &presets, project).unwrap().map(|k| store.deletable(&folder, &k).unwrap());
     assert_eq!((again("p1"), again("p2"), again("p3")), (Some(true), Some(false), None));
 }
 

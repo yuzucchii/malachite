@@ -3,15 +3,14 @@
 //!
 //! * The page is one entity ([`StoragePage`]). It asks when it opens; mlcd answers with what it knows, looks at what
 //!   changed, and says how far it is through `StorageChanged` (the store keeps the last word).
-//! * The overview: the disk as one bar, recommendations, one row per type (or per project) and the setting for cleaning
-//!   by itself. A list ([`lists`]) takes the place of the overview: who holds a type, or what a cleaning would remove.
+//! * The overview: the disk as one bar, recommendations, one row per type (or per project), how much the builds of agents
+//!   may take (`mlc_ui_nav::BuildSpace`, with an mlcd that has a build store) and the setting for cleaning by itself. A list ([`lists`]) takes the place of the overview: who holds a type, or what a cleaning would remove.
 //!   Back and Escape return to the row it was opened from.
 //! * The bar shows the whole disk to scale. Only what would be thinner than 3 px is drawn wider (`mlc_ui_kit::SegmentBar`).
 //! * Sizes are mlcd's, written in this Mac's region (`mlc_ui_kit::region`).
 //! * An mlcd without `storage.v1` is not asked; the page says so.
 
 mod lists;
-mod stop;
 
 use std::collections::HashMap;
 
@@ -23,15 +22,14 @@ use gpui::{
 use mlc_protocol::{AdviceAction, AutoClean, CategoryId, CleanWhat, StorageAdvice, StorageKind, StorageStatus, now_ms};
 use mlc_ui_kit::layout::responsive;
 use mlc_ui_kit::region::{count, size};
-use mlc_ui_kit::{Button, ButtonSize, IconButton, Part, ScrollExt as _, SegmentBar, Spinner, Switch, TabItem, Tabs, TabsVariant, Tooltip, icons as ic};
-use mlc_ui_nav::format_relative_long;
+use mlc_ui_kit::{Button, ButtonSize, IconButton, Part, ScrollExt as _, SegmentBar, Spinner, Stop, select, Switch, TabItem, Tabs, TabsVariant, Tooltip, icons as ic};
+use mlc_ui_nav::{BuildSpace, format_relative_long};
 use mlc_ui_state::AppStore;
 use mlc_ui_theme::{ActiveTheme as _, Theme};
 
 use super::pragma_settings::sentence;
 use super::{MalachiteRoot, PAGE_INSET, PAGE_VERTICAL, ROW_INSET, SECTION_GAP, Settings, cell, glyph, line, notice, page_heading, stack, table};
 use lists::{Cleaning, Shares, Whose};
-use stop::Stop;
 
 /// The page gets no wider: a size stays near its name.
 const MAX_WIDTH: f32 = 860.;
@@ -67,6 +65,8 @@ pub(super) struct StoragePage {
     by_project: bool,
     all_advice: bool,
     all_projects: bool,
+    /// Made when the page opens, gone with it: it asks mlcd by itself.
+    builds: Option<Entity<BuildSpace>>,
     open: Option<Open>,
     /// Counts what was opened: an answer for a list that is closed is dropped.
     opened: u64,
@@ -108,6 +108,7 @@ impl StoragePage {
         let watch = cx.observe(&store, move |p: &mut Self, store, cx| {
             let now = seen(store.read(cx));
             if std::mem::replace(&mut p.seen, now) != now {
+                p.keep_builds(cx);
                 cx.notify();
             }
         });
@@ -117,6 +118,7 @@ impl StoragePage {
             by_project: false,
             all_advice: false,
             all_projects: false,
+            builds: None,
             open: None,
             opened: 0,
             note: None,
@@ -133,8 +135,18 @@ impl StoragePage {
 
     fn look(&mut self, refresh: bool, cx: &mut Context<Self>) {
         self.note = None;
+        self.builds = None;
+        self.keep_builds(cx);
         let asked = self.store.update(cx, |s, cx| s.refresh_storage(refresh, cx));
         self.tell(asked, cx);
+    }
+
+    /// The row about builds is there while the mlcd that is connected has a build store.
+    fn keep_builds(&mut self, cx: &mut Context<Self>) {
+        let there = BuildSpace::available(self.store.read(cx));
+        if there != self.builds.is_some() {
+            self.builds = there.then(|| cx.new(|cx| BuildSpace::new(self.store.clone(), &self.scroll, cx)));
+        }
     }
 
     /// Say it when `done` fails.
@@ -242,7 +254,7 @@ impl StoragePage {
             .text_size(t.metrics.text_sm)
             .text_color(t.colors.warning)
             .child(glyph(ic::WARNING))
-            .child(div().min_w_0().child(text))
+            .child(div().min_w_0().child(select::words("storage-note", text)))
     }
 
     fn overview(&mut self, st: &StorageStatus, width: f32, w: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -250,6 +262,7 @@ impl StoragePage {
         let mut out = vec![self.disk_card(st, width, w, cx)];
         out.extend(self.advice_card(st, cx));
         out.push(self.rows_card(st, first, cx));
+        out.extend(self.builds.clone().map(|b| table(&cx.theme().colors).debug_selector(|| "storage:builds".into()).px(px(ROW_INSET)).py(px(14.)).child(b).into_any_element()));
         out.push(self.auto_card(st.auto, cx));
         out.push(caption(st, first, cx).into_any_element());
         out
@@ -597,7 +610,7 @@ fn caption(st: &StorageStatus, first: bool, cx: &App) -> Div {
         let who = if r.by_itself { "Malachite cleaned builds by itself" } else { "Last cleaned" };
         lines.push(format!("{who} {}: {} freed.", format_relative_long(now, r.finished_ms), size(r.bytes)));
     }
-    stack().debug_selector(|| "storage:caption".into()).flex_none().gap(px(3.)).px(px(2.)).text_size(t.metrics.text_xs).text_color(t.colors.text_muted).children(lines)
+    stack().debug_selector(|| "storage:caption".into()).flex_none().gap(px(3.)).px(px(2.)).text_size(t.metrics.text_xs).text_color(t.colors.text_muted).children(lines.into_iter().enumerate().map(|(i, l)| select::words(("storage-caption", i), l)))
 }
 
 /// The next smaller and the next larger choice.

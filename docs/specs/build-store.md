@@ -1,6 +1,6 @@
 # The build store: builds of agents take little space
 
-Status: built (crate `mlc-buildstore`, `mlcd`, `mlc storage builds`, the row `mlc_ui_nav::BuildSpace`).
+Status: built (crate `mlc-buildstore`, `mlcd`, `mlc storage builds`, "Builds of agents" in Settings → Storage).
 What it is for: what agents build takes little space and is still there when they need it, and the owner chooses how much
 space against how much speed (DECISIONS 428 to 432).
 
@@ -35,6 +35,7 @@ results = ["bin/**"]             # what stays when it is deleted
 programs = ["bin/*"]             # and of these the ones that can be run
 again = "kc build makes it again" # without this it is packed and never deleted
 again_needs = ["kc.lock"]        # and it is deleted only with one of these beside it
+only = ["bin", "kc.lock"]        # and only when nothing but these lies directly in it (an environment in a folder of one's own)
 compression = 1                  # for files that are compressed already; the owner's own choice goes first
 
 [[setting]]                      # an environment variable that saves space or work and changes no result
@@ -58,7 +59,10 @@ inside it says more than its name, and a name more than any name (`*`). Where se
 results of all of them stay. A packed folder is asked about in the same way, with the names its pack has. Every shipped preset has a made-up project in `tests/presets.rs`, sources with the names of builds included.
 `tests/tools.rs` tries the ones whose tools are here: build, pack, unpack, nothing to do again, delete, build again.
 
-`Presets::what_is(project, path, has)` answers for one folder from names alone, for whoever else has to tell builds from work.
+This is the only place that says which folders are builds. `Presets::what_is(project, path, has)` answers for one folder from names
+alone, for whoever else has to tell builds from work: the look at the disk (`mlc-daemon/src/storage/index.rs`), which looks at
+everything again when a preset changed. A cleaning deletes a build as this store does (`builds::delete_one`), with the same checks:
+at rest and not in a workflow that goes on, not in use, nothing of the project in it, nothing locked, and its results stay.
 
 **What no preset knows is learned** (`learn.rs`). While an agent rests, the outermost folders of its copy that the project ignores
 and nobody knows are looked at, from 8 MB on. The time each file last changed is compared with the commands that ran; the system
@@ -167,7 +171,8 @@ folders took, and the size of the store with its index.
   `check <file> [--in <folder>]`, `add <file>`, `remove <name>`. An agent may add a preset that names folders no preset knows yet, under a
   name that is not taken. What lets a build or a part of it be deleted (`again`, `speed`), settings, caches, a file that is there already and `remove` are the owner's. The shell of an agent in the
   sandbox does not reach `mlcd`: there the agent tells the owner.
-* `mlc_ui_nav::BuildSpace`: the row for Settings, an entity a page makes when it opens.
+* Settings → Storage: "Builds of agents" (`mlc_ui_nav::BuildSpace`, an entity the page makes when it opens). The list of a cleaning names
+  the compressed builds and leaves them.
 * Protocol: `Request::Builds`, `Request::Languages` and their answers (capability `builds.v1`). A request to compress answers with what stayed and why.
 
 ## 7. Numbers

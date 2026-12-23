@@ -170,7 +170,7 @@ pub fn parse(text: &str) -> Result<Preset, String> {
         if NEVER.contains(&k.path.as_str()) {
             return Err(of("this is where people write"));
         }
-        names(beside, "beside").and(names(&k.inside, "inside")).and(names(&k.unless, "unless")).and(names(&k.again_needs, "again_needs")).map_err(|e| of(&e))?;
+        names(beside, "beside").and(names(&k.inside, "inside")).and(names(&k.unless, "unless")).and(names(&k.again_needs, "again_needs")).and(names(&k.only, "only")).map_err(|e| of(&e))?;
         // By its name alone, only a name no person would choose.
         let telling = k.path.starts_with('.') || k.path.starts_with("__");
         if beside.is_empty() && k.inside.is_empty() && k.only_in.is_none() && !telling {
@@ -182,8 +182,8 @@ pub fn parse(text: &str) -> Result<Preset, String> {
         if k.is == Is::Result && (k.again.is_some() || !k.speed.is_empty()) {
             return Err(of("a result is left alone, so nothing is said about how it comes back"));
         }
-        if k.again.is_none() && !k.again_needs.is_empty() {
-            return Err(of("again_needs without again"));
+        if k.again.is_none() && !(k.again_needs.is_empty() && k.only.is_empty()) {
+            return Err(of("again_needs and only say when it comes back, so `again` has to say how"));
         }
         // What only speeds up is not kept when a build is compressed tightly: it is deleted like the rest.
         if k.again.is_none() && !k.speed.is_empty() {

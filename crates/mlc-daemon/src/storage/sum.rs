@@ -2,7 +2,7 @@
 
 use super::disk::Run;
 use super::index::{Index, NONE, Rec, join};
-use super::kind::{Again, Spot, refills};
+use super::kind::{Spot, refills};
 use mlc_protocol::{AgentId, CategoryId, Millis, StorageKind};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -335,7 +335,7 @@ pub(crate) struct Share {
     pub items: Vec<Item>,
 }
 
-/// A folder of a tool in an agent's files.
+/// A build in an agent's files, or a folder that the project leaves out and nobody knows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Tool {
     pub path: String,
@@ -343,16 +343,24 @@ pub(crate) struct Tool {
     pub agent: AgentId,
     /// Path in the agent's folder.
     pub name: String,
-    /// `None`: a result may be in it that is nowhere else.
-    pub again: Option<Again>,
+    /// Next to the working copy (`CARGO_TARGET_DIR`), not in it.
+    pub room: bool,
+    /// How it comes back, in a sentence. `None`: something may be in it that is nowhere else.
+    pub again: Option<String>,
     /// A file in it (path in the agent's folder) that the project does not ignore: a commit records it, so it is work.
     pub ours: Option<String>,
+    /// The bytes of finished results in it: they stay.
+    pub results: u64,
+    /// Another number as soon as something in it changes.
+    pub mark: u64,
     pub sum: Sum,
 }
 
 impl Tool {
     /// Cleaning may remove it.
     pub fn goes(&self) -> bool { self.again.is_some() && self.ours.is_none() }
+    /// What a cleaning wins.
+    pub fn frees(&self) -> u64 { if self.goes() { self.sum.bytes.saturating_sub(self.results) } else { 0 } }
 }
 
 /// The working copy of an agent.
@@ -379,6 +387,8 @@ pub(crate) struct Counted {
     /// Scratch folders of agents: in no version, never cleaned.
     pub scratch: Vec<(CategoryId, AgentId, String, Sum)>,
     pub copies: Vec<Copy>,
+    /// The build store: builds at rest, each piece once for all agents.
+    pub compressed: Sum,
     /// What fills again by itself: caches of the agents' tools, and copies of files that no working copy uses.
     pub caches: Vec<(String, Sum)>,
     /// What else is in the folders of those tools: programs that agents installed, settings.
@@ -439,6 +449,9 @@ pub(crate) fn count(index: &Index, at_ms: Millis) -> Counted {
         shares(index, &t, &mut c.shares, (Some(category), None), &beside, &[p], &theirs);
     }
     let one = |d: u32| (index.path(d), total(&t.below[d as usize]));
+    if let (d, true) = index.find("builds") {
+        c.compressed = one(d).1;
+    }
     if let (d, true) = index.find("releases") {
         c.releases.extend(kids(d).map(one));
     }
@@ -484,23 +497,31 @@ fn mark(index: &Index, dir: u32) -> u64 {
     sum
 }
 
-/// The folders of tools below `dir`, the outermost ones.
+/// The builds below `dir`, the outermost ones, and folders that nobody knows and that hold no build and no repository.
+/// How they come back is not said yet ([`super::judge`]).
 fn tools(index: &Index, t: &Totals, dir: u32, category: CategoryId, agent: AgentId, out: &mut Vec<Tool>) {
-    let whole = index.dirs[dir as usize].spot == Spot::All(StorageKind::Builds);
+    let room = index.dirs[dir as usize].spot == Spot::All(StorageKind::Builds);
     let top = index.path(dir);
+    let kids = |d: u32| index.dirs[d as usize].dirs.iter().copied();
+    let alone = |d: u32| {
+        let mut stack: Vec<u32> = kids(d).collect();
+        while let Some(d) = stack.pop() {
+            if index.dirs[d as usize].made == Some(true) || &*index.dirs[d as usize].name == ".git" {
+                return false;
+            }
+            stack.extend(kids(d));
+        }
+        true
+    };
     let mut stack = vec![dir];
     while let Some(d) = stack.pop() {
         let it = &index.dirs[d as usize];
-        // `categories/<id>/target/<agent>` is a build folder as it is.
-        let again = if whole { Some(Some(Again::Build)) } else { it.made };
-        match again {
-            Some(again) => {
-                let path = index.path(d);
-                let name = if whole { "Build folder".into() } else { path[top.len() + 1..].to_string() };
-                out.push(Tool { path, category, agent, name, again, ours: None, sum: total(&t.below[d as usize]) });
-            }
-            None if it.spot.is_files() => stack.extend(&it.dirs),
-            None => {}
+        if room || it.made == Some(true) || (it.made == Some(false) && alone(d)) {
+            let path = index.path(d);
+            let name = if room { "Build folder".into() } else { path[top.len() + 1..].to_string() };
+            out.push(Tool { path, category, agent, name, room, again: None, ours: None, results: 0, mark: mark(index, d), sum: total(&t.below[d as usize]) });
+        } else if it.spot.is_files() {
+            stack.extend(&it.dirs);
         }
     }
 }

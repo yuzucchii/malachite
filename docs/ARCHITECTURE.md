@@ -911,8 +911,8 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     has at most one slot. Other agents of the owner never wait.
   * `storage.rs` (disk space, capability `storage.v1`):
     * `disk.rs` reads folders with `getattrlistbulk`: blocks, blocks no other file has, clone id and count. `kind.rs` says
-      from names what a file or folder is (pure; the only place with folder names of tools) and whether it can surely be
-      made again. `index.rs` keeps the folders with one record per file; `changes.rs` asks FSEvents which folders changed
+      from names what a file or folder is (pure); which folders are builds the presets of the build store say
+      (`builds::Known`, `Presets::what_is`), and a folder nobody knows is what its files are. `index.rs` keeps the folders with one record per file; `changes.rs` asks FSEvents which folders changed
       since the last look, also over a restart. For a file with several names macOS may record another name's folder, so
       folders with such files are asked for their time (a file that had two names only between two looks escapes that
       until its folder changes again; a cleaning checks for itself). `sum.rs` adds up: each block once, at the smallest folder that holds
@@ -922,9 +922,11 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
       cannot be read are named in the status (`unread`). `clean.rs` lists and removes.
     * One look at a time, on a thread of its own with low CPU and disk priority. Its index is on disk
       (`cache/storage`), in memory only while it runs; the result stays. Everything is read again after 7 days, when the
-      record of changes is lost, or when `FORMAT` (bump it with `kind.rs`) differs.
-    * A build goes only when no file in it is one that a commit would record (`mlc_vcs::recorded_in`: neither committed nor
-      merely not ignored). Of the tools' folders in `sandbox/cache` only the parts in `kind::refills` go; a new one in
+      record of changes is lost, when `FORMAT` (bump it with `kind.rs`) differs, or
+      when a preset changed (`Kept::says`).
+    * A build goes through the build store (`builds::delete_one`), and only when no file in it is one that a commit would
+      record (`mlc_vcs::recorded_in`: neither committed nor merely not ignored). Finished results in it stay, and neither the
+      list nor a recommendation promises their space (`Tool::frees`). Of the tools' folders in `sandbox/cache` only the parts in `kind::refills` go; a new one in
       `tool_env` needs a line there (a test says so). Whether a stopped agent's files can be put away is found out after a
       look, once until something in them changes (`review_copies`), so a recommendation names only what the list will hold.
     * A cleaning needs a list (`PlanCleaning`, good once, for an hour) and `CleanStorage`. Each item is checked again when
@@ -1125,6 +1127,11 @@ runs. `StorageDetail{kind, category}` → `StorageShare`s (agent, project or Mal
 and their paths). `PlanCleaning{what, agents}` → `CleanPlan`; `CleanStorage{plan, items}` → `CleanReport`. `AutoClean`
 and `storage::settings`.
 
+### mlc-protocol — settings
+`Event::SettingChanged{key}` (capability `setting-changed.v1`, sent only to clients whose Hello names it) says that somebody wrote a
+setting, in the app, the terminal or another window. It does not say the value, and an API key is never one. `AppStore` asks again for
+what it keeps (what Malachite provides, the helpers, Pragma) and emits `StoreEvent::SettingChanged` for a page that shows others.
+
 ### mlc-when / mlc-protocol — autonomy contracts (docs/specs/autonomy.md)
 `mlc-when` (leaf crate): `When { Every(Span), Calendar{cron}, Once{at_ms} }`, `parse(text, &Zoned)` (its own parser
 for the spec's forms, then hron for repeating times and interim for one-time ones; refuses `in <zone>`, "every 0",
@@ -1303,8 +1310,8 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   `storage_shares`, `plan_cleaning`, `clean_storage`, `set_auto_clean`) asks only once a page asks, because asking makes
   mlcd count; then `StorageChanged` keeps it current, and an answer overtaken by an event is dropped. The page is
   `mlc-ui-app/src/app/settings/storage.rs`: the disk as one bar to scale, recommendations, one row per type or project,
-  the cleaning by itself. `storage/lists.rs` takes the overview's place: who holds a row, or the list of a cleaning with
-  its one yes; Back and Escape return to the row. `storage/stop.rs` scrolls a control into view when Tab reaches it (GPUI
+  the space of builds (`mlc_ui_nav::BuildSpace`, only when the daemon has a build store), the cleaning by itself. `storage/lists.rs` takes the overview's place: who holds a row, or the list of a cleaning with
+  its one yes; Back and Escape return to the row. `mlc_ui_kit::Stop` scrolls a control into view when Tab reaches it (GPUI
   does not). The mock (`mock/storage.rs`) derives every number from one list of folders, so they add up.
 * **mlc-ui-scroll**: scroll arbitration, one wheel event moves one scroll container (docs/specs/scroll.md): `ScrollExt`
   (`div().scroll_y(id)`, `scroll_x`, `scroll_xy`, `scroll_axes`), `ScrollArea`, `guard_scroll` for `uniform_list` and

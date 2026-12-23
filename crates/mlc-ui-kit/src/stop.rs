@@ -1,5 +1,5 @@
 //! A control of a long page that comes into view when the Tab key reaches it. GPUI scrolls nothing by itself when the
-//! keyboard focus moves, so without this the focus would walk on below the fold.
+//! keyboard focus moves, so without this the focus would walk on below the fold. One around another would scroll twice.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -13,7 +13,7 @@ use gpui::{
 const MARGIN: f32 = 44.;
 
 #[derive(IntoElement)]
-pub(super) struct Stop {
+pub struct Stop {
     /// Also its debug selector.
     key: SharedString,
     scroll: ScrollHandle,
@@ -21,7 +21,8 @@ pub(super) struct Stop {
 }
 
 impl Stop {
-    pub(super) fn new(key: impl Into<SharedString>, scroll: &ScrollHandle, child: impl IntoElement) -> Self {
+    /// `key` is also its debug selector; `scroll` is what the page scrolls with.
+    pub fn new(key: impl Into<SharedString>, scroll: &ScrollHandle, child: impl IntoElement) -> Self {
         Self { key: key.into(), scroll: scroll.clone(), child: child.into_any_element() }
     }
 }

@@ -69,6 +69,7 @@ pub mod region;
 pub mod segment_bar; pub use segment_bar::{Part, SegmentBar};
 pub mod select;
 pub mod slider; pub use slider::Slider;
+mod stop; pub use stop::Stop;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sweep;
 pub mod tabs;

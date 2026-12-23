@@ -468,7 +468,7 @@ fn made_by(command: &str) -> Option<By> {
 // ───────────────────────────────── rest ─────────────────────────────────
 
 /// Does the agent work, or may it go on any moment?
-fn at_work(core: &Core, agent: AgentId) -> bool {
+pub(crate) fn at_work(core: &Core, agent: AgentId) -> bool {
     core.agent_rt(agent).is_some_and(|rt| rt.handle.is_alive() && (rt.handle.has_pending_input() || rt.handle.info().state.lifecycle() == Lifecycle::Busy))
         || crate::workflow::keeps_build(core, agent)
         || crate::build_slots::waits(core, agent)
@@ -640,10 +640,92 @@ fn is_learned(presets: &Presets, kind: &Kind) -> bool { kind.only_in.is_some() &
 /// The path of a folder below the working copy.
 fn below(info: &AgentInfo, folder: &Path) -> Option<String> { folder.strip_prefix(&info.workdir).ok()?.to_str().map(str::to_string) }
 
-/// Can this build be made again? One that was learned also needs that nothing else came into this copy of it.
-fn deletable(core: &Core, info: &AgentInfo, folder: &Path, kind: &Kind) -> bool {
-    let sure = || below(info, folder).is_some_and(|f| core.learner().sure_of(&kind.language, &info.category.to_string(), &f, &info.id.to_string()));
-    kind.deletable(folder) && (!is_learned(&core.presets(), kind) || sure())
+/// Can this build, there or packed, be made again? Without an answer it is not deleted.
+fn deletable(core: &Core, store: &Store, info: &AgentInfo, folder: &Path, kind: &Kind) -> bool {
+    let known = core.known_builds();
+    let sure = || below(info, folder).is_none_or(|rel| known.sure(kind, &info.category.to_string(), &info.id.to_string(), &rel));
+    store.deletable(folder, kind).unwrap_or(false) && sure()
+}
+
+/// What says which folders are builds, for whoever else asks (`crate::storage`): the same as here.
+#[derive(Default)]
+pub(crate) struct Known<'a> {
+    pub presets: Arc<Presets>,
+    pub learner: Option<&'a Learner>,
+    /// Asked about one working copy: whose. Else its place says it.
+    pub project: Option<String>,
+}
+
+impl Core {
+    pub(crate) fn known_builds(&self) -> Known<'_> { Known { presets: self.presets(), learner: Some(self.learner()), project: None } }
+}
+
+impl Known<'_> {
+    /// Only what comes with Malachite.
+    #[cfg(test)]
+    pub fn shipped() -> Known<'static> { Known { presets: Arc::new(Presets::load(Path::new("/nowhere"))), learner: None, project: None } }
+
+    /// A folder that was learned goes only when nothing else came into this copy of it.
+    fn sure(&self, kind: &Kind, project: &str, agent: &str, rel: &str) -> bool {
+        !is_learned(&self.presets, kind) || self.learner.is_some_and(|l| l.sure_of(&kind.language, project, rel, agent))
+    }
+
+    /// The folder `rel` in the working copy of `agent`, when it is a build that can be made again.
+    pub fn made_again(&self, copy: &Path, project: &str, agent: &str, rel: &str) -> Option<Kind> {
+        kinds::one(copy, &self.presets, project, rel).filter(|k| k.deletable(&copy.join(rel)) && self.sure(k, project, agent, rel))
+    }
+}
+
+/// Nobody uses, packs or restores the builds of this agent while the answer lives.
+pub(crate) async fn alone(core: &Core, agent: AgentId) -> impl Drop + use<> {
+    let mine = core.mine(agent);
+    let _wanted = Wanted::new(&mine);
+    let gate = mine.gate.clone().write_owned().await;
+    *mine.found.lock() = None;
+    gate
+}
+
+/// What stands against deleting a build that is there, whoever wants it gone; asked right before. `None`: it can go.
+fn stays(core: &Core, info: &AgentInfo, folder: &Path) -> Option<String> {
+    if folder != core.cfg.target_dir(info.category, info.id) {
+        let Some(rel) = below(info, folder) else { return Some("It is not in the agent's folder.".into()) };
+        let Some(tracked) = tracked(core, info) else { return Some("The version history cannot be read just now.".into()) };
+        if folders_of(&tracked).contains(rel.as_str()) {
+            return Some("Files in it are part of the project.".into());
+        }
+        if let Some(Some(file)) = mlc_vcs::recorded_in(&info.workdir, &[&rel]).pop() {
+            return Some(crate::storage::not_ignored(&file));
+        }
+    }
+    crate::storage::locked_in(folder).err()
+}
+
+/// Delete one build of an agent at rest because it was on a list that somebody agreed to (`crate::storage`). Everything is
+/// asked again; its finished results stay. The error says why it is still there.
+pub(crate) fn delete_one(core: &Core, info: &AgentInfo, folder: &Path) -> Result<(), String> {
+    let store = core.build_store().ok_or("The build store could not be opened (see mlcd.log).")?;
+    let mine = core.mine(info.id);
+    let Ok(_alone) = mine.gate.clone().try_write_owned() else { return Err("The agent is using it.".into()) };
+    if let Some(why) = core.at_work(info) {
+        return Err(why.into());
+    }
+    let kind = if folder == core.cfg.target_dir(info.category, info.id) {
+        core.presets().cargo().cloned()
+    } else {
+        below(info, folder).and_then(|rel| kinds::one(&info.workdir, &core.presets(), &info.category.to_string(), &rel))
+    };
+    let kind = kind.filter(|k| deletable(core, &store, info, folder, k)).ok_or("It is no longer a folder that can be made again.")?;
+    if mlc_buildstore::in_use(&[&info.workdir, folder]).is_some() {
+        return Err("A program still runs there.".into());
+    }
+    if let Some(why) = stays(core, info, folder) {
+        return Err(why);
+    }
+    // Its finished results move.
+    let _writes = mine.writes(By::Nobody);
+    let done = store.delete(folder, &kind, true).map(drop).map_err(|e| e.to_string());
+    *mine.found.lock() = None;
+    done
 }
 
 /// When the agent last used its builds, as far as anybody saw.
@@ -746,7 +828,7 @@ async fn pack(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo, f: &Found,
     let compression = core.build_settings().compression(info.category, &kind.language, kind.compression);
     let (level, threads) = (i32::from(compression), (core.cfg.mac.cores() / 2).max(1));
     // What only speeds up goes, so it is asked for like whatever goes.
-    let leave_out = if p.level >= BuildLevel::Small && deletable(core, info, &f.path, &f.kind) { kind.speed.clone() } else { Vec::new() };
+    let leave_out = if p.level >= BuildLevel::Small && deletable(core, store, info, &f.path, &f.kind) { kind.speed.clone() } else { Vec::new() };
     let work = move || {
         // Reading needs no gate: whoever wants the build stops this, and what changed meanwhile is not taken.
         let go = |_: Step| m.wanted.load(Ordering::SeqCst) == 0 && !c.is_shutting_down() && !stopped.load(Ordering::SeqCst);
@@ -866,6 +948,9 @@ fn kind_of_packed(core: &Core, store: &Store, info: &AgentInfo, folder: &Path) -
 /// language. The bytes that freed, and what went wrong, in a sentence each.
 async fn delete_builds(core: &Arc<Core>, info: &AgentInfo, which: &(dyn Fn(&Path, &str) -> bool + Sync)) -> RpcResult<(u64, Vec<String>)> {
     let Some(store) = core.build_store() else { return Err(RpcError::new(ErrorCode::Unavailable, "the build store could not be opened (see mlcd.log)")) };
+    if let Some(why) = core.at_work(info) {
+        return Err(RpcError::new(ErrorCode::Conflict, format!("nothing of {} was deleted. {why}", info.spec.name)));
+    }
     let mine = core.mine(info.id);
     let places: Vec<Place> = all_of(core, &store, info).await.into_iter().filter(|p| which(&p.path, &p.language)).collect();
     if places.is_empty() {
@@ -883,11 +968,18 @@ async fn delete_builds(core: &Arc<Core>, info: &AgentInfo, which: &(dyn Fn(&Path
             let packed = kind.is_none();
             let kind = kind.map_or_else(|| kind_of_packed(&c, &store, &info, &path), |k| Ok(Some(k)));
             let done = match kind {
-                Ok(Some(k)) if deletable(&c, &info, &path, &k) => {
+                Ok(Some(k)) if deletable(&c, &store, &info, &path, &k) => {
                     if let Some((pid, used)) = mlc_buildstore::in_use(&[&info.workdir, &path]) {
                         return Err(RpcError::new(ErrorCode::Conflict, format!("a program of {} (process {pid}) uses {}", info.spec.name, used.display())));
                     }
-                    if packed { store.delete_packed(&path, &k, cores) } else { store.delete(&path, &k, true) }
+                    if packed {
+                        store.delete_packed(&path, &k, cores)
+                    } else if let Some(why) = stays(&c, &info, &path) {
+                        problems.push(format!("The {language} build of {} was not deleted. {why}", info.spec.name));
+                        continue;
+                    } else {
+                        store.delete(&path, &k, true)
+                    }
                 }
                 Ok(_) => continue,
                 Err(e) => Err(e),
@@ -988,7 +1080,7 @@ async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus>
 async fn estimate(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<()> {
     let (mut found, agents) = (Vec::new(), core.list_agents(None)?);
     for info in &agents {
-        found.extend(builds_of(core, info).await?.into_iter().map(|f| (deletable(core, info, &f.path, &f.kind), f)));
+        found.extend(builds_of(core, info).await?.into_iter().map(|f| (deletable(core, store, info, &f.path, &f.kind), f)));
     }
     let c = core.clone();
     let (s, threads) = (store.clone(), (core.cfg.mac.cores() / 2).max(1));
@@ -1012,7 +1104,7 @@ async fn estimate(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<()> {
             let info = agents.iter().find(|a| a.id.to_string() == p.owner);
             let kind = info.and_then(|i| Some((i, kind_of_packed(&c, &s, i, &p.folder).ok().flatten()?)));
             stays += match kind {
-                Some((i, k)) if deletable(&c, i, &p.folder, &k) => s.results_in_pack(&p.folder, &k).map_err(internal)?,
+                Some((i, k)) if deletable(&c, &s, i, &p.folder, &k) => s.results_in_pack(&p.folder, &k).map_err(internal)?,
                 _ => (packed_now as f64 * (p.freed as f64 / t.freed.max(1) as f64)) as u64,
             };
         }

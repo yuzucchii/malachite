@@ -348,6 +348,7 @@ fn done_words(r: &CleanReport) -> String {
 fn listed(i: usize, name: String, owner: String, words: String, bytes: u64, cx: &App) -> Div {
     let t = cx.theme();
     let c = &t.colors;
+    let why = SharedString::from(format!("storage-why-{i}-{owner}-{name}"));
     line()
         .gap(px(12.))
         .px(px(ROW_INSET))
@@ -362,7 +363,7 @@ fn listed(i: usize, name: String, owner: String, words: String, bytes: u64, cx: 
                         .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
                         .child(div().min_w_0().truncate().text_size(t.metrics.text_sm).text_color(c.text_muted).child(owner)),
                 )
-                .child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child(words)),
+                .child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child(select::words(why, words))),
         )
         .child(div().flex_none().text_color(c.text_muted).child(size(bytes)))
 }

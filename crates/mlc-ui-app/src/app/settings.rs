@@ -687,7 +687,7 @@ fn subscription(name: &str, env: usize, pinned: bool, cx: &Context<MalachiteRoot
 
 /// A table row with an icon and a muted message.
 pub(super) fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &App) -> Div {
-    let t = cx.theme();
+    let (t, message) = (cx.theme(), message.into());
     line()
         .min_h(px(ROW_HEIGHT))
         .px(px(ROW_INSET))
@@ -695,7 +695,7 @@ pub(super) fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &
         .text_size(t.metrics.text_sm)
         .text_color(t.colors.text_muted)
         .child(glyph(icon))
-        .child(message.into())
+        .child(div().flex_1().min_w_0().child(mlc_ui_kit::select::words(message.clone(), message)))
 }
 
 fn grouped(n: u128) -> String {

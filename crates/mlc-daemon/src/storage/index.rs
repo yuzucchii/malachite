@@ -3,7 +3,10 @@
 
 use super::changes::Changed;
 use super::disk::{Entry, Folder, Run, What};
-use super::kind::{self, Again, Spot};
+use super::kind::Spot;
+use crate::builds::Known;
+use mlc_buildstore::kinds::Is;
+use mlc_buildstore::presets::{SCRATCH, name_is};
 use mlc_protocol::StorageKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -43,8 +46,9 @@ pub(crate) struct Dir {
     pub spot: Spot,
     /// What its parent takes it for (it may know better itself).
     given: Spot,
-    /// It is the folder of a tool: how it can be made again, if it surely can.
-    pub made: Option<Option<Again>>,
+    /// In somebody's files. `Some(true)`: a preset knows it as a build. `Some(false)`: the project leaves it out, and nobody
+    /// knows what makes it.
+    pub made: Option<bool>,
     /// The look that read it last: of two answers about the same blocks, the later one is true.
     pub read: u32,
     pub modified_ns: i64,
@@ -89,40 +93,18 @@ pub(crate) enum Stop {
 
 impl Index {
     /// A first look at everything below `root`, which is a folder of the kind `spot`.
-    pub fn all(root: &Path, spot: Spot, tell: Tell) -> Result<Index, Stop> {
+    pub fn all(known: &Known, root: &Path, spot: Spot, tell: Tell) -> Result<Index, Stop> {
         let mut index = Index { look: 1, ..Default::default() };
         let folder = Folder::open(root).map_err(|e| Stop::Failed(format!("{}: {e}", root.display())))?;
-        let id = index.add("", NONE, 0, spot, None);
-        let mut look = Look::new(root, &mut index, tell);
+        let id = index.add("", NONE, 0, spot);
+        let mut look = Look::new(known, root, &mut index, tell);
         look.walk(folder, id)?;
         look.places(&HashMap::new())?;
         Ok(index)
     }
 
-    /// Is the folder `rel` of a working copy still one that can be made again? Only the folders on the way are read.
-    pub fn can_be_made(copy: &Path, rel: &str) -> bool {
-        let Ok(mut folder) = Folder::open(copy) else { return false };
-        let mut index = Index { look: 1, ..Default::default() };
-        let mut at = index.add("", NONE, 0, Spot::Copy, None);
-        let mut always = |_: &SoFar| true;
-        let mut look = Look::new(copy, &mut index, &mut always);
-        for name in rel.split('/') {
-            if look.read(&folder, at, &mut Shared::default()).is_err() {
-                return false;
-            }
-            let (kid, known) = look.index.find(&join(&look.index.path(at), name));
-            let Ok(next) = folder.open_in(name) else { return false };
-            if !known {
-                return false;
-            }
-            (at, folder) = (kid, next);
-        }
-        // It may say itself what it is.
-        look.read(&folder, at, &mut Shared::default()).is_ok() && !look.index.dirs[at as usize].shut && look.index.dirs[at as usize].made.flatten().is_some()
-    }
-
     /// Look at what changed since this was made. `false`: that cannot be known, look at everything.
-    pub fn again(&mut self, root: &Path, changed: Changed, tell: Tell) -> Result<bool, Stop> {
+    pub fn again(&mut self, known: &Known, root: &Path, changed: Changed, tell: Tell) -> Result<bool, Stop> {
         let Changed::Folders(mut folders) = changed else { return Ok(false) };
         folders.sort();
         let top = Folder::open(root).map_err(|e| Stop::Failed(format!("{}: {e}", root.display())))?;
@@ -131,7 +113,7 @@ impl Index {
         // What shared its blocks with a file that came, went or changed says something else now, wherever it is.
         let mut touched = Shared::default();
         let was = self.clone_places();
-        let mut look = Look::new(root, self, tell);
+        let mut look = Look::new(known, root, self, tell);
         for (rel, deep) in folders {
             // The folder, or the nearest one above it that is known: that one has changed too then.
             let (id, known) = look.index.find(&rel);
@@ -221,8 +203,8 @@ impl Index {
     /// Folders that could not be read.
     pub fn unread(&self) -> Vec<String> { (0..self.dirs.len() as u32).filter(|d| self.dirs[*d as usize].shut).map(|d| self.path(d)).collect() }
 
-    fn add(&mut self, name: &str, parent: u32, inode: u64, given: Spot, made: Option<Option<Again>>) -> u32 {
-        let dir = Dir { name: name.into(), parent, inode, spot: given, given, made, read: 0, modified_ns: 0, ignore_ns: 0, newest_ns: 0, shut: false, files: Vec::new(), runs: Vec::new(), large: Vec::new(), dirs: Vec::new() };
+    fn add(&mut self, name: &str, parent: u32, inode: u64, given: Spot) -> u32 {
+        let dir = Dir { name: name.into(), parent, inode, spot: given, given, made: None, read: 0, modified_ns: 0, ignore_ns: 0, newest_ns: 0, shut: false, files: Vec::new(), runs: Vec::new(), large: Vec::new(), dirs: Vec::new() };
         match self.free.pop() {
             Some(id) => {
                 self.dirs[id as usize] = dir;
@@ -324,6 +306,7 @@ impl Shared {
 }
 
 struct Look<'a> {
+    known: &'a Known<'a>,
     root: &'a Path,
     index: &'a mut Index,
     buf: Vec<u8>,
@@ -333,8 +316,8 @@ struct Look<'a> {
 }
 
 impl<'a> Look<'a> {
-    fn new(root: &'a Path, index: &'a mut Index, tell: Tell<'a>) -> Self {
-        Self { root, index, buf: Vec::new(), ignore: HashMap::new(), so_far: SoFar::default(), tell }
+    fn new(known: &'a Known<'a>, root: &'a Path, index: &'a mut Index, tell: Tell<'a>) -> Self {
+        Self { known, root, index, buf: Vec::new(), ignore: HashMap::new(), so_far: SoFar::default(), tell }
     }
 
     /// `id` and everything below it, new.
@@ -387,26 +370,17 @@ impl<'a> Look<'a> {
             Ok(e) => (e, false),
             Err(e) => (Vec::new(), !gone(&e)),
         };
-        let has = |n: &str| match n.strip_prefix('*') {
-            Some(end) => entries.iter().any(|e| e.name.ends_with(end)),
-            None => entries.iter().any(|e| e.name == n),
-        };
         let (given, before) = (self.index.dirs[id as usize].given, self.index.dirs[id as usize].spot);
-        let mut spot = given;
-        if given == Spot::Files {
-            let d = &self.index.dirs[id as usize];
-            let parent = if d.parent == NONE { String::new() } else { self.index.path(d.parent) };
-            let listed = || kind::PYTHON_LISTS.iter().any(|l| self.root.join(&parent).join(l).exists());
-            let only = |names: &[&str]| entries.iter().all(|e| names.contains(&e.name.as_str()));
-            let found = kind::by_contents(&d.name, &has, &only, &listed);
-            if let Some(f) = found {
-                spot = Spot::All(f.kind);
-            }
-            self.index.dirs[id as usize].made = found.map(|f| f.again);
+        let (parent, was) = (self.index.dirs[id as usize].parent, self.index.dirs[id as usize].made);
+        let (mut spot, mut made) = (given, None);
+        if given == Spot::Files && parent != NONE && self.index.dirs[parent as usize].spot.is_files() {
+            let name = self.index.dirs[id as usize].name.clone();
+            (spot, made) = self.what(parent, &name, Some(&entries), None);
         }
+        self.index.dirs[id as usize].made = made;
         let ignore_ns = entries.iter().find(|e| e.name == ".gitignore").map_or(0, |e| e.modified_ns);
         let d = &mut self.index.dirs[id as usize];
-        let afresh = d.read == 0 || spot != before || d.ignore_ns != ignore_ns;
+        let afresh = d.read == 0 || (spot, made) != (before, was) || d.ignore_ns != ignore_ns;
         let mut old: HashMap<Box<str>, u32> = std::mem::take(&mut d.dirs).into_iter().map(|k| (self.index.dirs[k as usize].name.clone(), k)).collect();
         let (mut files, mut runs, mut large, mut dirs, mut new) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for e in &entries {
@@ -428,22 +402,24 @@ impl<'a> Look<'a> {
                     files.push(r);
                 }
                 What::Folder => {
-                    let (given, made) = self.folder(id, spot, &e.name, &has);
+                    let given = spot.below(&e.name).unwrap_or(Spot::Files);
                     // Another folder of the same name is another folder.
                     let same = old.get(e.name.as_str()).copied().filter(|k| {
                         let d = &self.index.dirs[*k as usize];
                         !afresh && d.inode == e.inode && d.given == given
                     });
+                    // What came or went beside it may have made a build of it, or none.
+                    let same = same.filter(|k| {
+                        let (is, made) = (self.index.dirs[*k as usize].spot, self.index.dirs[*k as usize].made);
+                        !spot.is_files() || self.what(id, &e.name, None, Some(&entries)) == (is, made)
+                    });
                     dirs.push(match same {
                         Some(k) => {
                             old.remove(e.name.as_str());
-                            if made.is_some() {
-                                self.index.dirs[k as usize].made = made;
-                            }
                             k
                         }
                         None => {
-                            let k = self.index.add(&e.name, id, e.inode, given, made);
+                            let k = self.index.add(&e.name, id, e.inode, given);
                             new.push(k);
                             k
                         }
@@ -521,17 +497,62 @@ impl<'a> Look<'a> {
         Ok(())
     }
 
-    fn folder(&mut self, parent: u32, spot: Spot, name: &str, has: &dyn Fn(&str) -> bool) -> (Spot, Option<Option<Again>>) {
-        if let Some(s) = spot.below(name) {
-            return (s, None);
+    /// What the folder `name` in `parent`, which is somebody's files, is taken for: what the presets say of its names, and
+    /// whether the project leaves it out. Whether a commit would record something in it is asked besides, once for each
+    /// that is a build ([`super::sum::Tool::ours`]). `own` and `beside`: what is in it and in `parent`, if it was just read.
+    fn what(&mut self, parent: u32, name: &str, own: Option<&[Entry]>, beside: Option<&[Entry]>) -> (Spot, Option<bool>) {
+        let (top, project) = self.top(parent);
+        let copy = self.root.join(self.index.path(top));
+        let dir = {
+            let (all, top) = (self.index.path(parent), self.index.path(top));
+            all.strip_prefix(&top).unwrap_or(&all).trim_start_matches('/').to_string()
+        };
+        let path = join(&dir, name);
+        let has = |folder: &str, n: &str| {
+            let (folder, n) = n.rsplit_once('/').map_or((folder.to_string(), n), |(d, last)| (join(folder, d), last));
+            let among = |all: &[Entry], n: &str| all.iter().any(|e| name_is(n, &e.name));
+            match (own, beside) {
+                (Some(own), _) if folder == path => return among(own, n),
+                (Some(own), _) if folder.strip_prefix(&path).and_then(|r| r.strip_prefix('/')).is_some_and(|r| !among(own, r.split('/').next().unwrap_or(r))) => return false,
+                (_, Some(beside)) if folder == dir => return among(beside, n),
+                _ => {}
+            }
+            let folder = copy.join(folder);
+            if n.contains('*') {
+                std::fs::read_dir(folder).into_iter().flatten().flatten().any(|e| e.file_name().to_str().is_some_and(|e| name_is(n, e)))
+            } else {
+                folder.join(n).symlink_metadata().is_ok()
+            }
+        };
+        let kind = self.known.presets.what_is(&project, &path, &has);
+        // `dist` and `build` are also what people call their own folders: a result is one that the project leaves out.
+        match kind {
+            Some(k) if k.is != Is::Result || self.ignored(parent, name) => (Spot::All(StorageKind::Builds), Some(true)),
+            _ if name != SCRATCH && !self.left_out(parent) && self.ignored(parent, name) => (Spot::Files, Some(false)),
+            _ => (Spot::Files, None),
         }
-        let ignored = std::cell::OnceCell::new();
-        let me = std::cell::RefCell::new(&mut *self);
-        let ignored = || *ignored.get_or_init(|| me.borrow_mut().ignored(parent, name));
-        match kind::folder(name, has, &ignored) {
-            Some(f) => (Spot::All(f.kind), Some(f.again)),
-            None => (Spot::Files, None),
+    }
+
+    /// The working copy that `id` is in (or whatever else holds somebody's files), and the project's id.
+    fn top(&self, mut id: u32) -> (u32, String) {
+        let dir = |id: u32| &self.index.dirs[id as usize];
+        while dir(id).given != Spot::Copy && dir(id).parent != NONE && dir(dir(id).parent).spot.is_files() {
+            id = dir(id).parent;
         }
+        // `categories/<project>/work/<agent>`.
+        let project = Some(dir(id).parent).filter(|p| *p != NONE).map(|p| dir(p).parent).filter(|p| *p != NONE);
+        (id, project.map(|p| dir(p).name.to_string()).or_else(|| self.known.project.clone()).unwrap_or_default())
+    }
+
+    /// Is `id` a folder that the project leaves out, or in one?
+    fn left_out(&self, mut id: u32) -> bool {
+        while id != NONE {
+            if self.index.dirs[id as usize].made.is_some() {
+                return true;
+            }
+            id = self.index.dirs[id as usize].parent;
+        }
+        false
     }
 
     /// Does the project ignore the folder `name` in `parent`?

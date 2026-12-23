@@ -63,6 +63,10 @@ pub struct Kind {
     /// It comes back only when one of these is beside it: what to make it from.
     #[serde(default)]
     pub again_needs: Vec<String>,
+    /// … and only when nothing but these lies directly in it (empty: it does not matter): what else is there, somebody put
+    /// there.
+    #[serde(default)]
+    pub only: Vec<String>,
     /// How strongly it is compressed, instead of what the level says: 1 for files that are compressed already.
     #[serde(default)]
     pub compression: Option<u8>,
@@ -97,10 +101,22 @@ impl Kind {
         one(dir, self.beside.as_deref().unwrap_or_default()) && one(path, &self.inside) && !self.unless.iter().any(|n| has(path, n))
     }
 
-    /// Can `folder`, which is one of these, be made again?
+    /// Can `folder`, which is one of these and is there, be made again? What cannot be read says no.
     pub fn deletable(&self, folder: &Path) -> bool {
+        let names = || {
+            let list = std::fs::read_dir(folder).map_err(at(folder))?;
+            list.map(|e| Ok(e.map_err(at(folder))?.file_name().to_string_lossy().into_owned())).collect()
+        };
+        self.comes_back(folder, &names).unwrap_or(false)
+    }
+
+    /// `names`: what lies directly in it.
+    fn comes_back(&self, folder: &Path, names: &dyn Fn() -> Result<Vec<String>>) -> Result<bool> {
         let beside = folder.ancestors().nth(self.path.split('/').count()).unwrap_or(folder);
-        self.again.is_some() && (self.again_needs.is_empty() || self.again_needs.iter().any(|n| beside.join(n).exists()))
+        if self.again.is_none() || !(self.again_needs.is_empty() || self.again_needs.iter().any(|n| beside.join(n).exists())) {
+            return Ok(false);
+        }
+        Ok(self.only.is_empty() || names()?.iter().all(|n| self.only.iter().any(|o| name_is(o, n))))
     }
 
     /// Do both name the same folder, by the same things beside it or inside it?
@@ -178,6 +194,12 @@ impl Names<'_> {
 
 fn below(folder: &str, name: &str) -> String { if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") } }
 
+/// What the folder `rel` in `root` is now.
+pub fn one(root: &Path, presets: &Presets, project: &str, rel: &str) -> Option<Kind> {
+    let names = Names { root, read: RefCell::default() };
+    presets.what_is(project, rel, &|f, n| names.has(f, n))
+}
+
 /// The folders in `root` that the presets know, none inside of another; `project` is the id of the project. `kept(rel)`:
 /// the project's history has or would take something of that folder, so it is no build, whatever it is called.
 pub fn find(root: &Path, presets: &Presets, project: &str, kept: &dyn Fn(&str) -> bool) -> Vec<(PathBuf, Kind)> { look(root, presets, project, kept).0 }
@@ -254,6 +276,14 @@ impl Store {
         let names = Names { root, read: RefCell::default() };
         let inside = |name: &str| entries.iter().skip(1).any(|e| std::str::from_utf8(&e.path).is_ok_and(|p| is_exactly(name, p)));
         Ok(presets.what_is(project, rel, &|dir, name| if dir == rel { inside(name) } else { names.has(dir, name) }))
+    }
+
+    /// [`Kind::deletable`], also of a folder that is packed.
+    pub fn deletable(&self, folder: &Path, kind: &Kind) -> Result<bool> {
+        if folder.exists() {
+            return Ok(kind.deletable(folder));
+        }
+        kind.comes_back(folder, &|| Ok(self.entries_of(folder)?.iter().skip(1).filter(|e| !e.path.contains(&b'/')).map(|e| String::from_utf8_lossy(&e.path).into_owned()).collect()))
     }
 
     /// The bytes of the finished results in a pack.
