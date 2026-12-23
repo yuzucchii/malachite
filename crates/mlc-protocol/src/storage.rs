@@ -159,7 +159,7 @@ pub struct StorageShare {
     pub category: Option<CategoryId>,
     /// `None`: the project's own, or shared by its agents.
     pub agent: Option<AgentId>,
-    /// The project ("Malachite" for what belongs to none).
+    /// The project ("Malachite itself" for what belongs to none).
     pub project: String,
     /// The agent, or in words what else it is ("Shared by its agents").
     pub name: String,
@@ -206,7 +206,7 @@ pub struct CleanItem {
     pub what: CleanWhat,
     pub category: Option<CategoryId>,
     pub agent: Option<AgentId>,
-    /// Whose it is: "@painter in Demo", "Malachite".
+    /// Whose it is: "@painter in Demo", "Malachite itself".
     pub owner: String,
     pub path: PathBuf,
     /// The path inside the owner's folder.

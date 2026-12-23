@@ -250,7 +250,8 @@ fn overview(st: &StorageStatus, now: Millis) -> String {
     if !st.advice.is_empty() {
         s += &format!("\n{}\n", bold("Recommendations"));
         for a in &st.advice {
-            s += &format!("  {}  {}\n    {}\n    {}\n", a.title, green(&size(a.bytes)), a.text, dim(&what_to_do(&a.action)));
+            let frees = if a.bytes > 0 { format!("  {}", green(&size(a.bytes))) } else { String::new() };
+            s += &format!("  {}{frees}\n    {}\n    {}\n", a.title, a.text, dim(&what_to_do(&a.action)));
         }
     }
     if st.shared_outside >= 1_000_000 {
@@ -360,6 +361,7 @@ mod tests {
         let s = overview(&st, 60_000);
         assert!(s.starts_with("Macintosh HD  400.00 GB of 494.00 GB used, 94.00 GB free\nMalachite  15.00 GB in /data\n"), "{s}");
         assert!(s.contains("Builds and dependencies  1.50 GB  7\n") && s.contains("mlc storage clean --working-copies") && s.contains("mlc storage auto on"), "{s}");
+        assert!(s.contains("  Put away  3.00 GB\n") && s.contains("  By itself\n"), "{s}");
     }
 
     #[test]

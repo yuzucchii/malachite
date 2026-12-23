@@ -6,7 +6,7 @@ use super::disk::{Folder, Manners, What, behave};
 use super::index::{Index, Stop, join};
 use super::kind::Spot;
 use super::sum::{Counted, SHELF, Sum, Tool, freed};
-use super::{GB, Names};
+use super::{GB, ITSELF, Names};
 use crate::core::{Core, RpcResult, blocking, vcs_err};
 use mlc_agent::AgentCtx;
 use mlc_protocol::*;
@@ -104,17 +104,17 @@ pub(super) async fn plan(core: &Arc<Core>, what: Vec<CleanWhat>, agents: Vec<Age
                 for (path, sum) in &counted.caches {
                     if path == SHELF {
                         plan.bytes += sum.bytes;
-                        plan.items.push(line(*w, "Malachite".into(), path, "Copies that no agent uses", *sum, "They are written again from the version history."));
+                        plan.items.push(line(*w, ITSELF.into(), path, "Copies that no agent uses", *sum, "They are written again from the version history."));
                     } else {
                         let name = path.rsplit('/').next().unwrap_or(path);
-                        plan.items.push(line(*w, "Malachite".into(), path, &format!("Cache of {name}"), *sum, "It fills again by itself."));
+                        plan.items.push(line(*w, ITSELF.into(), path, &format!("Cache of {name}"), *sum, "It fills again by itself."));
                     }
                 }
             }
             CleanWhat::Releases if agents.is_empty() => {
                 for (path, sum) in &counted.releases {
                     let Some(r) = path.strip_prefix("releases/").filter(|r| old.iter().any(|o| o == r)) else { continue };
-                    plan.items.push(line(*w, "Malachite".into(), path, &format!("Version {r}"), *sum, "It can be downloaded again."));
+                    plan.items.push(line(*w, ITSELF.into(), path, &format!("Version {r}"), *sum, "It can be downloaded again."));
                 }
             }
             CleanWhat::WorkingCopies => {

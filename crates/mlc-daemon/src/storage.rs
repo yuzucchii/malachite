@@ -39,6 +39,8 @@ const WORTH: u64 = 50 << 20;
 /// Files that only a person can decide about are pointed out from this size on.
 const MUCH: u64 = 1 << 30;
 const GB: u64 = 1_000_000_000;
+/// What belongs to no project. There is a project "Malachite" too.
+const ITSELF: &str = "Malachite itself";
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -243,7 +245,7 @@ impl Core {
                 name: match (s.category, s.agent) {
                     (_, Some(a)) => names.agent(a),
                     (Some(_), None) => "Shared by its agents".into(),
-                    (None, None) => "Malachite".into(),
+                    (None, None) => ITSELF.into(),
                 },
                 bytes: s.sum.bytes,
                 files: s.sum.files,
@@ -323,7 +325,7 @@ struct Names {
 impl Names {
     fn project(&self, c: Option<CategoryId>) -> String {
         match c {
-            None => "Malachite".into(),
+            None => ITSELF.into(),
             Some(c) => self.projects.get(&c).cloned().unwrap_or_else(|| "A project that is gone".into()),
         }
     }
