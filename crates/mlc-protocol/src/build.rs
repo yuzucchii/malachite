@@ -120,7 +120,7 @@ pub mod caps {
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
     pub const UI_WANTS: &[&str] = &[
         MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, CAPABILITIES_V1, USAGE_V1, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1,
-        PRAGMA_V1, LIVE_TURN_V1,
+        PRAGMA_V1, LIVE_TURN_V1, STORAGE_V1,
     ];
     /// What the CLI uses.
     pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1, PRAGMA_V1];

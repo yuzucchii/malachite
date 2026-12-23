@@ -145,6 +145,8 @@ struct Db {
     skills: skills::MockSkills,
     /// Usage meters, caps and the turns parked on holds (`mock/usage.rs`).
     usage: usage::MockUsage,
+    /// What is on the disk (`mock/storage.rs`).
+    storage: storage::MockStorage,
     /// Goals, nudges and watches (`mock/watches.rs`).
     watches: watches::MockWatches,
     /// Workflows of agents on Pragma (`mock/workflows.rs`).
@@ -679,8 +681,9 @@ impl MockInner {
             Request::MemoryWrite { .. } | Request::MemorySeedAliases { .. } => {
                 return Err(rpc_err(ErrorCode::Unavailable, "memory is not available in the mock"));
             }
-            Request::Storage { .. } | Request::StorageDetail { .. } | Request::PlanCleaning { .. } | Request::CleanStorage { .. } => {
-                return Err(rpc_err(ErrorCode::Unavailable, "disk space is not available in the mock"));
+            // Disk space and cleaning (`mock/storage.rs`).
+            req @ (Request::Storage { .. } | Request::StorageDetail { .. } | Request::PlanCleaning { .. } | Request::CleanStorage { .. }) => {
+                self.handle_storage(db, req)?
             }
 
             // ── auth / models ──
@@ -735,6 +738,7 @@ impl MockInner {
             Request::GetSetting { key } => Response::Setting(db.settings.get(&key).cloned()),
             // The helper settings are checked like the daemon checks them (`mock/capabilities.rs`).
             Request::SetSetting { key, value } if key.starts_with("capabilities.") => self.set_capability_setting(db, key, value)?,
+            Request::SetSetting { key, value } if key.starts_with("storage.clean.") => self.set_storage_setting(db, key, value)?,
             Request::SetSetting { key, value } => {
                 db.settings.insert(key, value);
                 Response::Ok
@@ -1904,6 +1908,7 @@ mod schedules;
 mod seed;
 mod policy;
 mod skills;
+mod storage;
 mod updates;
 mod usage;
 mod watches;
