@@ -111,7 +111,7 @@ fn look(t: &TaskStatus) -> (&'static str, LabelColor) {
 fn answer_words(act: Act) -> (&'static str, &'static str, &'static str) {
     match act {
         Act::Retry => ("Try again", "", "Try again"),
-        Act::Accept => ("Take it as it is", "Its work is merged as it is.", "Take it"),
+        Act::Accept => ("Take it as it is", "Its work is used as it is.", "Take it"),
         Act::Skip => ("Go on without it", "Its work is left out, and what needs it starts anyway.", "Go on"),
     }
 }
@@ -919,5 +919,19 @@ impl ChatWidget {
                 }),
         );
         Some((line.into_any_element(), ABOVE + WORKS_FOR))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The app offers no merging, so no answer may sound like it.
+    #[test]
+    fn the_answers_do_not_speak_of_merging() {
+        for act in [Act::Retry, Act::Accept, Act::Skip] {
+            let (button, question, yes) = answer_words(act);
+            assert!(![button, question, yes].concat().to_lowercase().contains("merg"), "{question}");
+        }
     }
 }
