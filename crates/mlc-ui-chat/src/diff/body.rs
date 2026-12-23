@@ -39,12 +39,13 @@ impl DiffWidget {
             .flex_1()
             .child(self.review_controls(cx).debug_selector(|| "diff-controls".into()))
             .child(
-                column().flex_1().bg(c.code_bg).overflow_hidden().child(
+                column().flex_1().bg(c.code_bg).overflow_hidden().child(self.selectable_lines(
                     list(self.diff_list.clone(), cx.processor(|this, ix, _, cx| this.render_diff_row(ix, cx))).guard_scroll(&self.diff_list, "diff-lines")
                         .flex_1()
                         .min_h_0()
                         .w_full(),
-                ),
+                    cx,
+                )),
             )
             .into_any_element()
     }
@@ -82,7 +83,7 @@ impl DiffWidget {
                             .px(px(16.))
                             .py(px(6.))
                             .text_color(c.danger)
-                            .child(e.clone()),
+                            .child(mlc_ui_kit::select::words("error", e.clone())),
                     )
                 },
             )

@@ -1117,7 +1117,7 @@ fn error_line(selector: &'static str, text: String, t: &Theme) -> Div {
         .text_size(t.metrics.text_sm)
         .text_color(t.colors.danger)
         .child(glyph(ic::WARNING).text_size(px(14.)))
-        .child(div().min_w_0().child(text))
+        .child(div().min_w_0().child(mlc_ui_kit::select::words(selector, text)))
 }
 
 /// A bar `used` (0..=1) full.

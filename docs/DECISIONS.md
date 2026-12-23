@@ -1985,3 +1985,11 @@ Taken while the parts were put together:
      (`mlc-ui-chat/tests/settle.rs`).
 412. **Only what is meant is stored** (2026-12-22): of the effort slider the level the keys rest on, of the Pragma budget not
      what deleting passes. A new model never carries an answer about Pragma: mlcd decides it and tells the room.
+441. **What a selection copies** (2026-12-22, ruling 25). What is read, not what is drawn around it: blank lines between
+     paragraphs and messages, line breaks between list items and code lines, tabs between table cells, list markers, code
+     with its own tabs. Not copied: line numbers, the `+`/`-` of a diff (its copy button gives the patch), names, times,
+     headings of tool calls, link addresses. Text cut with an ellipsis cannot be selected.
+442. **cmd-C belongs to where the owner was last** (2026-12-22). A click on text does not take the focus from the message
+     box, so the focus cannot say which text cmd-C means. A press on text gives cmd-C and cmd-A to it; typing or moving
+     in an input takes them back and puts the selection away. "Select all" is the code block, else the message, the file
+     of a diff, or the previewed file. A right click on a word selects it, as on the Mac.

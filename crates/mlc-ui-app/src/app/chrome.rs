@@ -193,7 +193,10 @@ impl MalachiteRoot {
             Surface::Settings(page) => return self.open_settings(Page::named(&page), window, cx),
             _ => {}
         }
-        let (title, rows) = self.menu_rows(&target, tab, cx);
+        let (title, mut rows) = self.menu_rows(&target, tab, cx);
+        if matches!(target, Surface::Message(..) | Surface::Code(..) | Surface::Text) && mlc_ui_kit::select::has_selection(window, cx) {
+            rows.insert(0, Entry::new(ic::COPY, "Copy", Command::Edit("Copy")).key("secondary-c"));
+        }
         if rows.is_empty() {
             return;
         }
@@ -333,6 +336,10 @@ impl MalachiteRoot {
                     rows.push(Entry::new(ic::DIFF, "Show changes", Show("diff")));
                 }
                 rows.push(Entry::new(ic::SYMBOL, "Find symbol", Show("symbols")));
+            }
+            Surface::Text => {
+                title = "Text".into();
+                rows.push(Entry::new(ic::SELECT, "Select all", Edit("Select all")).key("secondary-a"));
             }
             Surface::Editor => {
                 title = "Edit".into();
@@ -660,6 +667,8 @@ impl MalachiteRoot {
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(Self::menu_key))
             .on_mouse_down_out(cx.listener(|this, _, w, cx| this.dismiss_popup(w, cx)))
+            // Not a click on what is behind it: selected text stays selected for "Copy".
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .p(px(5.))

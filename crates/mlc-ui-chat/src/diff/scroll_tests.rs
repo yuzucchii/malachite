@@ -41,7 +41,7 @@ fn project_with(
 }
 
 /// The inspector in a dock of this size, on [`project`].
-fn open(cx: &mut TestAppContext, width: f32, height: f32) -> Docked<'_, DiffWidget> {
+pub(super) fn open(cx: &mut TestAppContext, width: f32, height: f32) -> Docked<'_, DiffWidget> {
     project(cx);
     inspect(cx, width, height)
 }

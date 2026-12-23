@@ -3,8 +3,8 @@
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, App, ElementId, FontStyle, FontWeight, HighlightStyle, InteractiveText, Pixels, SharedString, StrikethroughStyle,
-    StyledText, UnderlineStyle, Window, div, prelude::*, px,
+    AnyElement, App, ElementId, FontStyle, FontWeight, HighlightStyle, Pixels, SharedString, StrikethroughStyle, UnderlineStyle, Window,
+    div, prelude::*, px,
 };
 use mlc_ui_theme::{ActiveTheme, Theme};
 
@@ -13,6 +13,7 @@ use crate::{
     display::Divider,
     markdown::{Block, CodeHighlight, ListItem, MarkdownDoc, RichText},
     scroll::ScrollExt,
+    select::{Piece, SelectText, auto_area, ground, scroller},
 };
 
 type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
@@ -74,13 +75,26 @@ struct Ctx<'a> {
     /// The document's highlighted code blocks, and the next one to draw.
     code: &'a [CodeHighlight],
     code_ix: Cell<usize>,
+    /// How the next text is copied: what separates it from the one before, the marker of the list item it begins, and
+    /// how deep in lists it is.
+    gap: Cell<&'static str>,
+    lead: Cell<SharedString>,
+    depth: Cell<usize>,
 }
+
+/// Between two blocks.
+const BLANK_LINE: &str = "\n\n";
 
 impl Ctx<'_> {
     fn next_id(&self, kind: &'static str) -> ElementId {
         let n = self.counter.get();
         self.counter.set(n + 1);
         ElementId::NamedInteger(kind.into(), n)
+    }
+
+    /// `text` as the next text of the document.
+    fn piece(&self, text: &str) -> Piece {
+        Piece::new(text.to_owned()).gap(self.gap.replace(BLANK_LINE)).lead(self.lead.take())
     }
 }
 
@@ -98,8 +112,12 @@ impl RenderOnce for Markdown {
             copy: self.selectable_code,
             code: &self.doc.code,
             code_ix: Cell::new(0),
+            gap: Cell::new(BLANK_LINE),
+            lead: Cell::default(),
+            depth: Cell::new(0),
         };
-        div()
+        let select = ElementId::NamedChild(Arc::new(self.id.clone()), "select".into());
+        let body = div()
             .id(self.id)
             .flex()
             .flex_col()
@@ -110,7 +128,8 @@ impl RenderOnce for Markdown {
             .font_family(theme.fonts.ui.clone())
             .line_height((base * 1.6).round())
             .text_color(theme.colors.text)
-            .children(self.doc.blocks.iter().map(|b| render_block(b, &ctx)))
+            .children(self.doc.blocks.iter().map(|b| render_block(b, &ctx)));
+        auto_area(select, ground(body))
     }
 }
 
@@ -140,12 +159,14 @@ fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
             // Advance for every code block (diff or not): `doc.code` has one entry per block.
             let ix = ctx.code_ix.get();
             ctx.code_ix.set(ix + 1);
+            ctx.gap.set(BLANK_LINE);
+            ctx.lead.take();
             let id = ctx.next_id("md-code");
             let (diff, label) = fence_label(lang.as_deref());
             // Highlighted when the document was parsed (never while drawing). The copy
             // button copies the code as written (tabs kept).
             let block = match ctx.code.get(ix) {
-                Some(h) if !diff => CodeBlock::new(id, SharedString::from(h.code.clone())).spans(h.spans.clone()).copy_text(code.clone()),
+                Some(h) if !diff => CodeBlock::new(id, SharedString::from(h.code.clone())).spans(h.spans.clone()).written(code.clone()),
                 _ => CodeBlock::new(id, code.clone()),
             };
             block
@@ -191,7 +212,23 @@ fn render_list(ordered: Option<u64>, items: &[ListItem], ctx: &Ctx) -> AnyElemen
         let last = start.saturating_add(items.len().saturating_sub(1) as u64);
         (ctx.base * (last.max(1).ilog10() as f32 + 2.) * 0.68).round()
     });
+    let depth = ctx.depth.get();
     let rows = items.iter().enumerate().map(|(ix, item)| {
+        if ix > 0 || depth > 0 {
+            ctx.gap.set("\n");
+        }
+        ctx.lead.set(
+            match (item.checked, ordered) {
+                (Some(true), _) => format!("{}[x] ", "  ".repeat(depth)),
+                (Some(false), _) => format!("{}[ ] ", "  ".repeat(depth)),
+                (None, Some(start)) => format!("{}{}. ", "  ".repeat(depth), start.saturating_add(ix as u64)),
+                (None, None) => format!("{}• ", "  ".repeat(depth)),
+            }
+            .into(),
+        );
+        ctx.depth.set(depth + 1);
+        let blocks: Vec<AnyElement> = item.blocks.iter().map(|b| render_block(b, ctx)).collect();
+        ctx.depth.set(depth);
         let marker: SharedString = match (item.checked, ordered) {
             (Some(true), _) => crate::icons::CHECK_BOX.into(),
             (Some(false), _) => crate::icons::BOX.into(),
@@ -225,7 +262,7 @@ fn render_list(ordered: Option<u64>, items: &[ListItem], ctx: &Ctx) -> AnyElemen
                     .flex_1()
                     .min_w_0()
                     .gap(px(4.))
-                    .children(item.blocks.iter().map(|b| render_block(b, ctx))),
+                    .children(blocks),
             )
     });
     div()
@@ -248,26 +285,35 @@ fn render_table(header: &[RichText], rows: &[Vec<RichText>], ctx: &Ctx) -> AnyEl
             .when(separator, |d| d.border_t_1().border_color(c.border))
             .children((0..ncols).map(|i| {
                 let cell = cells.get(i);
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .when(i > 0, |d| d.border_l_1().border_color(c.border))
-                    .children(cell.map(|rt| render_rich(rt, ctx)))
+                match i {
+                    0 if separator => ctx.gap.set("\n"),
+                    0 => {}
+                    _ => ctx.gap.set("\t"),
+                }
+                ground(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .when(i > 0, |d| d.border_l_1().border_color(c.border))
+                        .children(cell.map(|rt| render_rich(rt, ctx))),
+                )
             }))
     };
     // Give wide tables a local scroll viewport, keeping the message at its reading width. A sideways scroller
     // inside a vertical page: a vertical wheel over it scrolls the page (docs/specs/scroll.md). The id is taken
     // here, before the rows draw, so the counter hands out the same numbers it did before.
-    div()
+    let id = ctx.next_id("md-table");
+    let along = ElementId::NamedChild(Arc::new(id.clone()), "along".into());
+    let table = div()
         .flex()
         .w_full()
         .min_w_0()
         .border_1()
         .border_color(c.border)
         .rounded(ctx.theme.metrics.radius_sm)
-        .scroll_x(ctx.next_id("md-table"))
+        .scroll_x(id)
         .debug_selector(|| MARKDOWN_TABLE_SELECTOR.into())
         .text_size(ctx.theme.metrics.text_sm)
         .line_height(ctx.theme.metrics.text_sm + px(7.))
@@ -285,16 +331,16 @@ fn render_table(header: &[RichText], rows: &[Vec<RichText>], ctx: &Ctx) -> AnyEl
                         .enumerate()
                         .map(|(i, r)| render_row(r, false, i > 0 || !header.is_empty())),
                 ),
-        )
-        .into_any_element()
+        );
+    scroller(along, table).into_any_element()
 }
 
-/// Rich inline text → StyledText (or InteractiveText when it has links).
+/// Rich inline text, with its links.
 fn render_rich(rt: &RichText, ctx: &Ctx) -> AnyElement {
     let t = ctx.theme;
     let c = &t.colors;
     if rt.spans.is_empty() {
-        return StyledText::new(SharedString::from(rt.text.clone())).into_any_element();
+        return SelectText::new(ctx.piece(&rt.text)).into_any_element();
     }
     let mut highlights = Vec::with_capacity(rt.spans.len());
     let mut mono = Vec::new();
@@ -332,15 +378,13 @@ fn render_rich(rt: &RichText, ctx: &Ctx) -> AnyElement {
         }
         highlights.push((span.range.clone(), hl));
     }
-    let styled = StyledText::new(SharedString::from(rt.text.clone()))
-        .with_highlights(highlights)
-        .with_font_family_overrides(mono);
+    let styled = SelectText::new(ctx.piece(&rt.text)).styled(|text| text.with_highlights(highlights).with_font_family_overrides(mono));
     if urls.is_empty() {
         return styled.into_any_element();
     }
     let on_link = ctx.on_link.clone();
-    InteractiveText::new(ctx.next_id("md-text"), styled)
-        .on_click(ranges, move |ix, window, cx| {
+    styled
+        .links(ctx.next_id("md-text"), ranges, move |ix, window, cx| {
             if let Some(url) = urls.get(ix) {
                 on_link(url, window, cx);
             }

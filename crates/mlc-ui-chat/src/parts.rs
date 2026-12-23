@@ -11,7 +11,7 @@ use mlc_protocol::usage::HoldReason;
 use mlc_protocol::*;
 use mlc_ui_kit::{
     Avatar, BusyLine, Button, ButtonSize, ButtonVariant, Chip, CodeBlock, Collapsible, CopyButton, IconButton, Label, LabelColor, Markdown,
-    MarkdownDoc, Spinner, Tooltip, icons,
+    MarkdownDoc, Spinner, Tooltip, icons, select,
 };
 use mlc_ui_theme::{ActiveTheme, color_for};
 
@@ -189,7 +189,7 @@ pub fn with_copy(row: gpui::Div, id: ElementId, copy: Option<(ElementId, SharedS
     row.id(ElementId::NamedChild(Arc::new(id), "row".into()))
         .relative()
         .group(TEXT_ROW_GROUP)
-        .child(
+        .child(select::solid(
             div()
                 .absolute()
                 .top(px(0.))
@@ -201,7 +201,7 @@ pub fn with_copy(row: gpui::Div, id: ElementId, copy: Option<(ElementId, SharedS
                 .invisible()
                 .group_hover(TEXT_ROW_GROUP, |s| s.visible())
                 .child(CopyButton::new(copy_id, raw).tooltip("Copy message").debug_name(MESSAGE_COPY_SELECTOR)),
-        )
+        ))
         .into_any_element()
 }
 
@@ -247,7 +247,7 @@ pub fn reasoning(id: ElementId, body: &str, streaming: bool, open: bool, on_togg
                     .text_size(t.metrics.text_sm)
                     .text_color(c.text_muted)
                     .line_height((t.metrics.text_sm * 1.6).round())
-                    .child(body.to_string()),
+                    .child(select::words("body", body.to_string())),
             )
             .when_some(preview.filter(|p| !p.is_empty()), |col, p| {
                 col.header_end(
@@ -894,7 +894,7 @@ pub fn permission_card(
                                 .text_size(t.metrics.text_sm)
                                 .text_color(c.text_muted)
                                 .line_height((t.metrics.text_sm * 1.5).round())
-                                .child(request.reason.clone()),
+                                .child(select::words("reason", request.reason.clone())),
                         )
                     })
                     .when(pending && actionable && (note.holding || note.repeats > 0), |d| {
@@ -1035,7 +1035,7 @@ pub fn status(id: ElementId, status: &StatusRow, busy: &Busy, cx: &App) -> AnyEl
                         .child(glyph(icons::ERROR).text_color(c.danger))
                         .child(Label::new("This turn failed").color(LabelColor::Danger).bold().small()),
                 )
-                .when(!error.is_empty(), |d| d.child(Label::muted(error.clone()).small())),
+                .when(!error.is_empty(), |d| d.child(Label::muted(error.clone()).small().selectable(id))),
         )
         .into_any_element(),
         StatusRow::Cancelled => content_row(
@@ -1220,6 +1220,7 @@ pub fn empty(loading: bool, error: Option<&str>, topic: Option<&str>, cx: &App) 
         Label::new(format!("Could not load messages: {e}"))
             .color(LabelColor::Danger)
             .small()
+            .selectable("chat-history-error")
             .into_any_element()
     } else {
         div()

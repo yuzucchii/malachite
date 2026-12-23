@@ -8,7 +8,7 @@ use std::{cell::OnceCell, time::Duration};
 
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    IntoElement, MouseButton, Render, ScrollStrategy, SharedString, StyledText, Subscription, Task, UniformListScrollHandle, Window,
+    IntoElement, MouseButton, Render, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
     div, prelude::*, px, uniform_list,
 };
 use mlc_protocol::*;

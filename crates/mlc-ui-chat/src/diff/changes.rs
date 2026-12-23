@@ -1,5 +1,6 @@
 //! The review view keeps file indices stable while hiding context or folding.
 use super::*;
+use mlc_ui_kit::select::{Piece, SelectText, ground, unit};
 
 pub(super) fn visible(rows: &[DiffRow], folded: &std::collections::HashSet<usize>, changes_only: bool) -> Vec<usize> {
     let mut hidden = false;
@@ -31,7 +32,7 @@ pub(super) fn visible(rows: &[DiffRow], folded: &std::collections::HashSet<usize
 }
 
 /// The `+`/`-`/` ` marker shown in the gutter and the source after it.
-fn split_marker(kind: DiffLineKind, raw: &str) -> (&'static str, &str) {
+pub(super) fn split_marker(kind: DiffLineKind, raw: &str) -> (&'static str, &str) {
     match kind {
         DiffLineKind::Added => ("+", raw.strip_prefix('+').unwrap_or(raw)),
         DiffLineKind::Removed => ("−", raw.strip_prefix('-').unwrap_or(raw)),
@@ -40,13 +41,18 @@ fn split_marker(kind: DiffLineKind, raw: &str) -> (&'static str, &str) {
     }
 }
 
+/// A source line as it is drawn.
+pub(super) fn shown(source: &str) -> SharedString {
+    if source.is_empty() { " ".into() } else { source.replace('\t', "    ").into() }
+}
+
 /// What a diff row draws (see [`DrawnLine`]). Source lines are highlighted as
 /// `language` (a file extension, `fence_language` of the path); hunk headers,
 /// metadata and notes stay plain.
 pub(super) fn drawn_line(row: &DiffRow, language: &str) -> DrawnLine {
     let DiffRow::Line { text, kind, .. } = row else { return DrawnLine::default() };
     let (_, source) = split_marker(*kind, text);
-    let text: SharedString = if source.is_empty() { " ".into() } else { source.replace('\t', "    ").into() };
+    let text = shown(source);
     let spans = match kind {
         DiffLineKind::Added | DiffLineKind::Removed | DiffLineKind::Context if !language.is_empty() => {
             mlc_ui_kit::highlight(&text, language)
@@ -199,6 +205,10 @@ impl DiffWidget {
         let Some(&ix) = self.visible_rows.get(position) else {
             return div().into_any_element();
         };
+        unit(self.unit_key(ix), position, self.diff_row(ix, cx)).into_any_element()
+    }
+
+    fn diff_row(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
         let c = &t.colors;
         // Right-click on a file's lines offers its whole patch (copy, added lines).
@@ -218,11 +228,11 @@ impl DiffWidget {
                     .text_size(t.metrics.text_sm)
                     .text_color(c.text_muted)
                     .child(glyph(icons::INFO, c.info))
-                    .child(div().flex_1().min_w_0().child(text.clone())),
+                    .child(div().flex_1().min_w_0().child(SelectText::new(Piece::code(text.clone())))),
             )
             .into_any_element(),
             DiffRow::Line { text, kind, old, new } => {
-                let (marker, _) = split_marker(*kind, text);
+                let (marker, source) = split_marker(*kind, text);
                 let (bg, fg) = match kind {
                     DiffLineKind::Added => (Some(c.diff_added_bg), c.diff_added_text),
                     DiffLineKind::Removed => (Some(c.diff_removed_bg), c.diff_removed_text),
@@ -240,13 +250,10 @@ impl DiffWidget {
                 } else {
                     fg
                 };
-                let content: AnyElement = if spans.is_empty() {
-                    content.into_any_element()
-                } else {
-                    StyledText::new(content)
-                        .with_highlights(spans.iter().map(|(r, tok)| (r.clone(), mlc_ui_kit::highlight::token_style(*tok, t))))
-                        .into_any_element()
-                };
+                let content = SelectText::new(select::line_piece(content, source)).styled(|text| match spans {
+                    [] => text,
+                    _ => text.with_highlights(spans.iter().map(|(r, tok)| (r.clone(), mlc_ui_kit::highlight::token_style(*tok, t)))),
+                });
                 // Use the same width throughout the changeset, including after folding.
                 let digits = self.summary.max_line.max(10).ilog10() + 1;
                 let width = (t.metrics.text_xs * (digits as f32 * 0.64)).round() + px(13.);
@@ -261,7 +268,7 @@ impl DiffWidget {
                         .text_color(if marker.is_empty() { c.text_muted } else { fg })
                         .when_some(n, |d, n| d.child(n.to_string()))
                 };
-                menu(
+                let line = menu(
                     div()
                         .flex()
                         .w_full()
@@ -286,8 +293,8 @@ impl DiffWidget {
                             )
                         })
                         .child(div().flex_1().min_w_0().pr(px(8.)).text_color(text_color).child(content)),
-                )
-                .into_any_element()
+                );
+                ground(line).into_any_element()
             }
         }
     }

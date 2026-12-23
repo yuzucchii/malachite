@@ -63,6 +63,10 @@ mod workflow_tests;
 mod scroll_tests;
 // The line of files one agent sent another.
 mod sent_files;
+#[cfg(test)]
+mod select_tests;
+// Selecting text across rows.
+mod select;
 // Status and the Chat / Trajectory toggle, shown in the dock's tab strip.
 mod toolbar;
 // The activity view of the Trajectory tab.
@@ -886,6 +890,8 @@ impl ChatWidget {
                     .bg(c.elevated)
                     .shadow_sm()
                     .cursor_pointer()
+                    // A press on it is not one on the text behind it.
+                    .block_mouse_except_scroll()
                     .hover(move |d| d.bg(hover))
                     .text_size(t.metrics.text_xs)
                     .text_color(c.text)
@@ -998,11 +1004,13 @@ impl ChatWidget {
             self.render_no_room(cx)
         } else {
             match self.tab {
-                ChatTab::Chat => list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
-                    .guard_scroll(&self.list, "chat-transcript")
-                    .flex_1()
-                    .w_full()
-                    .into_any_element(),
+                ChatTab::Chat => {
+                    let rows = list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
+                        .guard_scroll(&self.list, "chat-transcript")
+                        .flex_1()
+                        .w_full();
+                    self.selectable_transcript(rows, cx).into_any_element()
+                }
                 ChatTab::Trajectory => {
                     let chat = cx.entity();
                     responsive(move |size, _, cx| chat.update(cx, |this, cx| this.activity_view(size.height, cx))).flex_1().into_any_element()

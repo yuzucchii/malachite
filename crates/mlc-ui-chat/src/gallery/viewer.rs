@@ -394,7 +394,7 @@ impl GalleryWidget {
                 .flex_shrink(GIVES_WAY)
                 .min_h(px(line))
                 .scroll_y("gallery-error")
-                .child(Label::new(e).small().color(LabelColor::Danger));
+                .child(Label::new(e).small().color(LabelColor::Danger).selectable("error"));
             foot.push((line, error.into_any_element()));
         }
         if !short {
@@ -476,7 +476,7 @@ impl GalleryWidget {
                 .items_center()
                 .justify_center()
                 .child(match shown.failed {
-                    Some(e) => Label::new(format!("Could not open this image: {e}")).color(LabelColor::Danger).into_any_element(),
+                    Some(e) => Label::new(format!("Could not open this image: {e}")).color(LabelColor::Danger).selectable("gallery-image-error").into_any_element(),
                     None => Spinner::new("gallery-viewer-spin").label("Loading…").into_any_element(),
                 })
                 .into_any_element(),

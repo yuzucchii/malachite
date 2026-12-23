@@ -29,7 +29,7 @@ fn tool(output: String) -> Vec<Part> {
 fn agent_author() -> Author { Author::Agent(AgentId::new()) }
 
 /// The chat of a fresh room with what `script` says, alone in a dock in a window of `width` by `height`.
-fn open<'a>(cx: &'a mut TestAppContext, width: f32, height: f32, script: impl FnOnce(&mut Script)) -> (Docked<'a, ChatWidget>, Arc<Stage>) {
+pub(super) fn open<'a>(cx: &'a mut TestAppContext, width: f32, height: f32, script: impl FnOnce(&mut Script)) -> (Docked<'a, ChatWidget>, Arc<Stage>) {
     let (store, stage) = start(cx);
     let (category, room) = channel(&store, &stage, cx);
     let mut s = Script::new(category, room);
@@ -50,7 +50,7 @@ fn row_of(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext, msg: MessageId,
 }
 
 /// Scrolls the transcript so that row `ix` starts at its top, as a person who scrolled there would leave it.
-fn show_row(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext, ix: usize) {
+pub(super) fn show_row(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext, ix: usize) {
     chat.update(cx, |c, cx| {
         c.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
         cx.notify();
@@ -59,7 +59,7 @@ fn show_row(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext, ix: usize) {
 }
 
 /// Opens (or closes) a tool call or a reasoning, as its header does.
-fn set_open(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext, msg: MessageId, part: usize, open: bool) {
+pub(super) fn set_open(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext, msg: MessageId, part: usize, open: bool) {
     chat.update(cx, |c, cx| c.toggle_part((msg, part), open, cx));
     refresh(cx);
 }

@@ -17,6 +17,8 @@
 //! * Item views: [`ItemView`] (List / Grid / Cards), [`ItemViewSwitch`] and [`ItemCollection`] for widgets that
 //!   hold a collection.
 //! * Panels: [`panel`] helpers (body, context header, search field) shared by tool panes.
+//! * Selecting and copying the text one reads: [`select`]. Markdown and code blocks bring it along; any other text to
+//!   read (an error, a signature) is a [`select::words`].
 //! * Markdown: [`MarkdownDoc`] (pure model, code highlighted once at parse) + [`Markdown`] element.
 //! * Fuzzy: [`fuzzy_match`], [`fuzzy_filter`].
 //! * Scrolling: [`ScrollExt`] (scroll_y/scroll_x/scroll_xy/scroll_axes), [`ScrollArea`], [`UniformListScrollExt`],
@@ -65,6 +67,7 @@ pub use mlc_ui_scroll::{LATCH_GAP, ListScrollExt, ScrollArea, ScrollExt, ScrollG
 mod scrollbar;
 pub mod region;
 pub mod segment_bar; pub use segment_bar::{Part, SegmentBar};
+pub mod select;
 pub mod slider; pub use slider::Slider;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sweep;
@@ -104,6 +107,7 @@ pub fn init(cx: &mut gpui::App) {
         mlc_ui_theme::init(cx);
     }
     input::bind_keys(cx);
+    select::init(cx);
     let confirm = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
     cx.bind_keys([
         gpui::KeyBinding::new("escape", Cancel, Some(MODAL_CONTEXT)),

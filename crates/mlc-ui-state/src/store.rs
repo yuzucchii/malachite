@@ -1521,7 +1521,7 @@ pub(crate) fn surface_noun(target: &Surface) -> &'static str {
         Surface::Symbol(..) => "a symbol",
         Surface::Change(_) => "a change",
         Surface::Code(..) | Surface::Editor => "code",
-        Surface::Workspace | Surface::Create | Surface::Tab | Surface::Layout | Surface::Providers | Surface::Settings(_) => "this",
+        Surface::Workspace | Surface::Create | Surface::Tab | Surface::Text | Surface::Layout | Surface::Providers | Surface::Settings(_) => "this",
     }
 }
 

@@ -4,7 +4,7 @@
 //! [`crate::attachment::sanitize`]; never as markdown, links or HTML.
 
 use gpui::{ElementId, FontWeight, Hsla};
-use mlc_ui_kit::{ButtonSize, ButtonVariant, Checkbox, LabelColor, CodeBlock, Collapsible, IconButton, Radio, RiskBadge, ScrollExt, Spinner, Switch};
+use mlc_ui_kit::{select, ButtonSize, ButtonVariant, Checkbox, LabelColor, CodeBlock, Collapsible, IconButton, Radio, RiskBadge, ScrollExt, Spinner, Switch};
 
 use super::*;
 use crate::attachment::sanitize;
@@ -59,7 +59,8 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
             .border_color(if s.pending { s.accent.opacity(0.5) } else { c.border })
             .bg(c.surface)
             .overflow_hidden()
-            .child(
+            .child(select::scroller(
+                eid("decision-card-along", s.id, 0),
                 div()
                     .debug_selector(|| "decision-card-body".into())
                     .flex()
@@ -82,8 +83,9 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
                             .children(s.chips),
                     )
                     .child(body),
-            )
+            ))
             .children(footer.map(|f| div().flex_none().min_w_0().px(px(12.)).py(px(10.)).bg(c.code_bg).border_t_1().border_color(c.border).child(f)));
+    let card = select::auto_area(eid("decision-select", s.id, 0), card);
     if fill { card.into_any_element() } else { content_row(card).into_any_element() }
 }
 
@@ -100,7 +102,7 @@ fn short_hash(h: &str) -> String { h.chars().take(12).collect() }
 /// One line of muted explanatory text.
 fn note(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
     let t = cx.theme();
-    div().min_w_0().text_size(t.metrics.text_sm).text_color(t.colors.text_muted).line_height((t.metrics.text_sm * 1.5).round()).child(text.into())
+    div().min_w_0().text_size(t.metrics.text_sm).text_color(t.colors.text_muted).line_height((t.metrics.text_sm * 1.5).round()).child(select::words("note", text))
 }
 
 fn chip_row(chips: Vec<AnyElement>) -> gpui::Div { div().flex().flex_wrap().items_center().gap(px(5.)).children(chips) }
@@ -111,7 +113,7 @@ fn error_line(msg: &str, cx: &App) -> AnyElement {
         .items_center()
         .gap(px(6.))
         .child(glyph(icons::ERROR).text_color(cx.theme().colors.danger))
-        .child(div().min_w_0().child(Label::new(sanitize(msg)).color(LabelColor::Danger).small()))
+        .child(div().min_w_0().child(Label::new(sanitize(msg)).color(LabelColor::Danger).small().selectable("error")))
         .into_any_element()
 }
 
@@ -125,7 +127,7 @@ fn steps_view(id: DecisionId, plan: &PlanInput, cx: &App) -> AnyElement {
     if let Some(skill) = &plan.skill {
         col = col.child(chip_row(vec![Chip::new(format!("Skill {skill}")).icon(icons::SPARK).into_any_element()]));
     }
-    col = col.child(div().min_w_0().text_size(t.metrics.prose_size()).text_color(c.text).child(sanitize(&plan.goal)));
+    col = col.child(div().min_w_0().text_size(t.metrics.prose_size()).text_color(c.text).child(select::words("goal", sanitize(&plan.goal))));
     for (i, st) in plan.steps.iter().enumerate() {
         let mut chips: Vec<AnyElement> = Vec::new();
         for tool in &st.tools {
@@ -161,7 +163,7 @@ fn steps_view(id: DecisionId, plan: &PlanInput, cx: &App) -> AnyElement {
                         .gap(px(4.))
                         .min_w_0()
                         .flex_1()
-                        .child(div().min_w_0().text_size(t.metrics.text_base).text_color(c.text).child(sanitize(&st.what)))
+                        .child(div().min_w_0().text_size(t.metrics.text_base).text_color(c.text).child(select::words(("what", i), sanitize(&st.what))))
                         .when(!chips.is_empty(), |d| d.child(chip_row(chips))),
                 ),
         );
@@ -424,11 +426,11 @@ impl ChatWidget {
                 let mut body = div().flex().flex_col().gap(px(3.)).min_w_0();
                 if let DecisionState::Answered { answers } = &d.state {
                     for text in form.render_answers(answers).lines() {
-                        body = body.child(div().min_w_0().text_size(t.metrics.text_sm).text_color(c.text).child(sanitize(text)));
+                        body = body.child(div().min_w_0().text_size(t.metrics.text_sm).text_color(c.text).child(select::words("answer", sanitize(text))));
                     }
                 } else {
                     for q in &form.questions {
-                        body = body.child(Label::muted(sanitize(&q.label)).small());
+                        body = body.child(Label::muted(sanitize(&q.label)).small().selectable("question"));
                     }
                 }
                 shell(Shell { id: d.id, icon: icons::CHAT, accent, title: short(&d.title(), 90).into(), chips: vec![outcome], pending: false }, body.into_any_element(), None, cx)
@@ -656,12 +658,12 @@ impl ChatWidget {
                     .items_baseline()
                     .gap(px(4.))
                     .min_w_0()
-                    .child(Label::new(sanitize(&q.label)).bold())
+                    .child(Label::new(sanitize(&q.label)).bold().selectable("question"))
                     .when(q.required, |d| d.child(Label::new("*").color(LabelColor::Danger)))
                     .when(!q.required, |d| d.child(Label::faint("optional").small())),
             );
             if let Some(h) = &q.help {
-                qcol = qcol.child(Label::muted(sanitize(h)).small());
+                qcol = qcol.child(Label::muted(sanitize(h)).small().selectable("help"));
             }
             let qid = q.id.clone();
             qcol = qcol.child(match q.kind {
@@ -873,7 +875,7 @@ impl ChatWidget {
                         .when(!f.excerpt.trim().is_empty(), |d| {
                             d.child(CodeBlock::new(eid("decision-finding", id, i), sanitize(&f.excerpt)).max_height(px(72.)))
                         })
-                        .when(!f.why.trim().is_empty(), |d| d.child(Label::muted(sanitize(&f.why)).small())),
+                        .when(!f.why.trim().is_empty(), |d| d.child(Label::muted(sanitize(&f.why)).small().selectable("why"))),
                 );
             }
             if hidden > 0 || show_all && card.findings.len() > logic::FINDINGS_SHOWN {
