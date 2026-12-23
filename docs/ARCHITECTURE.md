@@ -442,7 +442,8 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   and crash recovery. Branch moves use compare-and-swap per branch, so different branches never block each other.
   Deleted branches keep their changesets until op-log retention expires (30 days, with a floor of the last 50
   entries per live branch); compaction then replaces the dropped entries with a leading `snapshot` record, and
-  `undo` stops there.
+  `undo` stops there. The undo of one change names it in its entry (`undo of <id>`), so an undone merge is known as one
+  (`Repo::taken_off`), and undoing it twice is refused (`AlreadyUndone`).
 * **Actors (Erlang-style):** `Repo::workspace(branch, workdir) -> WorkspaceHandle`. The handle spawns a
   `BranchActor` (tokio task + mpsc mailbox) that owns the working copy and its dirstate
   (`path → (mtime, size, ino, hash)`). Messages: `status`, `diff`, `commit`, `delete_file`,

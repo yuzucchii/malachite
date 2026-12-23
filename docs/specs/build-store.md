@@ -159,7 +159,8 @@ first. The space of a deleted one is won back before the next is judged (`Store:
 Before a level is chosen, `BuildsRequest::Estimate` reads about 128 MB of the real files (in one to four seconds) and says what
 each level would take if every agent rested. It is always called an estimate. What repeats is sampled together: files with the
 same path or the same length are taken all or not at all. Repeats between files of other lengths are not seen, so the estimate
-is too high where there are many: with a sample of 128 MB it was too high in every case measured (§7). What was really saved is `compressed_from − compressed_to`: the space the
+is too high where there are many: with a sample of 128 MB it was too high in every case measured (§7), and too low for two small builds (61 MB: 4 instead of 13).
+"Smallest" counts finished results as compressed when they are as large as a build that is packed (8 MB). What was really saved is `compressed_from − compressed_to`: the space the
 folders took, and the size of the store with its index.
 
 ## 6. Where it is seen

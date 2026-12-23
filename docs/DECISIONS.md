@@ -2009,3 +2009,16 @@ Taken while the parts were put together:
      other side changed elsewhere in the file stays, as with git. Edited text with markers left is never guessed at. Text
      that cannot reach mlcd stays in a file whose name is printed. A merge with choices in it is not made again when the
      branch gets more: that comes with the next merge, and is said.
+
+### Used from end to end before the release (2026-12-23)
+
+437. **What an agent was told and what waits for it are two lists.** Both were kept under `agent.<id>.notices` in two shapes,
+     so each write threw the other away: words for an agent that was off got lost, and after a restart it was told things
+     again. The first list is now `agent.<id>.told`; old entries move over once, when mlcd starts.
+438. **An undone merge is not "already on main".** Its changes are in the history of `main`, so merging the branch again
+     would do nothing, and said that all was well. `mlc merge` now says that it was undone and prints the command that
+     brings it back: the undo of the undo. `--change` on a change that is undone already is refused.
+439. **Only a provider's reset time gets a minute of slack.** A pause whose end mlcd chose itself (the provider broke off)
+     ends at the time that is shown.
+440. **The commit after a turn the system began is named after its files.** "You are back after an interruption" said nothing
+     about the work, and stood in the history and in `mlc merge`.
