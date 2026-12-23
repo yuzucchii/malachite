@@ -373,6 +373,18 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_recorded_from_unless_all_of_it_is_ignored() {
+        let t = tempfile::tempdir().unwrap();
+        for (p, text) in [(".gitignore", "target/\nnode_modules/*\n!node_modules/ours\n"), ("target/debug/a", "a"), ("node_modules/x/i.js", "i"), ("web/node_modules/ours", "o"), ("web/node_modules/x/i.js", "i"), ("dist/a.js", "a")] {
+            std::fs::create_dir_all(t.path().join(p).parent().unwrap()).unwrap();
+            std::fs::write(t.path().join(p), text).unwrap();
+        }
+        std::fs::write(t.path().join("web/.gitignore"), "node_modules/*\n!node_modules/ours\n").unwrap();
+        let recorded: Vec<&str> = ["target", "node_modules", "web/node_modules", "dist", "none"].into_iter().filter(|p| recorded_in(t.path(), &[p]) != [None]).collect();
+        assert_eq!(recorded, ["web/node_modules", "dist"]);
+    }
+
+    #[test]
     fn ignored_files_are_the_ones_the_walk_leaves_out() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();

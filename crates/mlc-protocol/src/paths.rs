@@ -17,11 +17,12 @@
 //! ├── routing.toml           routing rule for messages that name no agent (hand-edited)
 //! ├── agents/chordinator.md  the Chordinator's system prompt (hand-edited)
 //! ├── attachments/<2>/<id>   attached files, content-addressed
+//! ├── builds/                packed builds of agents (docs/specs/build-store.md)
 //! └── categories/<category-id>/
 //!     ├── vcs/               object store, op log, branches
 //!     ├── index/             code index snapshot
 //!     ├── work/<agent-id>/   materialized working copy of each agent's branch (APFS clone)
-//!     └── target/<agent-id>/ per-task CARGO_TARGET_DIR, deleted when the task finishes
+//!     └── target/<agent-id>/ CARGO_TARGET_DIR of an agent; packed into builds/ when nobody uses it
 //! ```
 
 use crate::ids::{AgentId, CategoryId};
@@ -73,7 +74,8 @@ pub fn ui_dir() -> PathBuf { data_dir().join("ui") }
 pub fn ui_builds_dir() -> PathBuf { ui_dir().join("builds") }
 /// Live KDL widgets (`*.kdl`), watched by the UI.
 pub fn ui_widgets_dir() -> PathBuf { ui_dir().join("widgets") }
-/// Per-task cargo target dir of an agent (deleted when its task finishes).
+/// Cargo target dir of an agent. When nobody uses it, the build store (`<data>/builds`) keeps it packed and it is not here;
+/// a workflow's agents have theirs until their task ends.
 pub fn target_dir(cat: CategoryId, agent: AgentId) -> PathBuf { category_dir(cat).join("target").join(agent.to_string()) }
 /// `~/Library/LaunchAgents/<label>.plist` (not under the data dir).
 pub fn launch_agent_plist() -> PathBuf {

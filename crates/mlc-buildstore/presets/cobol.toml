@@ -1,0 +1,6 @@
+name = "cobol"
+title = "COBOL"
+covers = ["GnuCOBOL"]
+checked = "documentation"
+sources = ["https://gnucobol.sourceforge.io/HTML/gnucobpg.html"]
+note = "cobc writes the program beside the source and keeps nothing else: there is nothing to save. A folder a project's own script builds into is learned."

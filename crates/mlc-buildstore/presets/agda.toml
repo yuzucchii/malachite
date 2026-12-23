@@ -1,0 +1,10 @@
+name = "agda"
+title = "Agda"
+checked = "documentation"
+sources = ["https://raw.githubusercontent.com/agda/agda/master/doc/release-notes/2.6.1.md"]
+project = ["*.agda-lib"]
+
+[[folder]]
+path = "_build"
+is = "build"
+again = "agda checks it again"

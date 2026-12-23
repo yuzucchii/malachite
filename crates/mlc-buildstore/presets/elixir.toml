@@ -1,0 +1,27 @@
+name = "elixir"
+title = "Elixir"
+covers = ["Phoenix", "Mix"]
+checked = "documentation"
+sources = [
+  "https://hexdocs.pm/mix/Mix.html",
+  "https://hexdocs.pm/mix/Mix.Tasks.Release.html",
+  "https://hexdocs.pm/hex/Mix.Tasks.Hex.Config.html",
+  "https://raw.githubusercontent.com/github/gitignore/main/Elixir.gitignore",
+]
+project = ["mix.exs"]
+
+[[folder]]
+path = "_build"
+is = "build"
+results = ["*/rel/**"]
+again = "mix compile builds it again"
+
+[[folder]]
+path = "deps"
+is = "dependencies"
+again = "mix deps.get fetches it again"
+again_needs = ["mix.lock"]
+
+[[cache]]
+name = "downloaded packages"
+places = ["~/.hex"]

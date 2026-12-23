@@ -1,0 +1,141 @@
+name = "node"
+title = "JavaScript and TypeScript"
+covers = ["JavaScript", "TypeScript", "npm", "pnpm", "Yarn", "Bun", "Node.js", "Next.js", "Nuxt", "SvelteKit", "Astro", "Angular", "Vite", "Parcel", "Turborepo", "Nx"]
+checked = "run"
+checked_with = "npm 11.20.0, bun 1.4.4; the others from their documentation, 2026-12-22 (tests/tools.rs)"
+sources = [
+  "https://docs.npmjs.com/cli/v11/commands/npm-ci",
+  "https://docs.npmjs.com/cli/v11/commands/npm-cache",
+  "https://pnpm.io/cli/store",
+  "https://pnpm.io/migration",
+  "https://yarnpkg.com/features/zero-installs",
+  "https://yarnpkg.com/cli/cache/clean",
+  "https://bun.com/docs/pm/cli/pm",
+  "https://nextjs.org/docs/app/guides/ci-build-caching",
+  "https://nextjs.org/docs/app/api-reference/config/next-config-js/distDir",
+  "https://nuxt.com/docs/4.x/directory-structure/nuxt",
+  "https://nuxt.com/docs/4.x/directory-structure/output",
+  "https://svelte.dev/docs/kit/project-structure",
+  "https://angular.dev/cli/cache",
+  "https://parceljs.org/features/development/",
+  "https://turborepo.com/docs/reference/configuration",
+  "https://reactrouter.com/explanation/type-safety",
+  "https://vite.dev/guide/dep-pre-bundling",
+  "https://playwright.dev/docs/browsers",
+]
+note = "dist, build, out and .output are finished results: they count as builds and are left alone."
+project = ["package.json"]
+
+[[folder]]
+path = "node_modules"
+is = "dependencies"
+speed = [".cache", ".vite", ".vite-temp"]
+again = "the package manager installs it again (npm ci)"
+
+[[folder]]
+path = ".yarn/cache"
+is = "dependencies"
+compression = 1
+again = "yarn install fetches it again"
+
+[[folder]]
+path = ".yarn/unplugged"
+is = "dependencies"
+again = "yarn install makes it again"
+
+[[folder]]
+path = ".next"
+is = "build"
+speed = ["cache"]
+results = ["standalone/**"]
+again = "next build makes it again"
+
+[[folder]]
+path = ".nuxt"
+is = "build"
+again = "nuxt makes it again"
+
+[[folder]]
+path = ".svelte-kit"
+is = "build"
+again = "vite build makes it again"
+
+[[folder]]
+path = ".angular"
+is = "cache"
+again = "ng build makes it again"
+
+[[folder]]
+path = ".parcel-cache"
+is = "cache"
+again = "parcel makes it again"
+
+[[folder]]
+path = ".turbo"
+is = "cache"
+again = "turbo makes it again"
+
+[[folder]]
+path = ".nx/cache"
+is = "cache"
+again = "nx makes it again"
+
+[[folder]]
+path = ".react-router"
+is = "build"
+again = "react-router makes it again"
+
+[[folder]]
+path = "dist"
+is = "result"
+
+[[folder]]
+path = "build"
+is = "result"
+
+[[folder]]
+path = "out"
+is = "result"
+
+[[folder]]
+path = ".output"
+is = "result"
+
+[[folder]]
+path = "storybook-static"
+is = "result"
+
+[[folder]]
+path = "coverage"
+is = "result"
+
+[[cache]]
+name = "downloaded packages (npm)"
+places = ["~/.npm"]
+env = "npm_config_cache"
+agents = "npm"
+clean = "npm cache clean --force"
+
+[[cache]]
+name = "packages of all projects (pnpm)"
+places = ["~/Library/pnpm/store", "~/.local/share/pnpm/store"]
+env = ["pnpm_config_store_dir", "npm_config_store_dir"]
+agents = "pnpm-store"
+clean = "pnpm store prune"
+
+[[cache]]
+name = "downloaded packages (Yarn)"
+places = ["~/.yarn/berry/cache", "~/Library/Caches/Yarn"]
+clean = "yarn cache clean"
+
+[[cache]]
+name = "downloaded packages (Bun)"
+places = ["~/.bun/install/cache"]
+env = "BUN_INSTALL_CACHE_DIR"
+agents = "bun"
+clean = "bun pm cache rm"
+
+[[cache]]
+name = "browsers for tests (Playwright)"
+places = ["~/Library/Caches/ms-playwright", "~/.cache/ms-playwright"]
+clean = "npx playwright uninstall --all"

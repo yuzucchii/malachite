@@ -4385,6 +4385,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlc-buildstore"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "mlc-protocol",
+ "parking_lot",
+ "rayon",
+ "rmp-serde",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
 name = "mlc-claude-code"
 version = "0.1.0"
 dependencies = [
@@ -4452,6 +4471,7 @@ dependencies = [
  "mlc-adk",
  "mlc-agent",
  "mlc-auth",
+ "mlc-buildstore",
  "mlc-claude-code",
  "mlc-client",
  "mlc-index",
@@ -4762,6 +4782,7 @@ dependencies = [
 name = "mlc-ui-nav"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui",
  "gpui_platform",
  "mlc-protocol",

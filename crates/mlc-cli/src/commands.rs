@@ -155,7 +155,7 @@ async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
             Ok(2)
         }
         Cmd::Storage(a) if crate::storage::owners(&a) && crate::adk::in_agent() => {
-            eprintln!("{} cleaning is for a person to decide, not an agent. Tell the person what `mlc storage` shows.", red("error:"));
+            eprintln!("{} this is for a person to decide, not an agent. Tell the person what `mlc storage` shows.", red("error:"));
             Ok(2)
         }
         cmd => {

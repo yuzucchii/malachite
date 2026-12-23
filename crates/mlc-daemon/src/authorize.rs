@@ -24,6 +24,9 @@ pub enum Verdict {
 /// sub-agents whose tool uses are authorized individually, …).
 const HARMLESS: &[&str] = &["TodoWrite", "TodoRead", "Task", "Agent", "ExitPlanMode", "BashOutput", "KillShell", "KillBash"];
 
+/// Claude Code tools that write a file.
+const EDITS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
 /// Claude Code's own tools a Claude Code Chordinator keeps.
 const COORDINATOR_KEEPS: &[&str] = &["TodoWrite", "TodoRead", "ExitPlanMode"];
 
@@ -359,6 +362,43 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
             }
         }
     };
+    // What was packed while the agent rested is there before its tool looks for it.
+    if allow && let Ok(info) = core.agent_info(agent) {
+        let ctx = AgentCtx::from_info(&info);
+        let ready = match name {
+            // It keeps no gate shut while it waits for the tool: another command of the same message may need it.
+            "Bash" => crate::builds::enter(core, &ctx, str_arg(&input, &["command"]).unwrap_or(""), None).await.map(|u| {
+                if let Some(run) = u.map(crate::builds::Use::running) {
+                    crate::build_slots::lend(core, agent, run);
+                }
+            }),
+            "Glob" => {
+                let base = resolve(&ctx.workdir, str_arg(&input, &["path"]).unwrap_or("."));
+                let into = crate::builds::reach(core, &ctx, &base).await;
+                into.and(crate::builds::reach_glob(core, &ctx, &base, str_arg(&input, &["pattern"]).unwrap_or("")).await)
+            }
+            // Its result comes from Claude Code: the folders it lists have to be there.
+            "LS" => {
+                let dir = resolve(&ctx.workdir, str_arg(&input, &["path"]).unwrap_or("."));
+                let into = crate::builds::reach(core, &ctx, &dir).await;
+                into.and(crate::builds::reach_glob(core, &ctx, &dir, "*/*").await)
+            }
+            _ => match str_arg(&input, &["file_path", "path", "notebook_path"]) {
+                Some(p) => {
+                    let p = resolve(&ctx.workdir, p);
+                    let ready = crate::builds::reach(core, &ctx, &p).await;
+                    if EDITS.contains(&name) {
+                        crate::builds::edited(core, agent, &p);
+                    }
+                    ready
+                }
+                None => Ok(()),
+            },
+        };
+        if let Err(e) = ready {
+            return Ok(Response::Authorization { allow: false, message: Some(format!("{e:#}")), updated_input: None });
+        }
+    }
     // Claude Code runs it itself: the turn to build is waited for before it may begin, and comes back when it has ended.
     if allow
         && name == "Bash"

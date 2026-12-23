@@ -100,6 +100,8 @@ pub(crate) struct Core {
     pub usage: crate::usage::State,
     /// Disk space: the last look, and the lists of what would be cleaned (`crate::storage`).
     pub storage: crate::storage::State,
+    /// The builds of agents on the disk (`crate::builds`).
+    pub builds: crate::builds::State,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -160,6 +162,7 @@ impl Core {
             updates: Default::default(),
             usage: Default::default(),
             storage: Default::default(),
+            builds: Default::default(),
         }
     }
 

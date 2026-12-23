@@ -1,7 +1,7 @@
 //! Resource discipline, end to end: an agent that calls `finish_task` goes
-//! back to online-idle (not offline); its per-task cargo target dir and
-//! sandbox `$TMPDIR` are released while its working copy, branch and history
-//! stay; the next message is a new task; after a restart it is online again;
+//! back to online-idle (not offline); its sandbox `$TMPDIR` is released while
+//! its working copy, branch and history stay, and so does what it built (the
+//! build store packs that later, `tests/builds.rs`); the next message is a new task; after a restart it is online again;
 //! reasoning is streamed but never stored; agent commands get their own
 //! `CARGO_TARGET_DIR`.
 //!
@@ -170,7 +170,8 @@ async fn scenario(dir: &Path) {
         matches!(e, Event::MessageCreated(m) if m.room == a.room && m.text().contains("Task finished."))
     })
     .await;
-    wait_until("the target dir and tmp are released", || !target.exists() && !tmp.exists()).await;
+    wait_until("tmp is released", || !tmp.exists()).await;
+    assert!(target.join("probe").exists(), "what it built stays for its next task");
     assert!(workdir.join("notes/a.txt").is_file(), "the working copy stays");
     let info = agent(&c, cat.id, a.id).await;
     assert_eq!(info.state, AgentState::Idle, "finishing a task returns the agent to online-idle");

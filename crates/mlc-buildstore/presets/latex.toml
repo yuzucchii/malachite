@@ -1,0 +1,30 @@
+name = "latex"
+title = "LaTeX"
+covers = ["TeX", "latexmk", "Tectonic"]
+checked = "documentation"
+sources = [
+  "https://ctan.math.illinois.edu/support/latexmk/latexmk.txt",
+  "https://raw.githubusercontent.com/gpoore/minted/main/latex/minted/minted.dtx",
+  "https://tectonic-typesetting.github.io/book/latest/v2cli/build.html",
+]
+project = ["*.tex", "Tectonic.toml"]
+
+[[folder]]
+path = "*"
+is = "build"
+beside = []
+inside = ["*.fdb_latexmk"]
+unless = ["*.tex"]
+results = ["*.pdf", "*.dvi", "*.ps"]
+again = "latexmk makes it again"
+
+[[folder]]
+path = "_minted*"
+is = "cache"
+beside = ["*.tex"]
+again = "minted makes it again"
+
+[[folder]]
+path = "build"
+is = "result"
+beside = ["Tectonic.toml"]

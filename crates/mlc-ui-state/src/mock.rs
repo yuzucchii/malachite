@@ -149,6 +149,8 @@ struct Db {
     storage: storage::MockStorage,
     /// Goals, nudges and watches (`mock/watches.rs`).
     watches: watches::MockWatches,
+    /// What agents have built (`mock/builds.rs`).
+    builds: builds::MockBuilds,
     /// Workflows of agents on Pragma (`mock/workflows.rs`).
     workflows: workflows::MockWorkflows,
 }
@@ -739,6 +741,10 @@ impl MockInner {
             // The helper settings are checked like the daemon checks them (`mock/capabilities.rs`).
             Request::SetSetting { key, value } if key.starts_with("capabilities.") => self.set_capability_setting(db, key, value)?,
             Request::SetSetting { key, value } if key.starts_with("storage.clean.") => self.set_storage_setting(db, key, value)?,
+            Request::SetSetting { key, value } if key.starts_with(mlc_protocol::buildstore::SETTINGS_PREFIX) => self.set_builds_setting(db, key, value)?,
+            Request::Builds(what) => return self.handle_builds(db, what),
+            // Only `mlc` asks for them.
+            Request::Languages(_) => return Err(rpc_err(ErrorCode::Unavailable, "the demo knows no language presets")),
             Request::SetSetting { key, value } => {
                 db.settings.insert(key, value);
                 Response::Ok
@@ -1907,6 +1913,7 @@ impl MockInner {
 }
 
 mod agentic;
+mod builds;
 mod capabilities;
 mod files;
 mod live_turn;

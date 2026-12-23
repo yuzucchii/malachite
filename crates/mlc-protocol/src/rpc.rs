@@ -644,6 +644,11 @@ pub enum Request {
         #[serde(default)]
         items: Vec<u32>,
     },
+    // ── the builds of agents on the disk (docs/specs/build-store.md; capability `builds.v1`; additive) ──
+    /// Answers [`Response::Builds`]. The settings are written with `SetSetting` (`storage.builds.*`).
+    Builds(crate::buildstore::BuildsRequest),
+    /// Answers [`Response::Languages`].
+    Languages(crate::languages::LanguagesRequest),
 }
 
 fn default_true() -> bool {
@@ -776,6 +781,10 @@ pub enum Response {
     StorageShares(Vec<StorageShare>),
     CleanPlan(CleanPlan),
     Cleaned(CleanReport),
+    /// Answer to `Request::Builds`.
+    Builds(crate::buildstore::BuildsStatus),
+    /// Answer to `Request::Languages`.
+    Languages(crate::languages::Languages),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

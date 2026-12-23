@@ -51,6 +51,9 @@ pub(crate) async fn remove_background_with(core: &Arc<Core>, ctx: &AgentCtx, req
         anyhow::bail!("you are in read-only mode: remove_background writes a new file");
     }
     let pick = req.validate().map_err(anyhow::Error::msg)?;
+    for path in [&req.input, &req.output] {
+        crate::builds::reach(core, ctx, &ctx.workdir.join(path.trim())).await?;
+    }
     let (c, x, input, output) = (core.clone(), ctx.clone(), req.input.trim().to_string(), req.output.trim().to_string());
     let (bytes, out_rel) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
         let wreal = work_root(&x)?;

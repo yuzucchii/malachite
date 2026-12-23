@@ -142,6 +142,7 @@ pub(crate) async fn delete_category(core: &Arc<Core>, id: CategoryId) -> RpcResu
     if let Err(e) = core.store.delete_setting(&crate::chordinator::marker_key(id)) {
         tracing::debug!("forget the coordinator of category {id}: {e}");
     }
+    crate::builds::forget_project(core, id);
     let dir = core.cfg.category_dir(id);
     tokio::task::spawn_blocking(move || {
         if dir.exists()

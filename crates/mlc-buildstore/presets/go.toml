@@ -1,0 +1,27 @@
+name = "go"
+title = "Go"
+checked = "run"
+checked_with = "go 1.27.4, 2026-12-22 (tests/tools.rs)"
+sources = ["https://pkg.go.dev/cmd/go", "https://go.dev/ref/mod"]
+note = "Go builds into its own cache, not into the project."
+project = ["go.mod"]
+
+[[folder]]
+path = "vendor"
+is = "dependencies"
+inside = ["modules.txt"]
+again = "go mod vendor fetches it again"
+
+[[cache]]
+name = "build cache"
+places = ["~/Library/Caches/go-build", "~/.cache/go-build"]
+env = "GOCACHE"
+agents = "go-build"
+clean = "go clean -cache"
+
+[[cache]]
+name = "downloaded modules"
+places = ["~/go/pkg/mod"]
+env = "GOMODCACHE"
+agents = "go/pkg/mod"
+clean = "go clean -modcache"

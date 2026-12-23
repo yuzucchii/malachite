@@ -29,6 +29,7 @@
 //! ```
 
 mod agents;
+mod build_space;
 mod capabilities;
 mod dialogs;
 mod forms;
@@ -48,6 +49,7 @@ pub use agents::{
     AgentScope, AgentsWidget, FireAgentRequested, FireDialog, activity_rank, agents_for_panel, fire_button, fired_note, permission_summary,
     rehire,
 };
+pub use build_space::BuildSpace;
 pub use capabilities::{AgentCaps, AgentCapsLine, CapabilitiesBlock, SPAWN_CHOICE_FIX, row_reason};
 pub use dialogs::{AgentEditDialog, CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, RenameDialog, SpawnAgentDialog, default_provider};
 pub use forms::{

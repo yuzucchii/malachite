@@ -53,6 +53,8 @@ mod handlers;
 mod hello; // updates §3.4: the daemon's identity
 mod landing; // agents bring branches in and land their own (merge_branch)
 mod lifecycle;
+mod builds; // build-store.md: builds nobody uses are packed
+mod languages; // build-store.md §1: what is known about languages and their tools
 mod build_slots; // pragma-engine §10.3: heavy commands of workflow agents take turns
 pub mod mac; // pragma-engine §10: what this Mac has left for a swarm
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents
@@ -178,6 +180,7 @@ impl Daemon {
         }
 
         storage::put_back(&core.cfg.data_dir);
+        builds::start(&core).await; // before any agent is back: a command without the store finds no build
         core.unmake_left().await;
         core.restore_agents().await;
         // C2: default routing.toml / agents/chordinator.md (written if missing, kept current), then every project's @chordinator.
@@ -261,6 +264,7 @@ fn acquire_data_lock(data_dir: &Path) -> anyhow::Result<std::fs::File> {
 async fn teardown(core: &Arc<Core>) {
     tracing::info!("mlcd shutting down");
     core.shutting_down.store(true, Ordering::SeqCst);
+    core.builds.look_again(); // it sees that there is nothing more to do, and lets go of its store
     // From here on no agent starts and none is handed a message (`Core::start_actor`, `Core::deliver`). The workflows
     // finish the step they are in first: a worker made now is written down, and starts with the next mlcd.
     workflow::stopped(core).await;

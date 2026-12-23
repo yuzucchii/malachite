@@ -8,8 +8,8 @@ and the VCS work (`docs/ROADMAP.md`).
 - **Part 1 (persistent agents)** reverses DECISIONS 24 and the step-2 rule "task-scoped agents, `finish_task`
   releases everything". New mapping:
   - `AgentState` gains `Online`/`Offline` semantics. Finishing a task returns the agent to idle, **not** finished.
-  - The working copy and branch stay. The per-task target dir and sandbox tmp are still released at task end
-    (resource discipline).
+  - The working copy and branch stay, and so does what the agent built: the build store packs it when nobody uses it
+    (`build-store.md`). The sandbox tmp is still released at task end (resource discipline).
   - The online cap (`agents.max_online`, LRU-evicts idle agents only) is the resource bound that replaces
     task-scoping.
   - Sub-zero's lease model still applies (owner decision): after 10 idle minutes the `claude -p` process is

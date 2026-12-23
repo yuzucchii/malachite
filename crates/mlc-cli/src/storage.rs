@@ -11,6 +11,7 @@ use crate::{out, out_json};
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand};
 use mlc_client::Client;
+use mlc_protocol::buildstore::disk_size;
 use mlc_protocol::storage::settings;
 use mlc_protocol::*;
 use std::io::IsTerminal;
@@ -79,6 +80,8 @@ Without a choice all of them are listed. What an agent is working on, and files 
         #[arg(long)]
         below: Option<u32>,
     },
+    #[command(flatten)]
+    Kept(crate::storage_builds::KeptCmd),
 }
 
 /// A kind, or all of them together.
@@ -95,8 +98,9 @@ fn parse_kind(s: &str) -> Result<KindArg, String> {
 }
 
 pub fn kind(a: &StorageArgs) -> Kind {
-    match a.cmd {
+    match &a.cmd {
         Some(StorageCmd::Auto { .. }) => Kind::OneShot(one_shot_deadline()),
+        Some(StorageCmd::Kept(cmd)) => crate::storage_builds::kind(cmd),
         _ => Kind::OneShot(LONG),
     }
 }
@@ -106,25 +110,18 @@ pub fn owners(a: &StorageArgs) -> bool {
     match &a.cmd {
         Some(StorageCmd::Clean { dry_run, .. }) => !dry_run,
         Some(StorageCmd::Auto { state, days, below }) => state.is_some() || days.is_some() || below.is_some(),
-        _ => false,
-    }
-}
-
-/// `36.5 GB`, as the Finder says it.
-pub fn size(n: u64) -> String {
-    let v = n as f64;
-    match n {
-        0..1_000 => format!("{n} bytes"),
-        1_000..1_000_000 => format!("{:.0} KB", v / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.0} MB", v / 1e6),
-        1_000_000_000..1_000_000_000_000 => format!("{:.2} GB", v / 1e9),
-        _ => format!("{:.2} TB", v / 1e12),
+        Some(StorageCmd::Kept(cmd)) => crate::storage_builds::owners(cmd),
+        None | Some(StorageCmd::Of { .. }) => false,
     }
 }
 
 pub async fn run(ctx: &Ctx, c: &Client, args: StorageArgs) -> Result<i32> {
-    need(c, build::caps::STORAGE_V1)?;
+    // Builds and languages have a capability of their own.
+    if !matches!(args.cmd, Some(StorageCmd::Kept(_))) {
+        need(c, build::caps::STORAGE_V1)?;
+    }
     match args.cmd {
+        Some(StorageCmd::Kept(cmd)) => return crate::storage_builds::run(ctx, c, cmd).await,
         None => {
             let st = counted(ctx, c, args.refresh).await?;
             if ctx.json { out_json(&st) } else { out(&overview(&st, now_ms())) }
@@ -163,7 +160,7 @@ pub async fn run(ctx: &Ctx, c: &Client, args: StorageArgs) -> Result<i32> {
             if dry_run || plan.items.is_empty() {
                 return Ok(0);
             }
-            if !confirm(ctx, &format!("remove these and free {}", size(plan.bytes)), yes).await? {
+            if !confirm(ctx, &format!("remove these and free {}", disk_size(plan.bytes)), yes).await? {
                 eprintln!("nothing was removed");
                 return Ok(1);
             }
@@ -207,7 +204,7 @@ async fn counted(ctx: &Ctx, c: &Client, refresh: bool) -> Result<StorageStatus> 
     let show = !ctx.json && std::io::stderr().is_terminal();
     while let Some(now) = st.counting {
         if show {
-            eprint!("\r{}", dim(&format!("Calculating… {} files, {} so far", now.files, size(st.bytes))));
+            eprint!("\r{}", dim(&format!("Calculating… {} files, {} so far", now.files, disk_size(st.bytes))));
         }
         st = loop {
             match events.recv().await {
@@ -231,18 +228,18 @@ async fn counted(ctx: &Ctx, c: &Client, refresh: bool) -> Result<StorageStatus> 
 fn overview(st: &StorageStatus, now: Millis) -> String {
     let mut s = String::new();
     if let Some(d) = &st.disk {
-        s += &format!("{}  {} of {} used, {} free\n", bold(&d.name), size(d.used()), size(d.total), size(d.free));
+        s += &format!("{}  {} of {} used, {} free\n", bold(&d.name), disk_size(d.used()), disk_size(d.total), disk_size(d.free));
     }
-    s += &format!("{}  {} in {}\n\n", bold("Malachite"), size(st.bytes), tilde(&st.data_dir));
-    let rows: Vec<Vec<String>> = st.kinds.iter().map(|k| vec![k.kind.label().into(), size(k.bytes), format!("{}", k.files)]).collect();
+    s += &format!("{}  {} in {}\n\n", bold("Malachite"), disk_size(st.bytes), tilde(&st.data_dir));
+    let rows: Vec<Vec<String>> = st.kinds.iter().map(|k| vec![k.kind.label().into(), disk_size(k.bytes), format!("{}", k.files)]).collect();
     s += &table(&["what", "size", "files"], &rows);
     if !st.projects.is_empty() {
         let rows: Vec<Vec<String>> = st
             .projects
             .iter()
             .map(|p| {
-                let most: Vec<String> = p.kinds.iter().take(3).map(|k| format!("{} {}", k.kind.label(), size(k.bytes))).collect();
-                vec![p.name.clone(), size(p.bytes), dim(&most.join(", "))]
+                let most: Vec<String> = p.kinds.iter().take(3).map(|k| format!("{} {}", k.kind.label(), disk_size(k.bytes))).collect();
+                vec![p.name.clone(), disk_size(p.bytes), dim(&most.join(", "))]
             })
             .collect();
         s += &format!("\n{}", table(&["project", "size", "most of it"], &rows));
@@ -250,12 +247,12 @@ fn overview(st: &StorageStatus, now: Millis) -> String {
     if !st.advice.is_empty() {
         s += &format!("\n{}\n", bold("Recommendations"));
         for a in &st.advice {
-            let frees = if a.bytes > 0 { format!("  {}", green(&size(a.bytes))) } else { String::new() };
+            let frees = if a.bytes > 0 { format!("  {}", green(&disk_size(a.bytes))) } else { String::new() };
             s += &format!("  {}{frees}\n    {}\n    {}\n", a.title, a.text, dim(&what_to_do(&a.action)));
         }
     }
     if st.shared_outside >= 1_000_000 {
-        s += &format!("\n{}\n", dim(&format!("{} more are shared with files outside this folder: removing them here frees nothing.", size(st.shared_outside))));
+        s += &format!("\n{}\n", dim(&format!("{} more are shared with files outside this folder: removing them here frees nothing.", disk_size(st.shared_outside))));
     }
     if let Some(one) = &st.unread_path {
         let more = if st.unread > 1 { format!(" and {} more", st.unread - 1) } else { String::new() };
@@ -293,9 +290,9 @@ fn holders(shares: &[StorageShare]) -> String {
     let mut s = String::new();
     for h in shares.iter().take(LINES) {
         let of = if h.category.is_some() { format!(" {}", dim(&format!("in {}", h.project))) } else { String::new() };
-        s += &format!("{}{of}  {}  {}\n", bold(&h.name), size(h.bytes), dim(&format!("{} files", h.files)));
+        s += &format!("{}{of}  {}  {}\n", bold(&h.name), disk_size(h.bytes), dim(&format!("{} files", h.files)));
         for i in h.items.iter().take(5) {
-            s += &format!("  {:>9}  {}{}\n", size(i.bytes), i.name, if i.folder { "/" } else { "" });
+            s += &format!("  {:>9}  {}{}\n", disk_size(i.bytes), i.name, if i.folder { "/" } else { "" });
         }
     }
     s + &more(shares.len())
@@ -314,7 +311,7 @@ fn plan_text(p: &CleanPlan, now: Millis) -> String {
             .take(LINES)
             .map(|i| {
                 let last = i.last_active_ms.map(|t| format!(" Last worked {}.", ago(t, now))).unwrap_or_default();
-                vec![size(i.bytes), i.owner.clone(), i.name.clone(), dim(&format!("{}{last}", i.again))]
+                vec![disk_size(i.bytes), i.owner.clone(), i.name.clone(), dim(&format!("{}{last}", i.again))]
             })
             .collect();
         s += &format!("{}{}", table(&["size", "whose", "what", ""], &rows), more(p.items.len()));
@@ -326,25 +323,18 @@ fn kept_text(kept: &[KeptItem], title: &str) -> String {
     if kept.is_empty() {
         return String::new();
     }
-    let rows: Vec<Vec<String>> = kept.iter().take(LINES).map(|k| vec![size(k.bytes), k.owner.clone(), tilde(&k.path), dim(&k.reason)]).collect();
+    let rows: Vec<Vec<String>> = kept.iter().take(LINES).map(|k| vec![disk_size(k.bytes), k.owner.clone(), tilde(&k.path), dim(&k.reason)]).collect();
     format!("\n{}\n{}{}", bold(title), table(&["size", "whose", "where", "why"], &rows), more(kept.len()))
 }
 
 fn report(r: &CleanReport) -> String {
     let what = if r.removed == 1 { "1 thing".into() } else { format!("{} things", r.removed) };
-    format!("{} {what} removed, {} freed\n{}", green("done:"), size(r.bytes), kept_text(&r.kept, "These stayed after all"))
+    format!("{} {what} removed, {} freed\n{}", green("done:"), disk_size(r.bytes), kept_text(&r.kept, "These stayed after all"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sizes_are_the_finders() {
-        for (n, s) in [(0, "0 bytes"), (999, "999 bytes"), (4_096, "4 KB"), (82_000_000, "82 MB"), (36_540_000_000, "36.54 GB"), (2_000_000_000_000, "2.00 TB")] {
-            assert_eq!(size(n), s);
-        }
-    }
 
     #[test]
     fn the_overview_says_what_and_what_to_do() {

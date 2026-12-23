@@ -1,0 +1,55 @@
+name = "rust"
+title = "Rust"
+checked = "run"
+checked_with = "cargo of this repository, 2026-12-22 (tests/cargo.rs)"
+sources = [
+  "https://doc.rust-lang.org/cargo/reference/build-cache.html",
+  "https://doc.rust-lang.org/cargo/guide/cargo-home.html",
+  "https://doc.rust-lang.org/cargo/reference/profiles.html",
+  "https://v2.tauri.app/distribute/app-store/",
+  "https://raw.githubusercontent.com/mozilla/sccache/main/docs/Local.md",
+]
+note = "Cargo removes downloads that were not used for months by itself."
+project = ["Cargo.toml"]
+
+[[folder]]
+path = "target"
+is = "build"
+speed = ["*/incremental", "*/*/incremental"]
+programs = ["*/*", "*/debug/*", "*/release/*", "*/examples/*"]
+results = ["*/*.a", "*/*.wasm", "*/*/*.a", "*/*/*.wasm", "*/bundle/**", "*/*/bundle/**", "package/*.crate"]
+again = "cargo builds it again"
+
+[[folder]]
+path = "target"
+is = "build"
+beside = []
+inside = [".rustc_info.json"]
+speed = ["*/incremental", "*/*/incremental"]
+programs = ["*/*", "*/debug/*", "*/release/*", "*/examples/*"]
+results = ["*/*.a", "*/*.wasm", "*/*/*.a", "*/*/*.wasm", "*/bundle/**", "*/*/bundle/**", "package/*.crate"]
+again = "cargo builds it again"
+
+[[setting]]
+name = "CARGO_INCREMENTAL"
+value = "0"
+workflow_only = true
+why = "Agents of a workflow build once: what would only speed up a second build is not written."
+
+[[setting]]
+name = "CARGO_PROFILE_DEV_DEBUG"
+value = "0"
+workflow_only = true
+why = "Agents of a workflow read test results, not debuggers: the largest part of a debug build is left out."
+
+[[cache]]
+name = "downloaded crates"
+places = ["~/.cargo/registry", "~/.cargo/git"]
+env = "CARGO_HOME"
+agents = "cargo"
+
+[[cache]]
+name = "compiled crates (sccache)"
+places = ["~/Library/Caches/Mozilla.sccache", "~/.cache/sccache"]
+env = "SCCACHE_DIR"
+agents = "sccache"

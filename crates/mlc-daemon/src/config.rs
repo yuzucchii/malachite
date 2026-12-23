@@ -196,7 +196,11 @@ impl DaemonConfig {
     /// Where the working copies of deleted agents go when their uncommitted
     /// work could not be saved to their branch (`kept/<name>-<id>-<ms>`).
     pub fn kept_dir(&self, cat: mlc_protocol::CategoryId) -> PathBuf { self.category_dir(cat).join("kept") }
-    /// Per-task cargo target dir of an agent (`paths::target_dir` under this data dir).
+    /// The build store (docs/specs/build-store.md): packed builds of all agents and projects.
+    pub fn builds_dir(&self) -> PathBuf { self.data_dir.join("builds") }
+    /// The owner's language presets, and the learned ones (docs/specs/build-store.md §1).
+    pub fn languages_dir(&self) -> PathBuf { self.data_dir.join("languages") }
+    /// The cargo target dir of an agent (`paths::target_dir` under this data dir).
     pub fn target_dir(&self, cat: mlc_protocol::CategoryId, agent: mlc_protocol::AgentId) -> PathBuf {
         self.category_dir(cat).join("target").join(agent.to_string())
     }

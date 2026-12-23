@@ -1,0 +1,13 @@
+name = "docker"
+title = "Docker"
+checked = "documentation"
+sources = [
+  "https://docs.docker.com/reference/cli/docker/builder/prune/",
+  "https://docs.docker.com/reference/cli/docker/system/df/",
+]
+note = "Images and layers are in Docker's own machine; `docker system df` tells their size. A build context is the project itself."
+project = ["Dockerfile", "compose.yaml", "docker-compose.yml"]
+
+[[cache]]
+name = "layers of builds"
+clean = "docker builder prune"

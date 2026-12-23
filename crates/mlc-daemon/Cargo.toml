@@ -22,6 +22,7 @@ mlc-claude-code.workspace = true
 mlc-adk.workspace = true
 mlc-policy.workspace = true
 mlc-vcs.workspace = true
+mlc-buildstore.workspace = true
 mlc-index.workspace = true
 mlc-agent.workspace = true
 mlc-client.workspace = true

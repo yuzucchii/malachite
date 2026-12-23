@@ -1,0 +1,21 @@
+name = "deno"
+title = "Deno"
+checked = "documentation"
+sources = [
+  "https://docs.deno.com/runtime/reference/env_variables/",
+  "https://docs.deno.com/runtime/reference/cli/clean/",
+  "https://docs.deno.com/runtime/fundamentals/node/",
+]
+project = ["deno.json", "deno.jsonc"]
+
+[[folder]]
+path = "node_modules"
+is = "dependencies"
+again = "deno install makes it again"
+
+[[cache]]
+name = "downloaded modules and compiled scripts"
+places = ["~/Library/Caches/deno", "~/.cache/deno"]
+env = "DENO_DIR"
+agents = "deno"
+clean = "deno clean"

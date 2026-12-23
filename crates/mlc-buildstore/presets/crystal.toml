@@ -1,0 +1,29 @@
+name = "crystal"
+title = "Crystal"
+covers = ["Shards"]
+checked = "documentation"
+sources = [
+  "https://crystal-lang.org/reference/latest/man/crystal/",
+  "https://raw.githubusercontent.com/crystal-lang/shards/master/docs/shards.adoc",
+  "https://raw.githubusercontent.com/crystal-lang/shards/master/src/info.cr",
+]
+project = ["shard.yml"]
+
+[[folder]]
+path = "lib"
+is = "dependencies"
+inside = [".shards.info"]
+again = "shards install fetches it again"
+
+[[cache]]
+name = "build cache"
+places = ["~/.cache/crystal"]
+env = "CRYSTAL_CACHE_DIR"
+agents = "crystal"
+clean = "crystal clear_cache"
+
+[[cache]]
+name = "downloaded shards"
+places = ["~/.cache/shards"]
+env = "SHARDS_CACHE_PATH"
+agents = "shards"

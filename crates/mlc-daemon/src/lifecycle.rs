@@ -11,8 +11,8 @@
 //!   (or materialized from its branch); the backend process starts with the
 //!   next message. `deliver` hands it the message that mentioned it.
 //! * **Off** (`AgentOff`, `StopAgent`) stops the actor (record, working copy
-//!   and branch stay), releases what sub-zero tracks for it and its per-task
-//!   build dir and sandbox tmp. A busy agent needs `confirm_busy` (its turn is
+//!   and branch stay), releases what sub-zero tracks for it and its sandbox
+//!   tmp; what becomes of its builds is the owner's choice (`crate::builds`). A busy agent needs `confirm_busy` (its turn is
 //!   cancelled cleanly); `@chordinator` is refused.
 //! * **Cap** (`agents.max_online`, default 8; the built-in `@chordinator` is
 //!   not counted): bringing one more agent online turns off the least recently
@@ -308,11 +308,11 @@ impl Core {
         Ok(())
     }
 
-    /// The per-task build dir, sandbox `$TMPDIR` and `run_code` scratchpad of an agent (at the end of
-    /// a task and when it goes offline; recreated on first use). Its working
-    /// copy and branch stay.
-    pub(crate) async fn release_task_dirs(&self, ctx: &AgentCtx) {
-        let mut dirs = vec![self.cfg.target_dir(ctx.category, ctx.agent), crate::env::sandbox_tmp(&self.cfg, ctx)];
+    /// The sandbox `$TMPDIR` and `run_code` scratchpad of an agent go (at the end of
+    /// a task and when it goes offline; recreated on first use), and its builds
+    /// come to rest (`crate::builds`). Its working copy and branch stay.
+    pub(crate) async fn release_task_dirs(self: &Arc<Self>, ctx: &AgentCtx) {
+        let mut dirs = vec![crate::env::sandbox_tmp(&self.cfg, ctx)];
         let workdir = ctx.workdir.clone();
         let _ = blocking(move || {
             // Only real folders: a scratchpad that is a link belongs to somebody else.
@@ -330,6 +330,7 @@ impl Core {
             Ok(())
         })
         .await;
+        crate::builds::rest(self, ctx).await;
     }
 
     /// `AgentOn`: bring an agent online (start it if offline, restart it if in

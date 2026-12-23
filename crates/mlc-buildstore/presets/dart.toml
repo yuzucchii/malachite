@@ -1,0 +1,29 @@
+name = "dart"
+title = "Dart"
+covers = ["Flutter"]
+checked = "run"
+checked_with = "dart 3.13.7; Flutter from its documentation, 2026-12-22 (tests/tools.rs)"
+sources = [
+  "https://dart.dev/tools/pub/private-files",
+  "https://dart.dev/tools/pub/cmd/pub-cache",
+  "https://docs.flutter.dev/reference/flutter-cli",
+]
+project = ["pubspec.yaml"]
+
+[[folder]]
+path = ".dart_tool"
+is = "build"
+again = "dart pub get and the next build make it again"
+
+[[folder]]
+path = "build"
+is = "build"
+results = ["app/outputs/**", "ios/ipa/**", "*/Build/Products/Release/**", "web/**", "linux/**/bundle/**", "windows/**/Release/**", "cli/**/bundle/**"]
+again = "flutter build makes it again"
+
+[[cache]]
+name = "downloaded packages"
+places = ["~/.pub-cache"]
+env = "PUB_CACHE"
+agents = "pub"
+clean = "dart pub cache clean"
