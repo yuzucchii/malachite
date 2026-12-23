@@ -79,6 +79,7 @@ Code: `crates/mlc-daemon/src/chordinator.rs`, `crates/mlc-agent/src/tools/coordi
 ```sh
 mlc send @wid "hello" --wait     # posts and shows the answer
 mlc send @wid "hello"            # agent off: "not delivered, only kept in Malachite/#wid", exit code 3
+mlc send @wid "ask @bob"          # goes to bob alone: says so, and --wait does not wait
 ```
 
   A message to an agent that is off is not handed over later by itself: send it again. (Files are different, see below.)

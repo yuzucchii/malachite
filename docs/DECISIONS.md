@@ -2057,3 +2057,6 @@ Taken while the parts were put together:
 449. **One command brings compressed folders back for a terminal**: `mlc storage builds restore`, of an agent, a folder or
      everything, also what was kept of a removed agent. What was asked for stays for an hour at every level, so that Small or a full
      disk does not take it away again before it was used. It is all that going back to 2dc2e89 needs.
+450. **`mlc send` says when somebody else got the message** (2026-12-23; found while trying out the guide). "Send your notes to
+     @ann", written to ben, goes to ann alone (85, 86), and `send --wait` waited ten minutes for ben. It now names who has it,
+     who lives in the room and does not, and how to change that. It waits only when one who has it lives in the room.

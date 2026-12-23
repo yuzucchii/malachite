@@ -182,6 +182,37 @@ fn missed(sent: &mention::PostResult, agents: &[AgentInfo]) -> Vec<String> {
     lines
 }
 
+/// Who got a message somewhere else than where it was written: agents answer in their own room, and a message that names
+/// agents goes to them alone.
+struct Elsewhere {
+    lines: Vec<String>,
+    /// Nobody who lives in the room has it, so no answer comes there.
+    all: bool,
+}
+
+fn elsewhere(sent: &mention::PostResult, agents: &[AgentInfo], room: Room) -> Elsewhere {
+    let named = sent.mentions.iter().filter_map(|m| match m {
+        mention::MentionOutcome::Routed { agent, .. } => Some(*agent),
+        _ => None,
+    });
+    let ruled = match &sent.route {
+        routing::RouteOutcome::DefaultAgent { agent, .. } | routing::RouteOutcome::Chordinator { agent } => Some(*agent),
+        _ => None,
+    };
+    let got: Vec<AgentId> = named.chain(ruled).collect();
+    let (here, away): (Vec<&AgentInfo>, Vec<&AgentInfo>) = agents.iter().filter(|a| got.contains(&a.id)).partition(|a| a.room == room);
+    let at = |a: &AgentInfo| format!("@{}", mention::handle(&a.spec.name));
+    let mut lines: Vec<String> =
+        away.iter().map(|a| format!("{} got this message and answers in its own room: mlc tail -f {}", a.spec.name, at(a))).collect();
+    if !away.is_empty() && matches!(sent.route, routing::RouteOutcome::Addressed) {
+        let passed = agents.iter().filter(|a| a.room == room && a.state.lifecycle().is_online() && !got.contains(&a.id));
+        lines.extend(passed.map(|a| {
+            format!("{} did not: a message with @names goes to those agents alone. Name {} too, or write the other name without the @.", a.spec.name, at(a))
+        }));
+    }
+    Elsewhere { all: here.is_empty() && !away.is_empty(), lines }
+}
+
 pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bool) -> Result<i32> {
     let text = if text.len() == 1 && text[0] == "-" {
         read_stdin(ctx).await?
@@ -209,8 +240,9 @@ pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bo
     let sent = c.post_message(rr.room(), text, vec![]).await?;
     let missed = missed(&sent, &agents);
     let code = if missed.is_empty() { 0 } else { EXIT_NOT_DELIVERED };
-    // Without anybody who has it there is no reply to wait for.
-    let renderer = renderer.filter(|_| code == 0 || sent.reached());
+    let elsewhere = elsewhere(&sent, &agents, rr.room());
+    // Without anybody here who has it there is no reply to wait for.
+    let renderer = renderer.filter(|_| (code == 0 || sent.reached()) && !elsewhere.all);
     if renderer.is_none() {
         if ctx.json {
             out_json(&serde_json::json!({
@@ -225,6 +257,9 @@ pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bo
     }
     for line in &missed {
         eprintln!("{}", yellow(line));
+    }
+    for line in &elsewhere.lines {
+        eprintln!("{}", dim(line));
     }
     if code != 0 {
         eprintln!("{}", dim("It is not handed over later: send it again after that."));

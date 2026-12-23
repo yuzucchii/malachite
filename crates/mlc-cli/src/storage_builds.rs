@@ -450,7 +450,7 @@ fn text(st: &BuildsStatus, projects: &[Category], now: Millis) -> String {
     }
     s.push('\n');
     if st.builds.is_empty() {
-        s += "No agent has a build.\n";
+        s += "No agent has a build of 1 MB or more.\n";
     } else {
         s += &rows(st, now);
         s += &format!("\nAll builds take {} now.", bold(&disk_size(st.bytes())));
@@ -471,7 +471,7 @@ fn text(st: &BuildsStatus, projects: &[Category], now: Millis) -> String {
 fn estimate_text(st: &BuildsStatus) -> String {
     let Some(e) = &st.estimate else { return "There is nothing to estimate from.\n".into() };
     if e.bytes[0] == 0 {
-        return "No agent has a build, so there is nothing to estimate from.\n".into();
+        return "No agent has a build of 1 MB or more, so there is nothing to estimate from.\n".into();
     }
     let rows: Vec<Vec<String>> = BuildLevel::ALL
         .iter()
@@ -571,6 +571,9 @@ mod tests {
         st.estimate.as_mut().unwrap().sampled = 0;
         let e = estimate_text(&st);
         assert!(e.contains("everything is compressed now") && !e.contains("0 bytes"), "{e}");
+        // Smaller ones are not listed: "no build" alone would be untrue.
+        (st.builds, st.estimate.as_mut().unwrap().bytes) = (vec![], [0; 4]);
+        assert!(text(&st, &[], 0).contains("No agent has a build of 1 MB or more.") && estimate_text(&st).contains("of 1 MB or more"));
     }
 
     #[test]

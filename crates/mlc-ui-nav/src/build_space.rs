@@ -463,7 +463,7 @@ impl Render for BuildSpace {
 
 fn summary(st: &BuildsStatus) -> SharedString {
     if st.builds.is_empty() {
-        return "No agent has a build.".into();
+        return "No agent has a build of 1 MB or more.".into();
     }
     let mut s = format!("They take {} now.", size(st.bytes()));
     if st.compressed_from > 0 {
@@ -639,5 +639,12 @@ mod tests {
         for s in [BuildScope::All, rust, BuildScope::Project(project)] {
             assert_eq!(scope_of(&scope_value(&s)), s);
         }
+    }
+
+    /// Smaller ones are not listed, so "no build" alone would be untrue.
+    #[test]
+    fn an_empty_list_says_from_what_size_builds_are_listed() {
+        let st = BuildsStatus { settings: BuildStoreSettings::default(), builds: vec![], compressed_from: 0, compressed_to: 0, estimate: None, doing: None, kept: vec![], languages: vec![] };
+        assert_eq!(summary(&st), "No agent has a build of 1 MB or more.");
     }
 }

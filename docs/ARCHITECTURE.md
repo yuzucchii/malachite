@@ -667,7 +667,7 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   | Cards | `submit_plan, ask_user` | always |
   | Media | `send_media, convert_media, remove_background` | always |
   | Ending | `finish_task`, `goal_done` | `goal_done` only while the agent has a goal |
-  | Rest | `stage_ui_build`, `delegate` | `delegate` when another CLI is installed, never to Claude Code |
+  | Rest | `stage_ui_build`, `delegate` | not on the preset Moderate; `delegate` when another CLI is installed, never to Claude Code |
 
   `run_code` runs a program from a scratch folder that the version history ignores, so a throw-away script never lands in the
   project (`tools/code.rs`). `stop_process` ends what the agent itself started; `kill` stays locked.
@@ -1082,7 +1082,7 @@ sub-zero; the exceptions are named. Rooms are written `project/#channel` or `pro
 | `login\|logout <provider>`, `auth`, `keys ls\|set\|rm\|use\|test\|import` | Sign-in and API keys. `keys set <provider> -` reads the key from stdin; a key is never printed |
 | `providers ls\|show\|refresh\|set\|enable-api`, `models [--detail]`, `caps`, `helpers`, `adk install\|status` | What there is to run agents on: reach, settings, effort levels, price, what each model can do, helpers for what it cannot |
 | `cat new <name> <path>\|ls\|rm`, `ch …`, `thread new`, `ls` | Projects, channels (`ch icon` gives one a look), posts |
-| `send <room> <text>`, `tail <room> [-f]`, `chat <room>` | Talk to agents. `send` says who did not get the message and exits with 3 then |
+| `send <room> <text>`, `tail <room> [-f]`, `chat <room>` | Talk to agents. `send` says who did not get the message and exits with 3 then; it also says when an agent of another room got it, and `--wait` waits only for agents of this room |
 | `agent spawn\|ls\|on\|off\|stop\|status\|mode\|set\|fire\|rehire\|summarize` | Agents. `off` asks for `--confirm` when the agent is busy; `set` changes model, effort, thinking, speed, guardrails, summaries, key, spawning and soul |
 | `perm ls\|allow\|deny`, `policy check\|blocks\|block\|unblock\|instead\|reset\|approvals\|timeout\|plans` | Questions that wait, blocked commands, approvals ahead of time, time limits |
 | `skills …`, `decision …`, `media` | Skills on an agent's shelf; cards (plans, questions, skill requests) with `approve\|deny\|answer`; converters of this Mac |

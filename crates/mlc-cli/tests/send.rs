@@ -99,7 +99,8 @@ async fn a_message_to_an_agent_that_is_off_is_not_called_sent() {
     assert!(code == 3 && v["delivered"] == false && v["message"]["id"].is_string() && v["route"]["type"] == "unavailable", "{code} {v}");
     // Of two, the one that is off is named, and the other one has it.
     let (code, out, err) = send(&["send", "demo/#general", "@ann @bob look at this"]).await;
-    assert!(code == 3 && out.starts_with("sent to demo/#general") && err.contains("bob is offline") && !err.contains("ann"), "{code} {out} {err}");
+    assert!(code == 3 && out.starts_with("sent to demo/#general") && err.contains("bob is offline"), "{code} {out} {err}");
+    assert!(!err.contains("ann is offline") && err.contains("ann got this message and answers in its own room: mlc tail -f @ann"), "{err}");
     // Nobody has that name, and nobody lives there.
     let (code, _, err) = send(&["send", "demo/#general", "@bbo thanks"]).await;
     assert!(code == 3 && err.contains("No agent called @bbo in demo"), "{code} {err}");
@@ -112,6 +113,15 @@ async fn a_message_to_an_agent_that_is_off_is_not_called_sent() {
     assert_eq!(code, 0);
     let (code, out, err) = send(&["send", "@bob", "are you there?"]).await;
     assert!(code == 0 && out.starts_with("sent to demo/#bob") && err.is_empty(), "{code} {out} {err}");
+    // A name in the text sends it to that agent alone, also out of another agent's room. Both are said, and nothing waits
+    // for an answer that cannot come (it waited for ten minutes).
+    let (code, out, err) = send(&["send", "@bob", "--wait", "give your notes to @ann"]).await;
+    assert!(code == 0 && out.starts_with("sent to demo/#bob (msg_"), "{code} {out} {err}");
+    assert!(err.contains("ann got this message and answers in its own room"), "{err}");
+    assert!(err.contains("bob did not") && err.contains("without the @"), "{err}");
+    // With both named, the one who lives there answers there.
+    let (code, out, err) = send(&["send", "@bob", "--wait", "@bob @ann hello"]).await;
+    assert!(code == 0 && out.contains("echo:") && err.contains("ann got this message") && !err.contains("bob did not"), "{code} {out} {err}");
     // One that was let go does not come back that way.
     c.call(Request::FireAgent { agent: bob.id, reason: None }).await.unwrap();
     let (code, _, err) = send(&["send", "demo/#general", "@bob come back"]).await;
