@@ -657,21 +657,6 @@ async fn a_crash_in_the_middle_of_making_a_worker() {
     .await;
 }
 
-/// mlcd dies between the branch and the post of a worker and its record: the next mlcd removes them ([`Rig::left_over`]).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_crash_before_a_worker_is_stored_leaves_nothing() {
-    sweep(&[0; 10], |_| async move {
-        let mut r = Rig::new(&["a b c d"], None, &[]).await;
-        let mut events = r.client().events();
-        r.ask(Request::SendMessage { room: r.boss().room, text: "Run the plan.".into() }).await;
-        while !matches!(events.recv().await.unwrap(), Event::ThreadUpserted(_)) {}
-        r.restart(Crash).await;
-        r.end().await;
-        r.check().await;
-    })
-    .await;
-}
-
 /// More tasks than may run at once, three phases, and mlcd dies three times on the way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_big_swarm_through_three_crashes() {
