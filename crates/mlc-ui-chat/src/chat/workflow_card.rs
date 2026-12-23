@@ -431,11 +431,11 @@ impl ChatWidget {
         let wait = w.waiting.as_ref()?;
         // Said by the lines of their own: a pause, and a task the owner has to decide.
         let asked = |a: Option<AgentId>| w.tasks().any(|t| t.ask.as_ref().is_some_and(|x| x.owner) && (a.is_none() || t.agent == a));
-        if wait.kind == WaitKind::Paused && w.paused.is_some() || wait.kind == WaitKind::Owner && asked(wait.agent) {
+        if wait.kind == WaitKind::Paused && w.paused.is_some() || wait.kind == WaitKind::Owner && wait.merge.is_none() && asked(wait.agent) {
             return None;
         }
-        // A merge is settled by the agent of this chat; the rest is in the worker's room.
-        let room = if wait.kind == WaitKind::Merge { None } else { self.other_room(wait.agent, cx) };
+        // A merge is settled by the agent of this chat (or, left undecided, by the owner); the rest is in the worker's room.
+        let room = if wait.kind == WaitKind::Merge || wait.merge.is_some() { None } else { self.other_room(wait.agent, cx) };
         let (icon, warn) = match wait.kind {
             WaitKind::Merge => (icons::BRANCH, false),
             WaitKind::Plan | WaitKind::Room => (icons::CLOCK, false),

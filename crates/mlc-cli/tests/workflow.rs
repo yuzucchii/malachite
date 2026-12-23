@@ -186,6 +186,13 @@ async fn show_says_what_the_card_shows() {
     let (_, out, _) = mlc(dir.path(), &["show", "wf_big", "--all"]).await;
     assert!(out.contains("handler-3  done") && out.contains("check-handler-1  done") && !out.contains("--all shows"), "{out}");
 
+    // A merge its agent left undecided is the owner's now: said beside the question about a task, with where it is.
+    let text = "Merging @api into your branch needs a decision on 1 file.";
+    w.w.lock().unwrap().waiting = Some(WorkflowWait { kind: WaitKind::Owner, text: text.into(), merge: Some("m1".into()), agent: Some(AgentId::new()), since_ms: now_ms() });
+    let (_, out, _) = mlc(dir.path(), &["show", "wf_big"]).await;
+    assert!(out.contains("needs you: handler-24 ") && out.contains(&format!("waiting: {text}\n  see the files with `mlc merge`\n")), "{out}");
+    w.w.lock().unwrap().waiting = None;
+
     // Paused by its budget: what helps is said, and `ls` says it too.
     w.w.lock().unwrap().paused = Some(WorkflowPause { by: PausedBy::Budget, why: "It has cost $50.".into(), since_ms: now_ms() });
     let (_, out, _) = mlc(dir.path(), &["show", "wf_big"]).await;

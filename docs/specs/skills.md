@@ -674,7 +674,7 @@ shown as plain text or `CodeBlock`, never as markdown links or HTML.
 * **Plan card** (`DecisionKind::Plan`): header "Plan", goal, numbered steps with tool/file chips, a "Uses the network"
   chip. Buttons: **Approve**, **Edit** (the steps become editable text rows: add, remove, reorder; **Send edits**
   approves with `edited_plan`), **Reject** (an optional reason field). Resolved: a one-line badge (Approved, Approved
-  with changes, Rejected: reason). Pending cards also sit above the composer (like `render_merges`) so they are visible
+  with changes, Rejected: reason). Pending cards also sit above the composer (`ChatWidget::render_waiting`) so they are visible
   when scrolled away; at most 3 shown, "+N more".
 * **Question card** (`Form`): one row per question: choice = radio list (the kit lacks radio: draw it as selectable
   rows), multi = checkbox rows, yes_no = two buttons or a switch, text = `TextInput`, number = `TextInput` with numeric

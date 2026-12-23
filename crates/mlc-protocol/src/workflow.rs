@@ -927,7 +927,8 @@ pub struct WorkflowWait {
     pub kind: WaitKind,
     /// One sentence: "Merging @api into your branch needs a decision on 2 files."
     pub text: String,
-    /// [`WaitKind::Merge`]: the pending merge (`Request::Conflicts`).
+    /// The pending merge it is about (`Request::Conflicts`): its agent settles it, or the owner ([`WaitKind::Owner`]) when
+    /// the agent left it undecided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<String>,
     /// The worker it is about, if one.

@@ -73,3 +73,35 @@ fn what_the_card_says_can_be_copied(cx: &mut TestAppContext) {
     clicks(cx, at, 3);
     assert_eq!(copied(cx), why);
 }
+
+/// A question about a task is said by its own line, and by no second one. A merge the agent left undecided is another
+/// matter, even when it is about the same worker: both are there.
+#[gpui::test]
+fn a_merge_for_the_owner_is_said_beside_a_question(cx: &mut TestAppContext) {
+    let (store, stage) = start(cx);
+    let atlas = agent(&store, cx, "Atlas");
+    let cx = dock::<ChatWidget>(cx, crate::CHAT_KIND, json!({ "room": atlas.room }), 1000., 800.).cx;
+    pump(cx, |cx| store.read_with(cx, |s, _| s.workflows.loaded && s.history(atlas.room).is_some_and(|h| h.load == LoadState::Loaded)));
+    refresh(cx);
+    let worker = AgentId::new();
+    let ask = TaskAsk { fault: TaskFault::CheckFailed, why: "two agents failed at it".into(), owner: true, since_ms: now_ms() };
+    let task = TaskStatus { name: "api".into(), goal: "it answers".into(), agent: Some(worker), state: TaskState::Failed { error: "a test fails".into() }, ask: Some(ask), ..Default::default() };
+    let wait = |merge: Option<&str>| WorkflowWait { kind: WaitKind::Owner, text: "Something waits for you.".into(), merge: merge.map(Into::into), agent: Some(worker), since_ms: now_ms() };
+    for (merge, shown) in [(None, false), (Some("m1"), true)] {
+        stage.mock.emit(Event::WorkflowChanged(WorkflowStatus {
+            id: "wf_asks".into(),
+            name: "asks".into(),
+            category: atlas.category,
+            owner: Some(atlas.id),
+            state: WorkflowState::Running,
+            phases: vec![PhaseStatus { name: "build".into(), goal: "all of it".into(), state: PhaseState::Running, tasks: vec![task.clone()] }],
+            waiting: Some(wait(merge)),
+            created_ms: now_ms(),
+            ..Default::default()
+        }));
+        cx.run_until_parked();
+        refresh(cx);
+        assert!(cx.debug_bounds("chat-workflow-asks").is_some(), "the task");
+        assert_eq!(cx.debug_bounds("chat-workflow-waiting").is_some(), shown, "{merge:?}");
+    }
+}

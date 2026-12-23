@@ -342,10 +342,11 @@ fn show_text(w: &WorkflowStatus, by: &str, all: bool, now: Millis) -> String {
         s.push_str(&dim(&format!("  mlc workflow {how}\n")));
     }
     // A pause and a question to the owner have their lines above.
-    let said = |k: WaitKind| k == WaitKind::Paused && w.paused.is_some() || k == WaitKind::Owner && !asks.is_empty();
-    if let Some(wait) = w.waiting.as_ref().filter(|x| running && !said(x.kind)) {
+    let said = |x: &WorkflowWait| x.kind == WaitKind::Paused && w.paused.is_some() || x.kind == WaitKind::Owner && x.merge.is_none() && !asks.is_empty();
+    if let Some(wait) = w.waiting.as_ref().filter(|x| running && !said(x)) {
         s.push_str(&format!("{} {}\n", yellow("waiting:"), one_line(&wait.text)));
-        if wait.kind == WaitKind::Merge {
+        // Its agent settles it, and in the end the owner: there is no other place for it.
+        if wait.merge.is_some() {
             s.push_str(&dim("  see the files with `mlc merge`\n"));
         }
     }
