@@ -320,6 +320,7 @@ As built:
 * Text attachments delivered in a message share 24,000 characters (each keeps at least 4,000).
 * Files: an attachment is marked for its category by an empty file `<data>/attachments/categories/<cat>/<64hex>`.
   Claude Code's copies are `<12hex>-<name>` in the inbox folder above (mode 0700), swept after 30 days.
+  Folders `from-<sender>-<n>` beside them are files other agents sent (agentic-ui.md, "Files between agents"); they stay.
 * Perception: `osascript` runs under its own narrow Seatbelt profile; every tool runs with
   `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and a 30 s timeout. The cache is `<data>/perceive/cache/<2hex>/<64hex>.json`,
   at most 256 MB, entries up to 4 MB, kept 30 days, collected every 10 minutes. The daemon cleans extracted text;

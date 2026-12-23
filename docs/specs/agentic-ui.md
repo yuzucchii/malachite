@@ -15,7 +15,10 @@ and the VCS work (`docs/ROADMAP.md`).
   - Sub-zero's lease model still applies (owner decision): after 10 idle minutes the `claude -p` process is
     stopped, and the next mention resumes it with `--resume`. The agent stays *online*; only its process is
     released.
-- **"Errors → error state"** maps to `AgentState::Failed`. `/agent on` retries.
+- **"Errors → error state"** maps to `AgentState::Failed`. `/agent on` retries, and so does the next message to the
+  agent, from a person or from an agent that may write to it (owner's ruling, DECISIONS 404): its next turn is the
+  retry. When mlcd was restarted since and no actor runs, one is started for the message; if that fails, a notice in
+  the room says why and the message is kept until the agent is back. Whoever was let go takes nothing.
 - **Part 2 (Chordinator):**
   - It's a built-in agent created on boot in **every category** (owner decision: one per project).
   - Its prompt lives in `$MLC_HOME/agents/chordinator.md` and the routing rule in `$MLC_HOME/routing.toml`.
@@ -155,6 +158,34 @@ the system category is off).
   Rust highlighter is linear on unclosed `#[` (`unclosed_constructs_stay_linear`); markdown code blocks are
   highlighted at parse time (`code_blocks_are_highlighted_once_when_parsed`).
 - Attachment-only messages get "Copy message" (copies the names; `attachment_only_messages_copy_their_names`).
+
+## Files between agents (DECISIONS 405; capability `files.send.v1`)
+
+Tool `send_files {to, paths, text}` (`mlc_protocol::SendFilesInput`; the tool in `mlc-agent/src/tools/send_files.rs`,
+the work in `mlc-daemon/src/send_files.rs`), for chat agents and Claude Code: files or whole folders for any agent of
+the project, with a line of text. No question to the owner, no commit, no merge. The Chordinator has no files and no
+such tool, but can receive.
+
+- **What goes.** 1 to 64 paths of the sender's working copy or its own inbox, at most 10,000 files in all. Links are
+  followed first and the place they lead to is judged. A path the agent names that lies outside, in `.git`, in the
+  skill shelves or in a credential location (`.ssh`, `.aws`, `.gnupg`, …) refuses the call; inside a folder such an
+  entry, a link to a folder and a special file are left out and listed in the answer (`.git` silently). The open file is
+  checked again before it is copied.
+- **Where to.** A new folder `from-<sender>-<n>` in the receiver's inbox (`<data>/categories/<cat>/inbox/<agent>/`):
+  its own copies, writable, cloned with `fclonefileat` so that they take no space on APFS (a plain copy elsewhere). All
+  arrive or none. They stay as long as the agent and go with it (`RemoveAgent`); the 30-day sweep takes only the copies
+  of attachments.
+- **How it is told.** A message in the receiver's room, written as the sender: the text and `Part::FilesSent`. Its
+  model reads the text, who sent them, the folder and up to 20 names (`SentFiles::note`). Delivery is that of any
+  message: a busy agent reads it next, one at a limit when that ends, one in error is brought back, one that is off
+  finds it when it is turned on (files turn nobody on), and one written to while mlcd is quiesced at `Resume`. A
+  receiver that cannot open paths (an image model, a model without tools, the Chordinator) gets the files with the
+  message, at most 8.
+- **Limits.** The forward limit between two agents counts them (6 in 2 minutes) and so does the one for posts of a
+  workflow's workers, whose posts wake nobody.
+- **In the chat.** One quiet line on both sides, "rigger sent 12 files to painter" (`mlc-ui-chat/src/chat/sent_files.rs`):
+  a click shows them in Finder and opens nothing.
+- Tests: `crates/mlc-daemon/tests/send_files.rs`, the line in `chat/sent_files.rs`.
 
 ## Spec (verbatim)
 
