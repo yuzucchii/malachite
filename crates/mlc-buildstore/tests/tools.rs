@@ -85,7 +85,8 @@ impl Try {
         for (folder, _) in &packed {
             assert!(store.unpack(folder, 4).unwrap().is_some());
         }
-        assert_eq!(changes(&before, &times()), [PathBuf::new(); 0], "out of the store as it was");
+        let not_same = changes(&before, &times());
+        assert!(not_same.is_empty(), "out of the store as it was, but {not_same:?}");
         self.sh(build);
         // A log of every run has a name of its own.
         let log = |p: &PathBuf| !before.contains_key(p) && always.iter().any(|a| a.parent() == p.parent());
