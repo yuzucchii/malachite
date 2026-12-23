@@ -216,6 +216,7 @@ pub(super) fn forget(core: &Core, agent: AgentId) {
     let had = {
         let mut g = inner(core);
         g.seen.remove(&agent);
+        g.unpriced.remove(&agent);
         g.resuming.remove(&agent);
         let held = g.agents.remove(&agent).is_some();
         let parked = g.parked.remove(&agent).is_some() | g.later.remove(&agent).is_some();

@@ -505,6 +505,36 @@ async fn a_decision_of_the_owner_answers_no_other_question() {
     fx.daemon.shutdown().await;
 }
 
+/// While the orchestrator answers about one task, the agent of another says that the plan is wrong. It could not know that:
+/// its answer leaves that question open, and it is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_does_not_cover_what_came_after_the_question() {
+    let more = json!({"phases": [phase("p2", vec![task("more")])]});
+    let team = Team::new(
+        vec![
+            ("api", vec![finish("FAILED: there is no key for it.")]),
+            ("web", vec![write("web.txt", "web\n").after("web"), report(json!({"summary": "Wrote web.txt.", "replan": "Nobody writes more.txt, and web.txt is useless without it."}))]),
+            ("old", vec![write("old.txt", "old\n"), finish("Wrote old.txt.")]),
+            ("more", vec![write("more.txt", "more\n"), finish("Wrote more.txt.")]),
+        ],
+        vec![
+            ("Nobody writes more.txt", vec![call("steer_workflow", more)]),
+            ("needs you", vec![call("steer_workflow", json!({"decide": [{"task": "api", "do": "skip", "note": "It works without it."}]})).after("answer")]),
+        ],
+    );
+    let fx = project(team, &[]).await;
+    fx.start(unseen(vec![phase("p1", vec![task("api"), task("web")]), phase("p2", vec![task("old")])])).await.unwrap();
+    fx.when("the orchestrator is asked about api", |t| t.turns("boss") == 1).await;
+    fx.team.open("web");
+    fx.until("web calls the plan wrong", |w| w.task("web").unwrap().replan.is_some()).await;
+    fx.team.open("answer");
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, fx.on("boss", "more.txt").await.as_deref()), (WorkflowState::Done, Some("more\n")), "{report}");
+    assert_eq!(fx.team.turns("old"), 0, "the phase that was called wrong started: {report}");
+    assert_eq!(fx.told().await.iter().filter(|t| t.contains("needs you")).count(), 2);
+    fx.daemon.shutdown().await;
+}
+
 /// A phase that is written later starts its agents from the list of a task that is done and was never asked for one: that is
 /// refused with what to do, and not taken for a list without entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

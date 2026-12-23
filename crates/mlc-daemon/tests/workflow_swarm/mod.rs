@@ -6,7 +6,7 @@
 use futures::stream::BoxStream;
 use mlc_client::Client;
 use mlc_daemon::{Daemon, DaemonConfig, DaemonHandle};
-use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmResult, Role, StopReason};
+use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason};
 use mlc_protocol::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -23,14 +23,16 @@ pub const WAIT: Duration = Duration::from_secs(45);
 pub struct Step {
     /// It thinks until the test opens this gate.
     pub gate: Option<&'static str>,
+    /// Its provider does not answer until the test opens this gate.
+    pub down: Option<&'static str>,
     /// Tool calls (`$MERGE` in the arguments is the merge the message names), else `say` ends the turn.
     pub calls: Vec<(&'static str, Value)>,
     pub say: String,
 }
 
-pub fn calls(calls: Vec<(&'static str, Value)>) -> Step { Step { gate: None, calls, say: String::new() } }
+pub fn calls(calls: Vec<(&'static str, Value)>) -> Step { Step { gate: None, down: None, calls, say: String::new() } }
 pub fn call(name: &'static str, args: Value) -> Step { calls(vec![(name, args)]) }
-pub fn say(text: &str) -> Step { Step { gate: None, calls: Vec::new(), say: text.into() } }
+pub fn say(text: &str) -> Step { Step { gate: None, down: None, calls: Vec::new(), say: text.into() } }
 pub fn write(path: &str, content: &str) -> Step { call("write_file", json!({"path": path, "content": content})) }
 /// Replace a file the agent has not read (`write_file` would refuse that).
 pub fn put(path: &str, content: &str) -> Step { bash(&format!("printf '%s\\n' '{}' > {path}", content.trim_end())) }
@@ -48,6 +50,11 @@ pub fn land() -> Step { call("finish_merge", json!({"merge": "$MERGE"})) }
 impl Step {
     pub fn after(mut self, gate: &'static str) -> Step {
         self.gate = Some(gate);
+        self
+    }
+
+    pub fn down_until(mut self, gate: &'static str) -> Step {
+        self.down = Some(gate);
         self
     }
 }
@@ -104,6 +111,11 @@ impl Team {
         Arc::new(Team { workers: workers.into_iter().collect(), boss, ..Team::default() })
     }
 
+    /// [`Team::new`], and a conflict goes to the orchestrator at once.
+    pub fn new_without_combining(workers: Vec<(&'static str, Vec<Step>)>, boss: Vec<(&'static str, Vec<Step>)>) -> Arc<Team> {
+        Arc::new(Team { workers: workers.into_iter().collect(), boss, combines: Some(0), ..Team::default() })
+    }
+
     pub fn ruled(rule: impl Fn(&str, usize, &str) -> Option<Step> + Send + Sync + 'static) -> Arc<Team> { Arc::new(Team { rule: Some(Box::new(rule)), ..Team::default() }) }
 
     /// [`Team::ruled`], and a conflict goes to the orchestrator at once.
@@ -132,7 +144,7 @@ impl Team {
 
     /// The task of the agent that got this brief: `api`, and `api#2` for the second agent of it.
     fn role(&self, brief: &str) -> Option<String> {
-        let line = brief.lines().find(|l| l.contains("Task from @boss (workflow"))?;
+        let line = brief.lines().find(|l| l.contains("Task from @") && l.contains(" (workflow"))?;
         let task = line.split("task \"").nth(1)?.split('"').next()?.to_string();
         let mut all = self.briefs.lock().unwrap();
         let of = all.entry(task.clone()).or_default();
@@ -206,6 +218,9 @@ impl ChatBackend for Model {
         while step.gate.is_some_and(|g| !self.0.is_open(g)) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        if step.down.is_some_and(|g| !self.0.is_open(g)) {
+            return Err(LlmError::Other("HTTP 503: the service is overloaded".into()));
+        }
         *self.0.played.lock().unwrap().entry(who).or_default() += 1;
         let mut out: Vec<ChatEvent> = Vec::new();
         let stop = if step.calls.is_empty() { StopReason::EndTurn } else { StopReason::ToolUse };
@@ -264,6 +279,7 @@ pub fn config(dir: &std::path::Path, team: &Arc<Team>) -> DaemonConfig {
     cfg.swarm.gather = ms(300);
     cfg.swarm.not_merged = [ms(200), ms(400)];
     cfg.swarm.owner_turn = ms(500);
+    cfg.swarm.probe_after_ms = |_| 300;
     cfg.swarm.combines = team.combines.unwrap_or(cfg.swarm.combines);
     cfg.claude_binary = Some(dir.join("no-claude-here"));
     if let Some(f) = TWEAK.get() {

@@ -47,18 +47,15 @@ pub(super) struct Mind {
 
 // ───────────────────────────────── standing still ─────────────────────────────────
 
-/// The workflow stands still from now on. `why`: one sentence for people. The owner's own pause takes the place of another
-/// one (it does not end by itself), nothing takes the place of the owner's.
+/// The workflow stands still from now on. `why`: one sentence for people. The owner's own pause takes the place of the one
+/// that ends by itself (the disk's); every other one waits for him already, and says what it needs.
 pub(super) fn pause(core: &Core, live: &Live, by: PausedBy, why: &str) {
     let new = live.change(core, |r| {
-        let old = r.status.paused.as_ref().map(|p| p.by);
-        if r.cancelling || r.status.state.is_finished() || old == Some(by) || old == Some(PausedBy::Owner) {
+        let stays = r.status.paused.as_ref().is_some_and(|p| p.by != PausedBy::Disk || by != PausedBy::Owner);
+        if r.cancelling || r.status.state.is_finished() || stays {
             return false;
         }
-        let since_ms = now_ms();
-        r.status.paused = Some(WorkflowPause { by, why: why.to_string(), since_ms });
-        r.status.waiting = Some(WorkflowWait { kind: WaitKind::Paused, text: why.to_string(), merge: None, agent: None, since_ms });
-        r.status.pace = None;
+        stand_still(r, by, why);
         true
     });
     if new {
@@ -66,6 +63,14 @@ pub(super) fn pause(core: &Core, live: &Live, by: PausedBy, why: &str) {
         cut(core, live, |_, _| true);
         live.wake.notify_one();
     }
+}
+
+/// It stands still for this. Since when does not change when one pause takes the place of another.
+fn stand_still(r: &mut Record, by: PausedBy, why: &str) {
+    let since_ms = r.status.paused.as_ref().map_or_else(now_ms, |p| p.since_ms);
+    r.status.paused = Some(WorkflowPause { by, why: why.to_string(), since_ms });
+    r.status.waiting = Some(WorkflowWait { kind: WaitKind::Paused, text: why.to_string(), merge: None, agent: None, since_ms });
+    r.status.pace = None;
 }
 
 /// Cut the turns of the agents that work. `which`: the agent's run, and the message its turn answers. True: there was one.
@@ -139,22 +144,48 @@ fn end(core: &Core, live: &Live) {
 
 /// Does it have to pause for what it cost, or for the disk?
 pub(super) fn check(core: &Core, live: &Live, mem: &mut Mem) -> Step {
-    if let Some(free) = core.cfg.mac.disk_free(&core.cfg.data_dir).filter(|f| *f < DISK_FULL) {
-        pause(core, live, PausedBy::Disk, &format!("Only {} GB of the disk are free. It goes on by itself when there are more than {}.", free / GB, DISK_ROOM / GB));
+    if let Some((_, why)) = disk_full(core) {
+        pause(core, live, PausedBy::Disk, &why);
         return Step::Changed;
     }
     if let Some(left) = mem.pause.added_up.map(|at| ADD_UP.saturating_sub(at.elapsed())).filter(|l| !l.is_zero()) {
         return Step::Soon(left);
     }
     add_up(core, live, &mut mem.pause);
-    let (spent, budget) = live.read(|r| (r.status.spend.micro_usd, r.status.budget_micro_usd));
-    match budget {
-        Some(b) if spent >= b => {
-            pause(core, live, PausedBy::Budget, &format!("It has cost {}, and it may cost {}.", format_usd(spent), format_usd(b)));
+    not_counted(core, live);
+    match live.read(over_budget) {
+        Some((_, why)) => {
+            pause(core, live, PausedBy::Budget, &why);
             Step::Changed
         }
-        _ => Step::Idle,
+        None => Step::Idle,
     }
+}
+
+/// A budget over agents whose price nobody told stops nothing: that is said, once.
+fn not_counted(core: &Core, live: &Live) {
+    let note = live.read(|r| {
+        let model = r.status.worker_model.as_deref().unwrap_or("the workers' model");
+        let note = format!("What {model} costs is not known, so its work is not in the sum, and the budget cannot stop it.");
+        let new = r.status.budget_micro_usd.is_some() && !r.status.notes.contains(&note) && r.runs.values().any(|x| crate::usage::unpriced(core, x.agent));
+        new.then_some(note)
+    });
+    if let Some(note) = note {
+        live.change(core, |r| r.status.notes.push(note));
+    }
+}
+
+/// The disk is nearly full: how much is free, and why the workflow stands still for that.
+fn disk_full(core: &Core) -> Option<(u64, String)> {
+    let free = core.cfg.mac.disk_free(&core.cfg.data_dir).filter(|f| *f < DISK_FULL)? / GB;
+    Some((free, format!("Only {free} GB of the disk are free. It goes on by itself when there are more than {}.", DISK_ROOM / GB)))
+}
+
+/// It has cost what it may: what it may, and why it stands still for that.
+fn over_budget(r: &Record) -> Option<(u64, String)> {
+    let spent = r.status.spend.micro_usd;
+    let budget = r.status.budget_micro_usd.filter(|b| spent >= *b)?;
+    Some((budget, format!("It has cost {}, and it may cost {}.", format_usd(spent), format_usd(budget))))
 }
 
 /// What all agents of the workflow have used, replaced ones too. It never goes down: an agent that is removed has cost what
@@ -218,16 +249,20 @@ pub(crate) fn act(core: &Core, live: &Live, action: WorkflowAction) -> RpcResult
     }
 }
 
+/// What keeps it from going on is what it is paused for from then on: the owner is shown what helps, and one that waits for
+/// room on the disk goes on by itself.
 fn resume(core: &Core, live: &Live) -> RpcResult<()> {
-    let (paused, spent, budget) = live.read(|r| (r.status.paused.is_some(), r.status.spend.micro_usd, r.status.budget_micro_usd));
-    if !paused {
+    if live.read(|r| r.status.paused.is_none()) {
         return Ok(());
     }
-    if let Some(b) = budget.filter(|b| spent >= *b) {
-        return Err(conflict(format!("it has cost {} and may cost {}: raise its budget or take the limit away, then it goes on", format_usd(spent), format_usd(b))));
+    if let Some((budget, why)) = live.read(over_budget) {
+        live.change(core, |r| stand_still(r, PausedBy::Budget, &why));
+        let spent = live.read(|r| r.status.spend.micro_usd);
+        return Err(conflict(format!("it has cost {} and may cost {}: raise its budget or take the limit away, then it goes on", format_usd(spent), format_usd(budget))));
     }
-    if let Some(free) = core.cfg.mac.disk_free(&core.cfg.data_dir).filter(|f| *f < DISK_FULL) {
-        return Err(conflict(format!("only {} GB of the disk are free, and builds fill it fast: make room first (it goes on by itself above {})", free / GB, DISK_ROOM / GB)));
+    if let Some((free, why)) = disk_full(core) {
+        live.change(core, |r| stand_still(r, PausedBy::Disk, &why));
+        return Err(conflict(format!("only {free} GB of the disk are free, and builds fill it fast: make room first (it goes on by itself above {})", DISK_ROOM / GB)));
     }
     tracing::info!("workflow {} goes on after its pause", live.id);
     end(core, live);
@@ -254,7 +289,11 @@ fn limits(core: &Core, live: &Live, at_once: Option<u8>, budget: Option<Option<u
         }
     });
     if budget.is_some() && live.read(|r| r.status.paused.as_ref().is_some_and(|p| p.by == PausedBy::Budget)) {
-        return resume(core, live);
+        match disk_full(core) {
+            // The budget is changed, and that is what was asked for. It goes on by itself when there is room.
+            Some((_, why)) => live.change(core, |r| stand_still(r, PausedBy::Disk, &why)),
+            None => end(core, live),
+        }
     }
     live.wake.notify_one();
     Ok(())

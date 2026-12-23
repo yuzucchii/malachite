@@ -947,6 +947,13 @@ async fn steer(core: &Arc<Core>, id: Option<&str>, by: Option<AgentId>, change: 
         let mut next = r.clone();
         let done = |spec: &mut WorkflowSpec, status: &mut WorkflowStatus| if by.is_some() { change.apply(spec, status, &who, now_ms()) } else { change.decide(spec, status, &who, now_ms()) };
         next.replan(done).map_err(RpcError::bad_request)?;
+        // Its answer is about what it was told. What an agent says meanwhile about the plan is still to be asked.
+        let told = |t: &str| r.asked.as_ref().is_some_and(|a| a.delivered && a.replan.iter().any(|x| x == t));
+        for t in r.status.tasks().filter(|t| t.replan.is_some() && !told(&t.name)) {
+            if let Some(row) = next.status.task_mut(&t.name) {
+                row.replan = t.replan.clone();
+            }
+        }
         // (Not a list that had its place before: `count_out` says what became of it.)
         if let Some((t, from)) = next.missing_list().filter(|_| change.phases.is_some()) {
             return Err(RpcError::bad_request(format!("task \"{t}\": `each_from` names `{from}`, which is done and gave no list, because nobody asked it for one. Write the entries yourself into `each`.")));

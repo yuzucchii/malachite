@@ -40,12 +40,15 @@ pub(super) struct Mind {
     /// The turn in which it answered: what it decided does not wait for the end of that turn.
     answered: Option<u64>,
     /// Times it was brought back after an error since its last good turn, and when the next one is.
-    tries: u32,
+    pub(super) tries: u32,
     next: Option<Instant>,
     /// Its last turn ended with an error.
     failed: bool,
     /// That was its provider, which did not answer: it did not leave the question open.
     excused: bool,
+    /// The same for the merge it decides, and that merge with the last reminder of it (`land.rs`).
+    pub(super) merge_excused: bool,
+    pub(super) merge_told: Option<(String, MessageId)>,
     /// The question is the owner's since this turn of it. After another one (the owner told it something) it is reminded once.
     over: Option<u64>,
 }
@@ -175,9 +178,14 @@ async fn ask(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, q:
             if !std::mem::take(&mut mem.ask.failed) {
                 mem.ask.tries = 0;
             }
-            if std::mem::take(&mut mem.ask.excused) {
-                choose(core, live, q, asked.nudges);
-            } else if asked.nudges < MAX_NUDGES {
+            if mem.ask.excused {
+                // The same message once more: an outage of hours leaves one in its room, not one for each try.
+                core.dispatched.release(id, owner.id);
+                let next = bring(core, live, mem, owner, q).await;
+                mem.ask.excused = !core.dispatched.has(id, owner.id);
+                return next;
+            }
+            if asked.nudges < MAX_NUDGES {
                 choose(core, live, q, asked.nudges + 1);
             } else {
                 to_the_owner(core, live, owner, q);
@@ -270,7 +278,7 @@ pub(super) fn given(core: &Core, mem: &Mem, owner: &AgentInfo, id: MessageId) ->
 fn at_rest(core: &Core, owner: &AgentInfo) -> bool { core.agent_rt(owner.id).is_some_and(|rt| rt.handle.is_alive() && rt.handle.at_rest() && rt.handle.info().state.lifecycle() == Lifecycle::OnlineIdle) }
 
 /// Can the orchestrator be told something now? One that is off is brought back. `Err`: not yet.
-async fn reach(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo) -> Result<(), Step> {
+pub(super) async fn reach(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo) -> Result<(), Step> {
     let who = at_name(&owner.spec.name);
     let wait = |mem: &mut Mem, kind: WaitKind, text: String| mem.waits.push(Wait { kind, text, agent: None, merge: None, account: false });
     if closing(core) || crate::quiesce::is_quiesced(core) {
@@ -304,6 +312,7 @@ async fn reach(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo) 
     let provider = error.is_some_and(|e| trouble_of(e) == Trouble::Provider);
     mem.ask.failed |= error.is_some();
     mem.ask.excused |= provider;
+    mem.ask.merge_excused |= provider;
     if mem.ask.next.is_none() && (provider || mem.ask.tries > 0) {
         let after = (core.cfg.swarm.probe_after_ms)(mem.ask.tries.saturating_sub(u32::from(!provider)));
         mem.ask.next = Some(Instant::now() + Duration::from_millis(after));

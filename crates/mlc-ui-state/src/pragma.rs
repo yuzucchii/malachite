@@ -87,6 +87,9 @@ impl StoreState {
         };
         let checked = if s.review_rounds > 0 { ", fresh agents that check the work included" } else { "" };
         let paid = match s.budget_micro_usd {
+            Some(b) if provider.uses_api_keys() && price.is_none() => {
+                format!("A workflow pauses at {} (Settings) only if {} says what each answer costs", usd(b as f64 / 1e6), provider.display_name())
+            }
             Some(b) => format!("On API keys a workflow pauses at {} (Settings)", usd(b as f64 / 1e6)),
             None => "On API keys no budget stops a workflow (Settings)".to_string(),
         };

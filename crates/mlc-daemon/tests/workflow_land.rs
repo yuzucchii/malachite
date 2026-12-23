@@ -205,3 +205,25 @@ async fn one_that_cannot_combine_asks_and_leaves_no_merge_open() {
     assert_eq!(conflicts(&fx.told_to("right").await), 1);
     fx.daemon.shutdown().await;
 }
+
+/// The orchestrator's provider does not answer while a merge waits for it. That is not a reminder it ignored: it is told once
+/// more when its provider is back, decides, and the owner is never asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_of_the_orchestrator_does_not_hand_its_merge_to_the_owner() {
+    let decides = || vec![pick("shared.txt", "incoming").down_until("back"), land()];
+    let team = Team::new_without_combining(left_then_right(vec![]), vec![(REMINDER, decides()), (NOTICE, decides())]);
+    let fx = started(team, &[], plan(vec![phase("p1", vec![task("left"), task("right")])])).await;
+    fx.until("left is merged", |w| w.task("left").unwrap().is_done()).await;
+    fx.team.open("right");
+    // More tries than there are reminders.
+    fx.when("its provider is asked again and again", |t| t.turns("boss") >= 5).await;
+    let w = fx.until("it is said why nothing moves", |w| w.waiting.as_ref().is_some_and(|x| x.kind == WaitKind::Provider)).await;
+    assert_eq!(w.waiting.unwrap().text, "@boss has to answer, and its provider does not: it is tried again by itself.");
+    fx.team.open("back");
+    let (w, report) = fx.ended().await;
+    assert_eq!(w.state, WorkflowState::Done, "{report}");
+    assert_eq!(fx.on("boss", "shared.txt").await.as_deref(), Some("right\n"));
+    let told = fx.told().await;
+    assert_eq!((told.iter().filter(|t| t.contains(NOTICE)).count(), told.iter().filter(|t| t.contains(REMINDER)).count()), (1, 1), "{told:#?}");
+    fx.daemon.shutdown().await;
+}

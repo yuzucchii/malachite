@@ -565,11 +565,12 @@ pub(super) fn hand(core: &Arc<Core>, live: &Live, owner: &AgentInfo, task: &str,
     given
 }
 
-/// Say something to an agent in its room, as the system, and start its turn on it.
-pub(super) fn say(core: &Core, info: &AgentInfo, words: &str) -> bool {
+/// Say something to an agent in its room, as the system, and start its turn on it. The message.
+pub(super) fn say(core: &Core, info: &AgentInfo, words: &str) -> MessageId {
     let msg = crate::agents::text_message(info.category, info.room, Author::System, words);
     core.publish(Event::MessageCreated(msg.clone()));
-    core.deliver(info, &msg, words, MentionRole::Routed, Vec::new(), Vec::new())
+    core.deliver(info, &msg, words, MentionRole::Routed, Vec::new(), Vec::new());
+    msg.id
 }
 
 /// A worker that is back goes on: with what it was owed, its task if it never began, else a word to go on.

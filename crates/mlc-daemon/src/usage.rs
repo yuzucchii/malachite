@@ -94,6 +94,8 @@ struct Inner {
     slots: HashMap<ProviderId, String>,
     /// What the last `AgentUpserted` of each agent said.
     seen: HashMap<AgentId, Seen>,
+    /// Agents that used tokens on an API key whose price nobody told: their dollars are missing in every sum.
+    unpriced: HashSet<AgentId>,
     /// Turns and tokens for the timer task to book.
     pending: VecDeque<Pending>,
     caps: Option<SpendCaps>,
@@ -186,6 +188,9 @@ fn pinned_key(info: &AgentInfo, provider: &ProviderId) -> Option<String> {
 /// Tell clients about an agent's new meta (hold, spend).
 fn publish_agent(core: &Core, agent: AgentId) { core.publish_meta(agent) }
 
+/// It used tokens on an API key, and what they cost is not known (since mlcd started).
+pub(crate) fn unpriced(core: &Core, agent: AgentId) -> bool { inner(core).unpriced.contains(&agent) }
+
 fn agent_exists(core: &Core, agent: AgentId) -> bool { matches!(core.store.get_agent(agent), Ok(Some(_))) }
 
 // ───────────────────────────────── observing agents ─────────────────────────────────
@@ -262,8 +267,10 @@ async fn book_pending(core: &Arc<Core>) {
                 if let Some(r) = report {
                     core.publish(Event::UsageChanged(r));
                 }
-                if let Some(m) = micro.filter(|m| *m > 0) {
-                    add_spend(core, agent, m, true).await;
+                match micro {
+                    Some(0) => {}
+                    Some(m) => add_spend(core, agent, m, true).await,
+                    None => drop(inner(core).unpriced.insert(agent)),
                 }
             }
         }
@@ -342,8 +349,11 @@ pub(crate) async fn record_meter(core: &Arc<Core>, agent: AgentId, meter: UsageM
             if let Some(r) = report {
                 core.publish(Event::UsageChanged(r));
             }
-            if let Some((m, src)) = cost.filter(|c| c.0 > 0) {
-                add_spend(core, agent, m, src == CostSource::Estimate).await;
+            match cost {
+                Some((0, _)) => {}
+                Some((m, src)) => add_spend(core, agent, m, src == CostSource::Estimate).await,
+                None if !is_subscription(&provider) && input_tokens.saturating_add(output_tokens) > 0 => drop(inner(core).unpriced.insert(agent)),
+                None => {}
             }
         }
         UsageMeter::Windows { windows } => {

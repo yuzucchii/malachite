@@ -16,15 +16,16 @@
 
 use super::hands::{self, Off, failed, has_cards, online, say};
 use super::run::{BRIEF, Mem, SAFETY, SETTLE, Step, Wait, closing};
-use super::{Combining, LeftMerge, Live, Merging, Record, Run};
+use super::{Combining, LeftMerge, Live, Merging, Record, Run, ask};
 use crate::core::{Core, RpcResult, blocking, vcs_err};
 use crate::merges::{self, Brought, WorkerMerge};
 use crate::routing::at_name;
 use mlc_agent::swarm;
 use mlc_protocol::lifecycle::Lifecycle;
+use mlc_protocol::mention::MentionRole;
 use mlc_protocol::workflow::MAX_STATUS_TEXT;
 use mlc_protocol::workflow::clip;
-use mlc_protocol::workflow::faults::TaskFault;
+use mlc_protocol::workflow::faults::{TaskFault, Trouble, trouble_of};
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -555,6 +556,7 @@ fn reminder(workflow: &str, worker: &str, merge: &str, files: &[String]) -> Stri
 async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, r: &Record, m: &Merging) -> Look {
     match state_of(core, owner.category, &m.id).await {
         MergeState::Finished => {
+            mem.ask.tries = 0;
             live.change(core, |r| landed(r, &m.task, m.head));
             return Look::Again;
         }
@@ -579,15 +581,22 @@ async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
         n => format!("Merging {} into your branch needs a decision on {n} files.", at_name(&run.name)),
     };
     let wait = |kind: WaitKind, after: Duration| Look::Waits(Wait { kind, text: words.clone(), agent: Some(run.agent), merge: Some(shown.clone()), account: false }, after);
+    let state = core.effective_state(owner);
+    let down = matches!(&state, AgentState::Failed { error } if trouble_of(error) == Trouble::Provider);
     // It was told twice, or it asked: only the owner moves it now. When the owner has decided the last file it is told
     // once more, since finishing the merge is all that is left.
-    if asked || (m.nudges >= MAX_NUDGES && (!decided || m.told_decided)) {
+    if asked || (!down && !mem.ask.merge_excused && m.nudges >= MAX_NUDGES && (!decided || m.told_decided)) {
         return wait(WaitKind::Owner, SAFETY);
     }
     if crate::quiesce::is_quiesced(core) {
         return wait(WaitKind::Merge, SAFETY);
     }
-    match core.effective_state(owner).lifecycle() {
+    // Its provider does not answer: that is tried at its own pace, and nothing it was told counts as ignored.
+    if down {
+        let next = ask::reach(core, live, mem, owner).await;
+        return wait(WaitKind::Merge, if let Err(Step::Soon(d)) = next { d } else { BRIEF });
+    }
+    match state.lifecycle() {
         Lifecycle::Busy => return wait(WaitKind::Merge, SAFETY),
         Lifecycle::OnlineIdle => {
             let Some(rt) = core.agent_rt(owner.id) else { return wait(WaitKind::Merge, SETTLE) };
@@ -626,16 +635,24 @@ async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
     if closing(core) {
         return wait(WaitKind::Merge, SAFETY);
     }
+    mem.idle.remove(&owner.id);
+    let Ok(o) = core.agent_info(owner.id) else { return wait(WaitKind::Merge, SAFETY) };
+    // The same reminder once more, when an outage was in the way of it.
+    if std::mem::take(&mut mem.ask.merge_excused)
+        && let Some((_, id)) = mem.ask.merge_told.as_ref().filter(|(merge, _)| *merge == m.id)
+        && let Ok(Some(msg)) = core.store.get_message(*id)
+    {
+        core.dispatched.release(msg.id, o.id);
+        mem.ask.merge_excused = !core.deliver(&o, &msg, &msg.text(), MentionRole::Routed, Vec::new(), Vec::new());
+        return wait(WaitKind::Merge, if mem.ask.merge_excused { SETTLE } else { SAFETY });
+    }
     live.change(core, |r| {
         if let Some(m) = &mut r.merge {
             m.nudges = m.nudges.saturating_add(1);
             m.told_decided |= decided;
         }
     });
-    mem.idle.remove(&owner.id);
-    if let Ok(o) = core.agent_info(owner.id) {
-        say(core, &o, &reminder(&r.spec.name, &run.name, &shown, &files));
-    }
+    mem.ask.merge_told = Some((m.id.clone(), say(core, &o, &reminder(&r.spec.name, &run.name, &shown, &files))));
     wait(WaitKind::Merge, SAFETY)
 }
 
