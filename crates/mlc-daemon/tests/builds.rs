@@ -11,6 +11,7 @@ use mlc_protocol::buildstore::*;
 use mlc_protocol::*;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -148,6 +149,13 @@ impl Rig {
     /// The name and the state of the build in `kout`.
     async fn kout(&self) -> Option<(String, BuildState)> { self.ask(BuildsRequest::Status).await.builds.into_iter().find(|b| b.path.ends_with("kout")).map(|b| (b.language, b.state)) }
 
+    /// How often its room was told that a compressed build is gone.
+    async fn gone(&self) -> usize {
+        let Response::Messages(m) = self.c.call(Request::History { room: self.agent.room, before: None, limit: 500 }).await.unwrap() else { panic!() };
+        let line = "was damaged and could not be restored, so it is built again; packages in it are installed again. No work is lost.";
+        m.iter().filter(|m| m.author == Author::System && m.text().contains(line)).count()
+    }
+
     async fn set(&self, key: &str, value: Value) { self.c.call_ok(Request::SetSetting { key: key.into(), value }).await.unwrap(); }
 
     fn target(&self) -> PathBuf { self.daemon.data_dir().join("categories").join(self.cat.id.to_string()).join("target").join(self.agent.id.to_string()) }
@@ -195,7 +203,10 @@ async fn scenario(dir: &Path) {
         ("kc.sh", KC),
         ("Cargo.toml", "[package]\n"),
         ("web/package.json", "{}"),
-        (".gitignore", "/web/node_modules/\n/kout/\n"),
+        (".gitignore", "/web/node_modules/\n/kout/\n/py/build/\n/.venv/\n"),
+        ("skills/pads/SKILL.md", "---\nname: pads\ndescription: Lists the packages\n---\n# Pads\nRun the count command.\n"),
+        ("skills/pads/scripts/count.sh", "#!/bin/sh\n# List the packages\nls web/node_modules\n"),
+        ("py/setup.py", "from setuptools import setup\n"),
         // Not a build, whatever it is called: the project has it.
         ("lib/package.json", "{}"),
         ("lib/node_modules/ours/index.js", "module.exports = 'ours'\n"),
@@ -253,9 +264,15 @@ async fn scenario(dir: &Path) {
     assert!(!format!("{ws:?}").contains("node_modules"), "{ws:?}");
 
     // ── a command that needs no build leaves them packed ──
-    let out = r.bash("ls web && cat Cargo.toml").await;
+    let out = r.bash("ls lib && cat Cargo.toml").await;
     assert!(out.contains("package.json"), "{out}");
+    // A list says what is there, compressed or not.
+    let out = r.turn(&[("list_dir", json!({"path": "web"}))]).await.remove(0);
+    assert!(out.starts_with("node_modules/\npackage.json"), "{out}");
     assert_eq!(packed(&r.ask(BuildsRequest::Status).await).len(), 2);
+    let out = r.bash("ls web").await;
+    assert!(out.contains("node_modules"), "{out}");
+    assert_eq!(packed(&r.ask(BuildsRequest::Status).await), ["rust"], "only the one that is shown");
 
     // ── the next one that may need them finds everything, and does nothing again ──
     let out = r.bash("sh build.sh").await;
@@ -268,6 +285,36 @@ async fn scenario(dir: &Path) {
     let out = r.turn(&[("read_file", json!({"path": "web/node_modules/left-pad/index.js"}))]).await.remove(0);
     assert!(out.contains("module.exports = 1"), "{out}");
     assert!(r.packages().exists() && !r.target().join("debug").exists(), "only the folder it looked into");
+    std::fs::write(r.packages().join("left-pad/a.png"), b"\x89PNG\r\n\x1a\n and so on").unwrap();
+    let plan = json!({"skill": "pads", "goal": "see the packages", "steps": [{"what": "run count", "tools": ["skill_run:count"]}]});
+    let out = r.turn(&[("skill_install", json!({"source": "skills/pads"})), ("skill_load", json!({"name": "pads"})), ("submit_plan", plan)]).await;
+    assert!(out[2].contains("loaded"), "{out:?}");
+    let picture = "web/node_modules/left-pad/a.png";
+    for (tool, input, says) in [
+        ("send_media", json!({"path": picture}), "Sent a.png"),
+        // What they make of these bytes is not the question, only that they found them.
+        ("convert_media", json!({"input": picture, "output": "a.jpg"}), ""),
+        ("remove_background", json!({"input": picture, "output": "cut.png"}), ""),
+        ("spawn_agent", json!({"task": "look at it", "files": [picture, "not-there.png"]}), "not-there.png"),
+        ("skill_run", json!({"skill": "pads", "command": "count"}), "left-pad"),
+    ] {
+        r.ask(BuildsRequest::Compress { agent: Some(r.agent.id) }).await;
+        assert!(!r.packages().exists());
+        let out = r.turn(&[(tool, input)]).await.remove(0);
+        assert!(r.packages().exists() && out.contains(says), "{tool}: {out}");
+    }
+
+    // ── the project's own Python is used though it is compressed; and nothing would bring back what only speeds it up ──
+    let venv = r.daemon.workdir(r.cat.id, r.agent.id).join(".venv");
+    r.bash("mkdir -p .venv/bin .venv/lib/__pycache__ && echo 'home = /usr/bin' > .venv/pyvenv.cfg && printf '#!/bin/sh\\necho its own python\\n' > .venv/bin/python && chmod +x .venv/bin/python && head -c 9000000 /dev/urandom > .venv/lib/x.so && echo x > .venv/lib/__pycache__/x.pyc").await;
+    r.set(LEVEL_SETTING, json!("small")).await;
+    r.ask(BuildsRequest::Compress { agent: Some(r.agent.id) }).await;
+    assert!(!venv.exists());
+    let out = r.turn(&[("run_code", json!({"title": "t", "language": "python", "code": "print('another python')"}))]).await.remove(0);
+    assert!(out.contains("its own python"), "{out}");
+    assert!(venv.join("lib/__pycache__/x.pyc").exists());
+    r.set(LEVEL_SETTING, Value::Null).await;
+    std::fs::remove_dir_all(&venv).unwrap();
 
     // ── Claude Code runs its tools itself: they are there when it is told that it may ──
     r.ask(BuildsRequest::Compress { agent: None }).await;
@@ -275,6 +322,14 @@ async fn scenario(dir: &Path) {
     may("Bash", json!({"command": "cat Cargo.toml"})).await.unwrap();
     assert!(!r.target().exists() && !r.packages().exists());
     may("Read", json!({"file_path": "web/node_modules/left-pad/index.js"})).await.unwrap();
+    assert!(!r.target().exists() && r.packages().exists());
+    r.ask(BuildsRequest::Compress { agent: None }).await;
+    may("Glob", json!({"pattern": "**/*.png"})).await.unwrap();
+    assert!(!r.packages().exists(), "who looks for every picture does not mean the packages");
+    may("Glob", json!({"pattern": "web/node_modules/left-pad/*.png"})).await.unwrap();
+    assert!(!r.target().exists() && r.packages().exists());
+    r.ask(BuildsRequest::Compress { agent: None }).await;
+    may("LS", json!({"path": r.packages().parent().unwrap()})).await.unwrap();
     assert!(!r.target().exists() && r.packages().exists());
     may("Bash", json!({"command": "sh build.sh"})).await.unwrap();
     assert!(r.target().join("debug/app").exists());
@@ -301,6 +356,34 @@ async fn scenario(dir: &Path) {
     let out = r.bash("sh build.sh").await;
     assert!(out.contains("nothing to do"), "{out}");
 
+    // ── a pack that cannot be read just now is no damaged one: nothing runs without it, and nothing is lost ──
+    r.ask(BuildsRequest::Compress { agent: None }).await;
+    let pieces = r.daemon.data_dir().join("builds/pieces");
+    let mode = |m| std::fs::read_dir(&pieces).unwrap().for_each(|e| std::fs::set_permissions(e.unwrap().path(), std::fs::Permissions::from_mode(m)).unwrap());
+    mode(0o000);
+    let out = r.bash("sh build.sh").await;
+    assert!(out.contains("could not be restored just now") && out.contains("Nothing was run") && !out.contains("compiling"), "{out}");
+    assert_eq!(packed(&r.ask(BuildsRequest::Status).await).len(), 2);
+    mode(0o644);
+    let out = r.bash("sh build.sh").await;
+    assert!(out.contains("nothing to do"), "{out}");
+
+    // ── a damaged index: what is lost is said, and builds are compressed again ──
+    r.ask(BuildsRequest::Compress { agent: None }).await;
+    let Rig { daemon, c, chat, cat, agent } = r;
+    daemon.shutdown().await;
+    drop((daemon, c));
+    // Closed, the index is one file.
+    let index = dir.join("h/builds/index.db");
+    wait_until("the store is closed", || !dir.join("h/builds/index.db-wal").exists()).await;
+    std::fs::write(&index, vec![0xa5; index.metadata().unwrap().len() as usize]).unwrap();
+    let (daemon, c) = start(dir, &chat).await;
+    let r = Rig { daemon, c, chat, cat, agent };
+    assert_eq!(r.gone().await, 2);
+    assert!(r.ask(BuildsRequest::Status).await.builds.is_empty());
+    let out = r.bash("sh build.sh").await;
+    assert!(out.contains("compiling"), "{out}");
+
     // ── a damaged pack: one plain line, and the build is made again ──
     r.ask(BuildsRequest::Compress { agent: None }).await;
     for e in std::fs::read_dir(r.daemon.data_dir().join("builds/pieces")).unwrap() {
@@ -308,9 +391,38 @@ async fn scenario(dir: &Path) {
     }
     let out = r.bash("sh build.sh").await;
     assert!(out.contains("compiling"), "{out}");
-    let Response::Messages(m) = r.c.call(Request::History { room: r.agent.room, before: None, limit: 500 }).await.unwrap() else { panic!() };
-    let lines: Vec<String> = m.iter().filter(|m| m.author == Author::System).map(|m| m.text()).collect();
-    assert_eq!(lines.iter().filter(|l| l.contains("could not be restored, so it is built again. No work is lost.")).count(), 2, "{lines:?}");
+    assert_eq!(r.gone().await, 4);
+
+    // ── a setuptools build is never deleted, compressed or not: an editable install may point to it ──
+    let py = r.daemon.workdir(r.cat.id, r.agent.id).join("py/build");
+    r.bash("mkdir -p py/build/lib && head -c 9000000 /dev/urandom > py/build/lib/x.bin").await;
+    assert!(packed(&r.ask(BuildsRequest::Compress { agent: None }).await).contains(&"python"));
+    let st = r.ask(BuildsRequest::Delete { agents: vec![r.agent.id] }).await;
+    assert_eq!((packed(&st), st.kept.len()), (vec!["python"], 0), "{st:?}");
+    r.ask(BuildsRequest::Restore { agent: r.agent.id }).await;
+    assert!(py.join("lib/x.bin").exists());
+    std::fs::remove_dir_all(&py).unwrap();
+
+    // ── one that cannot be moved away is tried once, and not again before its agent used it ──
+    r.bash("sh build.sh").await;
+    let web = r.packages().parent().unwrap().to_path_buf();
+    let mode = |m| std::fs::set_permissions(&web, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    let stamp = || std::fs::metadata(r.daemon.data_dir().join("builds/index.db-wal")).unwrap().modified().unwrap();
+    r.set(COMPRESS_AFTER_SETTING, json!(0)).await;
+    let target = r.target();
+    wait_until("the other one is compressed", || !target.exists()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(r.packages().exists());
+    let before = stamp();
+    r.set(DELETE_AFTER_SETTING, json!(300)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(stamp(), before, "it was not read again");
+    mode(0o755);
+    r.set(DELETE_AFTER_SETTING, Value::Null).await;
+    r.set(LEVEL_SETTING, json!("balanced")).await;
+    r.set(COMPRESS_AFTER_SETTING, Value::Null).await;
+    r.bash("sh build.sh").await;
 
     // ── finishing a task keeps a build (it was deleted before there was a store); "small" packs it then ──
     r.turn(&[("finish_task", json!({"summary": "Built it."}))]).await;
@@ -386,6 +498,12 @@ async fn scenario(dir: &Path) {
     let preset = "name = \"kc\"\ntitle = \"Klingon\"\nproject = [\"kc.sh\"]\n[[folder]]\npath = \"kout\"\nis = \"build\"\nagain = \"sh kc.sh\"\n[[setting]]\nname = \"KC_FRUGAL\"\nvalue = \"yes\"\nwhy = \"smaller\"\n";
     let refused = r.c.call(Request::Languages(LanguagesRequest::Add { text: preset.into(), agent: Some(r.agent.id) })).await;
     assert!(format!("{refused:?}").contains("tell the owner"), "{refused:?}");
+    // What is known holds for the builds of every agent.
+    for theirs in ["name = \"rust\"\ntitle = \"Rust\"\n", "name = \"mine\"\ntitle = \"M\"\nproject = [\"Cargo.toml\"]\n[[folder]]\npath = \"target\"\nis = \"result\"\n"] {
+        let refused = r.c.call(Request::Languages(LanguagesRequest::Add { text: theirs.into(), agent: Some(r.agent.id) })).await;
+        assert!(format!("{refused:?}").contains("only the owner changes it"), "{refused:?}");
+    }
+    assert!(!r.languages(LanguagesRequest::Show { name: "rust".into() }).await.languages[0].folders.is_empty());
     r.languages(LanguagesRequest::Add { text: preset.into(), agent: None }).await;
     let out = r.bash("sh kc.sh; echo \"frugal: $KC_FRUGAL\"; echo \"shared: $COURSIER_CACHE\"").await;
     assert!(out.contains("frugal: yes"), "{out}");

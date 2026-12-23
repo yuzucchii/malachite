@@ -149,6 +149,12 @@ impl AgentEnv for DaemonEnv {
         mlc_agent::fs::read(path).await
     }
 
+    async fn fs_size(&self, ctx: &AgentCtx, path: &Path) -> Option<u64> {
+        // What keeps it from being restored is said when it is read.
+        crate::builds::reach(&self.core, ctx, path).await.ok()?;
+        mlc_agent::fs::size(path).await
+    }
+
     async fn fs_write(&self, ctx: &AgentCtx, path: &Path, data: &[u8]) -> Result<()> {
         // The containment decision was made by `check_write` on the resolved
         // path; `fs::write` writes exactly that resolved path (O_NOFOLLOW).
@@ -167,7 +173,15 @@ impl AgentEnv for DaemonEnv {
             bail!("listing {} is not allowed (credential location)", path.display());
         }
         crate::builds::reach(&self.core, ctx, path).await?;
-        mlc_agent::fs::list(path).await
+        let mut all = mlc_agent::fs::list(path).await?;
+        // One that is compressed is as much there as before.
+        for name in crate::builds::packed_in(&self.core, ctx.agent, path) {
+            if !all.iter().any(|e| e.name == name) {
+                let at = all.partition_point(|e| e.is_dir && e.name < name);
+                all.insert(at, DirEntry { name, is_dir: true, size: 0 });
+            }
+        }
+        Ok(all)
     }
 
     async fn check_command(&self, ctx: &AgentCtx, command: &str) -> PolicyDecision {
@@ -197,7 +211,7 @@ impl AgentEnv for DaemonEnv {
         // Builds of a swarm take turns; the command's time begins after the wait.
         let _turn = crate::build_slots::turn(&self.core, ctx.agent, &req.command).await;
         // What was packed since is there again, and stays while the command runs.
-        let _uses = crate::builds::enter(&self.core, ctx, &req.command).await?;
+        let _uses = crate::builds::enter(&self.core, ctx, &req.command, Some(&cwd)).await?;
         let preq = mlc_policy::ExecRequest {
             command: req.command,
             cwd,

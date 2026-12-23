@@ -173,6 +173,7 @@ impl Daemon {
         }
 
         core.restore_agents().await;
+        builds::start(&core).await; // before anybody goes on with a turn: a command without the store finds no build
         // C2: default routing.toml / agents/chordinator.md (written if missing, kept current), then every project's @chordinator.
         chordinator::write_defaults(&core.cfg);
         chordinator::ensure_all(&core).await;
@@ -187,7 +188,6 @@ impl Daemon {
         workflow::start(&core, workflows); // goes on where a restart cut them (after the cut-short workers were told to continue)
         watch::start(&core); // autonomy §2.3: the event loop and tick of watches, goals and nudges
         approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
-        builds::start(&core).await; // before a client can start a turn
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──
@@ -254,6 +254,7 @@ fn acquire_data_lock(data_dir: &Path) -> anyhow::Result<std::fs::File> {
 async fn teardown(core: &Arc<Core>) {
     tracing::info!("mlcd shutting down");
     core.shutting_down.store(true, Ordering::SeqCst);
+    core.builds.look_again(); // it sees that there is nothing more to do, and lets go of its store
     // From here on no agent starts and none is handed a message (`Core::start_actor`, `Core::deliver`). The workflows
     // finish the step they are in first: a worker made now is written down, and starts with the next mlcd.
     workflow::stopped(core).await;

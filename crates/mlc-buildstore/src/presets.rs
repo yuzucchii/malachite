@@ -77,9 +77,9 @@ pub struct Cache {
     /// Where the user's own is (`~/…`); the ones that exist count.
     #[serde(default)]
     pub places: Vec<String>,
-    /// The variable that says where it is.
-    #[serde(default)]
-    pub env: Option<String>,
+    /// The variable that says where it is; several when versions of the tool read different ones.
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub env: Vec<String>,
     /// The folder all agents share instead of the user's, below the agents' caches.
     #[serde(default)]
     pub agents: Option<String>,
@@ -89,6 +89,19 @@ pub struct Cache {
     /// The tool's own command that clears it.
     #[serde(default)]
     pub clean: Option<String>,
+}
+
+fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Names {
+        One(String),
+        More(Vec<String>),
+    }
+    Ok(match Names::deserialize(d)? {
+        Names::One(n) => vec![n],
+        Names::More(all) => all,
+    })
 }
 
 /// Where a preset comes from.
@@ -172,6 +185,13 @@ pub fn parse(text: &str) -> Result<Preset, String> {
         if k.again.is_none() && !k.again_needs.is_empty() {
             return Err(of("again_needs without again"));
         }
+        // What only speeds up is not kept when a build is compressed tightly: it is deleted like the rest.
+        if k.again.is_none() && !k.speed.is_empty() {
+            return Err(of("speed names parts that go, so `again` has to say how they come back"));
+        }
+        if let Some(n) = k.inside.iter().find(|n| k.speed.iter().any(|s| crate::tree::matches(s, n))) {
+            return Err(of(&format!("`{n}` tells what it is, so it cannot be a part that is left out (speed)")));
+        }
         if k.compression.is_some_and(|c| !(mlc_protocol::buildstore::COMPRESSION.0..=mlc_protocol::buildstore::COMPRESSION.1).contains(&c)) {
             return Err(of("the compression is a number from 1 to 19"));
         }
@@ -186,10 +206,10 @@ pub fn parse(text: &str) -> Result<Preset, String> {
     }
     for c in &p.caches {
         let of = |what: &str| format!("the cache `{}`: {what}", c.name);
-        if c.agents.is_some() != c.env.is_some() || (c.value.is_some() && c.env.is_none()) {
+        if c.agents.is_none() != c.env.is_empty() || (c.value.is_some() && c.env.is_empty()) {
             return Err(of("env and agents belong together"));
         }
-        c.env.as_deref().map_or(Ok(()), variable)?;
+        c.env.iter().try_for_each(|n| variable(n))?;
         if c.agents.as_deref().is_some_and(|a| Path::new(a).components().any(|p| !matches!(p, std::path::Component::Normal(_)))) {
             return Err(of("agents is a folder below the agents' caches, like `npm`"));
         }
@@ -279,6 +299,16 @@ impl Presets {
         self.list.iter().find(|l| is(&l.preset.name)).or_else(|| self.list.iter().find(|l| is(&l.preset.title) || l.preset.covers.iter().any(|c| is(c))))
     }
 
+    /// What is known already of what `preset` says: one with its name, or with one of its folders in the same place, and that
+    /// folder. Who may add but not change is refused with it. What was learned gives way.
+    pub fn knows(&self, preset: &Preset) -> Option<(&Loaded, Option<&Kind>)> {
+        let same = |l: &Loaded| l.preset.name == preset.name;
+        self.list.iter().find(|l| same(l)).map(|l| (l, None)).or_else(|| {
+            let known = self.list.iter().filter(|l| l.origin != Origin::Learned);
+            known.flat_map(|l| l.preset.folders.iter().map(move |k| (l, k))).find(|(_, k)| preset.folders.iter().any(|mine| mine.may_be(k))).map(|(l, k)| (l, Some(k)))
+        })
+    }
+
     fn kinds(&self) -> impl Iterator<Item = &Kind> { self.list.iter().flat_map(|l| &l.preset.folders) }
 
     /// What the folder `path` (below the root of a working copy, with `/`) is, from names alone; nothing is said about
@@ -286,23 +316,26 @@ impl Presets {
     /// answers whether `folder` (as `path`; empty: the root) has something called `name`, which may have a `*` in its last
     /// part ([`name_is`]) and may lead into a folder.
     ///
-    /// Of several answers a finished result goes first, then a name over any name, then the order of the presets.
-    pub fn what_is(&self, project: &str, path: &str, has: &dyn Fn(&str, &str) -> bool) -> Option<&Kind> {
-        let mut found: Option<(u8, &Kind)> = None;
-        for k in self.kinds() {
-            let rank = if k.is == Is::Result { 0 } else { 1 + u8::from(k.path.contains('*')) };
-            if found.is_none_or(|(r, _)| rank < r) && k.fits(project, path, has) {
-                found = Some((rank, k));
+    /// Of several answers a finished result goes first, then a name with what is inside, then a name, then any name, then
+    /// the order of the presets. Two tools may share a folder (Maven's and cargo's `target`): what is finished for one of
+    /// them is finished.
+    pub fn what_is(&self, project: &str, path: &str, has: &dyn Fn(&str, &str) -> bool) -> Option<Kind> {
+        let rank = |k: &Kind| match k.is {
+            Is::Result => 0,
+            _ if k.path.contains('*') => 3,
+            _ => 1 + u8::from(k.inside.is_empty()),
+        };
+        let mut all: Vec<&Kind> = self.kinds().filter(|k| k.fits(project, path, has)).collect();
+        all.sort_by_key(|k| rank(k));
+        let (first, others) = all.split_first()?;
+        let mut kind = (*first).clone();
+        for k in others {
+            for (all, more) in [(&mut kind.results, &k.results), (&mut kind.programs, &k.programs)] {
+                let new: Vec<String> = more.iter().filter(|m| !all.contains(m)).cloned().collect();
+                all.extend(new);
             }
         }
-        found.map(|(_, k)| k)
-    }
-
-    /// The kind of a folder that was packed as one of `language`. An agent's cargo target dir has the name of the agent.
-    pub fn of_packed(&self, folder: &Path, language: &str) -> Option<&Kind> {
-        let path = folder.to_string_lossy();
-        let of = || self.kinds().filter(move |k| k.language == language && k.is != Is::Result);
-        of().find(|k| k.ends(&path).is_some()).or_else(|| of().next())
+        Some(kind)
     }
 
     /// What builds as a cargo target dir.
@@ -319,8 +352,10 @@ impl Presets {
         let all = self.list.iter().flat_map(|l| &l.preset.caches);
         all.filter_map(|c| {
             let folder = shared.join(c.agents.as_ref()?).to_string_lossy().into_owned();
-            Some((c.env.clone()?, c.value.as_ref().map_or_else(|| folder.clone(), |v| v.replace("{}", &folder))))
+            let value = c.value.as_ref().map_or_else(|| folder.clone(), |v| v.replace("{}", &folder));
+            Some(c.env.iter().map(move |n| (n.clone(), value.clone())))
         })
+        .flatten()
         .collect()
     }
 }
@@ -408,6 +443,10 @@ mod tests {
         // Julia keeps what comes with it behind the shared folder.
         let caches = Presets::shipped().shared_caches(Path::new("/c"));
         assert!(caches.contains(&("JULIA_DEPOT_PATH".into(), "/c/julia:".into())) && caches.contains(&("CRYSTAL_CACHE_DIR".into(), "/c/crystal".into())));
+        // pnpm 11 reads the first name only, older ones the second.
+        for name in ["pnpm_config_store_dir", "npm_config_store_dir"] {
+            assert!(caches.contains(&(name.into(), "/c/pnpm-store".into())), "{name}");
+        }
     }
 
     #[test]
@@ -425,6 +464,8 @@ mod tests {
             (with("project = [\"a\"]\n[[folder]]\npath = \"src\"\nis = \"build\""), "where people write"),
             (with("project = [\"*\"]"), "no name of a file"),
             (with("project = [\"a\"]\n[[folder]]\npath = \"out\"\nis = \"result\"\nagain = \"make\""), "left alone"),
+            (with("project = [\"a\"]\n[[folder]]\npath = \"out\"\nis = \"build\"\nspeed = [\"**\"]"), "how they come back"),
+            (with("[[folder]]\npath = \"*\"\nis = \"build\"\ninside = [\"x/Mark\"]\nspeed = [\"x\"]\nagain = \"make\""), "tells what it is"),
             (with("[[setting]]\nname = \"PATH\"\nvalue = \"/x\"\nwhy = \"\""), "not one a preset can set"),
             (with("[[setting]]\nname = \"DYLD_INSERT_LIBRARIES\"\nvalue = \"/x\"\nwhy = \"\""), "not one a preset can set"),
             (with("[[cache]]\nname = \"c\"\nenv = \"X_CACHE\"\nagents = \"../auth\""), "below the agents' caches"),

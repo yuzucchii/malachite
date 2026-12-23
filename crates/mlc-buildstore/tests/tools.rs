@@ -96,7 +96,7 @@ impl Try {
         // Deleted: the same command makes it again.
         for (folder, k) in found() {
             assert!(k.deletable(&folder), "{}", folder.display());
-            store.delete(&folder, k, false).unwrap();
+            store.delete(&folder, &k, false).unwrap();
         }
         assert!(found().is_empty());
         self.sh(build);

@@ -8,6 +8,5 @@ project = ["fpm.toml"]
 [[folder]]
 path = "build"
 is = "build"
-results = ["*/app/*"]
-results_run = true
+programs = ["*/app/*"]
 again = "fpm build makes it again"

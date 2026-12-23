@@ -20,8 +20,7 @@ is = "build"
 beside = []
 inside = ["CMakeCache.txt"]
 unless = ["CMakeLists.txt"]
-results = ["*", "*/*", "bin/**"]
-results_run = true
+programs = ["*", "*/*", "bin/**"]
 again = "cmake configures and builds it again"
 again_needs = ["CMakePresets.json"]
 

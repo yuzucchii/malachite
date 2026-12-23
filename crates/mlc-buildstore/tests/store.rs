@@ -35,6 +35,14 @@ fn xattr(p: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// The lines `ls` shows of its access control list.
+fn acl(p: &Path) -> String {
+    let out = Command::new("/bin/ls").arg("-lde").arg(p).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().skip(1).filter(|l| l.starts_with(' ')).collect::<Vec<_>>().join("\n")
+}
+
+fn allow(p: &Path, rule: &str) { assert!(Command::new("/bin/chmod").args(["+a", rule]).arg(p).status().unwrap().success()); }
+
 /// Everything `ls` and a build tool can see of a folder, but its inode numbers and when that was last changed (`ctime`,
 /// which nobody can set).
 fn look(root: &Path) -> BTreeMap<PathBuf, String> {
@@ -50,10 +58,11 @@ fn look(root: &Path) -> BTreeMap<PathBuf, String> {
             format!("file {} {} names, the first {name:?}, {}", md.len(), md.nlink(), blake3::hash(&std::fs::read(p).unwrap_or_default()))
         };
         let born = md.created().ok();
+        let acl = if cfg!(target_os = "macos") { acl(p) } else { String::new() };
         let attrs = if cfg!(target_os = "macos") { xattr(p, &["-s", "-l"]).lines().filter(|l| !l.contains("com.apple.provenance")).collect::<Vec<_>>().join("\n") } else { String::new() };
         // A link of its own has no permissions worth the name.
         let mode = if md.is_symlink() { 0 } else { md.mode() };
-        out.insert(rel, format!("{what} {mode:o} {}.{:09} {born:?} {attrs}", md.mtime(), md.mtime_nsec()));
+        out.insert(rel, format!("{what} {mode:o} {}.{:09} {born:?} {attrs} {acl}", md.mtime(), md.mtime_nsec()));
         if md.is_dir() {
             let mut all: Vec<_> = std::fs::read_dir(p).unwrap().map(|e| e.unwrap().path()).collect();
             all.sort();
@@ -83,6 +92,10 @@ fn build(root: &Path) {
     if cfg!(target_os = "macos") {
         xattr(&root.join("debug/app"), &["-w", "org.example.mark", "some value"]);
         xattr(&root.join("debug"), &["-w", "org.example.folder", "folder too"]);
+    }
+    if cfg!(target_os = "macos") {
+        allow(&root.join("debug/app"), "everyone deny execute");
+        allow(&root.join("debug/nothing in it"), "everyone allow list,search,file_inherit");
     }
     // Times nobody would get by writing now, one of them with nanoseconds.
     for (p, at) in [("debug/deps/text.d", 1_000_000_000u64), ("debug/app", 1_600_000_000), ("debug/deps", 1_500_000_000), ("ro", 1_400_000_000)] {
@@ -485,4 +498,183 @@ fn finished_results_stay_when_a_build_is_deleted() {
         assert_eq!(look(&p.folder).len(), 3, "{:?}", look(&p.folder).keys());
         assert!(!store.has(&p.folder).unwrap());
     }
+}
+
+/// The folder comes back exactly, and nothing it was made of can keep it from being moved or removed.
+#[test]
+fn a_folder_that_may_not_be_written_is_packed_too() {
+    let p = place();
+    build(&p.folder);
+    if cfg!(target_os = "macos") {
+        allow(&p.folder.join("debug/deps"), "everyone deny delete,delete_child,writesecurity");
+        allow(&p.folder, "everyone deny delete");
+    }
+    std::fs::set_permissions(&p.folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let before = look(&p.folder);
+    let store = Store::open(&p.store).unwrap();
+    put_away(&store, &p.folder);
+    assert_eq!(std::fs::read_dir(p.store.join("making")).unwrap().count(), 0);
+    store.unpack(&p.folder, 4).unwrap().unwrap();
+    assert_eq!(look(&p.folder), before);
+}
+
+/// macOS and Linux both ask the folder it is in.
+#[test]
+fn a_folder_that_cannot_be_moved_away_is_no_pack() {
+    let p = place();
+    write(&p.folder.join("a"), noise(1, 100_000));
+    let store = Store::open(&p.store).unwrap();
+    let project = p.folder.parent().unwrap();
+    std::fs::set_permissions(project, std::fs::Permissions::from_mode(0o555)).unwrap();
+    for _ in 0..2 {
+        let packed = store.pack(&job(&p.folder), &|_| true).unwrap();
+        assert!(matches!(store.swap(&packed, &|_| true), Err(Error::Io { .. })));
+        assert!(p.folder.join("a").exists() && !store.has(&p.folder).unwrap());
+    }
+    std::fs::set_permissions(project, std::fs::Permissions::from_mode(0o755)).unwrap();
+    put_away(&store, &p.folder);
+}
+
+/// What is no damage loses nothing: the pack waits until it can be read again.
+#[test]
+fn a_pack_that_cannot_be_read_just_now_stays() {
+    let p = place();
+    build(&p.folder);
+    let before = look(&p.folder);
+    let store = Store::open(&p.store).unwrap();
+    put_away(&store, &p.folder);
+    let mode = |m| std::fs::read_dir(p.store.join("pieces")).unwrap().for_each(|e| std::fs::set_permissions(e.unwrap().path(), std::fs::Permissions::from_mode(m)).unwrap());
+    mode(0o000);
+    assert!(matches!(store.unpack(&p.folder, 4), Err(Error::Io { .. })));
+    assert!(store.has(&p.folder).unwrap() && !p.folder.exists());
+    mode(0o644);
+    store.unpack(&p.folder, 4).unwrap().unwrap();
+    assert_eq!(look(&p.folder), before);
+}
+
+/// By hand, because it makes a disk of its own: many small files that no longer fit are not begun, and the pack stays.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "by hand: makes a disk image"]
+fn a_disk_with_too_little_room_is_no_damage() {
+    use std::os::fd::AsRawFd;
+    let t = tempfile::tempdir().unwrap();
+    let sh = |c: &str| {
+        let o = Command::new("sh").args(["-ec", c]).current_dir(t.path()).output().unwrap();
+        assert!(o.status.success(), "{c}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    sh("hdiutil create -quiet -size 2g -type SPARSE -fs APFS -volname mlcfull d && mkdir m && hdiutil attach -quiet -nobrowse -mountpoint m d.sparseimage");
+    let result = std::panic::catch_unwind(|| {
+        let m = t.path().canonicalize().unwrap().join("m");
+        let folder = m.join("p/target");
+        for i in 0..20_000u64 {
+            write(&folder.join(format!("{}/{i}", i % 100)), format!("{i:096}"));
+        }
+        let store = Store::open(&m.join("store")).unwrap();
+        put_away(&store, &folder);
+        let row = store.packs().unwrap().remove(0);
+        let ballast = std::fs::File::create(m.join("ballast")).unwrap();
+        // More than its files are long, less than they take.
+        while mlc_buildstore::free(&m).unwrap() > 300 << 20 {
+            let mut ask = libc::fstore_t { fst_flags: libc::F_ALLOCATEALL, fst_posmode: libc::F_PEOFPOSMODE, fst_offset: 0, fst_length: 16 << 20, fst_bytesalloc: 0 };
+            // SAFETY: `ballast` is open, and `ask` lives through the call.
+            assert_eq!(unsafe { libc::fcntl(ballast.as_raw_fd(), libc::F_PREALLOCATE, &mut ask) }, 0, "{}", std::io::Error::last_os_error());
+        }
+        let said = store.unpack(&folder, 4);
+        assert!(matches!(said, Err(Error::NoSpace { needs, .. }) if needs == row.takes), "{said:?}");
+        assert!(store.has(&folder).unwrap() && !folder.exists());
+        drop(ballast);
+        std::fs::remove_file(m.join("ballast")).unwrap();
+        let free = mlc_buildstore::free(&m).unwrap();
+        store.unpack(&folder, 4).unwrap().unwrap();
+        Command::new("sync").status().unwrap();
+        let took = free - mlc_buildstore::free(&m).unwrap();
+        println!("asked for {} MB, took {} MB", row.takes >> 20, took >> 20);
+        assert!(row.takes < took * 5 / 4 && took < row.takes + (64 << 20));
+    });
+    sh("hdiutil detach -quiet -force m");
+    result.unwrap();
+}
+
+#[test]
+fn a_file_with_holes_takes_no_more_than_before() {
+    let p = place();
+    let (first, last) = (p.folder.join("holes at the end"), p.folder.join("holes between"));
+    write(&first, "abc");
+    std::fs::File::options().write(true).open(&first).unwrap().set_len(300 << 20).unwrap();
+    write(&last, "abc");
+    let f = std::fs::File::options().write(true).open(&last).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, b"the end", 200 << 20).unwrap();
+    f.sync_all().unwrap();
+    let before = look(&p.folder);
+    let store = Store::open(&p.store).unwrap();
+    put_away(&store, &p.folder);
+    let row = store.packs().unwrap().remove(0);
+    assert!(row.takes < 2 << 20, "what it needs to come back: {row:?}");
+    store.unpack(&p.folder, 4).unwrap().unwrap();
+    assert_eq!(look(&p.folder), before);
+    std::fs::File::open(&last).unwrap().sync_all().unwrap();
+    let on_disk = |p: &Path| p.metadata().unwrap().blocks() * 512;
+    assert!(on_disk(&first) + on_disk(&last) < 2 << 20, "{} and {}", on_disk(&first), on_disk(&last));
+}
+
+/// Small files take a whole block each: that is what has to be free.
+#[test]
+fn what_a_pack_needs_is_what_its_files_take_on_the_disk() {
+    let p = place();
+    for i in 0..500u64 {
+        write(&p.folder.join(i.to_string()), format!("{i:096}"));
+    }
+    let store = Store::open(&p.store).unwrap();
+    put_away(&store, &p.folder);
+    let row = store.packs().unwrap().remove(0);
+    assert!(row.len == 48_000 && row.takes >= 500 * 4096, "{row:?}");
+}
+
+/// Whichever part of the index the disk damages: the store opens, works, brings back what it still can and names the rest.
+#[test]
+fn a_damaged_index_loses_only_what_was_in_the_damage() {
+    let p = place();
+    let other = p.folder.with_file_name("other");
+    build(&p.folder);
+    for i in 0..300u64 {
+        write(&other.join(format!("{i:0>200}")), noise(i, 20_000));
+    }
+    let store = Store::open(&p.store).unwrap();
+    put_away(&store, &p.folder);
+    put_away(&store, &other);
+    drop(store);
+    let parent = p.folder.parent().unwrap();
+    let (saved, index) = (parent.with_file_name("saved"), p.store.join("index.db"));
+    let copy = |from: &Path, to: &Path| assert!(Command::new("cp").arg("-Rp").arg(from).arg(to).status().unwrap().success());
+    copy(&p.store, &saved);
+    let pages = index.metadata().unwrap().len() / 4096;
+    assert!(pages > 20, "{pages}");
+    let mut saved_one = 0;
+    for page in 0..pages {
+        std::fs::remove_dir_all(&p.store).unwrap();
+        copy(&saved, &p.store);
+        let f = std::fs::File::options().write(true).open(&index).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &noise(page, 4096), page * 4096).unwrap();
+        drop(f);
+        let store = Store::open(&p.store).unwrap_or_else(|e| panic!("page {page}: {e}"));
+        let lost: Vec<&Path> = store.lost().iter().map(|l| l.folder.as_path()).collect();
+        for folder in [&p.folder, &other] {
+            let back = store.unpack(folder, 4).unwrap_or_else(|e| panic!("page {page}: {e}")).is_some();
+            assert!(back != lost.contains(&folder.as_path()), "page {page}: {} is back: {back}, lost: {lost:?}", folder.display());
+            saved_one += usize::from(back && !lost.is_empty());
+        }
+        store.settle().unwrap_or_else(|e| panic!("page {page}: {e}"));
+        store.tidy(&|_| true).unwrap_or_else(|e| panic!("page {page}: {e}"));
+        assert_eq!((store.totals().unwrap().distinct, std::fs::read_dir(p.store.join("pieces")).unwrap().count()), (0, 0), "page {page}: the space is back");
+        for folder in [&p.folder, &other] {
+            if folder.exists() {
+                assert!(Command::new("/bin/chmod").arg("-R").arg("u+w").arg(folder).status().unwrap().success());
+                std::fs::remove_dir_all(folder).unwrap();
+            }
+        }
+        drop(store);
+        assert!(Store::open(&p.store).unwrap().lost().is_empty(), "page {page}: said once");
+    }
+    assert!(saved_one > 0, "some damage costs one of them only");
 }

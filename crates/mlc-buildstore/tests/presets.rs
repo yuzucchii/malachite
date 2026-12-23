@@ -2,7 +2,7 @@
 //! named, even without the version history that protects it as well.
 
 use mlc_buildstore::kinds::{self, Is};
-use mlc_buildstore::{Kind, Presets};
+use mlc_buildstore::{Job, Kind, Presets, Store};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -120,7 +120,7 @@ const PROJECTS: &[Project] = &[
         made: "Intermediate/Build/x DerivedDataCache/x Binaries/Mac/x Saved/Autosaves/x Plugins/P/P.uplugin Plugins/P/Intermediate/x",
         builds: "Intermediate:build DerivedDataCache:cache Binaries:!result Plugins/P/Intermediate:build",
     },
-    Project { preset: "godot", source: "project.godot a.gd addons/x/plugin.cfg", made: ".godot/imported/x", builds: ".godot:cache" },
+    Project { preset: "godot", source: "project.godot a.gd addons/x/plugin.cfg", made: ".godot/imported/x .godot/export_credentials.cfg", builds: ".godot:cache" },
     Project { preset: "latex", source: "a.tex chapters/b.tex same/c.tex same/c.fdb_latexmk t/Tectonic.toml t/src/index.tex", made: "aux/a.fdb_latexmk aux/a.log aux/a.pdf _minted/x.pygtex t/build/a.pdf", builds: "aux:build _minted:cache t/build:!result" },
     Project {
         preset: "terraform",
@@ -150,7 +150,7 @@ fn lay(root: &Path, files: &str) {
     }
 }
 
-fn found<'k>(root: &Path, presets: &'k Presets) -> Vec<(String, &'k Kind)> {
+fn found(root: &Path, presets: &Presets) -> Vec<(String, Kind)> {
     kinds::find(root, presets, "p", &|_| false).into_iter().map(|(p, k)| (p.strip_prefix(root).unwrap().to_str().unwrap().to_string(), k)).collect()
 }
 
@@ -167,7 +167,7 @@ fn every_preset_names_the_builds_of_its_project_and_nothing_of_the_source() {
         assert!(before.is_empty(), "{}: {before:?}", p.preset);
         lay(t.path(), p.made);
         let found = found(t.path(), all);
-        let say = |(f, k): &(String, &Kind)| format!("{f}:{}{}", if k.deletable(&t.path().join(f)) { "" } else { "!" }, word(k.is));
+        let say = |(f, k): &(String, Kind)| format!("{f}:{}{}", if k.deletable(&t.path().join(f)) { "" } else { "!" }, word(k.is));
         assert_eq!(found.iter().map(say).collect::<BTreeSet<_>>(), p.builds.split_whitespace().map(str::to_string).collect(), "{}", p.preset);
         for (f, k) in &found {
             assert!(!p.source.split_whitespace().any(|s| s.starts_with(&format!("{f}/"))), "{}: {f} holds source", p.preset);
@@ -198,9 +198,9 @@ fn a_link_is_no_build() {
 fn a_folder_can_be_asked_about_by_names_alone() {
     let all = Presets::shipped();
     let has = |folder: &str, name: &str| matches!((folder, name), ("web", "package.json") | ("web/dist", "x"));
-    let is = |path: &str| all.what_is("p", path, &has).map(|k| (k.is, k.language.as_str()));
-    assert_eq!(is("web/node_modules"), Some((Is::Dependencies, "node")));
-    assert_eq!(is("web/dist"), Some((Is::Result, "node")));
+    let is = |path: &str| all.what_is("p", path, &has).map(|k| (k.is, k.language));
+    assert_eq!(is("web/node_modules"), Some((Is::Dependencies, "node".to_string())));
+    assert_eq!(is("web/dist"), Some((Is::Result, "node".to_string())));
     assert_eq!(is("node_modules"), None);
     assert_eq!(is("web/src"), None);
 }
@@ -215,14 +215,131 @@ fn a_folder_is_deleted_only_with_what_it_is_made_from_beside_it() {
     assert_eq!(deletable, [("a/.venv".to_string(), true), ("b/.venv".to_string(), false)]);
 }
 
+/// Put `folder` into the store, without its parts for speed.
+fn put_away(store: &Store, folder: &Path, kind: &Kind) {
+    let job = Job { folder, owner: "a", project: "p", language: &kind.language, level: 1, leave_out: &kind.speed, threads: 2, used_ms: 0 };
+    let done = store.pack(&job, &|_| true).unwrap();
+    store.swap(&done, &|_| true).unwrap();
+    assert!(!folder.exists());
+}
+
+/// A folder that is never deleted while it is there is not deleted once it is compressed either.
 #[test]
-fn a_packed_folder_finds_its_kind_again() {
+fn a_packed_folder_is_what_it_was() {
     let all = Presets::shipped();
-    let of = |folder: &str, language: &str| all.of_packed(Path::new(folder), language).map(|k| k.path.as_str());
-    assert_eq!(of("/x/work/a/web/node_modules", "node"), Some("node_modules"));
-    assert_eq!(of("/x/work/a/.next", "node"), Some(".next"));
-    assert_eq!(of("/x/target/01ABC", "rust"), Some("target"));
-    assert_eq!(of("/x", "klingon"), None);
+    for p in PROJECTS {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("w");
+        lay(&root, p.source);
+        lay(&root, p.made);
+        let store = Store::open(&t.path().join("store")).unwrap();
+        for (f, before) in found(&root, all) {
+            let folder = root.join(&f);
+            let deletable = before.deletable(&folder);
+            put_away(&store, &folder, &before);
+            let now = store.what_is(&folder, &root, all, "p").unwrap().unwrap_or_else(|| panic!("{}: {f} is nothing", p.preset));
+            assert_eq!((&now, now.deletable(&folder)), (&before, deletable), "{}: {f}", p.preset);
+            store.unpack(&folder, 2).unwrap().unwrap();
+        }
+    }
+}
+
+#[test]
+fn what_was_learned_in_one_project_does_not_delete_a_packed_folder_of_another() {
+    let t = tempfile::tempdir().unwrap();
+    let (root, own) = (t.path().join("w"), t.path().join("languages"));
+    lay(&root, "a.kl kout/x");
+    std::fs::create_dir(&own).unwrap();
+    let preset = |again: &str, p: &str| format!("[[folder]]\npath = \"kout\"\nis = \"build\"\nonly_in = \"{p}\"\n{again}\n");
+    std::fs::write(own.join("learned-kc.toml"), format!("name = \"learned-kc\"\ntitle = \"kc\"\nchecked = \"learned\"\n{}{}", preset("again = \"kc\"", "p1"), preset("", "p2"))).unwrap();
+    let presets = Presets::load(&own);
+    let store = Store::open(&t.path().join("store")).unwrap();
+    let folder = root.join("kout");
+    put_away(&store, &folder, &presets.what_is("p2", "kout", &|_, _| false).unwrap());
+    let again = |project: &str| store.what_is(&folder, &root, &presets, project).unwrap().map(|k| k.deletable(&folder));
+    assert_eq!((again("p1"), again("p2"), again("p3")), (Some(true), Some(false), None));
+}
+
+/// Ruling 17: an app or a program somebody was pointed to stays when its build goes, compressed or not.
+#[test]
+fn what_is_finished_stays_when_its_build_goes() {
+    use std::os::unix::fs::PermissionsExt;
+    let programs = |root: &Path, files: &str| {
+        for f in files.split_whitespace() {
+            std::fs::set_permissions(root.join(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+    for (what, project, build, run, stays) in [
+        (
+            "Tauri and cargo package",
+            "Cargo.toml",
+            "target/release/my target/release/libmy.rlib target/release/my.d target/release/build/x/build-script target/release/bundle/macos/My.app/Contents/MacOS/My target/release/bundle/dmg/My.dmg target/package/my-1.0.0.crate target/package/my-1.0.0/src/main.rs target/wasm32-unknown-unknown/release/my.wasm",
+            "target/release/my target/release/bundle/macos/My.app/Contents/MacOS/My",
+            "target/package/my-1.0.0.crate target/release/bundle/dmg/My.dmg target/release/bundle/macos/My.app/Contents/MacOS/My target/release/my target/wasm32-unknown-unknown/release/my.wasm",
+        ),
+        (
+            "Xcode, a program and an app",
+            "A.xcodeproj/project.pbxproj",
+            "DD/ModuleCache.noindex/x.pcm DD/Build/Products/Release/tool DD/Build/Products/Release/tool.swiftmodule/x DD/Build/Products/Release/A.app/Contents/Info.plist DD/Build/Intermediates.noindex/a.o",
+            "DD/Build/Products/Release/tool",
+            "DD/Build/Products/Release/A.app/Contents/Info.plist DD/Build/Products/Release/tool",
+        ),
+        (
+            "Java and Rust in one folder",
+            "pom.xml Cargo.toml",
+            "target/m.jar target/classes/a.class target/debug/app target/debug/deps/liba.rlib",
+            "target/debug/app",
+            "target/debug/app target/m.jar",
+        ),
+        ("Godot's passwords", "project.godot", ".godot/export_credentials.cfg .godot/imported/a.ctex", "", ".godot/export_credentials.cfg"),
+    ] {
+        for packed in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join("w");
+            lay(&root, project);
+            lay(&root, build);
+            programs(&root, run);
+            let store = Store::open(&t.path().join("store")).unwrap();
+            let (folder, kind) = found(&root, Presets::shipped()).remove(0);
+            let folder = root.join(folder);
+            assert!(kind.deletable(&folder), "{what}");
+            if packed {
+                put_away(&store, &folder, &kind);
+                assert_eq!(store.results_in_pack(&folder, &kind).unwrap(), stays.split_whitespace().count() as u64, "{what}");
+                store.delete_packed(&folder, &kind, 2).unwrap();
+            } else {
+                store.delete(&folder, &kind, true).unwrap();
+            }
+            let left: Vec<&str> = build.split_whitespace().filter(|f| root.join(f).exists()).collect();
+            assert_eq!(left.iter().copied().collect::<BTreeSet<_>>(), stays.split_whitespace().collect(), "{what}, compressed: {packed}");
+        }
+    }
+}
+
+/// A folder two tools may share: what one of them says of what is inside goes before what another says of its name.
+#[test]
+fn what_is_inside_says_more_than_a_name() {
+    let t = tempfile::tempdir().unwrap();
+    lay(t.path(), "build.gradle setup.py build/lib/x.py");
+    let (f, k) = found(t.path(), Presets::shipped()).remove(0);
+    assert_eq!((k.language.as_str(), k.deletable(&t.path().join(f))), ("python", false));
+}
+
+/// Who may add a preset may not change what is there: not under its name, and not by naming its folders.
+#[test]
+fn a_preset_that_says_something_of_a_known_folder_is_recognised() {
+    let all = Presets::shipped();
+    let knows = |text: &str| {
+        let p = mlc_buildstore::presets::parse(&format!("title = \"X\"\n{text}")).unwrap();
+        all.knows(&p).map(|(l, k)| (l.preset.name.clone(), k.map(|k| k.path.clone())))
+    };
+    assert_eq!(knows("name = \"rust\""), Some(("rust".into(), None)));
+    let folder = |path: &str, rest: &str| format!("name = \"mine\"\nproject = [\"a.x\", \"Cargo.toml\"]\n[[folder]]\npath = \"{path}\"\nis = \"result\"\n{rest}");
+    assert_eq!(knows(&folder("target", "")), Some(("rust".into(), Some("target".into()))));
+    assert_eq!(knows(&folder("*", "inside = [\"pyvenv.cfg\"]")), Some(("python".into(), Some("*".into()))));
+    for new in [folder("target", "beside = [\"a.x\"]"), folder("xout", ""), folder("*", "inside = [\"x.lock\"]")] {
+        assert_eq!(knows(&new), None, "{new}");
+    }
 }
 
 #[test]

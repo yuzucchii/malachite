@@ -302,7 +302,7 @@ fn text(name: &str, folders: &[&Seen]) -> String {
     );
     for s in folders {
         t += &format!(
-            "\n# In {}: `{}` writes it.{}\n[[folder]]\npath = {}\nis = \"build\"\nonly_in = {}\nresults = [\"*\", \"*/*\", \"bin/**\"]\nresults_run = true\n",
+            "\n# In {}: `{}` writes it.{}\n[[folder]]\npath = {}\nis = \"build\"\nonly_in = {}\nprograms = [\"*\", \"*/*\", \"bin/**\"]\n",
             line(&s.project_name),
             line(s.command()),
             if s.back > 0 { " It was gone and came back the same way." } else { " Nobody saw yet that it comes back, so it is never deleted." },

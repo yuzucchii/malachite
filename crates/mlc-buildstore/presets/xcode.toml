@@ -18,8 +18,9 @@ is = "build"
 beside = []
 inside = ["ModuleCache.noindex"]
 unless = ["Package.swift"]
-speed = ["ModuleCache.noindex", "Index.noindex", "CompilationCache.noindex", "SDKStatCaches.noindex", "Logs"]
-results = ["Build/Products/*/*.app/**", "Build/Products/*/*.framework/**", "Build/Products/*/*.xcframework/**"]
+speed = ["Index.noindex", "CompilationCache.noindex", "SDKStatCaches.noindex", "Logs"]
+results = ["Build/Products/*/*.app/**", "Build/Products/*/*.framework/**", "Build/Products/*/*.xcframework/**", "Build/Products/*/*.appex/**", "Build/Products/*/*.bundle/**", "Build/Products/*/*.a"]
+programs = ["Build/Products/*/*"]
 again = "xcodebuild builds it again"
 
 [[folder]]

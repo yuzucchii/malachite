@@ -81,7 +81,7 @@ fn file_name(l: &Lang, code: &str) -> String {
 }
 
 /// The program that runs the script: the one asked for, the workspace's venv for Python, else the usual one.
-async fn interpreter(ctx: &AgentCtx, l: &Lang, asked: Option<&str>) -> Result<Vec<String>, String> {
+async fn interpreter(env: &dyn AgentEnv, ctx: &AgentCtx, l: &Lang, asked: Option<&str>) -> Result<Vec<String>, String> {
     let mut run: Vec<String> = l.run.iter().map(|s| s.to_string()).collect();
     if let Some(p) = asked.map(str::trim).filter(|p| !p.is_empty()) {
         let base = p.rsplit('/').next().unwrap_or(p);
@@ -89,7 +89,7 @@ async fn interpreter(ctx: &AgentCtx, l: &Lang, asked: Option<&str>) -> Result<Ve
             return Err(format!("`{p}` is not an interpreter for {}: give the path of the program itself, written out", l.name));
         }
         run[0] = p.to_string();
-    } else if l.name == "python" && tokio::fs::try_exists(ctx.workdir.join(".venv/bin/python")).await.unwrap_or(false) {
+    } else if l.name == "python" && env.fs_size(ctx, &ctx.workdir.join(".venv/bin/python")).await.is_some() {
         run[0] = ".venv/bin/python".into();
     }
     Ok(run)
@@ -111,7 +111,7 @@ pub(super) async fn run_code(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, 
     };
     // A path that starts with `-` would be read as an option.
     let word = if script.starts_with('-') { format!("./{script}") } else { script.clone() };
-    let mut words = interpreter(ctx, l, opt_s(input, "interpreter")).await?;
+    let mut words = interpreter(env, ctx, l, opt_s(input, "interpreter")).await?;
     words.push(word);
     match input.get("args") {
         None | Some(Value::Null) => {}

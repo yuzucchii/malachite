@@ -13,8 +13,7 @@ project = ["Package.swift"]
 path = ".build"
 is = "build"
 speed = ["**/ModuleCache", "**/ModuleCache.noindex", "index-build"]
-results = ["*/debug/*", "*/release/*"]
-results_run = true
+programs = ["*/debug/*", "*/release/*"]
 again = "swift build makes it again"
 
 [[cache]]

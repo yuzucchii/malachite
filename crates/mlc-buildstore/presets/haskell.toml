@@ -14,11 +14,13 @@ project = ["*.cabal", "cabal.project", "stack.yaml", "package.yaml"]
 [[folder]]
 path = "dist-newstyle"
 is = "build"
+programs = ["build/**/x/**"]
 again = "cabal build makes it again"
 
 [[folder]]
 path = ".stack-work"
 is = "build"
+programs = ["install/**/bin/*"]
 again = "stack build makes it again"
 
 [[cache]]

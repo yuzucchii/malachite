@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! <dir>/index.db          packs, pieces (hash → frame, place in it, how many packs refer to it), frames, segments
+//! <dir>/packs/<n>         whose pack this is and of which folder: what is still known when the index is damaged
 //! <dir>/pieces/<n>        frames, one behind the other; never changed once written, only replaced
 //! <dir>/making/<n>        folders on their way in or out; nothing in here counts after a restart
 //! ```
@@ -30,7 +31,7 @@ CREATE TABLE IF NOT EXISTS piece (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNI
 CREATE INDEX IF NOT EXISTS piece_frame ON piece(frame);
 CREATE TABLE IF NOT EXISTS pack (id INTEGER PRIMARY KEY, folder TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, project TEXT NOT NULL,
   language TEXT NOT NULL, state INTEGER NOT NULL, boot TEXT NOT NULL, entries BLOB NOT NULL, files INTEGER NOT NULL,
-  len INTEGER NOT NULL, freed INTEGER NOT NULL, left_out INTEGER NOT NULL, added INTEGER NOT NULL, packed_ms INTEGER NOT NULL,
+  len INTEGER NOT NULL, takes INTEGER NOT NULL, freed INTEGER NOT NULL, left_out INTEGER NOT NULL, added INTEGER NOT NULL, packed_ms INTEGER NOT NULL,
   used_ms INTEGER NOT NULL);
 ";
 
@@ -40,6 +41,8 @@ pub(crate) const PACKED: i64 = 0;
 pub(crate) const BACK: i64 = 1;
 /// Nobody wants the pack any more.
 pub(crate) const DROPPED: i64 = 2;
+/// The folder is made and about to be moved to its place.
+pub(crate) const COMING: i64 = 3;
 
 /// A packed folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +55,8 @@ pub struct Pack {
     pub files: u64,
     /// The bytes of its files.
     pub len: u64,
+    /// What the disk needs to have it back.
+    pub takes: u64,
     /// What the folder took on the disk.
     pub freed: u64,
     /// Of these, what was left out because it only makes building again faster.
@@ -61,6 +66,13 @@ pub struct Pack {
     pub packed_ms: Millis,
     /// When the build was last used.
     pub used_ms: Millis,
+}
+
+/// A pack that is gone because the index was damaged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lost {
+    pub owner: String,
+    pub folder: PathBuf,
 }
 
 /// The whole store.
@@ -86,6 +98,7 @@ pub struct Store {
     pub(crate) segments: RwLock<()>,
     pub(crate) boot: String,
     names: AtomicU64,
+    lost: Vec<Lost>,
 }
 
 impl Store {
@@ -93,30 +106,24 @@ impl Store {
     pub fn open(dir: &Path) -> Result<Self> { Self::open_as(dir, sys::boot()) }
 
     pub(crate) fn open_as(dir: &Path, boot: String) -> Result<Self> {
-        for d in [dir.to_path_buf(), dir.join("pieces"), dir.join("making")] {
+        for d in [dir.to_path_buf(), dir.join("pieces"), dir.join("making"), dir.join("packs")] {
             std::fs::create_dir_all(&d).map_err(at(&d))?;
         }
-        let index = dir.join("index.db");
-        let connect = || -> Result<Connection> {
-            let db = Connection::open(&index)?;
+        let connect = |index: &Path| -> Result<Connection> {
+            let db = Connection::open(index)?;
             db.busy_timeout(std::time::Duration::from_secs(10))?;
             db.execute_batch(SCHEMA)?;
             Ok(db)
         };
-        let db = match connect() {
-            Err(Error::Index(e)) if matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)) => {
-                tracing::warn!("build store: the index is damaged and starts empty; packed builds have to be made again: {e}");
-                for f in ["index.db", "index.db-wal", "index.db-shm"] {
-                    let _ = std::fs::remove_file(dir.join(f));
-                }
-                connect()?
-            }
-            r => r?,
-        };
-        let s = Self { dir: dir.to_path_buf(), db: Mutex::new(db), writer: Mutex::new(()), segments: RwLock::new(()), boot, names: AtomicU64::new(0) };
+        let db = crate::repair::open(dir, &connect)?;
+        let mut s = Self { dir: dir.to_path_buf(), db: Mutex::new(db), writer: Mutex::new(()), segments: RwLock::new(()), boot, names: AtomicU64::new(0), lost: Vec::new() };
         s.recover()?;
+        s.lost = s.missing()?;
         Ok(s)
     }
+
+    /// The packs that the index had lost when the store was opened, and whose folders are not there either.
+    pub fn lost(&self) -> &[Lost] { &self.lost }
 
     /// See the crate docs: what is there wins, unless the machine went down before it was on the disk.
     fn recover(&self) -> Result<()> {
@@ -127,33 +134,94 @@ impl Store {
         };
         for (id, folder, state, boot) in rows {
             let folder = PathBuf::from(folder);
-            if state == PACKED && has_something(&folder) {
-                self.set_state(id, DROPPED)?;
-            } else if state == BACK && boot != self.boot {
-                if folder.exists() {
-                    let aside = self.making();
-                    std::fs::rename(&folder, &aside).map_err(at(&folder))?;
+            let there = has_something(&folder);
+            match state {
+                PACKED if there => self.set_state(id, DROPPED)?,
+                BACK | COMING if boot != self.boot => {
+                    if there && self.arrived(id, &folder)? {
+                        self.set_state(id, BACK)?;
+                        continue;
+                    }
+                    // Not all of it had reached the disk.
+                    if folder.exists()
+                        && let Err(e) = crate::pack::take_out(&folder, &self.making())
+                    {
+                        tracing::warn!("build store: {} may not be whole, and cannot be made again now: {e}", folder.display());
+                        continue;
+                    }
+                    self.set_state(id, PACKED)?;
                 }
-                self.set_state(id, PACKED)?;
+                COMING => self.set_state(id, if there { BACK } else { PACKED })?,
+                _ => {}
             }
         }
         // Segments a pack was being written to when the program ended.
-        let known: std::collections::HashSet<i64> = {
-            let db = self.db.lock();
-            let mut q = db.prepare("SELECT id FROM segment")?;
-            q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-        };
-        let pieces = self.dir.join("pieces");
-        for e in std::fs::read_dir(&pieces).map_err(at(&pieces))?.flatten() {
-            if e.file_name().to_string_lossy().parse::<i64>().is_ok_and(|id| !known.contains(&id)) {
-                let _ = std::fs::remove_file(e.path());
-            }
+        let known = self.ids("SELECT id FROM segment")?;
+        for (_, segment) in self.numbered("pieces")?.into_iter().filter(|(id, _)| !known.contains(id)) {
+            let _ = std::fs::remove_file(segment);
         }
         let making = self.dir.join("making");
         for e in std::fs::read_dir(&making).map_err(at(&making))?.flatten() {
-            tree::remove(&e.path()).map_err(at(&e.path()))?;
+            tree::remove(&e.path()).unwrap_or_else(|err| tracing::warn!("build store: {}: {err}", e.path().display()));
         }
         Ok(())
+    }
+
+    fn ids(&self, of: &str) -> Result<std::collections::HashSet<i64>> {
+        let db = self.db.lock();
+        let mut q = db.prepare(of)?;
+        Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The files in a folder of the store that are called by a number.
+    fn numbered(&self, folder: &str) -> Result<Vec<(i64, PathBuf)>> {
+        let dir = self.dir.join(folder);
+        Ok(std::fs::read_dir(&dir).map_err(at(&dir))?.flatten().filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path()))).collect())
+    }
+
+    /// The notes about packs the index does not have (any more) go; where the folder is not there either, something is lost.
+    fn missing(&self) -> Result<Vec<Lost>> {
+        let known = self.ids("SELECT id FROM pack")?;
+        let mut lost = Vec::new();
+        for (_, note) in self.numbered("packs")?.into_iter().filter(|(id, _)| !known.contains(id)) {
+            if let Some((owner, folder)) = std::fs::read_to_string(&note).ok().as_deref().and_then(|t| t.split_once('\n'))
+                && !has_something(Path::new(folder))
+            {
+                lost.push(Lost { owner: owner.into(), folder: folder.into() });
+            }
+            let _ = std::fs::remove_file(note);
+        }
+        Ok(lost)
+    }
+
+    pub(crate) fn note(&self, id: i64) -> PathBuf { self.dir.join("packs").join(id.to_string()) }
+
+    /// Did everything that was unpacked reach the disk before the machine went down? What was written since is not judged:
+    /// it stays with the folder.
+    fn arrived(&self, id: i64, folder: &Path) -> Result<bool> {
+        let entries: Vec<u8> = self.db.lock().query_row("SELECT entries FROM pack WHERE id = ?1", [id], |r| r.get(0))?;
+        // Without its list the pack is worth nothing, and the folder is all there is.
+        let Ok(entries) = read_entries(&entries) else { return Ok(true) };
+        let frames = self.frames_of(&distinct(&entries))?;
+        let pieces: std::collections::HashMap<u64, (Hash, usize)> = frames.iter().flat_map(|f| &f.pieces).map(|p| (p.id, (p.hash, p.len as usize))).collect();
+        let right = |e: &Entry| {
+            use std::io::Read;
+            use std::os::unix::fs::MetadataExt;
+            let tree::What::File { len, pieces: of } = &e.what else { return true };
+            let path = tree::path_in(folder, &e.path);
+            let Ok(md) = path.symlink_metadata() else { return true };
+            if (md.mtime(), md.mtime_nsec()) != (e.mtime.0, i64::from(e.mtime.1)) {
+                return true;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else { return false };
+            let same = |id: u64| {
+                let Some((hash, len)) = pieces.get(&id) else { return false };
+                let mut bytes = vec![0; *len];
+                file.read_exact(&mut bytes).is_ok() && blake3::hash(&bytes).as_bytes() == hash
+            };
+            md.len() == *len && of.iter().flat_map(|(first, n)| *first..*first + u64::from(*n)).all(same)
+        };
+        Ok(entries.iter().all(right))
     }
 
     pub(crate) fn set_state(&self, id: i64, state: i64) -> Result<()> {
@@ -177,7 +245,7 @@ impl Store {
     pub fn packs(&self) -> Result<Vec<Pack>> {
         let db = self.db.lock();
         let mut q = db.prepare(
-            "SELECT folder, owner, project, language, files, len, freed, left_out, added, packed_ms, used_ms FROM pack WHERE state = 0 ORDER BY used_ms, id",
+            "SELECT folder, owner, project, language, files, len, freed, left_out, added, packed_ms, used_ms, takes FROM pack WHERE state = 0 ORDER BY used_ms, id",
         )?;
         let rows = q.query_map([], |r| {
             Ok(Pack {
@@ -192,6 +260,7 @@ impl Store {
                 added: get(r, 8)?,
                 packed_ms: get(r, 9)?,
                 used_ms: get(r, 10)?,
+                takes: get(r, 11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -228,27 +297,29 @@ impl Store {
         Ok(self.db.lock().execute("UPDATE pack SET state = 2 WHERE folder = ?1 AND state = 0", [name(folder)?])? > 0)
     }
 
+    /// Unpacked folders are on the disk itself when this returns, and count from now on whatever happens. Waits for nobody.
+    fn land(&self) -> Result<()> {
+        let back = self.ids("SELECT id FROM pack WHERE state = 1")?;
+        if back.is_empty() {
+            return Ok(());
+        }
+        sys::sync_volume(&self.dir).map_err(at(&self.dir))?;
+        let db = self.db.lock();
+        back.into_iter().try_for_each(|id| db.execute("UPDATE pack SET state = 2 WHERE id = ?1 AND state = 1", [id]).map(drop))?;
+        Ok(())
+    }
+
     /// Finish what [`Store::unpack`] and [`Store::drop_pack`] left to do: make sure that unpacked files are on the disk,
-    /// and forget the pieces nobody refers to. Waits while a folder is packed.
+    /// and forget the pieces nobody refers to. Waits for that while a folder is packed.
     pub fn settle(&self) -> Result<()> {
+        self.land()?;
         let writer = self.writer.lock();
         self.settle_with(&writer)
     }
 
     pub(crate) fn settle_with(&self, _writer: &MutexGuard<'_, ()>) -> Result<()> {
-        let ids = |state: i64| -> Result<Vec<i64>> {
-            let db = self.db.lock();
-            let mut q = db.prepare("SELECT id FROM pack WHERE state = ?1")?;
-            Ok(q.query_map([state], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
-        };
-        let back = ids(BACK)?;
-        if !back.is_empty() {
-            sys::sync_volume(&self.dir).map_err(at(&self.dir))?;
-        }
-        for id in back.into_iter().chain(ids(DROPPED)?) {
-            self.forget(id)?;
-        }
-        Ok(())
+        self.land()?;
+        self.ids("SELECT id FROM pack WHERE state = 2")?.into_iter().try_for_each(|id| self.forget(id))
     }
 
     /// Take a pack out, with the pieces only it has.
@@ -285,6 +356,7 @@ impl Store {
         for id in empty {
             let _ = std::fs::remove_file(self.segment(id));
         }
+        let _ = std::fs::remove_file(self.note(id));
         Ok(())
     }
 }
@@ -301,7 +373,9 @@ pub(crate) fn get(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<u64> { r.
 
 pub(crate) fn write_entries(e: &[Entry]) -> Result<Vec<u8>> {
     let raw = rmp_serde::to_vec(e).map_err(|e| Error::Refused(e.to_string()))?;
-    zstd::bulk::compress(&raw, 9).map_err(at(Path::new("entries")))
+    let mut z = zstd::bulk::Compressor::new(9).map_err(at(Path::new("entries")))?;
+    // Whoever reads it learns when the disk changed something.
+    z.include_checksum(true).and_then(|()| z.compress(&raw)).map_err(at(Path::new("entries")))
 }
 
 pub(crate) fn read_entries(b: &[u8]) -> std::result::Result<Vec<Entry>, String> {
@@ -322,4 +396,83 @@ pub(crate) fn distinct(entries: &[Entry]) -> Vec<u64> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Job;
+
+    /// What a machine that went down leaves behind after `change`, when `build` had just been restored: `whole` says whether
+    /// everything had reached the disk.
+    fn after_a_restart(state: i64, change: impl Fn(&Path)) -> (tempfile::TempDir, PathBuf, Store) {
+        let t = tempfile::tempdir().unwrap();
+        let folder = t.path().join("build");
+        std::fs::create_dir(&folder).unwrap();
+        for f in ["old", "older"] {
+            std::fs::write(folder.join(f), f.repeat(50_000)).unwrap();
+        }
+        let dir = t.path().join("store");
+        let store = Store::open_as(&dir, "monday".into()).unwrap();
+        let job = Job { folder: &folder, owner: "a", project: "p", language: "x", level: 3, leave_out: &[], threads: 2, used_ms: 0 };
+        let packed = store.pack(&job, &|_| true).unwrap();
+        store.swap(&packed, &|_| true).unwrap();
+        store.unpack(&folder, 2).unwrap().unwrap();
+        store.db.lock().execute("UPDATE pack SET state = ?1", [state]).unwrap();
+        change(&folder);
+        drop(store);
+        let store = Store::open_as(&dir, "tuesday".into()).unwrap();
+        (t, folder, store)
+    }
+
+    #[test]
+    fn what_was_written_after_a_restore_stays_when_the_machine_starts_again() {
+        for state in [BACK, COMING] {
+            let (_t, folder, store) = after_a_restart(state, |f| {
+                std::fs::write(f.join("new"), "made since").unwrap();
+                std::fs::write(f.join("old"), "changed since").unwrap();
+                std::fs::remove_file(f.join("older")).unwrap();
+            });
+            assert!(!store.has(&folder).unwrap());
+            store.settle().unwrap();
+            assert_eq!(store.totals().unwrap().distinct, 0);
+            assert_eq!((std::fs::read(folder.join("new")).unwrap(), std::fs::read(folder.join("old")).unwrap()), (b"made since".to_vec(), b"changed since".to_vec()));
+            assert!(!folder.join("older").exists());
+        }
+    }
+
+    #[test]
+    fn a_restored_folder_that_did_not_reach_the_disk_is_restored_again() {
+        // As long and as old as it should be, but not what was written; or not there at all.
+        let empty = |f: &Path| {
+            let p = f.join("old");
+            let at = p.metadata().unwrap().modified().unwrap();
+            std::fs::write(&p, vec![0; 150_000]).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
+        };
+        let gone = |f: &Path| std::fs::remove_dir_all(f).unwrap();
+        for (state, change) in [(BACK, &empty as &dyn Fn(&Path)), (COMING, &empty), (BACK, &gone), (COMING, &gone)] {
+            let (_t, folder, store) = after_a_restart(state, change);
+            assert!(store.has(&folder).unwrap() && !folder.exists(), "{state}");
+            store.unpack(&folder, 2).unwrap().unwrap();
+            assert_eq!(std::fs::read(folder.join("old")).unwrap(), "old".repeat(50_000).into_bytes());
+        }
+    }
+
+    #[test]
+    fn a_folder_that_was_never_put_in_its_place_is_still_packed() {
+        let (_t, folder, store) = after_a_restart(COMING, |f| std::fs::remove_dir_all(f).unwrap());
+        store.db.lock().execute("UPDATE pack SET state = 3", []).unwrap();
+        let dir = store.dir.clone();
+        drop(store);
+        let store = Store::open_as(&dir, "tuesday".into()).unwrap();
+        assert!(store.has(&folder).unwrap());
+    }
+
+    #[test]
+    fn a_full_disk_is_told_apart() {
+        let error = |n| Error::Io { path: "x".into(), source: std::io::Error::from_raw_os_error(n) }.full(Path::new("/"), 7);
+        assert!(matches!(error(libc::ENOSPC), Error::NoSpace { needs: 7, .. }));
+        assert!(matches!(error(libc::EACCES), Error::Io { .. }));
+    }
 }

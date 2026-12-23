@@ -137,6 +137,67 @@ pub fn set_flags(p: &Path, flags: u32) -> io::Result<()> {
 #[cfg(not(target_os = "macos"))]
 pub fn set_flags(_: &Path, _: u32) -> io::Result<()> { Ok(()) }
 
+#[cfg(target_os = "macos")]
+mod acls {
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+    // <sys/acl.h>; libc does not have them.
+    unsafe extern "C" {
+        pub fn acl_get_link_np(path: *const c_char, kind: c_uint) -> *mut c_void;
+        pub fn acl_set_link_np(path: *const c_char, kind: c_uint, acl: *mut c_void) -> c_int;
+        pub fn acl_to_text(acl: *mut c_void, len: *mut isize) -> *mut c_char;
+        pub fn acl_from_text(text: *const c_char) -> *mut c_void;
+        pub fn acl_init(count: c_int) -> *mut c_void;
+        pub fn acl_free(what: *mut c_void) -> c_int;
+    }
+    pub const EXTENDED: c_uint = 0x100;
+}
+
+/// The access control list of `p` itself, in the system's words; `None` when it has none.
+#[cfg(target_os = "macos")]
+pub fn acl(p: &Path) -> io::Result<Option<Vec<u8>>> {
+    let path = c_path(p)?;
+    // SAFETY: the path ends in NUL.
+    let acl = unsafe { acls::acl_get_link_np(path.as_ptr(), acls::EXTENDED) };
+    if acl.is_null() {
+        let e = io::Error::last_os_error();
+        return if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTSUP)) { Ok(None) } else { Err(e) };
+    }
+    // SAFETY: `acl` is one; the text ends in NUL and is copied before it is freed. Each is freed once.
+    unsafe {
+        let text = acls::acl_to_text(acl, std::ptr::null_mut());
+        let out = if text.is_null() { Err(io::Error::last_os_error()) } else { Ok(Some(CStr::from_ptr(text).to_bytes().to_vec())) };
+        if !text.is_null() {
+            acls::acl_free(text.cast());
+        }
+        acls::acl_free(acl);
+        out
+    }
+}
+
+/// `None` takes the list away.
+#[cfg(target_os = "macos")]
+pub fn set_acl(p: &Path, text: Option<&[u8]>) -> io::Result<()> {
+    let path = c_path(p)?;
+    let text = text.map(CString::new).transpose().map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: path and text end in NUL; `acl` is one the system made, and is freed once.
+    unsafe {
+        let acl = text.map_or_else(|| acls::acl_init(0), |t| acls::acl_from_text(t.as_ptr()));
+        if acl.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let done = ok(acls::acl_set_link_np(path.as_ptr(), acls::EXTENDED, acl));
+        acls::acl_free(acl);
+        done
+    }
+}
+
+/// Linux keeps them as extended attributes.
+#[cfg(not(target_os = "macos"))]
+pub fn acl(_: &Path) -> io::Result<Option<Vec<u8>>> { Ok(None) }
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_acl(_: &Path, _: Option<&[u8]>) -> io::Result<()> { Ok(()) }
+
 /// The bytes that removing `p` would free: what it does not share with a clone. `None`: the file system does not say.
 #[cfg(target_os = "macos")]
 pub fn private_size(p: &Path) -> Option<u64> {

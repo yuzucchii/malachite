@@ -364,11 +364,22 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
         let ctx = AgentCtx::from_info(&info);
         let ready = match name {
             // It keeps no gate shut while it waits for the tool: another command of the same message may need it.
-            "Bash" => crate::builds::enter(core, &ctx, str_arg(&input, &["command"]).unwrap_or("")).await.map(|u| {
+            "Bash" => crate::builds::enter(core, &ctx, str_arg(&input, &["command"]).unwrap_or(""), None).await.map(|u| {
                 if let Some(run) = u.map(crate::builds::Use::running) {
                     crate::build_slots::lend(core, agent, run);
                 }
             }),
+            "Glob" => {
+                let base = resolve(&ctx.workdir, str_arg(&input, &["path"]).unwrap_or("."));
+                let into = crate::builds::reach(core, &ctx, &base).await;
+                into.and(crate::builds::reach_glob(core, &ctx, &base, str_arg(&input, &["pattern"]).unwrap_or("")).await)
+            }
+            // Its result comes from Claude Code: the folders it lists have to be there.
+            "LS" => {
+                let dir = resolve(&ctx.workdir, str_arg(&input, &["path"]).unwrap_or("."));
+                let into = crate::builds::reach(core, &ctx, &dir).await;
+                into.and(crate::builds::reach_glob(core, &ctx, &dir, "*/*").await)
+            }
             _ => match str_arg(&input, &["file_path", "path", "notebook_path"]) {
                 Some(p) => {
                     let p = resolve(&ctx.workdir, p);

@@ -87,8 +87,15 @@ fn answer(core: &Core, req: LanguagesRequest) -> RpcResult<Languages> {
         LanguagesRequest::Add { text, agent } => {
             let preset = read(&text, agent).map_err(bad)?;
             let file = core.cfg.languages_dir().join(format!("{}.toml", preset.name));
-            if agent.is_some() && file.exists() {
-                return Err(RpcError::new(ErrorCode::Conflict, format!("{} is there already, and only the owner changes it. Choose another name, or tell the owner what should be in it.", file.display())));
+            if agent.is_some() {
+                // What is known holds for the builds of every agent.
+                let theirs = |what: String| Err(RpcError::new(ErrorCode::Conflict, format!("{what}, and only the owner changes it. Leave it out or choose another name, or tell the owner what should be in it.")));
+                match core.presets().knows(&preset) {
+                    Some((l, Some(k))) => return theirs(format!("the preset {} already says what `{}` is", l.preset.name, k.path)),
+                    Some((l, None)) => return theirs(format!("a preset {} is there already", l.preset.name)),
+                    None if file.exists() => return theirs(format!("{} is there already", file.display())),
+                    None => {}
+                }
             }
             std::fs::create_dir_all(core.cfg.languages_dir()).and_then(|()| std::fs::write(&file, text)).map_err(|e| RpcError::internal(format!("{}: {e}", file.display())))?;
             core.builds.look_again();
@@ -203,6 +210,8 @@ mod tests {
         let agent = Some(AgentId::new());
         let with = |rest: &str| format!("name = \"kc\"\ntitle = \"KC\"\nproject = [\"kc.toml\"]\n[[folder]]\npath = \"out\"\nis = \"build\"\n{rest}");
         assert!(read(&with(""), agent).is_ok());
+        // What is said to only speed up would be deleted, so it needs `again`, which is not theirs to say.
+        assert!(read(&with("speed = [\"**\"]"), agent).is_err() && read(&with("speed = [\"**\"]\nagain = \"kc\""), agent).is_err());
         for rest in ["again = \"kc build\"", "[[setting]]\nname = \"KC_FAST\"\nvalue = \"1\"\nwhy = \"\"", "[[cache]]\nname = \"c\"\nenv = \"KC_CACHE\"\nagents = \"kc\""] {
             assert!(read(&with(rest), agent).unwrap_err().contains("tell the owner"), "{rest}");
             assert!(read(&with(rest), None).is_ok(), "{rest}");

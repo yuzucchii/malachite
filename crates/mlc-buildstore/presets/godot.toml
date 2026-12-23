@@ -4,10 +4,13 @@ checked = "documentation"
 sources = [
   "https://docs.godotengine.org/en/stable/tutorials/assets_pipeline/import_process.html",
   "https://docs.godotengine.org/en/stable/tutorials/best_practices/version_control_systems.html",
+  "https://docs.godotengine.org/en/stable/tutorials/export/exporting_projects.html",
 ]
+note = "Passwords and keys for exports are in .godot too. Nobody makes them again, so that file stays."
 project = ["project.godot"]
 
 [[folder]]
 path = ".godot"
 is = "cache"
+results = ["export_credentials.cfg"]
 again = "Godot imports the assets again"

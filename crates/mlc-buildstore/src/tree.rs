@@ -21,6 +21,8 @@ pub struct Entry {
     pub born: Option<Time>,
     pub flags: u32,
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Its access control list, in the system's words (macOS).
+    pub acl: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +136,7 @@ fn add(t: &mut Tree, links: &mut Links, root: &Path, dev: u64, rel: Vec<u8>, md:
         born: born(md),
         flags,
         xattrs: sys::xattrs(&path).map_err(at(&path))?,
+        acl: sys::acl(&path).map_err(at(&path))?,
     });
     if !folder {
         return Ok(());
@@ -211,7 +214,34 @@ pub fn dress(path: &Path, e: &Entry) -> std::io::Result<()> {
     if !matches!(e.what, What::Link(_)) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(e.mode))?;
     }
-    sys::set_times(path, e.atime, e.mtime, e.born)
+    sys::set_times(path, e.atime, e.mtime, e.born)?;
+    // Last: it may forbid all of the above.
+    e.acl.as_ref().map_or(Ok(()), |acl| sys::set_acl(path, Some(acl)))
+}
+
+/// Move `folder` with `go` to `to`, also when its own permissions forbid that (macOS asks the folder itself). It has them
+/// again afterwards, wherever it is then.
+pub fn moving(folder: &Path, to: &Path, go: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    match go() {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let (mode, acl) = (std::fs::symlink_metadata(folder)?.permissions(), sys::acl(folder)?);
+            open(folder);
+            let moved = go();
+            let at = if moved.is_ok() { to } else { folder };
+            std::fs::set_permissions(at, mode)?;
+            if acl.is_some() {
+                sys::set_acl(at, acl.as_deref())?;
+            }
+            moved
+        }
+        r => r,
+    }
+}
+
+/// Let its owner do everything with it. What cannot be opened shows when it is used.
+fn open(p: &Path) {
+    let _ = sys::set_acl(p, None);
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
 }
 
 /// Remove a folder with everything in it, also what is write-protected. Nothing outside is touched: links are not followed.
@@ -229,39 +259,49 @@ pub fn remove(p: &Path) -> std::io::Result<()> {
 fn open_up(p: &Path) {
     let Ok(md) = std::fs::symlink_metadata(p) else { return };
     if !md.is_dir() {
+        let _ = sys::set_acl(p, None);
         return;
     }
-    // What cannot be opened shows when it is removed.
-    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+    open(p);
     for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
         open_up(&e.path());
     }
 }
 
 /// Does `path` match `pattern`, or lie in a folder that does? `*` is anything but a slash, `**` any folders between.
-pub fn matches(pattern: &str, path: &str) -> bool { is(pattern, path, true) }
+pub fn matches(pattern: &str, path: &str) -> bool { is_exactly(pattern, path) || is_exactly(&format!("{pattern}/**"), path) }
 
 /// Does `path` itself match `pattern`? A `**` at the end is everything below.
-pub fn is_exactly(pattern: &str, path: &str) -> bool { is(pattern, path, false) }
+pub fn is_exactly(pattern: &str, path: &str) -> bool {
+    let mut want: Vec<&str> = pattern.split('/').collect();
+    // Below is at least one name.
+    if want.last() == Some(&"**") {
+        want.insert(want.len() - 1, "*");
+    }
+    let name = |want: &&str, name: &&str| like(want.as_bytes(), name.as_bytes(), |c| *c == b'*', |a, b| a == b);
+    like(&want, &path.split('/').collect::<Vec<_>>(), |p| *p == "**", name)
+}
 
-fn is(pattern: &str, path: &str, or_in_it: bool) -> bool {
-    fn part(p: &[u8], s: &[u8]) -> bool {
-        match (p.first(), s.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => part(&p[1..], s) || (!s.is_empty() && part(p, &s[1..])),
-            (Some(a), Some(b)) if a == b => part(&p[1..], &s[1..]),
-            _ => false,
+/// Is `all` what `want` says, where some of `want` stand for any number of things? Only the last of those is ever tried
+/// again, so a pattern full of them takes no longer than its length times that of the text.
+fn like<P, S>(want: &[P], all: &[S], any: impl Fn(&P) -> bool, same: impl Fn(&P, &S) -> bool) -> bool {
+    let (mut w, mut a) = (0, 0);
+    // Behind the last of those, and where what it stands for ends.
+    let mut again: Option<(usize, usize)> = None;
+    while a < all.len() {
+        if want.get(w).is_some_and(&any) {
+            w += 1;
+            again = Some((w, a));
+        } else if want.get(w).is_some_and(|p| same(p, &all[a])) {
+            (w, a) = (w + 1, a + 1);
+        } else if let Some((behind, end)) = again {
+            (w, a) = (behind, end + 1);
+            again = Some((w, a));
+        } else {
+            return false;
         }
     }
-    fn all(p: &[&str], s: &[&str], in_it: bool) -> bool {
-        match (p.first(), s.first()) {
-            (None, s) => in_it || s.is_none(),
-            (Some(&"**"), Some(_)) => p.len() == 1 || all(&p[1..], s, in_it) || all(p, &s[1..], in_it),
-            (Some(a), Some(b)) => part(a.as_bytes(), b.as_bytes()) && all(&p[1..], &s[1..], in_it),
-            (Some(_), None) => false,
-        }
-    }
-    all(&pattern.split('/').collect::<Vec<_>>(), &path.split('/').collect::<Vec<_>>(), or_in_it)
+    want[w..].iter().all(any)
 }
 
 #[cfg(test)]
@@ -287,6 +327,16 @@ mod tests {
         for (p, s, is) in [("*/*", "debug/app", true), ("*/*", "debug/deps/app-1", false), ("*/*", "debug", false), ("dist/**", "dist/a/b.js", true), ("dist/**", "dist", false), ("**/*.app/**", "x/y/My.app/z", true)] {
             assert_eq!(is_exactly(p, s), is, "{p} {s}");
         }
+    }
+
+    #[test]
+    fn a_pattern_full_of_stars_takes_no_time() {
+        let started = std::time::Instant::now();
+        let name = "a".repeat(255);
+        assert!(!is_exactly(&format!("{}b", "*a".repeat(40)), &name) && is_exactly(&"*a".repeat(40), &name));
+        let deep = vec!["a"; 200].join("/");
+        assert!(!matches(&format!("{}b", "**/a/".repeat(40)), &deep) && matches(&format!("{}a", "**/a/".repeat(40)), &deep));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
     }
 
     #[test]

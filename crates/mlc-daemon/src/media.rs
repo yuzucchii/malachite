@@ -222,6 +222,9 @@ fn size_cap(core: &Core) -> u64 { attachments::max_bytes(core).min(HARD_MAX_BYTE
 
 /// `send_media`: validate, sniff and store a file of the working copy. The tool layer posts the part.
 pub(crate) async fn send_media(core: &Arc<Core>, ctx: &AgentCtx, req: SendMediaInput) -> ToolReply {
+    if let Err(e) = crate::builds::reach(core, ctx, &ctx.workdir.join(req.path.trim())).await {
+        return ToolReply::error(format!("{e:#}"));
+    }
     let (core, ctx) = (core.clone(), ctx.clone());
     match tokio::task::spawn_blocking(move || send_media_blocking(&core, &ctx, &req)).await {
         Ok(r) => r,
@@ -352,6 +355,11 @@ pub(crate) async fn convert_media(core: &Arc<Core>, ctx: &AgentCtx, req: Convert
 pub(crate) async fn convert_with(core: &Arc<Core>, ctx: &AgentCtx, req: ConvertInput, tools: MediaTools) -> ToolReply {
     if ctx.mode == PermissionMode::ReadOnly {
         return ToolReply::error("you are in read-only mode: convert_media writes a new file");
+    }
+    for path in [&req.input, &req.output] {
+        if let Err(e) = crate::builds::reach(core, ctx, &ctx.workdir.join(path.trim())).await {
+            return ToolReply::error(format!("{e:#}"));
+        }
     }
     let (c, x) = (core.clone(), ctx.clone());
     let prep = match tokio::task::spawn_blocking(move || prepare(&c, &x, &req, &tools)).await {

@@ -3,7 +3,7 @@
 use crate::cut::{self, Sizes};
 use crate::store::{DROPPED, Hash, PACKED, Store, name, write_entries};
 use crate::sys;
-use crate::tree::{self, Tree, What};
+use crate::tree::{self, Entry, Tree, What};
 use crate::unpack::{Bad, Frame, Place, check};
 use crate::{Error, Go, Result, Step, at};
 use rayon::prelude::*;
@@ -24,6 +24,12 @@ const BATCH: u64 = 32 << 20;
 const BATCH_PARTS: usize = 4096;
 /// A file of pieces ends after this many bytes.
 const SEGMENT: u64 = 256 << 20;
+/// The shortest row of zeros that is worth a hole.
+const HOLE: usize = 64 << 10;
+/// The disk gives space in blocks of this size (APFS, ext4), …
+const BLOCK: u64 = 4096;
+/// … and an entry takes about this much besides its contents.
+const PER_FILE: u64 = 512;
 
 /// A folder to pack.
 pub struct Job<'a> {
@@ -129,7 +135,9 @@ pub(crate) fn skips(patterns: &[String]) -> impl Fn(&str) -> bool + '_ { move |p
 
 impl Store {
     /// Store `job.folder` and compare what was stored with it. The folder stays: [`Store::swap`] takes it away.
-    pub fn pack(&self, job: &Job<'_>, go: Go<'_>) -> Result<Prepared> {
+    pub fn pack(&self, job: &Job<'_>, go: Go<'_>) -> Result<Prepared> { self.pack_now(job, go).map_err(|e| e.full(&self.dir, 1 << 30)) }
+
+    fn pack_now(&self, job: &Job<'_>, go: Go<'_>) -> Result<Prepared> {
         let folder = name(job.folder)?;
         let here = std::fs::metadata(&self.dir).map_err(at(&self.dir))?.dev();
         if std::fs::symlink_metadata(job.folder).map_err(at(job.folder))?.dev() != here {
@@ -147,7 +155,7 @@ impl Store {
         }
         let pool = crate::pool(job.threads, true)?;
         let mut segments = Segments::new(self)?;
-        let mut frames = self.write_pieces(job, &mut tree, &pool, &mut segments, go)?;
+        let (mut frames, holes) = self.write_pieces(job, &mut tree, &pool, &mut segments, go)?;
         segments.close()?;
         if !go(Step::Written) {
             return Err(Error::Stopped);
@@ -193,8 +201,8 @@ impl Store {
             }
             let files = tree.entries.iter().filter(|e| matches!(e.what, What::File { .. } | What::Same(_))).count();
             tx.execute(
-                "INSERT INTO pack (folder, owner, project, language, state, boot, entries, files, len, freed, left_out, added, packed_ms, used_ms)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT INTO pack (folder, owner, project, language, state, boot, entries, files, len, freed, left_out, added, packed_ms, used_ms, takes)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     folder,
                     job.owner,
@@ -208,10 +216,13 @@ impl Store {
                     tree.left_out.1 as i64,
                     added as i64,
                     mlc_protocol::now_ms() as i64,
-                    job.used_ms as i64
+                    job.used_ms as i64,
+                    takes(&tree.entries).saturating_sub(holes) as i64
                 ],
             )?;
             let id = tx.last_insert_rowid();
+            let note = self.note(id);
+            std::fs::write(&note, format!("{}\n{folder}", job.owner)).map_err(at(&note))?;
             tx.commit()?;
             id
         };
@@ -236,13 +247,19 @@ impl Store {
             return Err(Error::Changed(p.folder.clone()));
         }
         let aside = self.making();
-        take_out(&p.folder, &aside)?;
+        if let Err(e) = take_out(&p.folder, &aside) {
+            // It stays where it is, and then it is no pack.
+            self.set_state(p.id, DROPPED)?;
+            return Err(e);
+        }
         go(Step::Moved);
         tree::remove(&aside).map_err(at(&aside))
     }
 
-    /// Read, cut and compress the files of `tree`; its entries get their pieces. The new frames come back.
-    fn write_pieces(&self, job: &Job<'_>, tree: &mut Tree, pool: &rayon::ThreadPool, segments: &mut Segments<'_>, go: Go<'_>) -> Result<Vec<Frame>> {
+    /// Read, cut and compress the files of `tree`; its entries get their pieces. The new frames come back, and how many
+    /// bytes of the files are holes ([`is_hole`]).
+    fn write_pieces(&self, job: &Job<'_>, tree: &mut Tree, pool: &rayon::ThreadPool, segments: &mut Segments<'_>, go: Go<'_>) -> Result<(Vec<Frame>, u64)> {
+        let mut holes = 0;
         let mut next: u64 = self.db.lock().query_row("SELECT coalesce(max(id), 0) + 1 FROM piece", [], |r| crate::store::get(r, 0))?;
         let mut mine: HashMap<Hash, u64> = HashMap::new();
         let mut frames = Vec::new();
@@ -268,6 +285,7 @@ impl Store {
                     for (hash, len) in pieces {
                         let bytes = &data[off..off + len as usize];
                         off += len as usize;
+                        holes += if is_hole(bytes) { u64::from(len) } else { 0 };
                         let id = match mine.get(&hash) {
                             Some(id) => *id,
                             None => {
@@ -298,7 +316,7 @@ impl Store {
         if !filling.pieces.is_empty() {
             self.write_frames(vec![filling], job.level, pool, segments, &mut frames)?;
         }
-        Ok(frames)
+        Ok((frames, holes))
     }
 
     fn write_frames(&self, full: Vec<New>, level: i32, pool: &rayon::ThreadPool, segments: &mut Segments<'_>, frames: &mut Vec<Frame>) -> Result<()> {
@@ -330,7 +348,20 @@ impl Store {
 }
 
 /// Move `folder` to `aside`; its parent does not show that something happened in it.
-pub(crate) fn take_out(folder: &Path, aside: &Path) -> Result<()> { quietly(folder, || std::fs::rename(folder, aside)) }
+pub(crate) fn take_out(folder: &Path, aside: &Path) -> Result<()> { quietly(folder, || tree::moving(folder, aside, || std::fs::rename(folder, aside))) }
+
+/// A piece long enough and empty: it comes back as a hole in the file, which takes no space. Programs write files with
+/// holes (databases, disk images).
+pub(crate) fn is_hole(bytes: &[u8]) -> bool { bytes.len() >= HOLE && bytes.iter().all(|b| *b == 0) }
+
+/// What the disk needs for these, holes included: whole blocks for each file, and something for its name.
+pub(crate) fn takes(entries: &[Entry]) -> u64 {
+    let of = |e: &Entry| {
+        let len = if let What::File { len, .. } = e.what { len.next_multiple_of(BLOCK) } else { 0 };
+        len + PER_FILE + e.xattrs.iter().map(|(_, v)| v.len() as u64).sum::<u64>()
+    };
+    entries.iter().map(of).sum()
+}
 
 /// Do something to an entry of a folder and leave the folder's times as they were.
 pub(crate) fn quietly(entry: &Path, change: impl FnOnce() -> std::io::Result<()>) -> Result<()> {

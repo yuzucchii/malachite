@@ -2,11 +2,11 @@
 
 use crate::presets::{Presets, name_is};
 use crate::sys;
-use crate::tree::{self, What, is_exactly};
-use crate::{Error, Result, Store, at};
+use crate::tree::{self, Entry, What, is_exactly};
+use crate::{Result, Store, at};
 use serde::Deserialize;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -50,13 +50,13 @@ pub struct Kind {
     /// Parts that only make building again faster (patterns below the folder, [`crate::matches`]).
     #[serde(default)]
     pub speed: Vec<String>,
-    /// Finished results in it: they stay when the build is deleted (patterns of the files themselves; `dist/**` is
-    /// everything in `dist`).
+    /// What stays when the build is deleted, because it is finished or cannot be made again (patterns of the files
+    /// themselves; `dist/**` is everything in `dist`), …
     #[serde(default)]
     pub results: Vec<String>,
-    /// Only the executable files among the results.
+    /// … and of these only the files that can be run.
     #[serde(default)]
-    pub results_run: bool,
+    pub programs: Vec<String>,
     /// How it comes back, in words. A folder without this is packed and never deleted.
     #[serde(default)]
     pub again: Option<String>,
@@ -103,14 +103,23 @@ impl Kind {
         self.again.is_some() && (self.again_needs.is_empty() || self.again_needs.iter().any(|n| beside.join(n).exists()))
     }
 
-    fn is_result(&self, rel: &str, md: &std::fs::Metadata) -> bool {
-        use std::os::unix::fs::PermissionsExt;
-        self.results.iter().any(|p| is_exactly(p, rel)) && (!self.results_run || (md.is_file() && md.permissions().mode() & 0o111 != 0))
+    /// Do both name the same folder, by the same things beside it or inside it?
+    pub(crate) fn may_be(&self, other: &Kind) -> bool {
+        let common = |a: &[String], b: &[String]| a.iter().any(|n| b.contains(n));
+        let (mine, theirs) = (self.beside.as_deref().unwrap_or_default(), other.beside.as_deref().unwrap_or_default());
+        let by_name_alone = |k: &Kind, beside: &[String]| beside.is_empty() && k.inside.is_empty();
+        self.path == other.path && (common(mine, theirs) || common(&self.inside, &other.inside) || by_name_alone(self, mine) || by_name_alone(other, theirs))
+    }
+
+    /// Does the file `rel` stay? `runs`: it is one that can be run.
+    fn is_result(&self, rel: &str, runs: bool) -> bool {
+        let one = |of: &[String]| of.iter().any(|p| is_exactly(p, rel));
+        one(&self.results) || (runs && one(&self.programs))
     }
 
     /// The finished results in `folder`, by their place in it, and the bytes they take.
     pub fn results_in(&self, folder: &Path) -> (Vec<String>, u64) {
-        let (mut out, mut bytes, mut seen) = (Vec::new(), 0, std::collections::HashSet::new());
+        let (mut out, mut bytes, mut seen) = (Vec::new(), 0, HashSet::new());
         self.look(folder, String::new(), &mut |rel, md| {
             use std::os::unix::fs::MetadataExt;
             if seen.insert(md.ino()) {
@@ -122,7 +131,8 @@ impl Kind {
     }
 
     fn look(&self, folder: &Path, rel: String, found: &mut dyn FnMut(String, &std::fs::Metadata)) {
-        if self.results.is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        if self.results.is_empty() && self.programs.is_empty() {
             return;
         }
         for e in std::fs::read_dir(folder.join(&rel)).into_iter().flatten().flatten() {
@@ -131,7 +141,7 @@ impl Kind {
             let Ok(md) = e.path().symlink_metadata() else { continue };
             if md.is_dir() {
                 self.look(folder, rel, found);
-            } else if self.is_result(&rel, &md) {
+            } else if self.is_result(&rel, md.is_file() && md.permissions().mode() & 0o111 != 0) {
                 found(rel, &md);
             }
         }
@@ -170,11 +180,11 @@ fn below(folder: &str, name: &str) -> String { if folder.is_empty() { name.to_st
 
 /// The folders in `root` that the presets know, none inside of another; `project` is the id of the project. `kept(rel)`:
 /// the project's history has or would take something of that folder, so it is no build, whatever it is called.
-pub fn find<'k>(root: &Path, presets: &'k Presets, project: &str, kept: &dyn Fn(&str) -> bool) -> Vec<(PathBuf, &'k Kind)> { look(root, presets, project, kept).0 }
+pub fn find(root: &Path, presets: &Presets, project: &str, kept: &dyn Fn(&str) -> bool) -> Vec<(PathBuf, Kind)> { look(root, presets, project, kept).0 }
 
 /// [`find`], and the outermost folders (below `root`) that the project leaves out and no preset knows: what may be learned.
 /// None of them has a build or a repository in it.
-pub fn look<'k>(root: &Path, presets: &'k Presets, project: &str, kept: &dyn Fn(&str) -> bool) -> (Vec<(PathBuf, &'k Kind)>, Vec<String>) {
+pub fn look(root: &Path, presets: &Presets, project: &str, kept: &dyn Fn(&str) -> bool) -> (Vec<(PathBuf, Kind)>, Vec<String>) {
     let names = Names { root, read: RefCell::default() };
     let mut out = Vec::new();
     let mut unknown: Vec<(String, bool)> = Vec::new();
@@ -228,7 +238,7 @@ impl Store {
                 std::fs::hard_link(&from, &to).map_err(at(&from))?;
             }
             // At once: the results are never missing.
-            sys::exchange(folder, &aside).map_err(at(folder))?;
+            tree::moving(folder, &aside, || sys::exchange(folder, &aside)).map_err(at(folder))?;
         }
         tree::remove(&aside).map_err(at(&aside))?;
         Ok(before.saturating_sub(tree::weigh(folder).1))
@@ -236,38 +246,64 @@ impl Store {
 }
 
 impl Store {
-    /// The bytes of the finished results in a pack.
-    pub fn results_in_pack(&self, folder: &Path, kind: &Kind) -> Result<u64> {
-        let runs = |mode: u32| !kind.results_run || mode & 0o111 != 0;
-        let is = |path: &[u8]| std::str::from_utf8(path).is_ok_and(|p| kind.results.iter().any(|r| is_exactly(r, p)));
+    /// What a packed folder is now, asked in the same way as when it was there: `root` is the working copy it belongs to, and
+    /// what was inside of it is in the store. `None`: no preset knows it any more.
+    pub fn what_is(&self, folder: &Path, root: &Path, presets: &Presets, project: &str) -> Result<Option<Kind>> {
+        let Some(rel) = folder.strip_prefix(root).ok().and_then(Path::to_str) else { return Ok(None) };
         let entries = self.entries_of(folder)?;
-        // One of several names of a file is enough.
-        let mut files: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| runs(e.mode) && is(&e.path))
-            .filter_map(|(i, e)| match e.what {
-                What::File { .. } => Some(i),
-                What::Same(first) => Some(first as usize),
-                What::Folder | What::Link(_) => None,
-            })
-            .collect();
-        files.sort_unstable();
-        files.dedup();
-        Ok(files.into_iter().filter_map(|i| if let What::File { len, .. } = entries.get(i)?.what { Some(len) } else { None }).sum())
+        let names = Names { root, read: RefCell::default() };
+        let inside = |name: &str| entries.iter().skip(1).any(|e| std::str::from_utf8(&e.path).is_ok_and(|p| is_exactly(name, p)));
+        Ok(presets.what_is(project, rel, &|dir, name| if dir == rel { inside(name) } else { names.has(dir, name) }))
     }
 
-    /// Delete a packed build. Its finished results have to come out of the store first.
+    /// The bytes of the finished results in a pack.
+    pub fn results_in_pack(&self, folder: &Path, kind: &Kind) -> Result<u64> {
+        let len = |e: &Entry| if let What::File { len, .. } = e.what { len } else { 0 };
+        Ok(results_of(&self.entries_of(folder)?, kind).iter().map(len).sum())
+    }
+
+    /// Delete a packed build. Only its finished results come out of the store.
     pub fn delete_packed(&self, folder: &Path, kind: &Kind, threads: usize) -> Result<u64> {
         let before = self.totals()?.disk;
-        if kind.results.is_empty() {
-            self.drop_pack(folder)?;
-        } else if self.unpack(folder, threads)?.is_some() {
-            self.delete(folder, kind, true)?;
-        } else {
-            return Err(Error::Refused(format!("{} cannot be looked at now", folder.display())));
+        let results = results_of(&self.entries_of(folder)?, kind);
+        if !results.is_empty() {
+            self.bring_only(folder, &results, threads)?;
         }
+        self.drop_pack(folder)?;
         self.settle()?;
         Ok(before.saturating_sub(self.totals()?.disk + tree::weigh(folder).1))
     }
+}
+
+/// Of what a folder consists of, the finished results and the folders they are in.
+fn results_of(entries: &[Entry], kind: &Kind) -> Vec<Entry> {
+    let file = |e: &Entry| match e.what {
+        What::Same(first) => entries.get(first as usize).is_some_and(|e| matches!(e.what, What::File { .. })),
+        _ => matches!(e.what, What::File { .. }),
+    };
+    let is = |e: &&Entry| e.what != What::Folder && std::str::from_utf8(&e.path).is_ok_and(|p| kind.is_result(p, file(e) && e.mode & 0o111 != 0));
+    let mut folders: HashSet<&[u8]> = HashSet::new();
+    for e in entries.iter().filter(is) {
+        folders.insert(&[]);
+        folders.extend(e.path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(i, _)| &e.path[..i]));
+    }
+    let mut out: Vec<Entry> = Vec::new();
+    // Of several names of a file, the first that stays is the file.
+    let mut first_name: HashMap<u32, u32> = HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        if !(if e.what == What::Folder { folders.contains(e.path.as_slice()) } else { is(&e) }) {
+            continue;
+        }
+        let mut e = e.clone();
+        let of = if let What::Same(first) = e.what { first } else { i as u32 };
+        match first_name.get(&of) {
+            Some(first) => e.what = What::Same(*first),
+            None => {
+                first_name.insert(of, out.len() as u32);
+                e.what = entries[of as usize].what.clone();
+            }
+        }
+        out.push(e);
+    }
+    out
 }

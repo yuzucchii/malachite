@@ -8,6 +8,8 @@
 //!   not change meanwhile ([`Store::pack`], then [`Store::swap`]).
 //! * Whatever happens at whatever moment, the folder or its pack is whole. What is there wins: a pack whose folder exists
 //!   is dropped. A folder that was unpacked keeps its pack until its files are on the disk itself, not only in memory.
+//! * Only what is damaged is lost: a pack goes when a piece it needs is not what was stored, or when the index has lost
+//!   something of it ([`Store::lost`]). Any other error keeps it.
 //! * A piece goes when no pack refers to it ([`Store::settle`]); space inside of a file of pieces is won back by writing
 //!   what is left of it again.
 //!
@@ -20,6 +22,7 @@ pub mod kinds;
 pub mod learn;
 mod pack;
 pub mod presets;
+mod repair;
 mod store;
 mod sys;
 mod tidy;
@@ -32,7 +35,7 @@ pub use kinds::Kind;
 pub use learn::Learner;
 pub use pack::{Job, Prepared};
 pub use presets::Presets;
-pub use store::{Pack, Store, Totals};
+pub use store::{Lost, Pack, Store, Totals};
 pub use tree::{matches, sizes};
 pub use unpack::Unpacked;
 
@@ -74,8 +77,20 @@ pub enum Error {
     /// The pack is not what was stored. It is gone from the store; the build has to be made again.
     #[error("the compressed build {} is damaged ({why})", folder.display())]
     Damaged { folder: PathBuf, why: String },
-    #[error("{} bytes are needed to restore the build and {free} are free", needs)]
+    #[error("{needs} bytes are needed and {free} are free")]
     NoSpace { needs: u64, free: u64 },
+}
+
+impl Error {
+    /// What does not fit on the disk (`needs` bytes in `dir`) is told apart from everything else that can go wrong there.
+    fn full(self, dir: &Path, needs: u64) -> Error {
+        let full = match &self {
+            Error::Io { source, .. } => matches!(source.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)),
+            Error::Index(e) => e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            _ => false,
+        };
+        if full { Error::NoSpace { needs, free: free(dir).unwrap_or(0) } } else { self }
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

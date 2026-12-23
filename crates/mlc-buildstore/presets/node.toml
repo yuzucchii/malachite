@@ -7,6 +7,7 @@ sources = [
   "https://docs.npmjs.com/cli/v11/commands/npm-ci",
   "https://docs.npmjs.com/cli/v11/commands/npm-cache",
   "https://pnpm.io/cli/store",
+  "https://pnpm.io/migration",
   "https://yarnpkg.com/features/zero-installs",
   "https://yarnpkg.com/cli/cache/clean",
   "https://bun.com/docs/pm/cli/pm",
@@ -118,7 +119,7 @@ clean = "npm cache clean --force"
 [[cache]]
 name = "packages of all projects (pnpm)"
 places = ["~/Library/pnpm/store", "~/.local/share/pnpm/store"]
-env = "npm_config_store_dir"
+env = ["pnpm_config_store_dir", "npm_config_store_dir"]
 agents = "pnpm-store"
 clean = "pnpm store prune"
 

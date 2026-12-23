@@ -788,6 +788,9 @@ async fn store_files(core: &Arc<Core>, ctx: &AgentCtx, paths: &[String]) -> Resu
     if paths.len() > MAX_REQUEST_FILES {
         bail!("at most {MAX_REQUEST_FILES} files can go with one request ({} given)", paths.len());
     }
+    for p in paths {
+        crate::builds::reach(core, ctx, &ctx.workdir.join(p.trim())).await?;
+    }
     let (c, x, paths) = (core.clone(), ctx.clone(), paths.to_vec());
     tokio::task::spawn_blocking(move || {
         paths.iter().map(|p| crate::media::store_workspace_file(&c, &x, p, None).map(|(a, _)| a).map_err(|e| anyhow!("files: {e}"))).collect::<Result<Vec<_>>>()

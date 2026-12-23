@@ -6,6 +6,7 @@ sources = [
   "https://doc.rust-lang.org/cargo/reference/build-cache.html",
   "https://doc.rust-lang.org/cargo/guide/cargo-home.html",
   "https://doc.rust-lang.org/cargo/reference/profiles.html",
+  "https://v2.tauri.app/distribute/app-store/",
   "https://raw.githubusercontent.com/mozilla/sccache/main/docs/Local.md",
 ]
 note = "Cargo removes downloads that were not used for months by itself."
@@ -15,8 +16,8 @@ project = ["Cargo.toml"]
 path = "target"
 is = "build"
 speed = ["*/incremental", "*/*/incremental"]
-results = ["*/*", "*/debug/*", "*/release/*", "*/examples/*"]
-results_run = true
+programs = ["*/*", "*/debug/*", "*/release/*", "*/examples/*"]
+results = ["*/*.a", "*/*.wasm", "*/*/*.a", "*/*/*.wasm", "*/bundle/**", "*/*/bundle/**", "package/*.crate"]
 again = "cargo builds it again"
 
 [[folder]]
@@ -25,8 +26,8 @@ is = "build"
 beside = []
 inside = [".rustc_info.json"]
 speed = ["*/incremental", "*/*/incremental"]
-results = ["*/*", "*/debug/*", "*/release/*", "*/examples/*"]
-results_run = true
+programs = ["*/*", "*/debug/*", "*/release/*", "*/examples/*"]
+results = ["*/*.a", "*/*.wasm", "*/*/*.a", "*/*/*.wasm", "*/bundle/**", "*/*/bundle/**", "package/*.crate"]
 again = "cargo builds it again"
 
 [[setting]]
