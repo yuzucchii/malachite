@@ -16,7 +16,7 @@ fn status(done: bool) -> StorageStatus {
     StorageStatus {
         data_dir: "/data".into(),
         counted_ms: done.then_some(1),
-        counting: (!done).then(Default::default),
+        counting: (!done).then_some(StorageCounting { since_ms: 1, files: 5 }),
         bytes: if done { 3_000_000_000 } else { 1_000_000 },
         kinds: vec![KindSize { kind: StorageKind::Builds, bytes: 3_000_000_000, files: 9, counting: !done }],
         ..Default::default()
