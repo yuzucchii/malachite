@@ -181,6 +181,7 @@ impl Daemon {
 
         storage::put_back(&core.cfg.data_dir);
         builds::start(&core).await; // before any agent is back: a command without the store finds no build
+        resume::split_notices(&core);
         core.unmake_left().await;
         core.restore_agents().await;
         // C2: default routing.toml / agents/chordinator.md (written if missing, kept current), then every project's @chordinator.

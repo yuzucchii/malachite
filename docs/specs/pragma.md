@@ -256,7 +256,7 @@ back).
 room is still there), that wakes it (`deliver`, after `agent_on` when it is off; while quiesced it waits for `Resume`).
 `report_message` is saved before it is posted. `reported` is saved when a turn that began on it has ended, not when it is in
 the mailbox: that is lost when the orchestrator is turned off or mlcd stops, and then the same message is handed over again.
-`agent.<id>.notices` (`resume.rs`) records which system messages an agent was given and when; a chat agent's conversation
+`agent.<id>.told` (`resume.rs`) records which system messages an agent was given and when; a chat agent's conversation
 that is rebuilt from its room contains exactly those (and a report it is still owed, which then counts as read).
 
 ```text

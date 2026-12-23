@@ -6,7 +6,7 @@
 //! restart then costs a pause, not a stalled agent nobody resumes.
 //!
 //! What an agent was told in the system's name (this "continue", a workflow's report, a merge that waits) is kept as
-//! `agent.<id>.notices`: a chat agent's conversation is rebuilt from its room, where such a message looks like any
+//! `agent.<id>.told`: a chat agent's conversation is rebuilt from its room, where such a message looks like any
 //! notice for people ([`notices`]), and the workflow engine reads there whether its report was taken ([`taken_at`]).
 //! What a chat agent was asked, and whether it finished it, is kept as `agent.<id>.asks` ([`save_requests`]), and what
 //! waits behind its running turn as `agent.<id>.waiting` ([`save_waiting`]): after a crash its agent does that too.
@@ -92,7 +92,33 @@ struct Notice {
     as_shown: bool,
 }
 
-fn notices_key(agent: AgentId) -> String { format!("agent.{agent}.notices") }
+fn notices_key(agent: AgentId) -> String { format!("agent.{agent}.told") }
+
+/// Until December 2026 this list was kept under the key of the words that wait for an agent that is off
+/// (`mlc_protocol::skills::notices_setting_key`), and each of the two threw the other's entries away. What is still there
+/// goes where it belongs. Before the agents are back.
+pub(crate) fn split_notices(core: &Core) {
+    let rows = core.store.list_settings("agent.").unwrap_or_else(|e| {
+        tracing::warn!("read what agents were told: {e}");
+        Vec::new()
+    });
+    for (key, value) in rows {
+        let (Some(agent), serde_json::Value::Array(items)) = (key.strip_suffix(".notices"), value) else { continue };
+        let (told, waiting): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.is_object());
+        if told.is_empty() {
+            continue;
+        }
+        let to = format!("{agent}.told");
+        let moved = core.store.get_setting(&to).and_then(|have| match have {
+            Some(_) => Ok(()), // moved already
+            None => core.store.set_setting(&to, &told.into()),
+        });
+        let left = moved.and_then(|()| if waiting.is_empty() { core.store.delete_setting(&key).map(|_| ()) } else { core.store.set_setting(&key, &waiting.into()) });
+        if let Err(e) = left {
+            tracing::warn!("move what {agent} was told: {e}");
+        }
+    }
+}
 
 fn read_notices(core: &Core, agent: AgentId) -> Vec<Notice> {
     core.store.get_setting(&notices_key(agent)).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
@@ -317,6 +343,34 @@ mod tests {
     use super::*;
     use mlc_protocol::{CategoryId, ChannelId, Room};
     use serde_json::json;
+
+    /// What an agent was told and what waits for it are two lists: neither takes the other away, and a list from the time
+    /// when they shared a key is divided at the start.
+    #[tokio::test]
+    async fn what_was_told_and_what_waits_do_not_erase_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = mlc_store::Store::open(dir.path().join("t.db")).unwrap();
+        let auth = mlc_auth::AuthManager::new(vec![], std::sync::Arc::new(mlc_auth::MemoryTokenStore::new()));
+        let core = Core::new(crate::config::DaemonConfig::with_data_dir(dir.path().join("data")), store, mlc_policy::Policy::new(), auth, Default::default());
+        let (ann, bob) = (AgentId::new(), AgentId::new());
+        let (first, second) = (MessageId::new(), MessageId::new());
+
+        notice_taken(&core, ann, first, "continue");
+        crate::skills::notices_push(&core, ann, "the owner took it back");
+        notice_taken(&core, ann, second, "a report");
+        assert!(taken_at(&core, ann, first).is_some() && taken_at(&core, ann, second).is_some());
+        assert_eq!(crate::skills::notices_take(&core, ann), ["the owner took it back"]);
+        assert!(taken_at(&core, ann, first).is_some());
+
+        let shared = mlc_protocol::skills::notices_setting_key(bob);
+        core.store.set_setting(&shared, &json!([{"message": first, "ms": 5, "as_shown": true}, "it waits"])).unwrap();
+        split_notices(&core);
+        assert_eq!(taken_at(&core, bob, first), Some(5));
+        assert_eq!(core.store.get_setting(&shared).unwrap(), Some(json!(["it waits"])));
+        core.store.set_setting(&shared, &json!([{"message": first, "ms": 5}])).unwrap();
+        split_notices(&core);
+        assert_eq!((core.store.get_setting(&shared).unwrap(), taken_at(&core, bob, first)), (None, Some(5)));
+    }
 
     #[test]
     fn a_finish_counts_only_when_the_tool_had_succeeded() {
