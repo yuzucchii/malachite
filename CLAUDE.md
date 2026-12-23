@@ -3,68 +3,98 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## What this is
-Malachite is a multi-agent coding harness. It has a headless Rust core (`mlcd` daemon + `mlc` CLI)
-and a GPUI desktop client (`malachite`). Projects are "categories" that hold text channels and forums.
-Each agent lives in its own channel or forum thread and can read every room in its category. The full
-design and per-crate specs are in `docs/ARCHITECTURE.md`. Read the section for a crate before
-changing it. Decisions taken without the owner present are logged in `docs/DECISIONS.md`.
+Malachite is a multi-agent coding harness. It has a headless Rust core (the daemon `mlcd`, the command line `mlc`,
+the supervisor `subzero`) and a GPUI desktop client (`malachite`). Projects are "categories" that hold text channels
+and forums. Each agent lives in its own channel or forum thread and can read every room in its category.
+
+`docs/ARCHITECTURE.md` describes every crate. Read the section of a crate before you change it. `docs/specs/` has one
+document per feature. Decisions taken without the owner are in `docs/DECISIONS.md`. `docs/ROADMAP.md` says what is
+built and what is not.
 
 ## Commands
 ```sh
-cargo check --workspace                 # fast type-check of everything
-cargo test -p mlc-vcs                   # one crate's tests
-cargo test -p mlc-policy parse::        # tests matching a filter
-cargo test -p mlc-daemon --test e2e -- --nocapture
-cargo run -p mlc-subzero --bin subzero -- install  # LaunchAgent (the user runs this; Malachite refuses to run without it)
-cargo run -p mlc-cli --bin mlc -- status
-cargo run -p mlc-cli --bin mlc -- version          # also: <binary> --build-info; mlc update status|check|apply|…
-cargo build --release -p mlc-release --features sign  # the maintainer's `mlc-release` tool (keygen/manifest/sign/verify)
-cargo run -p mlc-cli --bin mlc -- keys ls          # API keys per provider (`keys set <provider> -` reads stdin); `providers ls`, `models --detail`
-cargo run -p mlc-cli --bin mlc -- adk status       # ADK runtime for hosted:google-adk agents; `adk install` (uv, pinned google-adk) is the user's to run
-cargo run -p mlc-ui-app --bin malachite            # launcher: asks sub-zero to run malachite-ui
-cargo run -p mlc-ui-app --bin malachite-ui         # the GUI itself, unsupervised
-cargo run -p mlc-ui-app --bin malachite -- --mock  # desktop app on in-memory mock data
-cargo run -p mlc-daemon --bin mlcd      # daemon by hand (socket: ~/Library/Application Support/malachite/mlcd.sock)
+cargo check --workspace                 # type-check everything
 cargo clippy --workspace --all-targets
-cargo run -p mlc-vcs --bin mlc-vcs-dev -- fsck <repo-dir>  # dev-only storage diagnostics (stop mlcd first); never in `mlc`
+cargo test -p mlc-vcs                   # the tests of one crate
+cargo test -p mlc-policy parse::        # tests that match a filter
+cargo test -p mlc-daemon --test e2e -- --nocapture   # one test file, with its output
+cargo run -p mlc-cli --bin mlc -- version            # also: <binary> --build-info
+cargo run -p mlc-vcs --bin mlc-vcs-dev -- fsck <repo-dir>   # storage check for developers; stop mlcd first
+cargo run -p mlc-release --features sign --bin mlc-release -- --help   # the maintainer's tool: keygen, manifest, sign, verify
 ```
-* Tests must set `MLC_HOME` to a temp dir; never touch the real data dir. With it set, API keys are not read from the
-  user's shell files (`MLC_SHELL_HOME` turns that on on purpose); never print or log a key value.
-* Sub-zero has an in-process test mode (`MLC_SUBZERO=inproc`), honoured only when `MLC_HOME` is set. Every
-  spawned process must have an end: tag it (`mlc_protocol::subzero::tag_env_here`), give it its own process
+
+To try the program without touching the owner's data, start all three parts with a temporary data dir. `mlcd` and `mlc`
+refuse to work without sub-zero.
+
+```sh
+cargo build -p mlc-subzero -p mlc-daemon -p mlc-cli
+export MLC_HOME=$(mktemp -d /tmp/mlc.XXXX) MLC_SUBZERO=inproc
+D=${CARGO_TARGET_DIR:-target}/debug
+$D/subzero run &                        # then, when $MLC_HOME/subzero.sock is there:
+$D/mlcd &                               # then, when $MLC_HOME/mlcd.sock is there:
+$D/mlc cat new demo <a folder>
+$D/mlc agent spawn demo -p mock --name ann   # the mock provider: no account, no network
+$D/mlc send demo/#ann "hello"
+$D/mlc status
+```
+
+More to look at: `mlc tail demo/#ann`, `mlc merge -p demo`, `mlc vcs log demo`, `mlc storage`, `mlc usage`,
+`mlc workflow ls`, `mlc policy blocks`, `mlc keys ls`, `mlc providers ls`, `mlc models --detail`, `mlc adk status`.
+End with `kill %2 %1`.
+
+Only the owner starts these, never an agent: `subzero install` (installs the LaunchAgent), `mlc adk install`, and the
+desktop app (`malachite` asks sub-zero to run it, `malachite-ui` runs it unsupervised, `--mock` uses data in memory).
+
+* Tests must set `MLC_HOME` to a temp dir; never touch the real data dir (`~/Library/Application Support/malachite`).
+  With it set, API keys are not read from the user's shell files (`MLC_SHELL_HOME` turns that on on purpose). Never
+  print or log a key value.
+* `MLC_SUBZERO=inproc` is sub-zero's in-process test mode. It counts only when `MLC_HOME` is set.
+* Every spawned process must have an end: tag it (`mlc_protocol::subzero::tag_env_here`), give it its own process
   group, and report it (`report_spawn`).
-* Google sign-in (`hosted:google-cloud`, ADK agents): tests use a fake ADC file (`MLC_GOOGLE_ADC`) and fake token
-  and Vertex servers (`MLC_GOOGLE_TOKEN_URL`, under `MLC_HOME` only); never open the real `~/.config/gcloud`.
-* The `custom:mock` provider (`ProviderId::Custom("mock")`) is always available. Use it to
-  exercise agents end-to-end without accounts or network.
+* Google sign-in (`hosted:google-cloud`, ADK agents): tests use a fake ADC file (`MLC_GOOGLE_ADC`) and fake token and
+  Vertex servers (`MLC_GOOGLE_TOKEN_URL`, under `MLC_HOME` only). Never open the real `~/.config/gcloud`.
+* The provider `custom:mock` (`ProviderId::Custom("mock")`) is always there. Use it to run agents from end to end.
 
 ## Layout & contracts
-* `gpui/` is a git submodule of zed-industries/gpui (excluded from the Cargo workspace; `git submodule update --init`)
-  that is consumed through path deps. The Metal Toolchain is not installed, so `gpui_platform` uses the
-  `runtime_shaders` feature. Don't guess GPUI APIs; read `gpui/crates/gpui/examples/` and
-  `gpui/docs/`. GPUI 0.3 entry point: `gpui_platform::application().run(…)`;
-  `cx.open_window(…)` returns a Task (`.detach_and_log_err(cx)`).
-* `crates/mlc-protocol` (domain model, RPC, wire framing, paths), `crates/mlc-llm` (backend
-  traits + `mock::ScriptedChat`) and `crates/mlc-client` (socket client) are the shared
-  contracts. Change them only additively; every other crate builds against them.
-* Core library crates don't depend on each other (exceptions: `providers → auth`,
-  `claude-code → client`, `memory → index`). Only `mlc-daemon` wires them (`mlc-search`, the web search and guarded
-  fetch, depends only on `mlc-protocol`). `mlc-adk` (ADK agents) depends only on `mlc-protocol` and `mlc-llm`. `mlc-agent` reaches the outside world only through its `AgentEnv` trait. `mlc-release` (signed releases, `docs/specs/updates.md`) depends only on
-  `mlc-protocol`; `mlc-daemon`, `mlc-cli` (feature `fetch`) and `mlc-subzero` (no `fetch`: no network code in the
-  supervisor) depend on it.
-* Build identity: the commit comes only from `MLC_GIT_COMMIT` at compile time (no build script), else `dev`. Bump
-  `API_LEVEL` only for a breaking wire change; an additive feature adds a `caps` string instead. Only sub-zero
-  switches `releases/current`; mlcd and `mlc` fetch, verify and stage.
-* UI layering: `theme ← kit ← {nav, chat}`. `workspace` depends only on theme. `state` holds entities
-  (no views). `nav` and `chat` never import each other. `mlc-ui-app` is the only crate that knows them all.
-  Widgets communicate only through `mlc-ui-state`'s `AppStore`.
-* Shared dependency versions live in the root `[workspace.dependencies]`. Crates use `dep.workspace = true`.
+* `gpui/` is a git submodule of zed-industries/gpui (`git submodule update --init`), outside the Cargo workspace and
+  used through path deps. The Metal Toolchain is not installed, so `gpui_platform` uses the feature
+  `runtime_shaders`. Don't guess GPUI APIs; read `gpui/crates/gpui/examples/` and `gpui/docs/`. GPUI 0.3 starts with
+  `gpui_platform::application().run(…)`; `cx.open_window(…)` returns a Task (`.detach_and_log_err(cx)`).
+* The shared contracts are `mlc-protocol` (domain model, RPC, framing, paths), `mlc-llm` (backend traits and
+  `mock::ScriptedChat`) and `mlc-client` (socket client). Change them only by adding; every other crate builds on them.
+* Core library crates depend only on `mlc-protocol` (and `mlc-llm` for `mlc-agent`, `mlc-adk`, `mlc-providers`,
+  `mlc-claude-code`). Exceptions: `providers → auth`, `claude-code → client`, `memory → index`. Only `mlc-daemon`
+  wires them together. `mlc-agent` reaches the outside world only through its `AgentEnv` trait.
+* `mlc-release` (signed releases, `docs/specs/updates.md`) depends only on `mlc-protocol`. `mlc-daemon` and `mlc-cli`
+  use it with the feature `fetch`, `mlc-subzero` without: the supervisor has no network code. Only sub-zero switches
+  `releases/current`; mlcd and `mlc` fetch, verify and stage.
+* Build identity: the commit comes only from `MLC_GIT_COMMIT` at compile time (no build script), else `dev`. Raise
+  `API_LEVEL` only for a breaking wire change. A new feature adds a string to `caps` instead.
+* UI layers, each depends only on what is left of it: `{theme, scroll} ← kit ← {nav, chat, system, kdl} ← app`.
+  `workspace` (the dock) depends on `theme` and `scroll`, not on the kit. `state` holds entities and no views. `nav`,
+  `chat`, `system` and `kdl` never import each other; only `mlc-ui-app` knows them all. Widgets talk to each other only
+  through the `AppStore` of `mlc-ui-state`.
+* Versions of shared dependencies are in the root `[workspace.dependencies]`. Crates write `dep.workspace = true`.
+
+## Rules for UI code
+Read `docs/GPUI-PITFALLS.md` first; its checklist is short. The details are in `docs/specs/scroll.md`.
+* **Scrolling.** Never write `overflow_y_scroll()`, `overflow_x_scroll()` or `overflow_scroll()`, and never show a bare
+  `uniform_list` or `list`: GPUI moves every scroller under the pointer. Use `.scroll_y("id")`, `.scroll_x("id")` or
+  `.scroll_xy("id")`, and `.guard_scroll(…)` on the two lists. They come from `mlc_ui_kit`, in the dock from
+  `mlc_ui_scroll`. A test in each UI crate looks for raw scrollers in the source (`mlc_ui_scroll::lint`).
+* **Layout by size.** Use `mlc_ui_kit::layout::responsive`, which has the size of the frame being drawn. Never measure in
+  one frame and use the number in the next. Build rows and columns with `layout::{row, column, section}`.
+* **Text people read** can be selected: `mlc_ui_kit::select::words(id, text)` or `Label::selectable(id)`.
+* **Tests** (feature `test-support`): `mlc_ui_kit::sweep` resizes a view through many sizes and checks order, overlap and
+  the first frame; `mlc_ui_scroll::scene` sends real wheel events. Never take a picture of the screen.
 
 ## Non-negotiables
-* The official `claude` CLI (`mlc-claude-code`) is the default way to run Claude; an Anthropic API key
-  (`hosted:anthropic`) or OpenRouter may run it too. Never read or reuse Claude subscription OAuth tokens, and
+* The official `claude` CLI (`mlc-claude-code`) is the default way to run Claude. An Anthropic API key
+  (`hosted:anthropic`) or OpenRouter may run it too. Never read or reuse the OAuth tokens of a Claude subscription, and
   never pass `--dangerously-skip-permissions`.
-* Agents never run hard-locked commands (rm, kill/xkill, sudo, dd, …; see `mlc-policy`). File
-  deletion goes through the VCS `delete_file` tool so it can be undone.
-* Agent work happens in per-agent working copies under the data dir (macOS TCC does not protect
-  it), never directly in the user's project root. Only the daemon imports from and exports to the root.
+* Agents never run the locked commands (rm, kill/xkill, sudo, dd, …; see `mlc-policy`). They delete files with the VCS
+  tool `delete_file`, so that it can be undone.
+* Agents work in their own working copies under the data dir (macOS TCC does not protect it), never in the user's
+  project folder. Only the daemon imports from that folder and exports to it.
+* Words of the storage (segment, pack, refs, garbage collection, …) never reach a person
+  (`docs/VCS_PORCELAIN_RULE.md`). A test reads the help texts and the protocol (`mlc-cli/tests/porcelain_terms.rs`).

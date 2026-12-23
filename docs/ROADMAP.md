@@ -1,49 +1,52 @@
-# Roadmap (2026-12-17)
+# What is built and what is not
 
-Four workstreams. Each has its own agent, owns disjoint crates, and lands as its own PR. Shared contracts
-(`mlc-protocol`, `mlc-client`, `mlc-llm`) are changed additively, by the orchestrator, before the workstream
-starts (contract-first, as for sub-zero).
+One line per piece of work, checked against the code on 2026-12-23. How a piece works is in its own document.
 
-| # | Workstream | Spec | Owns | Depends on |
-|---|---|---|---|---|
-| 0 | GC porcelain (in review) | `VCS_GC_PLAN.md` | mlc-vcs, daemon gc | — |
-| A | VCS fingerprints, depot, conflict engine | `VCS_FINGERPRINT_PLAN.md` | mlc-vcs, new mlc-depot | 0 |
-| B | Memory retrieval layer | `specs/memory-retrieval.md` | new `mlc-memory` crate, mlc-store table, agent tools | — (staleness gets cheaper after A·F3) |
-| C | Agentic UI: lifecycle, Chordinator, mentions, schedules, files | `specs/agentic-ui.md` | mlc-agent lifecycle, daemon routing, mlc-subzero schedules, ui-chat composer/render | B (Chordinator uses memory_search) |
-| D | Ops + Memory panels | `specs/ops-and-memory-views.md` | usage events, rates/budgets, souls, new ui crates | B, C |
+## Built
 
-**Order:**
-1. Finish 0.
-2. A and B start in parallel; they share no crates.
-3. C starts on its B-independent parts right away (lifecycle, mentions, schedules, files). The Chordinator's
-   memory hand-off waits for B's tools.
-4. D comes last.
+| Piece | Where | Document |
+|---|---|---|
+| Version control: file history, merge engine, pending merges, shared file cache, cleaning by itself | `mlc-vcs`, `mlc-daemon/src/gc.rs` | `VCS_FINGERPRINT_PLAN.md` (F0 to F3), `VCS_GC_PLAN.md` |
+| Commands a person uses on it: status, commit, log, diff, undo, recover, export, `mlc merge` | `mlc-cli`, `mlc-daemon/src/vcs_human.rs` | `VCS_EXPERIENCE_SPEC.md` |
+| Agents merge and land their own work, and settle its conflicts | `mlc-daemon/src/{merges,landing}.rs` | `VCS_FINGERPRINT_PLAN.md` §6 |
+| Project memory: records, search, links between records | `mlc-memory`, `mlc memory` | `specs/memory-retrieval.md` |
+| Agents that stay, mentions, one Chordinator per project, schedules | `mlc-daemon`, `mlc-subzero` | `specs/agentic-ui.md` |
+| Goals, nudges, watches, replaced commands, time limits of approvals | `mlc-daemon`, `mlc-policy` | `specs/autonomy.md` |
+| Usage: limit windows, waiting for the reset, dollar caps | `mlc-daemon/src/usage` | `specs/usage.md` |
+| What each model can do, and helpers for what it cannot | `mlc-daemon/src/capabilities.rs` | `specs/capabilities.md` |
+| Skills on an agent's shelf, plans and questions as cards, files in the chat | `mlc-skills`, `mlc-daemon/src/skills` | `specs/skills.md` |
+| Pragma: workflows of many agents in phases, with reviews | `mlc-daemon/src/workflow` | `specs/pragma.md`, `specs/pragma-engine.md` |
+| Disk space: what is used, cleaning, packed builds | `mlc-daemon/src/storage`, `mlc-buildstore` | `specs/build-store.md` |
+| Providers, keys, effort; Gemini by Google sign-in and ADK | `mlc-providers`, `mlc-adk` | `specs/providers.md`, `specs/gemini.md` |
+| Signed releases and updates | `mlc-release`, `mlc-subzero` | `specs/updates.md` (lists what is missing) |
+| The desktop app: dock, chat, terminal as a widget, scrolling, layout by size | `mlc-ui-*` | `ARCHITECTURE.md` "UI crates", `specs/scroll.md` |
 
-Workstreams C and D form the "different agent" line. Each part is still split into short single-task agents, each
-owning disjoint files.
+## Not built
 
-Since then (2026-12-19): round 3 (`specs/round3-plan.md`, drafted with the owner 2026-12-18) built usage
-(`specs/usage.md`: limit windows, holds until the reset, dollar caps, usage events) and capabilities per model
-(`specs/capabilities.md`). That covers the usage-event and budget part of D. For subscriptions it shows limit windows
-and offers pause on warning, not the token budgets of owner decision 3 below; tokens stay in a tooltip.
+| Piece | Document | State |
+|---|---|---|
+| The depot: storage in a process of its own (F4), a file service for CI (F5) | `VCS_FINGERPRINT_PLAN.md` §3, §7 | Plan. mlcd owns the storage. |
+| Ops panel and Memory panel in the app | `specs/ops-and-memory-views.md` | Usage is in the app's Settings, memory is reached by `mlc memory` and the agents' tools. There are no panels, no table of usage events and no rates file. A "soul" is one text per agent (`mlc agent spawn --soul`), not a record with versions. |
+| iOS Simulator widget | `specs/simulator.md` | Design. `crates/mlc-sim` holds only data about devices; it is not a crate. |
+| Speech, voice rooms, a browser that agents drive | `specs/round3-plan.md` V, W, B | Plan. |
+| Changes linked to the turn that made them, a changeset browser, more of Mercurial's commands | `VCS_EXPERIENCE_SPEC.md` §5 | Plan. |
+| Linux, and more agents than one Mac can run | `LINUX.md` | Not started; the document hands the work over. |
 
-## Cross-cutting rules
+## Rules for every piece
 
-- **No embeddings and no pre-scan, anywhere** (B, C, D). Each spec has a "no-index guard" test.
-- **Storage words never reach people** (`VCS_GC_PLAN.md` §0). Merges, memory provenance and staleness are shown as
-  change / author / why.
-- **Every new process is supervised by sub-zero.** That covers the depot daemon, fired schedules and anything
-  agents start.
-- **All new config is plain files under `$MLC_HOME`** (weights, aliases, routing, Chordinator prompt, rates,
-  budgets, souls), edited by people and never regenerated silently.
+- **No embeddings anywhere.** Memory is searched as it is; nothing is prepared in advance.
+- **Words of the storage never reach a person** (`VCS_PORCELAIN_RULE.md`).
+- **Sub-zero supervises every new process:** daemons, schedules and everything agents start.
+- **What a person configures is either a setting (`mlc setting`, the Settings dialog) or a plain file in the data dir**
+  (`policy.toml`, `routing.toml`, `agents/chordinator.md`).
 
-## Owner decisions (2026-12-17)
+## Decisions of the owner that hold
 
-1. **Online agents release their process when idle.** An online-idle agent keeps its record, working copy and
-   branch. Sub-zero stops its process after 10 idle minutes, and the next mention resumes it with `--resume`. The
-   online cap (LRU over idle agents) still applies.
-2. **One Chordinator per project.** Every category gets its own `@chordinator`, scoped like other agents.
-3. **Subscription usage counts as tokens.** Its cost is shown as "subscription", never a dollar figure; budgets on
-   those agents are token budgets.
-4. **Memory is per project, plus a global tier** for cross-project records. A search covers the current project
-   and the global tier.
+1. **An idle agent releases its process.** It keeps its record, its working copy and its branch. Mlcd stops the process
+   after 10 idle minutes; the next message brings the session back. When too many agents are online, the one that has been
+   idle longest goes off.
+2. **One Chordinator per project.** Every project has its own `@chordinator`.
+3. **A subscription has no price.** Its limit windows are shown, never a dollar figure. Dollar caps are for agents on API
+   keys.
+4. **Memory belongs to a project, and there is a global part** for records that hold everywhere. A search reads the
+   project and the global part.

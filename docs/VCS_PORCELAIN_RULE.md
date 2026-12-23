@@ -1,89 +1,61 @@
-# Malachite VCS: the porcelain rule
+# The rule for everything a person sees of the version control
 
-Status: proposal, requirement from the start. Applies to every VCS feature, including garbage collection.
+Holds for every part of `mlc-vcs`, `mlcd`, `mlc` and the app that has to do with versions.
 
 ## The rule
 
-Malachite follows git's own split between **porcelain** (what a human touches) and **plumbing** (the internals).
+Git calls the commands for people **porcelain** and its inner parts **plumbing**.
 
-> **Users only touch porcelain. They never change plumbing by hand.**
+> **People only touch porcelain. They never change plumbing by hand.**
 
-That is the whole requirement. Everything below is a consequence of it.
+A person must be able to work without knowing how versions are stored. What cannot be reached does not have to be learned.
 
-## Why
+## Plumbing
 
-The "gitology" critique of git (Jordi, 2011; Bennett, 2012) comes down to one failure: git exposes its internals (index, refs, blobs and trees, reset modes, detached HEAD) and then forces users to learn them to get work done. Malachite should never ask a human to learn how the VCS works inside. If the plumbing is not reachable, it cannot become something users have to learn.
-
-## What counts as plumbing
-
-Anything that is an implementation detail of the store:
-
-- the object store, segments and packs
+- the object store, its segments and packs
 - the op log and `refs.json`
-- the dirstate / working-copy index
-- the cruft area (objects awaiting deletion)
+- the record of a working copy (dirstate)
+- the cruft area (objects that wait for deletion)
 - garbage collection, in every phase
-- object ids as a handle (hex, prefixes)
 
-## What counts as porcelain (the human-facing set)
+## Porcelain
 
-Operations expressed as intent:
-
-| Intent | Today |
+| What a person wants | Command |
 |---|---|
-| See what happened | `log`, `branches` |
-| See what changed | `diff` |
-| Combine work | `merge` (default into `main`) |
-| Share with git | `export` |
-| Take back a change | **missing**: `mlc vcs undo` (Mercurial-style, see below) |
-| Get back something deleted | **missing**: `recover` |
+| See what I changed in the project folder | `mlc vcs status` |
+| Commit it | `mlc vcs commit -m "what you changed"`, all of it or the paths I name |
+| See what happened | `mlc vcs log <project>`, `mlc vcs branches <project>` |
+| See what changed | `mlc vcs diff <project> <change or branch>` |
+| Combine work and settle conflicts | `mlc merge` |
+| Take back the last change, or one change | `mlc vcs undo <project>`, `… --change <id>` |
+| Bring back a deleted branch | `mlc vcs deleted <project>`, `mlc vcs recover <project> <branch>` |
+| Hand it to git | `mlc vcs export <project>` |
 
-### `mlc vcs undo`
+`undo` steps the branch back and can be repeated to go further back. `undo --change` works on any change and keeps what came
+later: it adds a new change that reverses the old one, and undoing that new change brings the old one back. Both say in
+words what they undid.
 
-The one new command humans get. It moves a branch head back one step using the op log, so it is backed by data the store already keeps. Open details to settle in the plan:
+## What follows from it
 
-- Default target is the current project's `main`, with `--branch <name>` to pick another, matching `merge`'s `--into main` default.
-- It can be repeated to step back further, and the step it takes is itself recorded, so an undo can be undone.
-- It must say in plain words what it undid ("undid merge of agent/x into main"), never print op-log ids.
-- The exact semantics should be modelled on Mercurial's undo/rollback behaviour. Check what Mercurial actually does before copying it, because its single-step `rollback` and its history-aware undo differ.
+1. **No way to the plumbing.** No command, no button and no request of the protocol reads, edits or deletes a part of the
+   storage directly.
+2. **Cleaning is automatic.** It runs in the daemon. Nobody has a command, an option or a setting for it, and agents have no
+   tool for it either.
+3. **Its words never reach a person.** "epoch", "segment", "pack", "cruft", "unreachable", "mark", "sweep", "refs", "gc",
+   "garbage", "object", "blob" and "tree" do not appear in help, output, the app or an error message. In logs they may.
+4. **Cleaning never stops or slows a command.** When it fails, it writes to the log and tries again later.
+5. **Getting something back is porcelain.** People see "undo" and "recover", not what makes them possible.
+6. **Diagnosis is for developers.** The storage check is in the tests and in `mlc-vcs-dev`, a program of its own that is not
+   installed.
+7. **Git appears only in `export`.** That is where the work is handed over: the answer names the git branch
+   `malachite/<branch>`.
 
-## Hard constraints
+A change is named by the start of its id (`mlc vcs log` prints it). A branch can be named by `@agent` in `mlc merge`.
 
-1. **No user-reachable plumbing.** No CLI command, UI action or protocol request available to a human may read, edit, delete or address segments, the op log, the index, refs or cruft directly.
-2. **GC is automatic for humans, and commandable by agents.** It runs inside the daemon on its own. Users get no GC command, no flags and no tuning knobs. Agents may get GC-facing tools (exposed over MCP like the other agent tools), because agents are the ones who generate the load and can reason about it. These tools are not part of the human CLI, UI or help text.
-3. **Plumbing words never reach the user.** Terms such as "epoch", "segment", "pack", "cruft", "unreachable", "mark", "sweep" and "refs" must not appear in CLI help or output, in the UI or in error messages. They may appear in logs.
-4. **GC never fails or blocks a user operation.** On trouble it logs, backs off and retries. A user never gets an error caused by GC.
-5. **Recovery is porcelain.** "Undo my last change" and "recover what I deleted" are the human features. Cruft and the op log are the mechanism, not something a user browses.
-6. **Diagnostics are developer-only or agent-only.** Consistency checks and dry-run reports belong in tests, a developer binary or the agent tool set, not in `mlc` help.
+## How it is kept
 
-## Current state against the rule
+- `crates/mlc-cli/tests/porcelain_terms.rs` reads the help of every command and the names of all requests and fails on a
+  word of point 3 or a command that looks like cleaning.
+- `vcs_err` in `mlcd` turns every error of `mlc-vcs` into a sentence for people. A unit test goes through all of them.
 
-| Item | Status |
-|---|---|
-| Staging area | Met. The dirstate is internal and agents auto-commit. (Unchecked: whether `commit` accepts a path subset, which would be staging by another name.) |
-| Blobs, trees, refs exposed | Met. Wire types are `ChangesetInfo`, `BranchInfo` and `FileChange` only. |
-| Refspecs, detached HEAD, remotes, bare repos, pull targets | Met. None exist. |
-| Reset modes | Met at the human surface. `reset_branch` exists only in the library. |
-| Undo | **Gap.** `Repo::undo` and the op log exist, but no protocol, daemon or CLI path reaches them. |
-| Hex ids as the handle | **Gap, minor.** `diff <rev>` takes a full id or unique prefix. A human-facing handle would be better. |
-| GC | **Risk.** The draft spec (epochs, roots, safepoints) is fine internally. It breaks the rule if any of it becomes a user-visible command or term. |
-
-## Consequences for the GC plan (`docs/VCS_GC_PLAN.md`)
-
-- **M0:** keep the consistency check and dry-run report, as developer or agent tools.
-- **M1 to M3:** unchanged. All internal.
-- **M4:** daemon scheduling, plus GC-facing commands for agents only. Remove any GC command from the human CLI (`mlc`).
-- **New:** porcelain `mlc vcs undo` and `recover` for humans. The plan already keeps old heads alive for undo, so users should be able to reach it. The protocol is a fixed contract edited only by the orchestrator and only additively, so adding these requests needs the orchestrator's sign-off.
-- **Open:** if agent GC tools and human `undo` share one protocol surface, an agent could run GC in a way that shortens what `undo` can reach. The retention window must therefore be enforced inside the store, not left to whichever caller asks.
-- **Enforcement:** add a test that fails if CLI help text or protocol request names contain banned plumbing terms, or if a GC-shaped command appears.
-- **Wording:** the spec's `Roots.index` must mean the working-copy dirstate, not the code index.
-
-## Out of scope
-
-Retention length, chat-commit handling, cruft lifetime and scale are internal defaults for the GC plan. They are decisions for the project owner, and under this rule none of them is a user setting.
-
-## Open questions
-
-- Is the name "malachite" itself part of the rule (a polished surface over raw material)? If so, say so here.
-- Should `export` be the only point where git concepts are allowed to surface, and should that be stated as a rule?
-- Should the human handle for a change be something other than a hex id?
+The storage of builds has the same rule: people read "compressed" and "restored" (`specs/build-store.md`).

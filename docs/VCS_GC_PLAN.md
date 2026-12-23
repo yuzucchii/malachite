@@ -1,20 +1,16 @@
-# mlc-vcs garbage collection: plan and implementation
+# How `mlc-vcs` cleans up after itself
 
-Status: **implemented** (M0–M5 and M4b; constraints of §0 in force). Drafted by poison-ivy (mlc-vcs branch
-`agent/poison-ivy-18q4`), approved by the owner on 2026-12-17 (DECISIONS 41–43). Source: the "garbage collection"
-post in the features forum. The design sections keep the plan's text. *Implementation notes* record what was built
-and where it departs from the plan.
+Status: **built and running** in the daemon (`crates/mlc-vcs/src/gc/`, `mlc-daemon/src/gc.rs`). Nobody starts it and nobody
+sees it. Section 0 is the rule, sections 2 and 3 the design. The *implementation notes* describe the code and are right
+where they differ from the design text above them. Numbers in the notes were measured when that part was built.
 
-The proposed model is *concurrent generational mark–sweep–repack over a flat Merkle DAG*. This
-plan keeps that model and maps each part onto what `mlc-vcs` actually is today. Where the
-existing code already gives us a guarantee cheaply, the plan uses it rather than adding a new
-mechanism.
+The method is *concurrent, generational mark, sweep and repack over a flat Merkle DAG*.
 
 ---
 
 ## 0. Constraints (hard, above everything else in this plan)
 
-These come from the owner (adopted 2026-12-17, DECISIONS 41–43). **Users touch only porcelain. They never change plumbing by hand.**
+These come from the owner (DECISIONS 41–43). **Users touch only porcelain. They never change plumbing by hand.**
 Plumbing means the object store, segments, the op log, `refs.json`, workspace dirstate, the cruft
 area and the GC itself. (The "index" in this plan is the *object index* and the *workspace dirstate*.
 It never means the code index, `mlc-index`.)
@@ -51,33 +47,33 @@ strings in one function (`vcs_err`), and that function gets a unit test across e
 
 ---
 
-## 1. What existed before GC (and why there was no garbage yet)
+## 1. The parts of the storage that matter here
 
-| Piece | Today | GC relevance |
+| Piece | What it is | Why it matters |
 |---|---|---|
-| `store.rs` | One append-only `seg-<writer>-<n>` per writer, max 512 MB. Live index is `DashMap<ObjectId, Loc>`, and `Loc.seg` is a **position** in `segments: Vec<Arc<Segment>>`. Reads use `Arc<Mmap>`. `index.ckpt` maps segments by name. | Segment positions must become stable ids before any segment can go away. |
-| Dedup | `put` / `WriteSession::put` return early when `index.contains_key(id)`. | **This is the main race.** A writer can dedup against an object that GC is about to delete. |
+| `store.rs` | One append-only `seg-<writer>-<n>` per writer, max 512 MB. Live index is `DashMap<ObjectId, Loc>`, and `Loc.seg` is a stable slot. Reads use `Arc<Mmap>`. `index.ckpt` maps segments by name. | A slot is never used twice in a process, so a segment can go away. |
+| Dedup | `put` / `WriteSession::put` return early when `index.contains_key(id)`. | **The main race.** A writer can dedup against an object that GC is about to delete (2.3). |
 | `tree_ops::apply_changes` | Reuses subtree ids from the base tree **without** calling `put`. | A new tree can reference an old object without the store noticing. |
-| `refs.rs` | Per-branch CAS head moves. `oplog` is append-only and **never truncated**. `undo` walks `e.old` values. `delete` keeps the changesets. | Every `old`/`new` in the op log is a root, so today *nothing* except orphans is ever unreachable. Op-log retention is a prerequisite. |
-| `workspace.rs` | Each actor persists `workspaces/<h>.state`, which holds `base` and the `trash` blobs that make `delete_file` undoable, plus dirstate hashes that may not be stored. `checkouts/<cs>` caches are plain files. | `base` and `trash` are roots. Checkout caches are not roots, because they never read the store again. |
+| `refs.rs` | Per-branch CAS head moves, written to `oplog`. `undo` walks `e.old` values. `delete` keeps the changesets. | Every `old`/`new` in the op log is a root, so history can be collected only after the op log is shortened (2.6). |
+| `workspace.rs` | Each actor persists `workspaces/<h>.state`, which holds `base` and the `trash` blobs that make `delete_file` undoable, plus dirstate hashes that may not be stored. | `base` and `trash` are roots. The shared cache of file contents is not: it can be written again from the store. |
 | `Repo` | One live instance per directory per process (`OPEN` map). The daemon is the only owner, and the CLI goes through RPC. | GC runs **in-process**, so no cross-process locking is needed. |
 | `cs_cache` | In-memory `ChangesetId → Arc<Changeset>`. | Must drop condemned ids, otherwise a merge could create a parent link to a deleted object. |
-| mlc-store chat | `Part::Commit { changeset }` is persisted in chat history. | An optional extra root source (open question Q2). |
+| mlc-store chat | `Part::Commit { changeset }` is persisted in chat history. | Not a root (Q2). |
 
-Where garbage actually comes from:
+Where garbage comes from:
 1. Orphans from lost CAS races. `commit_files`, `merge_changeset` and workspace commits write trees and changesets, then retry on `Stale`.
 2. Trash blobs after `restore`, or after the actor state is gone.
 3. Deleted, reset or undone branch history, once it falls out of op-log retention.
 4. Crashed or abandoned sessions.
-5. Not garbage but still worth fixing: **segment sprawl**. Every process run creates new writer names, so there are many small segments. Repack also consolidates them.
+5. Many small segments: every run of the process makes new ones. They are no garbage, but repack joins them.
 
 ---
 
-## 2. Design, mapped from the proposal
+## 2. Design
 
 ### 2.1 Data structures (GC-local, not a rewrite of the live store)
 
-The live index stays a `DashMap`, because the hot write and read paths depend on it. At the start
+The live index is a `DashMap`, because the hot write and read paths depend on it. At the start
 of each cycle the GC builds a **flat snapshot**:
 
 ```rust
@@ -90,7 +86,7 @@ struct MarkBits(Box<[AtomicU64]>);       // fetch_or test-and-set, Relaxed
 struct Edges { offsets: Vec<u32>, targets: Vec<ObjId> }   // CSR, M5 only (persisted sidecar; landed ObjId-free, see 2.5 M5 notes)
 ```
 
-What we drop from the proposal, and why:
+What is not there, and why:
 - **No per-object `epoch` field.** Segments are append-only per writer, so a `(segment, offset)`
   watermark *is* the epoch. "Young" means at or beyond the watermark recorded by the previous cycle.
 - **No `Trees{entry_name, entry_mode}`.** Mark only needs child hashes. Blobs are leaves and never
@@ -249,7 +245,7 @@ segment, so the load falls back to a full rescan, which is correct but slow. We 
 *Implementation notes (M3: `gc/sweep.rs`, `gc/mod.rs`, `store.rs`).*
 A real cycle (`GcOptions::sweep()`, or `dry_run: false`) runs: op-log compaction (retention from the options,
 otherwise `RepoOptions`) → `seal_generation_at(now)` → mark and finalize → pick → repack → relocate → checkpoint →
-retire → expire → checkout-cache release. A `cfg(test)` fault hook (`GcOptions::fault`, `gc::Step`) fires after
+retire → expire → release of cached file contents. A `cfg(test)` fault hook (`GcOptions::fault`, `gc::Step`) fires after
 finalize and after each of steps 4–8 (including after the *first* retired segment). Departures and decisions:
 (a) **Kept objects are traced.** Mark also traces everything it is not allowed to condemn (young, or in an
 unsealed segment) and marks its children. Otherwise a young orphan tree, or a CAS loser's changeset, would keep
@@ -281,18 +277,15 @@ index at once, but disk space comes back only once their segment is repacked and
 non-aggressive cycle that picks nothing still reports them. `cruft_bytes` = bytes left in `cruft/` after
 expiry.
 (g) **`GcOptions::now`** (an injected clock) drives retention, the seal time, cruft rename mtimes and expiry,
-and checkout aging. Retired files get mtime = `now` on rename, so the TTL counts from retirement.
+and the age of cached files. Retired files get mtime = `now` on rename, so the TTL counts from retirement.
 (h) **`gc_recover(id) -> usize`** first returns 0 if the id is live (touching it). Otherwise it scans the
 cruft files **and the live segments** (condemned records in segments that were not repacked are unindexed but
 still on disk) for unindexed records. It verifies each hash and re-appends the object **and everything it
 references that is missing**, through a normal `WriteSession` (synced). It returns the number of objects
 restored, or `NotFound` if the root record is nowhere. Recovered objects are young: kept by the next cycle.
-(i) **Checkout caches.** `gc.state` now persists `sealed_ms` (the previous cycle's seal time). A
-`checkouts/<cs>` cache is released if a previous cycle exists, it is not the base of any
-`workspaces/*.state`, and its mtime (the actor touches it on reuse) is older than the previous seal. It is
-renamed to `.gc-del-*`, its mtime is re-checked (and it is renamed back if it was touched), then it is
-removed. Stale `.tmp-*`/`.gc-del-*` directories older than 24 h are removed too. A dry run reports the same
-bytes without deleting anything.
+(i) **Cached file contents.** `gc.state` persists `sealed_ms` (the previous cycle's seal time). At its end a sweep releases
+entries of the shared cache `cache/fp` that nothing claims (`VCS_FINGERPRINT_PLAN.md` §4.1), and removes old `checkouts/`
+folders. A dry run reports the same bytes without deleting anything.
 (j) **Seeded generators instead of a property-testing crate.** `gc::sweep::tests::property_random_ops_with_gc`
 uses xorshift64*. Six seeds × 160 ops (about 35 cycles each, with crashes and reopens); fsck, closure and
 readability are checked after every cycle.
@@ -313,14 +306,14 @@ its checkpoint entry no longer rejects the whole checkpoint. What remains is ext
 (a) **Sidecars live in `objects/edges/<segment>.edges`, not `objects/<segment>.edges`.** This departs from
 the plan because `ObjectStore::open` indexes every regular file in `objects/` whose name starts with `seg-`,
 so `seg-….edges` would be scanned as a segment. The subdirectory also keeps them away from `cruft/`.
-(b) **Format** (`MLCEDG01`, little-endian): a header (rows u32, edges u32, `covered` u64 = segment bytes the
+(b) **Format** (`MLCEDG02`, little-endian; files with another mark are ignored and made again): a header (rows u32, edges u32, `covered` u64 = segment bytes the
 file describes, the segment name), then `offs` (rows × u64 payload offset, ascending), `ids` (rows × 32),
 `starts` ((rows+1) × u32, CSR offsets), `children` (edges × 32 ObjectId) and `kinds` (edges × u8: what the
 parent expects), then a blake3 checksum of everything before it. There are no `ObjIdx`es: a row is looked up
 by payload offset and **its id is compared**, so a row applies only to the object it names (content
 addressing). Loading validates the size, the segment name, `covered` ≤ segment length, the checksum, ascending
 offsets, monotonic starts and the kind bytes. Any failure is treated like a missing file. Rows exist only
-for trees and changesets.
+for trees, changesets and file versions.
 (c) **When they are written.** A sweep (never a dry run) first deletes sidecars of segments that are no
 longer live, plus stray tmp files. It then builds the missing sidecar of every sealed, live segment from the
 cycle's snapshot entries in that segment (parallel; one `map_segment` per segment; every record's hash is
@@ -425,9 +418,9 @@ that condemns nothing is already a valid outcome (the write-ticket rule produces
 and generation argument above holds unchanged. `gc_candidates` (diagnostics) retries up to 8 times.
 (c) **Porcelain yield.** `Repo::porcelain_busy()` counts in-flight porcelain operations (an `AtomicUsize` in
 `repo::Inner`, RAII `PorcelainGuard`, nesting allowed). Counted: `commit_files`, `import_dir`,
-`merge_changeset` (so `merge`, `sync_from`), `export_git`, `write_tree_to` (checkouts and their caches), and
-in the workspace actor `commit`, `delete_file`, `restore`, `materialize` and `transition_from` (checkout of a
-new base). The daemon scheduler does not start a cycle while it is set. `Repo::gc` also returns an abandoned
+`merge_changeset` (so `merge`, `sync_from`), `export_git`, and
+in the workspace actor `commit`, `delete_file`, `restore`, `materialize` and `transition_from` (moving
+to a new base). The daemon scheduler does not start a cycle while it is set. `Repo::gc` also returns an abandoned
 report at once if it is set when the cycle starts (before compaction), unless `GcOptions::yield_to_porcelain`
 is false. Tests that race GC against writers on purpose turn it off.
 (d) **Tests.** `gc::tests::{a_finalize_over_its_budget_abandons_the_cycle_cleanly` (budget 0: abandoned after
@@ -471,8 +464,8 @@ after the gate. Negligible, left as is.
   `seq` preserved. It then fsyncs, atomically renames the file, and calls `persist()` with the new offset.
   The snapshot line matters: `Refs::open` replays from offset 0 when `refs.json` is stale, and a
   truncated log without it would rebuild the wrong heads.
-- `undo` treats `snapshot` like `create` and stops there. Update the docs, because "deleted branches
-  keep their changesets" becomes "...until retention expires".
+- `undo` treats `snapshot` like `create` and stops there. A deleted branch keeps its changesets until
+  the retention is over.
 - *Implementation notes (M2).* (a) Each branch keeps a contiguous **suffix** of its own entries (from
   its first young entry, or its last K, whichever is longer), and the snapshot holds each branch's state
   just before that suffix, so `snapshot + retained` replays to exactly the same heads even with clock skew.
@@ -524,7 +517,7 @@ and retries an abandoned cycle at its next tick (constraint 4). `GcReport` only 
 `mlc` and not installed with it. It takes the data dir's `mlcd.lock` for its whole run and refuses to start
 while mlcd holds it. Without a lock file it only warns.
 
-### 3.1 Porcelain recovery (approved and implemented)
+### 3.1 Porcelain recovery
 
 | Intent | Request → response | CLI | Backed by |
 |---|---|---|---|
@@ -589,7 +582,7 @@ workspace `restore` (trash), and GC keeps trash alive as a root (R3). Test:
 
 ---
 
-## 5. Resolved questions (owner, 2026-12-17)
+## 5. Decisions of the owner
 
 All of these are internal defaults, not user settings.
 
@@ -605,12 +598,3 @@ All of these are internal defaults, not user settings.
 - **Q5 → leave existing porcelain as it is.** `Response::Exported { git_ref }` keeps showing
   `refs/heads/malachite/<branch>`, because export is the deliberate handoff to git. `mlc vcs diff <rev>` keeps accepting
   hex changeset ids. A collected one answers "this change is no longer available".
-- Also in scope (resource discipline): GC releases `checkouts/<cs>` caches that no workspace references and
-  that are older than one cycle (`GcReport::checkout_bytes_freed`, M3 note (i)).
-- **Superseded:** the M3–M4 `VcsGc`/`VcsGcRecover`/`VcsFsck` requests, `Event::GcFinished` and `mlc vcs gc|fsck`
-  were removed when §0 was adopted (DECISIONS 41).
-
-> **Update (F3, `docs/VCS_FINGERPRINT_PLAN.md` §4.1):** `checkouts/<cs>` no longer exists. Working copies clone
-> from the shared cache `$MLC_HOME/cache/fp`, and GC releases cache entries no branch head or live working copy
-> claims (plus a used-recently and young window). Old `checkouts/` directories are deleted on the next cycle.
-> Mentions of `checkouts/` above describe the pre-F3 design.
