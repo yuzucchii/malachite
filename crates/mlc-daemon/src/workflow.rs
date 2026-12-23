@@ -797,7 +797,7 @@ fn settings_of(core: &Core) -> PragmaSettings { PragmaSettings::read(|k| core.st
 /// What mlcd can tell of tasks before an agent works on them: the effort is one, and the `check` runs without a question
 /// (it runs unattended). `tasks`: with the entries of their lists in place.
 fn check_tasks(core: &Core, owner: &AgentInfo, tasks: &WorkflowSpec) -> RpcResult<()> {
-    let ctx = crate::env::command_ctx(&AgentCtx::from_info(owner));
+    let ctx = crate::env::exec_ctx(core, &AgentCtx::from_info(owner));
     let mut seen = HashSet::new();
     for t in tasks.tasks() {
         crate::spawn::clean_effort(t.effort.as_deref()).map_err(|e| RpcError::bad_request(format!("task \"{}\": {e}", t.name)))?;

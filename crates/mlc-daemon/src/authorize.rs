@@ -2,9 +2,9 @@
 //! bridge. Maps Claude Code tool names onto Malachite's policy.
 
 use crate::core::{Core, RpcResult};
-use crate::env::command_ctx;
+use crate::env::session_ctx;
 use mlc_agent::AgentCtx;
-use mlc_policy::Policy;
+use mlc_policy::{CommandCtx, Policy};
 use mlc_protocol::*;
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -62,7 +62,9 @@ fn resolve(workdir: &Path, p: &str) -> PathBuf {
 /// The built-in `@chordinator` coordinates through Malachite's tools only:
 /// every Claude Code tool but its todo list is refused (it is also started
 /// without them, `--disallowedTools`).
-pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> Verdict {
+///
+/// `cctx`: `ctx` for the policy, with what the session's commands start with.
+pub fn classify(policy: &Policy, ctx: &AgentCtx, cctx: &CommandCtx, name: &str, input: &Value) -> Verdict {
     if mlc_agent::prompt::is_coordinator(ctx) && !name.starts_with("mcp__malachite__") && !COORDINATOR_KEEPS.contains(&name) {
         if name == "AskUserQuestion" {
             return Verdict::Deny("There is no question form here. Write the question as your answer and end your turn: the owner reads your room and answers there.".into());
@@ -71,13 +73,12 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> V
             "`{name}` is not available to @chordinator: it coordinates only (no reading or searching the project, no commands, edits or sub-agents). Hand the work to an agent with assign_task."
         ));
     }
-    let cctx = command_ctx(ctx);
     match name {
         "Bash" => {
             let Some(command) = str_arg(input, &["command"]) else {
                 return Verdict::Deny("Bash call without a `command`".into());
             };
-            match policy.check_command(&cctx, command) {
+            match policy.check_command(cctx, command) {
                 PolicyDecision::Allow => Verdict::Allow,
                 // The same one line as the chat-loop route (autonomy.md §4.3), with this route's tool names.
                 PolicyDecision::Deny { reason } if reason.contains(" is blocked here") => {
@@ -99,11 +100,11 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> V
             };
             let abs = resolve(&ctx.workdir, p);
             // Claude Code follows symlinks: judge the path the write lands on.
-            let decision = match policy.check_write(&cctx, &abs) {
+            let decision = match policy.check_write(cctx, &abs) {
                 d @ PolicyDecision::Deny { .. } => d,
                 d => {
                     let real = mlc_agent::fs::real_path(&abs);
-                    if real == abs { d } else { policy.check_write(&cctx, &real) }
+                    if real == abs { d } else { policy.check_write(cctx, &real) }
                 }
             };
             match decision {
@@ -118,9 +119,9 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> V
             Some(p) => {
                 let abs = resolve(&ctx.workdir, p);
                 let real = mlc_agent::fs::real_path(&abs);
-                match policy.check_read(&cctx, &abs) {
+                match policy.check_read(cctx, &abs) {
                     PolicyDecision::Deny { reason } => Verdict::Deny(format!("Blocked by Malachite policy: {reason}")),
-                    _ => match policy.check_read(&cctx, &real) {
+                    _ => match policy.check_read(cctx, &real) {
                         PolicyDecision::Deny { reason } => Verdict::Deny(format!(
                             "Blocked by Malachite policy: {} resolves to {reason}",
                             abs.display()
@@ -299,7 +300,7 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
         Some(abs) if core.is_secret(&abs) => {
             Verdict::Deny(format!("Blocked by Malachite policy: {} is a credential location", abs.display()))
         }
-        _ => classify(&core.policy, &ctx, name, &input),
+        _ => classify(&core.policy, &ctx, &session_ctx(core, &ctx), name, &input),
     };
     // A page WebFetch may read on its text alone still has to resolve to public addresses (not when the owner
     // approved WebFetch or the agent runs in full auto: then it was allowed whatever the address).
@@ -414,6 +415,10 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> Verdict {
+        super::classify(policy, ctx, &crate::env::command_ctx(ctx), name, input)
+    }
 
     fn ctx(mode: PermissionMode) -> AgentCtx {
         AgentCtx {

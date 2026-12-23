@@ -56,6 +56,25 @@ pub(crate) fn command_ctx(ctx: &AgentCtx) -> CommandCtx {
     CommandCtx::new(ctx.agent, ctx.category, ctx.workdir.clone(), ctx.mode)
 }
 
+/// [`command_ctx`] of a command that mlcd runs ([`AgentEnv::exec`]): the policy knows the variables it starts with.
+pub(crate) fn exec_ctx(core: &Core, ctx: &AgentCtx) -> CommandCtx {
+    let (set, mut own) = exec_env(core, ctx);
+    let mut env = Vec::new();
+    if core.cfg.sandbox {
+        let state = core.cfg.sandbox_state_dir();
+        own.extend([state.join("cache"), sandbox_tmp(&core.cfg, ctx)]);
+        env = mlc_policy::sandbox::tool_env(&mlc_policy::ExecRequest { workdir: ctx.workdir.clone(), state_dir: Some(state), ..Default::default() });
+    }
+    env.extend(set);
+    command_ctx(ctx).started_with(env, own)
+}
+
+/// The same for a command that Claude Code runs itself, in the environment of its session ([`AgentEnv::session_env`]).
+pub(crate) fn session_ctx(core: &Core, ctx: &AgentCtx) -> CommandCtx {
+    let (env, own) = build_env(core, ctx);
+    command_ctx(ctx).started_with(env, own)
+}
+
 fn rpc(e: RpcError) -> anyhow::Error { anyhow!(e.message) }
 
 impl DaemonEnv {
@@ -191,11 +210,11 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn check_command(&self, ctx: &AgentCtx, command: &str) -> PolicyDecision {
-        self.core.policy.check_command(&command_ctx(ctx), command)
+        self.core.policy.check_command(&exec_ctx(&self.core, ctx), command)
     }
 
     async fn check_command_in(&self, ctx: &AgentCtx, cwd: &Path, command: &str) -> PolicyDecision {
-        self.core.policy.check_command_in(&command_ctx(ctx), cwd, command)
+        self.core.policy.check_command_in(&exec_ctx(&self.core, ctx), cwd, command)
     }
 
     async fn check_write(&self, ctx: &AgentCtx, path: &Path) -> PolicyDecision {
@@ -210,10 +229,9 @@ impl AgentEnv for DaemonEnv {
         let cfg = &self.core.cfg;
         let cwd = if req.cwd.as_os_str().is_empty() { ctx.workdir.clone() } else { req.cwd };
         let mut extra_write_paths = self.extra_write_paths(ctx);
-        let mut env = build_env(&self.core, ctx, &mut extra_write_paths).await;
-        if cfg.sandbox {
-            crate::languages::shared_env(&self.core, ctx.agent, &mut env);
-        }
+        let (env, own) = exec_env(&self.core, ctx);
+        create_dirs(&own).await;
+        extra_write_paths.extend(own);
         // Builds of a swarm take turns; the command's time begins after the wait.
         let _turn = crate::build_slots::turn(&self.core, ctx.agent, &req.command).await;
         // What was packed since is there again, and stays while the command runs.
@@ -369,8 +387,8 @@ impl AgentEnv for DaemonEnv {
     fn delegates(&self) -> Vec<String> { crate::delegate::available(&self.core) }
 
     async fn session_env(&self, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
-        let mut write_paths = Vec::new();
-        let mut env = build_env(&self.core, ctx, &mut write_paths).await;
+        let (mut env, write_paths) = build_env(&self.core, ctx);
+        create_dirs(&write_paths).await;
         // Claude Code runs its commands itself. This process has the bare PATH of a LaunchAgent: with the owner's own, its
         // shell finds `node`, `cargo` and the rest, as `bash` and `run_code` do.
         if let Ok(Some(path)) = tokio::task::spawn_blocking(mlc_policy::sandbox::login_path).await {
@@ -609,17 +627,31 @@ pub(crate) fn on_path(program: &str) -> Option<PathBuf> {
 /// Seconds an idle sccache server of an agent lives (sccache's default is 600).
 const SCCACHE_IDLE_SECS: &str = "120";
 
-/// Build environment of an agent command: its own cargo target dir (created
-/// on first use; `crate::builds` packs it when nobody uses it) and, when sccache is
-/// installed, a compiler cache shared by all tasks. Writable dirs are added
-/// to `write_paths`.
-async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) -> Vec<(String, String)> {
-    let target = agent_target_dir(core, ctx);
-    if let Err(e) = tokio::fs::create_dir_all(&target).await {
-        tracing::warn!("create {}: {e}", target.display());
+/// What mlcd sets for a command it runs, but for what the sandbox adds (`mlc_policy::sandbox::tool_env`), and the
+/// folders of [`build_env`].
+fn exec_env(core: &Core, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
+    let (mut env, dirs) = build_env(core, ctx);
+    if core.cfg.sandbox {
+        crate::languages::shared_env(core, ctx.agent, &mut env);
     }
+    (env, dirs)
+}
+
+async fn create_dirs(dirs: &[PathBuf]) {
+    for d in dirs {
+        if let Err(e) = tokio::fs::create_dir_all(d).await {
+            tracing::warn!("create {}: {e}", d.display());
+        }
+    }
+}
+
+/// Build environment of an agent command: its own cargo target dir (`crate::builds` packs it when nobody uses it) and,
+/// when sccache is installed, a compiler cache shared by all tasks. With it the folders it writes to, which
+/// [`create_dirs`] makes before a command runs.
+fn build_env(core: &Core, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
+    let target = agent_target_dir(core, ctx);
     let mut env = vec![("CARGO_TARGET_DIR".to_string(), target.to_string_lossy().into_owned())];
-    write_paths.push(target);
+    let mut dirs = vec![target];
     if crate::workflow::room::employs(core, ctx.agent) {
         env.push(crate::build_slots::jobs_env(core));
     }
@@ -627,9 +659,6 @@ async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) 
     if let Some(sccache) = sccache() {
         // Same place `mlc_policy::sandbox::tool_env` points SCCACHE_DIR at.
         let dir = core.cfg.sandbox_state_dir().join("cache").join("sccache");
-        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-            tracing::warn!("create {}: {e}", dir.display());
-        }
         env.push(("RUSTC_WRAPPER".into(), sccache.to_string_lossy().into_owned()));
         env.push(("SCCACHE_DIR".into(), dir.to_string_lossy().into_owned()));
         // One server per agent: a server runs inside the sandbox of the agent
@@ -637,9 +666,9 @@ async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) 
         // It is attributed to (and released with) that agent.
         env.push(("SCCACHE_SERVER_PORT".into(), sccache_port(ctx.agent).to_string()));
         env.push(("SCCACHE_IDLE_TIMEOUT".into(), SCCACHE_IDLE_SECS.into()));
-        write_paths.push(dir);
+        dirs.push(dir);
     }
-    env
+    (env, dirs)
 }
 
 /// A stable per-agent sccache server port in 20000..60000.

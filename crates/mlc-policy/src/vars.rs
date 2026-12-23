@@ -8,6 +8,9 @@
 //! a computed name, …: [`hides_assignments`]; then the text is read again without values). What stays unknown is
 //! treated as before. An assignment that may not have run leaves its value or nothing, so `"$X"` as a program is that
 //! program or none. Of a value like `"$M/bin/python"` with an unknown `$M` the file name is certain, and is kept.
+//!
+//! The variables that mlcd sets for the command ([`crate::CommandCtx::env`]) are certain too, as long as the text only
+//! uses them (`$CARGO_TARGET_DIR/debug/x`).
 
 use crate::heredoc::Heredoc;
 use crate::parse::{SimpleCommand, Word};
@@ -34,14 +37,24 @@ pub(crate) struct Vars {
     ever: HashMap<String, bool>,
     /// The text sets `IFS`: unquoted uses may split anywhere.
     ifs: bool,
+    /// Paths of mlcd with a blank in them (`…/Application Support/…`), see [`Vars::get`].
+    spaced: Vec<String>,
 }
 
 impl Vars {
-    /// `whole`: `src` is all of the command, not a part of it.
-    pub(crate) fn new(root: Node, src: &str, docs: &[Heredoc], whole: bool) -> Self {
+    /// `given`: what is set when `src` starts, if that is all of the command and not a part of it.
+    pub(crate) fn new(root: Node, src: &str, docs: &[Heredoc], given: Option<&[(String, String)]>) -> Self {
         let mut names = HashSet::new();
         scan(root, src, &mut names);
-        let ours: Vec<&str> = OURS.iter().copied().filter(|n| whole && src.contains(n)).collect();
+        let launcher = |n: &&str| Word::program(&format!("${n}"), crate::browsers::LAUNCHER, false);
+        let mut ours: HashMap<&str, Word> = OURS.iter().filter(|n| given.is_some() && src.contains(**n)).map(|n| (*n, launcher(n))).collect();
+        // `PATH` keeps its name: whether a new one only adds to it is read off the text.
+        for (n, v) in given.unwrap_or_default().iter().filter(|(n, _)| n != "PATH" && src.contains(n.as_str())) {
+            match plain(v) {
+                true => ours.insert(n, Word::literal(v)),
+                false => ours.remove(n.as_str()),
+            };
+        }
         if names.is_empty() && ours.is_empty() {
             return Self::default();
         }
@@ -63,8 +76,11 @@ impl Vars {
             .filter(|n| !is_special(n) && a.get(n.as_str()) == Some(&1) && b.get(n.as_str()) == Some(&1))
             .collect();
         let mut vars = Self { single, ifs: text.contains("IFS"), ..Self::default() };
-        for n in ours.into_iter().filter(|n| !a.contains_key(n) && !b.contains_key(n)) {
-            vars.known.insert(n.to_string(), Word::program(&format!("${n}"), crate::browsers::LAUNCHER, false));
+        for (n, v) in ours.into_iter().filter(|(n, _)| !a.contains_key(n) && !b.contains_key(n)) {
+            if v.is_static() && v.text.starts_with('/') && v.text.contains(' ') {
+                vars.spaced.push(v.text.clone());
+            }
+            vars.known.insert(n.to_string(), v);
             vars.ever.insert(n.to_string(), false);
         }
         vars
@@ -72,8 +88,7 @@ impl Vars {
 
     /// `name=value` has run.
     pub(crate) fn assign(&mut self, name: &str, value: &Word, export: bool) {
-        // `~` is only a home directory when it was not quoted, which the text does not tell any more.
-        if !self.single.contains(name) || value.text.is_empty() || value.text.len() > MAX_VALUE || value.text.contains('~') {
+        if !self.single.contains(name) || !plain(&value.text) {
             return;
         }
         self.known.insert(name.to_string(), value.clone());
@@ -81,22 +96,32 @@ impl Vars {
         self.ever.insert(name.to_string(), export);
     }
 
-    /// The value of `$name`. Unquoted, a value that the shell would split or expand is not one word: unknown.
+    /// The value of `$name`. Unquoted, a value that the shell would split or expand is not one word: unknown. Of a path
+    /// below one of mlcd's with a blank in it the file name stays certain: zsh does not split it, and bash starts what
+    /// stands before the blank, which is no program and nothing that the text could choose.
     pub(crate) fn get(&self, name: &str, quoted: bool) -> Option<Word> {
         let Some(v) = self.known.get(name) else {
             // Quoted, "nothing" is a command that does not exist; unquoted, the next word would be the command.
             let found = self.perhaps.get(name).filter(|_| quoted && std::env::var_os(name).is_none())?;
             return Some(Word::program(&format!("${name}"), found, false));
         };
-        let one_word = !self.ifs && v.is_static() && !v.text.contains(|c: char| c.is_whitespace() || matches!(c, '*' | '?' | '[' | ']' | '(' | ')' | '|' | '<' | '>' | '#' | '^'));
-        (quoted || one_word).then(|| v.clone())
+        let literal = !self.ifs && v.is_static() && !v.text.contains(['*', '?', '[', ']', '(', ')', '|', '<', '>', '#', '^']);
+        if quoted || literal && !v.text.contains(char::is_whitespace) {
+            return Some(v.clone());
+        }
+        let name_only = || Word::program(&format!("${name}"), crate::parse::basename(&v.text), false);
+        (literal && self.in_spaced(&v.text)).then(name_only)
+    }
+
+    fn in_spaced(&self, value: &str) -> bool {
+        self.spaced.iter().any(|s| value.starts_with(s.as_str()))
     }
 
     /// The words of an unquoted `$name` whose value has several, where splitting at blanks is all that the shell does.
     pub(crate) fn words(&self, name: &str) -> Option<impl Iterator<Item = &str>> {
-        let v = self.known.get(name).filter(|v| v.is_static() && !self.ifs)?.text.as_str();
-        let plain = v.trim() == v && v.contains(' ') && !v.contains(|c: char| c.is_control() || "*?[]()|<>#^{}~\\$`'\"".contains(c));
-        plain.then(|| v.split(' ').filter(|w| !w.is_empty()))
+        let v = self.known.get(name).filter(|v| v.is_static() && !self.ifs && !self.in_spaced(&v.text))?.text.as_str();
+        let blanks = v.trim() == v && v.contains(' ') && !v.contains(|c: char| c.is_control() || "*?[]()|<>#^{}~\\$`'\"".contains(c));
+        blanks.then(|| v.split(' ').filter(|w| !w.is_empty()))
     }
 
     pub(crate) fn mark(&self) -> usize {
@@ -150,6 +175,12 @@ impl Vars {
             _ => false,
         }
     }
+}
+
+/// Can this value be carried along? `~` is only a home directory when it was not quoted, which the text does not tell
+/// any more.
+fn plain(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_VALUE && !value.contains('~')
 }
 
 /// `NAME` of `NAME`, `NAME=…`, `NAME+=…` and `NAME[…`.

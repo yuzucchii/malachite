@@ -858,12 +858,7 @@ mod tests {
             let enclosed = cfg.enclosed();
             assert!(sandbox || !enclosed);
             let core = super::Core::new(cfg, store, mlc_policy::Policy::new(), auth, Default::default());
-            let ctx = mlc_policy::CommandCtx {
-                agent: AgentId::new(),
-                category: CategoryId::new(),
-                workdir: dir.path().join("w"),
-                mode: PermissionMode::FullAuto,
-            };
+            let ctx = mlc_policy::CommandCtx::new(AgentId::new(), CategoryId::new(), dir.path().join("w"), PermissionMode::FullAuto);
             let decision = core.policy.check_command(&ctx, "cd \"$D\" && echo x > y");
             assert_eq!(decision == mlc_policy::PolicyDecision::Allow, enclosed, "sandbox {sandbox}: {decision:?}");
         }

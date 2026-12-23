@@ -356,7 +356,8 @@ key-carrying request follows a redirect.
   It walks pipelines, lists, subshells, `$(…)`, backticks, `sh|bash|zsh -c '…'` (recursively),
   `env`/`nohup`/`time`/`nice`/`command`/`exec`/`xargs`/`timeout` wrappers, and `find -exec`/`-delete`.
   argv0 is normalized by basename (`/bin/rm` → `rm`). A dynamic command name (`$X`) or a parse error → Ask, unless the
-  name is certain: a variable set in the same command (`vars.rs`), a program in an unknown folder (`"$D/bin/python"`),
+  name is certain: a variable set in the same command or by mlcd for it (`vars.rs`; `$CARGO_TARGET_DIR/debug/x`), unless
+  the command may change it, a program in an unknown folder (`"$D/bin/python"`),
   `"$(command -v python3)"`, the harness's own `"$CHROME_PATH"`. The locks go by the same name (`"$D/rm"` is denied), in
   any letter case (`/bin/RM` is `rm` on this disk).
   Here-docs are cut out before the grammar sees the text (`heredoc.rs`, by the shell's rule: only a line that *is* the
@@ -365,7 +366,9 @@ key-carrying request follows a redirect.
   is read, since zsh runs all of it and Claude Code's commands run in the owner's shell. Where the lexer is not sure it
   says so, which is a parse error. `tests/heredocs.rs` runs such texts in bash and zsh and compares.
 * `Policy` (Arc, Send+Sync): `check_command(&CommandCtx, &str) -> PolicyDecision` and
-  `check_write(&CommandCtx, &Path)`. `CommandCtx { agent, category, workdir, mode }`.
+  `check_write(&CommandCtx, &Path)`. `CommandCtx { agent, category, workdir, mode, env, own_dirs }`.
+  `env` and `own_dirs` are what the command starts with and may write to beside the workdir; the daemon fills them from
+  the same functions that start it (`env.rs`: `exec_ctx`, and `session_ctx` for what Claude Code runs itself).
   * **Blocked commands (Deny, can't be approved; docs/specs/autonomy.md §4):** one table, `mlc_protocol::locks::
     DEFAULT_LOCKS`, shared with `mlc-skills`. Each group has an "Instead" line: `rm unlink rmdir shred srm`, `kill
     killall pkill xkill`, `sudo su doas`, `shutdown reboot halt poweroff`, `dd fdisk diskutil mkfs* newfs*`, `launchctl

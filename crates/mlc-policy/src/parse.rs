@@ -148,8 +148,13 @@ pub fn parse(command: &str) -> Vec<SimpleCommand> {
 
 /// Like [`parse`], but also reports syntax errors and defined functions.
 pub fn parse_full(command: &str) -> Parsed {
+    parse_in(command, &[])
+}
+
+/// [`parse_full`] of a command that starts with these variables set.
+pub(crate) fn parse_in(command: &str, env: &[(String, String)]) -> Parsed {
     let mut out = Parsed::default();
-    if parse_into(command, 0, &Frame { values: true, ..Frame::default() }, None, &mut out) {
+    if parse_into(command, 0, &Frame { values: Some(env), ..Frame::default() }, None, &mut out) {
         // Something in it may change variables unseen: no value is certain.
         out = Parsed::default();
         parse_into(command, 0, &Frame::default(), None, &mut out);
@@ -176,7 +181,7 @@ fn with_parser<R>(f: impl FnOnce(&mut Parser) -> R) -> R {
 
 /// Inherited context while walking.
 #[derive(Clone, Debug, Default)]
-struct Frame {
+struct Frame<'e> {
     /// In a stage of a pipeline behind the first, however deep.
     stdin_piped: bool,
     /// The command itself is that stage.
@@ -184,8 +189,8 @@ struct Frame {
     /// See [`SimpleCommand::unsure_program`].
     unsure_program: bool,
     via: Vec<String>,
-    /// Read variables whose value is certain.
-    values: bool,
+    /// Read variables whose value is certain; these are set from the start.
+    values: Option<&'e [(String, String)]>,
 }
 
 /// Returns whether a variable that was read as certain may have changed after all. `vars`: those of the text that `src`
@@ -224,8 +229,8 @@ fn parse_into(src: &str, depth: usize, frame: &Frame, vars: Option<&mut Vars>, o
     let vars = match vars {
         Some(v) => v,
         None => {
-            if frame.values && !broken {
-                own = Vars::new(root, src, &docs, depth == 0);
+            if let Some(env) = frame.values.filter(|_| !broken) {
+                own = Vars::new(root, src, &docs, (depth == 0).then_some(env));
             }
             &mut own
         }
@@ -349,7 +354,7 @@ pub(crate) struct Word {
 }
 
 impl Word {
-    fn literal(s: &str) -> Self {
+    pub(crate) fn literal(s: &str) -> Self {
         Word { text: s.to_string(), ..Default::default() }
     }
     pub(crate) fn is_static(&self) -> bool {
@@ -1295,10 +1300,6 @@ impl<'s> Walker<'s, '_> {
     fn expansion(&self, node: Node, quoted: bool) -> Word {
         let t = self.text(node);
         let var = t.trim_start_matches('$').trim_start_matches('{').trim_end_matches('}');
-        if matches!(var, "HOME" | "TMPDIR")
-            && let Some(v) = std::env::var_os(var) {
-                return Word::literal(&v.to_string_lossy());
-            }
         // zsh reads `$X:h` as "the directory of X" and `$X[1]` as its first character, bash does not.
         let mut after = self.src[node.end_byte()..].chars();
         let suffix = match (t.starts_with("${"), after.next()) {
@@ -1310,6 +1311,11 @@ impl<'s> Walker<'s, '_> {
             && let Some(v) = self.vars.get(var, quoted)
         {
             return v;
+        }
+        if matches!(var, "HOME" | "TMPDIR")
+            && let Some(v) = std::env::var_os(var)
+        {
+            return Word::literal(&v.to_string_lossy());
         }
         // `"$@"` and `"${a[@]}"` are several words even in quotes.
         Word::unknown(t, !quoted || t.contains('@'))
