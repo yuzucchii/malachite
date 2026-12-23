@@ -10,6 +10,7 @@
 //!   [`Spinner`], [`HighlightedLabel`], [`SectionHeader`], [`Label`].
 //! * Capabilities: [`CapBadge`] (one capability: Native, provided by Malachite or Unavailable), [`CapLegend`],
 //!   [`cap_glyph`] / [`cap_label`] keyed by the capability's slug.
+//! * Numbers: [`SegmentBar`] (one whole in coloured parts), [`region`] (sizes and counts as this Mac writes them).
 //! * Structure: [`Collapsible`], [`Tabs`], [`CodeBlock`] (with [`highlight`]ing, also in
 //!   line-number mode), [`CopyButton`], [`Modal`], [`Menu`], [`Tooltip`], [`Field`],
 //!   [`Checkbox`], [`Switch`], [`ListRow`], [`Select`], [`ListScrollbar`].
@@ -62,6 +63,8 @@ pub mod shelf;
 pub use mlc_ui_scroll as scroll;
 pub use mlc_ui_scroll::{LATCH_GAP, ListScrollExt, ScrollArea, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
 mod scrollbar;
+pub mod region;
+pub mod segment_bar; pub use segment_bar::{Part, SegmentBar};
 pub mod slider; pub use slider::Slider;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sweep;

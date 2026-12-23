@@ -4744,6 +4744,7 @@ dependencies = [
  "mlc-ui-kit",
  "mlc-ui-scroll",
  "mlc-ui-theme",
+ "objc2-core-foundation",
  "pulldown-cmark",
  "serde_json",
  "tempfile",
