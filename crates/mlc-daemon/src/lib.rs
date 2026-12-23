@@ -172,8 +172,8 @@ impl Daemon {
             let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
         }
 
+        builds::start(&core).await; // before any agent is back: a command without the store finds no build
         core.restore_agents().await;
-        builds::start(&core).await; // before anybody goes on with a turn: a command without the store finds no build
         // C2: default routing.toml / agents/chordinator.md (written if missing, kept current), then every project's @chordinator.
         chordinator::write_defaults(&core.cfg);
         chordinator::ensure_all(&core).await;
