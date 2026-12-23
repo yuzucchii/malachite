@@ -1,49 +1,33 @@
 # Autonomy: goals, nudges, plain-English schedules, blocked commands, approval timeouts
 
-Status: built 2026-12-20 (DECISIONS 282–317); per-kind timeouts in Settings → Permissions, the shared deadline text and
-the sub-zero test fix followed (DECISIONS 351–352). Code and reports cite sections as `autonomy.md §N`. Decisions are in
-§7. They get the numbers 282 to 305 when they are copied to `docs/DECISIONS.md`.
+**Built and in use:** everything here: goals, nudges, watches, times in English, blocked commands with a replacement text,
+approval timeouts, approvals ahead of time.
 
-## 0. What the owner gets
+**Planned:** nothing. Limits of today are said in the sections.
 
-Today agents stop. They stop when they finish, when they stall, and when a card waits for an answer
-(kitsune sat from 6:30 waiting on one command). This spec keeps them going and keeps the rules easy to read.
+The code cites the section numbers.
 
-* **Goals.** `/goal @kitsune finish the Live2D rig` says what the agent should keep working toward. Each time
-  kitsune stops, @chordinator nudges it straight away. This goes on until the goal is met, the owner clears it, or
-  the time set with `until` runs out.
-* **Nudges.** `/nudge @kitsune every 10 minutes` sends a check-in on a timetable.
-* **Watches.** Goals and nudges are both built on one small mechanism: *when this happens to that agent, do this*.
-  The things that can happen are: went idle, quiet for N minutes, waiting for the owner, failed, out of credit.
-* **Plain-English time.** Every time is typed and shown in English: "every weekday at 9:30 am", "in 2 hours",
-  "tomorrow at 3pm". Cron is still accepted as input, but it is never shown back to the owner.
-* **Blocked commands, with the way around.** The owner can see the blocked commands, add their own, and write
-  what to do instead. An agent that hits a blocked command gets one line telling it what to use instead.
-* **Prompts that never go stale.** An agent that asks for approval stops waiting after 2 minutes and works on
-  something else. The owner can also set a timeout (off by default; 30 minutes is the suggested value when turned
-  on). When the time runs out, the harness takes the recommended option. Every card shows that option and the time
-  left before it is taken. The owner can approve things ahead of time.
+## 0. What it is
 
-The name **nudge** now means the new feature. The old guard advice added to tool results (`mlc-agent/src/guard.rs`)
-is renamed **tool hint** in docs and comments. Its code identifiers do not change (§7.17).
+* **Goal:** `/goal @kitsune finish the rig` says what an agent keeps working toward. Each time it stops, @chordinator nudges it, until
+  the goal is met, cleared, or its time is over.
+* **Nudge:** `/nudge @kitsune every 10 minutes` sends a check-in on a timetable.
+* **Watch:** "when this happens to that agent, do this". Goals and nudges are made of it.
+* **Time in English:** "every weekday at 9:30 am", "in 2 hours", "tomorrow at 3pm". Cron is accepted, but not shown back.
+* **Blocked commands** say what to do instead, and the owner can change the list.
+* **Prompts do not stop an agent:** after 2 minutes it goes on with other work. With a timeout (off by default) the harness takes
+  the recommended option of a card.
+
+The advice that `crates/mlc-agent/src/guard.rs` adds to tool results is a *tool hint*, not a nudge.
 
 ## 1. Human schedules
 
 ### 1.1 Where the code lives
 
-* There is a new leaf crate, **`crates/mlc-when`**. It depends only on `hron 2.2`, `interim 0.2` (feature
-  `jiff_0_2`) and `jiff 0.2`, and on no `mlc-*` crate. All three are added to the root `[workspace.dependencies]`.
-  jiff 0.2 is already in Cargo.lock, so no new jiff major comes in.
-* `mlc-protocol` depends on `mlc-when` and re-exports it as `mlc_protocol::when`, adding the `CronExpr` glue. Slash
-  parsing lives in the protocol and has to check times when a command is parsed, so the protocol needs the parser.
-  Keeping it in its own crate keeps the three outside libraries in one place, behind one small API. The layering
-  rule is unchanged: protocol stays the contract, and `mlc-when` sits under it like serde.
-* `CronExpr` (mlc-protocol `cron.rs`) is still **the only evaluator** for repeating timetables. hron is used only to
-  parse and to describe, never to compute the next time, because its `next_from` answers in UTC.
-* `ScheduleClock::next_fire` (the daylight-saving-safe local-offset logic, subzero `schedules.rs:187-230`) moves
-  into `mlc_protocol::cron` as `CronExpr::next_fire_local(after_ms) -> Option<Millis>`. Sub-zero keeps a thin
-  wrapper that its `ManualClock` tests still use. Moving it lets mlcd evaluate nudge timetables with the same tested
-  code.
+* `crates/mlc-when` parses and describes times. It depends on `hron`, `interim` and `jiff` and on no `mlc-*` crate.
+  `mlc_protocol::when` re-exports it, because slash commands are parsed in the protocol.
+* `CronExpr` (`crates/mlc-protocol/src/cron.rs`) is the only thing that computes the next time of a repeating timetable
+  (`next_fire_local`, safe at daylight saving changes). hron only reads and describes.
 
 ### 1.2 API (`mlc_when`, re-exported with the glue)
 
@@ -71,17 +55,16 @@ Glue in `mlc_protocol::when`: `parse_local(text, now_ms)` builds `now` from `jif
 
 ### 1.3 Time zone
 
-* Times always mean **the Mac's local time zone** (`TimeZone::system()`). That is the same zone `localtime_r` gives
-  sub-zero today, so stored schedules keep their meaning.
+* Times always mean **the Mac's local time zone** (`TimeZone::system()`). 
 * `"... in America/New_York"` and other explicit zones are refused with this sentence: "Times are always in your Mac's
   time zone (Eastern Time); leave out 'in …'." The zone name in that sentence is the real local one.
 * A one-shot is stored as an absolute instant (`at_ms`), so changing the zone does not move it. A repeating
-  timetable follows the clock on the wall, as cron does today.
+  timetable follows the clock on the wall.
 
-### 1.4 Phrases that must be accepted (test table; case does not matter, extra spaces are ignored)
+### 1.4 Phrases that are accepted (case does not matter, extra spaces are ignored)
 
 The front end rewrites the text, then calls hron for repeating timetables and interim or jiff for one-time
-moments. Each row below is a unit test in `mlc-when`.
+moments. The tests are in `crates/mlc-when/src/tests.rs`.
 
 | Typed | Result | Shown back |
 |---|---|---|
@@ -122,10 +105,9 @@ read 'whenever'. Try 'every 10 minutes', 'every weekday at 9:30' or 'tomorrow at
   the schedule row.
 * Next and last runs read "next: tomorrow at 9:30 am (in 7h 40m) · last: 12 min ago, ok".
 
-### 1.6 Schedules move to English (sub-zero, mlcd, CLI, chordinator)
+### 1.6 Schedules (sub-zero, mlcd, CLI, Chordinator)
 
-* `NewSchedule.cron` keeps its name and is still the source of truth for repeating timetables. Two fields are added,
-  both `#[serde(default)]`, on `NewSchedule`, `Schedule` and `RawSchedule`:
+* `cron` holds a repeating timetable. Two more fields of `NewSchedule`, `Schedule` and `RawSchedule`:
   * `when_text: Option<String>`: what the person typed. It is kept only for reference; the shown text is always
     `describe_cron(cron)`, so it cannot drift.
   * `once_at_ms: Option<Millis>`.
@@ -134,15 +116,17 @@ read 'whenever'. Try 'every 10 minutes', 'every weekday at 9:30' or 'tomorrow at
   missing ("Update Malachite to use one-time schedules"). A one-shot runs once. After its run is delivered, sub-zero
   removes it, and the run post ends with "This was a one-time schedule; it is now removed." A one-shot that was
   missed while the Mac slept runs at wake-up, marked as catch-up, as repeating schedules do.
-* **Migration: none needed.** Existing `schedules.toml` entries have only `cron`, and their display is derived from
-  it. `render_store` (toml_edit) keeps unknown keys and comments. Nothing rewrites old entries.
-* The entry points switch from `CronExpr::parse` to `when::parse_local`: slash (`/schedule add every weekday at 9:30
-  "cmd" …`; the cron no longer needs quotes, see the grammar in §3.6), `mlc schedule add`, the chordinator's
-  `schedule_add` tool (its parameter is now `when`, and `cron` is still accepted), `NewSchedule::validate` and
-  sub-zero's `parse_store`.
-* Every place listed in the schedules map that shows a cron switches to `describe_cron`: the CLI render and help,
-  the UI `schedule_line`, chordinator add/list/too-often, the tool description, `prompt.rs:228`, slash usage and
-  errors, and sub-zero's store error and log. The agent tool's description teaches English examples only.
+* An entry with only `cron` is complete: what is shown is derived from it. Unknown keys and comments in `schedules.toml` stay.
+* `/schedule add`, `mlc schedule add`, the Chordinator's `schedule_add` (parameter `when`; `cron` is accepted too) and
+  `schedules.toml` read times the same way. Every place that shows a timetable uses `describe_cron`.
+* The slash command and the CLI differ in form: the slash command takes `[#channel|@agent] "<label>"` after the command, the CLI takes
+  `--to` and `--label`.
+
+```sh
+mlc schedule add every weekday at 9:30 "date" --label clock --to @wid
+mlc schedule add in 2 hours "echo done"
+mlc schedule ls --cron
+```
 
 ## 2. Events and watches
 
@@ -154,19 +138,21 @@ read 'whenever'. Try 'every 10 minutes', 'every weekday at 9:30' or 'tomorrow at
 | `agent_silent{minutes}` | No `MessageCreated`/`MessageDelta`/tool event from the agent for N minutes while it is online (Busy or idle). | N ≥ 5. Checked on a 30 s tick. |
 | `agent_waiting_approval{minutes}` | The agent has a pending permission row, a pending Decision card, or `AwaitingPermission`, and the oldest has waited N minutes (N may be 0). | This covers Claude Code agents, which never show AwaitingPermission, and held cards that leave the agent Idle. |
 | `agent_failed` | The lifecycle goes to Error. | |
+| `agent_online`, `agent_offline` | The agent was turned on, turned off. | |
+| `agent_finished` | A `finish_task` post arrived. | |
 | `agent_out_of_credit` | A usage hold parks the agent (`usage::park`), or a provider says the credit or quota ran out. | |
 
 A watch on `agent_idle` never fires while one of these is true: the agent is waiting for the owner (see §3.3), it is
 off, mlcd is quiesced, or a usage hold applies.
 
-### 2.2 Watches (`mlc_protocol::watch`, new, caps `watch.v1`)
+### 2.2 Watches (`mlc_protocol::watch`, caps `watch.v1`)
 
 ```rust
 pub struct WatchId(pub u64);
 pub enum WatchOn { AgentIdle, AgentSilent { minutes: u32 }, AgentWaitingApproval { minutes: u32 },
-                   AgentFailed, AgentOutOfCredit, Timetable { when: String /* English or cron */ } }
+                   AgentFailed, AgentOutOfCredit, AgentOnline, AgentOffline, AgentFinished, Timetable { when: String /* English or cron */ } }
 pub enum WatchDo { Nudge { text: Option<String> }, TellCoordinator { text: String }, NotifyOwner { text: String } }
-pub enum WatchKind { Goal, Nudge, Custom }          // Goal/Nudge are made by /goal and /nudge (§3)
+pub enum WatchKind { Goal, Nudge, Custom, Subscription } // /goal, /nudge (§3), `mlc watch add`, the coordinator (§8.1)
 pub struct Watch {
     pub id: WatchId, pub kind: WatchKind, pub agent: AgentId, pub category: CategoryId,
     pub on: WatchOn, pub action: WatchDo,
@@ -184,18 +170,17 @@ pub struct Watch {
   Responses: `Watch(Watch)`, `Watches(Vec<Watch>)`. Events: `WatchChanged(Watch)`, `WatchRemoved{id}` and
   `WatchFired{id, agent, what: String}`, sent only to clients that asked for `watch.v1`.
 * Custom watches (`WatchKind::Custom`) are reachable from the RPC and the CLI only (`mlc watch add`). The slash
-  commands and the UI offer goals and nudges, which is all the owner asked for. The general form is still there for
-  later.
+  commands and the UI offer goals and nudges, nothing else.
 
 ### 2.3 Who evaluates, and where it is stored
 
-* **mlcd** runs a new service, `crates/mlc-daemon/src/watch.rs` (`watch::start(&core)` in `lib.rs`). It keeps one
+* **mlcd** evaluates them (`crates/mlc-daemon/src/watch.rs` and `watch/eval.rs`). It keeps one
   `core.bus.subscribe()` loop plus a 30 s tick. It tracks, per agent: the previous lifecycle, the last output time,
   the pending cards, and the "progress" marks of §2.4. On `Lagged` it rescans `agent_status`, pending permissions
   and pending decisions.
 * Watches never run in sub-zero. Sub-zero runs bash commands with no network, and has no agent state.
 * Each watch is stored as JSON under the settings key `watch.<id>`, with the counter in `watch.next_id`, and loaded
-  at start. Watches are removed in `Core::forget_agent` and on `AgentRemoved`. No migration is needed.
+  at start. Watches are removed in `Core::forget_agent` and on `AgentRemoved`.
 
 ### 2.4 Storm limits (all constants in `mlc_protocol::watch`)
 
@@ -232,8 +217,7 @@ pub struct Watch {
   stay part of the goal. The goal then ends as "Ended: time ran out", and the owner is told.
 * `/nudge` with no time means every 10 minutes. The minimum gap is 5 minutes, and any `When::Every` or `Calendar`
   is accepted ("every weekday at 9:30").
-* Slash commands are still parsed on the client (`mlc_protocol::slash`). DECISIONS 209 froze the slash table; that
-  is lifted for these words only (§7.13).
+* Slash commands are parsed on the client (`crates/mlc-protocol/src/slash.rs`).
 
 ### 3.2 What a goal does
 
@@ -258,11 +242,11 @@ written by the daemon from a template: it is instant, costs no tokens and cannot
     either send it a specific next step (`nudge_agent`), reassign the work, or tell the owner.";
   * when an agent says it is blocked;
   * when the owner asks it in words ("keep kitsune on the rig until it's done"). It then calls the new tools.
-* New coordinator tools (`COORDINATOR_TOOLS`): `goal_set{agent, goal, until?}`, `goal_clear{agent}`,
+* Its tools: `goal_set{agent, goal, until?}`, `goal_clear{agent}`,
   `nudge_set{agent, every, message?}`, `nudge_off{agent}`, `watch_list{agent?}`, and `nudge_agent{agent, text}`
   (a one-off tailored nudge). They need no approval: they only send messages, and they are rate-limited (§2.4).
   Coordinator-made watches use the 5-minute floor. Each one is announced in the room it targets.
-* A new worker tool, **`goal_done{evidence}`**, is offered only to an agent that has an active goal. It marks the
+* The worker's tool **`goal_done{evidence}`** is offered only to an agent that has an active goal. It marks the
   goal Met, posts "**Goal met.** {evidence}", and tells the owner. A goal is never closed by `finish_task` alone.
 
 ### 3.4 Nudge texts (templates in `mlc_protocol::watch::text`, one place)
@@ -282,12 +266,19 @@ written by the daemon from a template: it is instant, costs no tokens and cannot
 
 ### 3.5 CLI
 
-```
-mlc goal set @kitsune "finish the rig" [--until "tomorrow at 6pm"]
-mlc goal show @kitsune | mlc goal clear @kitsune | mlc goal ls [--project X]
-mlc nudge set @kitsune "every 10 minutes" [--message "…"]
-mlc nudge off @kitsune | mlc nudge ls
-mlc watch ls | mlc watch add @a --on silent:30 --do notify "…" | mlc watch rm <id> | pause | resume
+```sh
+mlc goal set @wid finish the rig --until "tomorrow at 6pm"
+mlc goal show @wid
+mlc goal ls
+mlc goal clear @wid
+mlc nudge set @wid every 10 minutes
+mlc nudge ls
+mlc nudge off @wid
+mlc watch add @wid --on silent:30 --do notify "wid went quiet"
+mlc watch ls
+mlc watch pause 2
+mlc watch resume 2
+mlc watch rm 2
 ```
 
 ### 3.6 Schedule grammar (same parser)
@@ -309,12 +300,9 @@ quoted argument, so cron and English both work without quotes (an old quoted cro
 
 ### 4.1 Data model
 
-* The default list moves from `matches!` (classify.rs:22) into one table in the contract,
-  **`mlc_protocol::locks::DEFAULT_LOCKS: &[Lock]`**, with `Lock { names: &[&str], critical: bool, instead: &str }`.
-  `mlc-policy` and `mlc-skills` both read it, so the copy in `mlc-skills/src/rules.rs:191` is deleted and the UI
-  mock uses it too.
-* The owner's changes live in **`policy.toml`** next to the existing `[[rule]]` tables (TOML stays the format, and
-  the UI edits the same file):
+* The built-in list is one table, `mlc_protocol::locks::DEFAULT_LOCKS`, with `Lock { names, critical, instead }`. `mlc-policy`,
+  `mlc-skills` and the mock read it.
+* The owner's changes are in **`policy.toml`** in the data folder, beside the `[[rule]]` tables. The UI and `mlc` edit the same file:
 
 ```toml
 [[block]]                       # a block the owner added
@@ -330,11 +318,10 @@ unblocked = ["defaults", "osascript"]   # only non-critical defaults may appear 
 ```
 
 * The effective set is the defaults, minus `unblocked` (non-critical only), plus every `[[block]]`. `Policy` gets
-  `is_blocked(&self, argv0) -> Option<&Block>`, and all three checks use it: the classifier, the cp/ln-of-a-blocked-
-  binary check (classify.rs:986) and the path-to-binary check (policy.rs:856). A `[[block]]` is a hard deny. Like
+  one check for it, used for the command itself, for copying or linking a blocked program, and for a path to one. A `[[block]]` is a hard deny. Like
   the defaults, it cannot be approved and is not affected by FullAuto.
-* `[[rule]] unlock = true` on a **critical** name is ignored from now on, and a warning is logged at load. It still
-  works on non-critical names. Today it can unlock anything (§7.15).
+* `[[rule]] unlock = true` on a **critical** name is ignored, and a warning is logged. It works on
+  non-critical names.
 
 ### 4.2 The defaults and their replacements
 
@@ -360,13 +347,12 @@ other tool names to `mcp__malachite__…`.
 
 ### 4.3 What the agent sees
 
-The hardcoded delete_file sentence (tools.rs:545, authorize.rs:76) is replaced by one line, the same on both routes:
+One line, the same for chat agents and Claude Code:
 
 > `kill` is blocked here. Instead: You can't signal processes. Stop a program you left running with stop_process. A command you start …
 
-It is built by `mlc_protocol::locks::deny_line(program, instead)`. The wire stays as it is: the line is folded into
-`PolicyDecision::Deny{reason}`, so no pattern has to change. The other hard denies (piping into a shell, credential
-paths) keep their current reasons, each now with a one-line "Instead:" where there is one.
+It is built by `mlc_protocol::locks::deny_line(program, instead)` and sent as the reason of `PolicyDecision::Deny`. The other hard
+denies (piping into a shell, credential paths) have reasons of their own, with an "Instead:" where there is one.
 
 ### 4.4 Editing (RPC caps `policy.edit.v1`)
 
@@ -376,9 +362,19 @@ paths) keep their current reasons, each now with a one-line "Instead:" where the
   `ListApprovals`, `AddApproval{scope, agent?, category?, signature}` and `RevokeApproval`. An attempt to unblock a
   critical command is refused with "`rm` can't be unblocked (deleting must stay undoable); you can change what agents
   are told instead."
-* CLI: `mlc policy blocks` (table), `mlc policy block "<match>" --instead "…"`, `mlc policy unblock <name>`,
-  `mlc policy instead <name> "…"`, `mlc policy reset <name>`, and `mlc policy approvals ls|add|revoke`.
-* UI: a new **Settings → Permissions** page (template: agents_settings.rs). It has four blocks:
+* CLI:
+
+```sh
+mlc policy blocks
+mlc policy block "git push --force*" --instead "Push normally."
+mlc policy instead rm "Use delete_file."
+mlc policy unblock defaults
+mlc policy reset rm
+mlc policy approvals add "cargo publish" --project Malachite
+mlc policy approvals ls
+```
+
+* UI: **Settings → Permissions** (`crates/mlc-ui-app/src/app/permissions_settings.rs`) with four blocks:
   * **Blocked commands.** One row per command, with a lock icon on critical rows and an editable "Instead" text box.
     The toggle is disabled on critical rows. An "Add blocked command" button sits under the list.
   * **Pre-approved.** Signatures with their scope. Added ones are checked through `CheckCommand`, and each can be
@@ -402,7 +398,7 @@ resolves a pile of prompts at once.
 
 ### 5.2 Every prompt carries its recommended option
 
-These fields are added to `PermissionRequest` and `Decision` (additive, `#[serde(default)]`): `deadline_ms:
+Fields of `PermissionRequest` and `Decision`: `deadline_ms:
 Option<Millis>`, `recommended: Option<Recommended>`, and `decided_by_timeout: bool` (on the resolution or state).
 The recommended option is filled in even when no timeout is set, because the card shows it as the highlighted
 button.
@@ -412,7 +408,7 @@ button.
 | Command asked in Workspace-write (class Ask) | **Allow once** |
 | Strict command (asked even in Full-auto), `schedule_add`, a write outside the workspace, network, an unknown tool | **Deny**, with the "Instead" line when there is one |
 | Plan (`submit_plan`) | **Approve as written**. The agent may set `if_no_answer: "reject"` on a risky plan. |
-| Question (`ask_user`) | Each question's `recommended` answer (the new name of the existing `default`). For a choice without one, the first option; for free text without one: "No answer: decide yourself and say what you assumed." |
+| Question (`ask_user`) | Each question's `recommended` answer. For a choice without one, the first option; for free text without one: "No answer: decide yourself and say what you assumed." |
 | Skill grant | **None.** It is never decided by timeout, because a load can't be undone. It stays pending, and the agent is not blocked (§5.4). |
 | Merge conflict | None. An agent settles its own merges without asking; a merge a person started waits for the person. A landing on `main` (workspace-write) that nobody answers is not done: the work stays on its branch. |
 
@@ -450,119 +446,31 @@ card stays in the history marked "decided by timeout". A restart computes deadli
 ### 5.6 Approving ahead of time
 
 * **Commands:** Settings → Permissions → Pre-approved, or `mlc policy approvals add "cargo publish" --project X`.
-  These are the existing `Approval` scopes, now reachable.
+  They survive a restart and turning the agent off and on. Workers of a workflow get those of their orchestrator; taking one back works at once.
 * **Plans:** the agent inspector has "Plans from this agent: Ask me / Approve the next one / Always approve"
-  (setting `agent.<id>.plans` = `ask|next|always`). It is checked in `general_plan` before a card is made.
+  (also `mlc policy plans @wid next`; setting `agent.<id>.plans` = `ask|next|always`). It is checked in `general_plan` before a card is made.
   "Approve the next one" turns back to Ask after use. An auto-approved plan is still posted as a card marked
   "pre-approved".
 
-## 6. Build waves and file ownership
+## 6. Tests
 
-Every package keeps to its own files. Contract changes are additive only (no `API_LEVEL` bump; new caps strings:
-`watch.v1`, `policy.edit.v1`, `approvals.timeout.v1`, `schedule.once.v1`). Tests set `MLC_HOME` to a temp dir,
-use `custom:mock` agents and sub-zero `MLC_SUBZERO=inproc`.
+| What | Where |
+|---|---|
+| Times in English | `crates/mlc-when/src/tests.rs` |
+| Goals, nudges, watches | `crates/mlc-daemon/tests/watches.rs`, `crates/mlc-cli/tests/autonomy.rs` |
+| Schedules | `crates/mlc-daemon/tests/schedules.rs`, `crates/mlc-subzero/tests/schedules.rs` |
+| Blocked commands | `crates/mlc-policy/tests/blocks.rs`, `crates/mlc-daemon/tests/policy_edit.rs` |
+| Timeouts, going on after 2 minutes | `crates/mlc-daemon/src/approvals/tests.rs` |
+| In the app | `crates/mlc-ui-chat/tests/autonomy.rs`, `crates/mlc-ui-app/tests/permissions_settings.rs` |
 
-**Wave 1 (alone): P1 contract and scaffolding**
-* Files: `crates/mlc-when/**` (new); root `Cargo.toml` (workspace deps and member); `mlc-protocol/{Cargo.toml,
-  lib.rs, when.rs, watch.rs, locks.rs, cron.rs (next_fire_local), schedule.rs, model.rs, decision.rs, rpc.rs,
-  build.rs, tuning.rs, slash.rs}`; `mlc-agent/src/env.rs` (new `AgentEnv::goal_done` default and the
-  `CoordinatorAction` variants); `mlc-daemon/src/{handlers.rs, server.rs, lib.rs}`, which get dispatch arms and
-  `start` calls to **stub** modules `watch.rs`, `policy_edit.rs` and `approvals.rs` (they return "not built yet").
-* Tests: the whole §1.4 table, round trips (`describe_cron(parse(x).cron)` is English for 30 sample crons, none
-  containing `*`); `next_fire_local` passes the moved New York DST test; serde round trips with old JSON (missing
-  fields); slash parse of every §3.1 and §3.6 line; `cargo check --workspace` is green.
+## 7. Decisions
 
-**Wave 2 (parallel)**
-* **P2 Schedules in English.** Files: `mlc-subzero/src/schedules.rs` (+ tests), `mlc-daemon/src/{schedules.rs,
-  subzero.rs}`, `mlc-cli/src/schedule.rs`. Tests: an old `schedules.toml` loads unchanged and keeps its comments;
-  English add round-trips through the file; a one-shot fires once and is removed (inproc, `ManualClock`); a one-shot
-  is refused without `schedule.once.v1`; `mlc schedule ls` output contains no cron.
-* **P3 Watches, goals, nudges.** Files: `mlc-daemon/src/watch.rs` (+ `watch/`), `chordinator.rs`, `agents.rs`
-  (forget); `mlc-agent/src/{tools/coordinator.rs, tools/goal.rs (new), prompt.rs}`. Tests (e2e, mock): goal set →
-  mock agent goes idle → nudge within 5 s, authored @chordinator; finish then idle → "Step done" text; `goal_done`
-  ends it; 3 no-progress nudges wake the coordinator and 6 pause the goal; no idle nudge while a permission or plan
-  card is pending (exactly one waiting text); cap of 20 an hour; `/nudge every 10 minutes` with a manual clock;
-  usage hold parks and does not repeat; persistence across a daemon restart; `forget_agent` removes the watches.
-* **P4 Blocked commands.** Files: `mlc-policy/src/**`, `mlc-skills/src/{rules.rs, scan.rs}`,
-  `mlc-daemon/src/{authorize.rs, policy_edit.rs}`. Tests: every default has an "Instead" line; `rm`/`kill`/`sudo`
-  deny lines; a custom block denies in FullAuto; `[defaults] unblocked = ["rm"]` is refused while `["defaults"]`
-  works; `unlock = true` on a critical name is ignored; cp of a custom-blocked binary is denied; `SetBlocks` writes
-  `policy.toml`, keeps comments and takes effect without a restart; the Claude Code route uses `mcp__malachite__`
-  names.
-* **P5 Approval timeouts and detach.** Files: `mlc-daemon/src/{gate.rs, approvals.rs, plans.rs, env.rs}`,
-  `mlc-agent/src/{tools.rs, tools/plan.rs}`. P5 also applies the §4.3 `deny_line` call in tools.rs and registers
-  `goal_done`, which is defined in P3's `tools/goal.rs`. Tests: timeout none means waiting more than 1 h (manual
-  clock) with no resolution; a 30 min timeout gives Allow once for Ask, Deny for strict, approve for a plan,
-  recommended answers for a form, and nothing for a skill grant; turning the timeout on resolves nothing at once;
-  "Wait for me" clears the deadline; detach after 2 min returns HELD and a later allow delivers the whole call plus a
-  one-use ticket; plan pre-approval `next` is used once.
+They are in `docs/DECISIONS.md` (search for "goal", "nudge", "watch", "timeout").
 
-**Wave 3 (parallel, after wave 2 merges)**
-* **P6 CLI.** Files: `mlc-cli/src/{cli.rs, goal.rs, nudge.rs, watch.rs, policy.rs, format.rs}`. Tests: snapshot
-  output of `goal`/`nudge`/`watch`/`policy blocks`/`approvals`, all in English.
-* **P7 UI state and chat.** Files: `mlc-ui-state/src/{agentic.rs, store.rs, state.rs, mock.rs, mock/**}`,
-  `mlc-ui-chat/src/{parts.rs, chat/decisions/**, chat/composer.rs}`, and the agent header chip files. Tests:
-  `describe_reply` for every new response; countdown text at 27 min, 59 s and 0 for a fixed clock; slash suggestions
-  count updated (`ui-state/tests/agentic.rs`, `ui-chat/tests/composer*.rs`); the offscreen layout check of the
-  goal chip and the timeout chip.
-* **P8 Settings and inbox.** Files: `mlc-ui-app/src/app/{settings.rs, permissions_settings.rs (new),
-  tools/inbox.rs, lib.rs (status bar)}`. Tests: on mock data, a critical row can't be toggled, the replacement
-  edit round-trips, the timeout box suggests 30 min, and inbox rows show the deadline.
+## 8. The Chordinator drives a group of agents
 
-After wave 3: copy §7 into DECISIONS.md, update ARCHITECTURE.md (mlc-when in the layout, the policy section, the
-daemon services list), release build, restart mlcd, relaunch, and check live with an OpenRouter agent (kitsune).
-
-## 7. Decisions taken (to append to docs/DECISIONS.md as 282 onward)
-
-1. Times in English live in a new leaf crate, `mlc-when` (hron, interim and jiff only), re-exported by
-   mlc-protocol. Slash parsing in the protocol needs it, and the three libraries stay behind one API.
-2. `CronExpr` stays the only evaluator for repeating timetables. hron only parses and describes, because its next
-   time is in UTC.
-3. Every time means the Mac's local zone. An explicit `in <zone>` is refused, and one-shots are stored as instants.
-4. A raw cron string is never shown to a person. The only exceptions are `mlc schedule ls --cron` and a tooltip.
-5. Times of day are shown in the 12-hour form ("9:30 am").
-6. Schedules gain one-time runs (`once_at_ms`, caps `schedule.once.v1`), which are removed after they run. Existing
-   `schedules.toml` files need no migration.
-7. Watches and nudges run in mlcd, never in sub-zero. They are stored as settings keys `watch.<id>`, with no new
-   table.
-8. A goal nudge comes from a daemon template, posted as @chordinator, at once and without tokens. The coordinator
-   LLM is woken only after 3 nudges without progress, or when asked.
-9. Coordinator goal and nudge tools need no owner approval. They only send messages and have a 5-minute floor.
-10. `finish_task` never ends a goal. Only `goal_done{evidence}`, the owner, `until`, or a pause does.
-11. Storm limits: a 1 min cooldown, 20 nudges an hour per agent, the coordinator told after 3 nudges without
-    progress, and a pause after 6.
-12. An agent waiting on the owner gets at most one "keep working on other parts" nudge per card, and never a
-    retry prompt.
-13. The slash table (DECISIONS 209) is unfrozen for `goal`, `goals`, `nudge` and `nudges`. `/schedule add` takes
-    English without quotes.
-14. The default blocked list moves to `mlc_protocol::locks`, one table shared by policy and skills, each entry with
-    a replacement line.
-15. Critical defaults (deleting, killing, admin, disks/boot, persistence, security) can't be unblocked, and
-    `unlock = true` on them is now ignored. Only their replacement text can change.
-16. The agent's deny line is folded into `PolicyDecision::Deny{reason}`, with no new wire field. The delete_file
-    sentence is no longer added to every deny.
-17. "Nudge" now means the autonomy feature. The guard's after-call advice is called "tool hint" in docs; the code
-    names are unchanged.
-18. The approval timeout is off by default. The suggested value is 30 minutes and the minimum is 5. Turning it on
-    measures pending prompts from that moment.
-19. The recommended option for an asked command is Allow once. Strict, outside-the-workspace, network and
-    unknown-tool prompts recommend Deny. Plans recommend Approve unless the agent sets `if_no_answer: "reject"`.
-20. Skill grants are never decided by timeout, and a landing on `main` is never allowed by one.
-21. A tool call still waiting after 2 minutes returns HELD to the agent, so it keeps working. A later allow sends
-    the whole call and a one-use ticket valid for 1 hour.
-22. Plans can be pre-approved per agent (`ask|next|always`). Pre-approved plans are still posted as cards.
-23. Out of credit or failed agents are never nudged. Their goals pause and resume when the hold lifts.
-24. Setting a goal turns an offline agent on.
-
-## 8. Owner additions (Dec 20, after the first draft)
-
-The goal is that **@chordinator coordinates a swarm on its own**, driven by subscriptions and schedules. Half of
-it is fixed rules (parsers, templates, watches: instant, free, predictable), half is agents' judgement.
-
-### 8.1 More events, and the coordinator subscribes
-* Add `agent_online` (lifecycle goes Offline → online) and `agent_offline` to §2.1, plus `agent_finished` (a
-  `finish_task` post arrived; today it hides inside `agent_idle{finished}`, which stays).
-* New coordinator tools `watch_add{agent, on, note?}` / `watch_rm{id}`: the coordinator **subscribes itself**
+### 8.1 The coordinator subscribes
+* Its tools `watch_add{agent, on, note?}` / `watch_rm{id}`: the coordinator **subscribes itself**
   (`WatchDo::TellCoordinator`) to any §2.1 event of any agent in its project. Coordinator-made subscriptions
   follow §2.4 (5-minute floor, caps).
 * **Automatic subscriptions:** when the coordinator hands work out (`assign_task`, `spawn_agent` from the
@@ -576,19 +484,18 @@ it is fixed rules (parsers, templates, watches: instant, free, predictable), hal
   the owner").
 
 ### 8.2 The coordinator runs on a small model by default
-* A new project's @chordinator on the `claude` CLI uses **`haiku`** (not `sonnet`) when no model is chosen; the
-  owner can still pick any model in the UI. (`chordinator.rs` `ensure`; P3.) Other providers keep their default.
-* The coordinator's prompt (P3, `prompt.rs`) is rewritten for this job: read the digest, decide the next step,
-  use `goal_set`/`nudge_agent`/`assign_task`, keep messages short. A fallback rule from the owner: when a worker
-  is out of credit or failed twice, hand its goal to the agent the owner named as fallback (`goal_set` on it,
+* A new project's @chordinator on the `claude` CLI uses **`haiku`** when no model is chosen; the owner can pick any model in
+  the UI. Other providers use their default.
+* Its prompt tells it to read the digest, decide the next step,
+  use `goal_set`/`nudge_agent`/`assign_task`, and keep messages short. When a worker
+  is out of credit or failed twice, it hands the goal to the agent the owner named as fallback (`goal_set` on it,
   with "bring <branch> in with merge_branch first").
 
 ### 8.3 Workers fan out
-* Kitsune could have run its image requests in parallel (unwaited `ask_child`) but never did. The worker prompt
-  (P3) gets two lines: "Independent pieces of work go out together: several `ask_child` with `wait: false`, or
-  several helpers, then collect the reports," and "On a rate limit, wait and retry one at a time."
+* The worker prompt says: independent pieces of work go out together (several `ask_child` with `wait: false`, or several
+  helpers), and on a rate limit wait and retry one at a time.
 
-### 8.4 The owner picks the image maker (P3 owns `capabilities.rs` for this one item)
-* Done already in main: the automatic image maker prefers the direct Google route over OpenRouter, then price.
-* New setting `helpers.image_maker` = `auto` | `{provider, model}` | `off`, validated like `helpers.vision`
-  (`check_setting`; must make images). Settings → Models shows it next to the vision helper (P8).
+### 8.4 The owner picks the image maker
+* The automatic image maker prefers the direct Google route over OpenRouter, then price.
+* Setting `helpers.image_maker` = `auto` | `{provider, model}` | `off`, validated like `helpers.vision`
+  (`check_setting`; must make images). Settings → Models shows it next to the vision helper.
