@@ -96,6 +96,8 @@ pub(crate) fn resume(core: &Arc<Core>) {
         }
         // Requests to image agents whose next version was due meanwhile.
         crate::spawn::resume_quiesced(core);
+        // Messages that came meanwhile.
+        crate::usage::resume_quiesced(core);
         // Runs that fired while new work was refused are still in sub-zero's outbox: post them now.
         crate::subzero::drain_schedules(core);
     }

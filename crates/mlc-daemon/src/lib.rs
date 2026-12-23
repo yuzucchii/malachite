@@ -54,6 +54,7 @@ mod lifecycle;
 mod build_slots; // pragma-engine §10.3: heavy commands of workflow agents take turns
 pub mod mac; // pragma-engine §10: what this Mac has left for a swarm
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents
+mod send_files; // agentic-ui spec: files between agents
 mod media; // skills spec §11: send_media, convert_media, media tools, generated media
 mod memory;
 mod merges;

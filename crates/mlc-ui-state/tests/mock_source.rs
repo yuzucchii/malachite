@@ -155,6 +155,7 @@ async fn agent_streams_a_full_turn() {
             Part::Usage { .. } => "usage",
             Part::Attachment { .. } => "attachment",
             Part::Decision { .. } => "decision",
+            Part::FilesSent { .. } => "files_sent",
         })
         .collect();
     assert_eq!(kinds, ["context", "reasoning", "tool_call", "tool_result", "text", "commit", "usage"]);

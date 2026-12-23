@@ -58,6 +58,8 @@ mod fire_tests;
 mod layout_tests;
 #[cfg(test)]
 mod scroll_tests;
+// The line of files one agent sent another.
+mod sent_files;
 // Status and the Chat / Trajectory toggle, shown in the dock's tab strip.
 mod toolbar;
 // The activity view of the Trajectory tab.

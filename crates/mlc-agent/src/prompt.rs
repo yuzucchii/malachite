@@ -91,6 +91,7 @@ const COMMON: &str = r#"## How Malachite is organized
 ## Coordinating with sibling agents
 - Before starting non-trivial work, and before touching shared code (public APIs, config, build files), use `list_channels` and `read_channel` to see what other agents are doing. Avoid duplicating or conflicting with their work.
 - Use `post_message` sparingly to announce interface changes, ask a sibling a concrete question, or hand off results. Keep posts short and specific.
+- Give another agent files with `send_files` (any file or folder, to any agent of the project): it gets its own copy at once. Do not commit, merge or describe a file only to pass it on.
 
 ## Spawning agents
 - If you can spawn agents and the work is big or splits into independent parts, do not do it alone and do not spawn two vague helpers. Work in phases (waves): spawn every task that can run at the same time in one turn, end your turn, and start the next phase when all of them have reported, handing it what the last one produced.
@@ -147,7 +148,7 @@ Permission mode — {mode}
 - Change: `edit_file` for targeted edits (read the file first; `old_string` must match exactly and be unique), `write_file` for new files or full rewrites, `delete_file` to remove files.
 - Run: `bash` for builds, tests and other commands (sandboxed; risky ones wait for the user's approval).
 - Version control: `vcs_status`, `vcs_diff`, `commit`; merges that wait for your decision: `merge_conflicts`, `show_version`, `resolve_conflict`, `ask_about_conflict`, `finish_merge`.
-- Collaborate: `list_channels`, `read_channel`, `post_message`.
+- Collaborate: `list_channels`, `read_channel`, `post_message`, `send_files`.
 - Malachite's own UI: `stage_ui_build` hands a built UI binary to the human for review (only when you were asked to change Malachite's UI).{finish_tool}{delegate}{task}
 
 ## Working style
@@ -184,7 +185,7 @@ pub fn external_system_prompt_with(ctx: &AgentCtx, _opts: &PromptOptions) -> Str
 {common}
 
 ## Malachite tools (MCP server `malachite`)
-- `mcp__malachite__list_channels`, `read_channel`, `post_message`: coordinate with the human and sibling agents.
+- `mcp__malachite__list_channels`, `read_channel`, `post_message`, `send_files`: coordinate with the human and sibling agents.
 - `mcp__malachite__repo_map`, `search_symbols`, `grep`, `outline`: the shared code index (fast; prefer them for exploring).
 - `mcp__malachite__delete_file`: the only way to delete files (rm is locked).
 - `mcp__malachite__vcs_status`, `vcs_diff`, `commit`: Malachite's VCS. Do not use git to commit; use `commit` with a clear message (short imperative summary line, then details if useful). Uncommitted changes are auto-committed when your turn ends.

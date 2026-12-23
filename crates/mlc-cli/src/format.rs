@@ -506,6 +506,7 @@ pub fn part_lines(part: &Part, verbose: bool) -> Vec<String> {
         )],
         // TODO(D2, docs/specs/skills.md): richer lines for plan, form and grant cards.
         Part::Decision { title, .. } => vec![format!("{} {}", yellow("?"), truncate(&one_line(title), 100))],
+        Part::FilesSent { sent } => vec![dim(&format!("{} ({})", sent.line(), sent.target().display()))],
         Part::Permission { request } => vec![format!(
             "{} permission to {} · {}",
             yellow("?"),
@@ -694,6 +695,13 @@ mod tests {
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(2048), "2.0 KiB");
         assert_eq!(one_line("a\n  b\tc"), "a b c");
+    }
+
+    #[test]
+    fn files_one_agent_sent_another_are_one_line() {
+        let sent = SentFiles { from: AgentId::new(), from_name: "rigger".into(), to: AgentId::new(), to_name: "painter".into(), dir: "/in/from-rigger-1".into(), files: 2, bytes: 9, names: vec!["a".into(), "b".into()], attachments: vec![] };
+        let lines = part_lines(&Part::FilesSent { sent }, false);
+        assert!(matches!(&lines[..], [one] if one.contains("rigger sent 2 files to painter (/in/from-rigger-1)")), "{lines:?}");
     }
 
     #[test]

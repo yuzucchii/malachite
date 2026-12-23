@@ -416,10 +416,7 @@ pub fn without_request(stored: &str, message: MessageId) -> Option<String> {
 }
 
 pub(crate) fn files_of(parts: &[Part]) -> impl Iterator<Item = &Attachment> {
-    parts.iter().filter_map(|p| match p {
-        Part::Attachment { attachment } => Some(attachment),
-        _ => None,
-    })
+    parts.iter().flat_map(Part::files)
 }
 
 /// The requests as they were stored, else as `room` tells them (the messages the conversation is built from).

@@ -474,6 +474,7 @@ fn render_line(m: &Message, continued: bool, me: AgentId, names: &HashMap<AgentI
             Part::ToolCall { name, .. } if !tools.contains(&name.as_str()) => tools.push(name),
             Part::Commit { changeset, summary, .. } => body.push_str(&format!(" [committed {}: {}]", changeset.short(), summary)),
             Part::Attachment { attachment } => body.push_str(&format!(" [attached {}]", attachment.name)),
+            Part::FilesSent { sent } => body.push_str(&format!(" [{}]", sent.line())),
             _ => {}
         }
     }

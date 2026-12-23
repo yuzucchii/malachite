@@ -1243,14 +1243,10 @@ pub(crate) fn message_turns(m: &Message, continued: bool, me: AgentId, coordinat
 }
 
 /// The files of a message in a reloaded conversation: a note with each handle; the files themselves are not sent again.
+/// Those another agent sent (`send_files`): where they are.
 fn attachment_notes(m: &Message, coordinator: bool) -> Vec<String> {
-    m.parts
-        .iter()
-        .filter_map(|p| match p {
-            Part::Attachment { attachment } => Some(perceive::history_note(attachment, coordinator)),
-            _ => None,
-        })
-        .collect()
+    let sent = m.parts.iter().filter_map(|p| if let Part::FilesSent { sent } = p { Some(sent.note()) } else { None });
+    sent.chain(m.parts.iter().flat_map(Part::files).map(|a| perceive::history_note(a, coordinator))).collect()
 }
 
 fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {

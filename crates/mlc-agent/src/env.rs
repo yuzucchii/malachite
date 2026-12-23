@@ -633,6 +633,9 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// Before a permission card is shown: is this signature denied or already pending? (Anti-loop, section 7.)
     async fn peek_permission(&self, _ctx: &AgentCtx, _signature: &str) -> PermissionPeek { PermissionPeek::Fresh }
 
+    /// `send_files`: copy files and folders into the inbox of another agent of the project and tell it. Answers the line
+    /// for the sender's chat in `ToolReply::parts`.
+    async fn send_files(&self, _ctx: &AgentCtx, _req: mlc_protocol::SendFilesInput) -> Result<ToolReply> { Ok(ToolReply::error("sending files is not available here")) }
     /// `send_media`: validate (inside the working copy, not a secret, size cap), sniff and store the file; answers
     /// the attachment in `ToolReply::attachments`. Does not post a message.
     async fn send_media(&self, _ctx: &AgentCtx, _req: SendMediaInput) -> Result<ToolReply> { Ok(ToolReply::error("media is not available here")) }

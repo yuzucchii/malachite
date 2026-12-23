@@ -1717,7 +1717,7 @@ pub(crate) async fn ask_child(core: &Arc<Core>, ctx: &AgentCtx, req: AskChild) -
     let mine: Vec<(AgentInfo, AgentMeta)> = spawned_in(core, parent.category).into_iter().filter(|(_, m)| m.parent == Some(parent.id)).collect();
     let Some((child, meta)) = mine.into_iter().find(|(a, _)| mention::matches(&a.spec.name, token)) else {
         if core.list_agents(Some(parent.category)).unwrap_or_default().iter().any(|a| mention::matches(&a.spec.name, token)) {
-            bail!("@{token} is not your helper: ask_child reaches only agents you spawned (list_children shows them); write to others with post_message");
+            bail!("@{token} is not your helper: ask_child reaches only agents you spawned (list_children shows them); others get text with post_message and files with send_files");
         }
         bail!("you have no helper @{token} (list_children shows yours)");
     };

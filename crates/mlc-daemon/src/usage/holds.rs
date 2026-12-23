@@ -683,7 +683,8 @@ pub(crate) fn came_online(core: &Core, agent: AgentId) {
     tracing::info!(agent = %agent, queued = later.len(), owed, "usage: the agent came online and continues after its hold");
 }
 
-/// Keep `msg` for an agent whose actor is gone, until it comes online ([`came_online`]).
+/// Keep `msg` for an agent that cannot take it now (it is off, its actor is gone, mlcd is quiesced) until it can
+/// ([`came_online`]).
 pub(crate) fn keep(core: &Core, agent: AgentId, msg: &Message, text: &str, role: &MentionRole, mentioned: &[MentionedAgent], memory: &[MemoryId]) {
     {
         let mut g = inner(core);
@@ -695,6 +696,12 @@ pub(crate) fn keep(core: &Core, agent: AgentId, msg: &Message, text: &str, role:
         g.parked.entry(agent).or_default().push(Parked { message: msg.id, text: text.to_string(), role: role.clone(), mentioned: mentioned.to_vec(), memory: memory.to_vec() });
     }
     persist(core, agent);
+}
+
+/// `Resume` after a quiesce: what was kept meanwhile for agents that run is handed over.
+pub(crate) fn resume_quiesced(core: &Core) {
+    let waiting: Vec<AgentId> = inner(core).later.keys().copied().collect();
+    waiting.into_iter().for_each(|a| came_online(core, a));
 }
 
 /// Hand a parked message over again, the way it first came.

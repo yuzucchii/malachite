@@ -156,6 +156,20 @@ pub enum Part {
     /// `plan.v1`). The part only points at it: clients show the live state of `decision` from their store and
     /// fall back to `title` when they no longer know it.
     Decision { decision: crate::ids::DecisionId, class: crate::decision::DecisionClass, title: String },
+    /// Files one agent sent another (`crate::files_sent`; capability `files.send.v1`): in the sender's message, and in
+    /// the one the receiver got.
+    FilesSent { sent: crate::files_sent::SentFiles },
+}
+
+impl Part {
+    /// The files whose content comes with the part.
+    pub fn files(&self) -> &[crate::attachment::Attachment] {
+        match self {
+            Part::Attachment { attachment } => std::slice::from_ref(attachment),
+            Part::FilesSent { sent } => &sent.attachments,
+            _ => &[],
+        }
+    }
 }
 
 /// Incremental update for a streaming message.

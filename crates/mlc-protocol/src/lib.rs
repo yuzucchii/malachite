@@ -49,6 +49,7 @@ pub mod capability;
 pub mod cron;
 pub mod decision;
 pub mod files;
+pub mod files_sent;
 pub mod ids;
 pub mod keys;
 pub mod locks;
@@ -87,6 +88,7 @@ pub use rpc::*;
 // Types named by `Request` / `Response` (the modules' functions stay qualified).
 pub use attachment::{Attachment, AttachmentId, AttachmentKind, AttachmentSource};
 pub use files::{FileContents, FileEntry};
+pub use files_sent::{SendFilesInput, SentFiles};
 pub use decision::{
     AnswerValue, Decision, DecisionAnswer, DecisionClass, DecisionKind, DecisionState, Form, FormAnswer, FormTier, PlanInput, PlanStep, Question, QuestionKind,
     SkillGrantCard,

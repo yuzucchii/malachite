@@ -151,7 +151,7 @@ impl SecretFilter {
 
 /// The agents' file tools' rule (`mlc-agent` tools.rs): credential directories
 /// anywhere in the path.
-fn agent_rule(p: &Path) -> bool {
+pub(crate) fn agent_rule(p: &Path) -> bool {
     [".ssh", ".aws", ".gnupg"].iter().any(|d| p.components().any(|c| c.as_os_str() == *d))
         || p.to_string_lossy().contains("Library/Keychains")
 }

@@ -55,6 +55,8 @@ pub enum PartRow {
     /// A plan, question or skill-grant card. The part is a pointer (`Part::Decision`): the card itself is read
     /// from the store by id when the row is drawn, so it survives restarts and shows its live state.
     Decision,
+    /// Files one agent sent another: one quiet line.
+    FilesSent,
 }
 
 /// Status line after a message.
@@ -185,6 +187,7 @@ pub fn part_row(
         Part::Usage { .. } => PartRow::Usage,
         Part::Attachment { .. } => PartRow::Attachment,
         Part::Decision { .. } => PartRow::Decision,
+        Part::FilesSent { .. } => PartRow::FilesSent,
     })
 }
 
