@@ -2022,3 +2022,15 @@ Taken while the parts were put together:
      ends at the time that is shown.
 440. **The commit after a turn the system began is named after its files.** "You are back after an interruption" said nothing
      about the work, and stood in the history and in `mlc merge`.
+
+### No file is lost by packing or deleting builds (2026-12-23; the second look at everything that removes files)
+
+441. **What lies in the place of a packed folder stays.** An older version, a tool or a person may write there. The packed files
+     come in beside it, and the newer of two files with one name stays. What is written while a folder is on its way out brings it back.
+442. **Damage takes only what it hit, unless the whole can be made again.** Of a folder that cannot be made again every whole file comes
+     back and the line names the others. A frame is read twice before it counts as damaged, and its hashes are kept.
+443. **A build with something in it that its tool never puts there is packed and never deleted** (`only` in the preset), and pictures,
+     sound, films, models and pages in a build stay like its results. A build that stays without need costs space; a deleted
+     picture cannot be made again. A cargo profile with a name of its own makes such a build too.
+444. **The version before can read the state of a working copy.** `away` is written only when it is true. Going back to 2dc2e89 loses
+     no packed file, but that version does not show them: restore the builds before going back.
