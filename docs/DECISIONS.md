@@ -1845,3 +1845,7 @@ Taken while the parts were put together:
 416. **A merge a person starts wakes no agent.** `SettleMerge` leaves it to one: the merge is turned round into that agent's
      branch with the person's decisions kept, and the agent may land that merge once without a card. The order ends when
      the merge lands or is given up.
+417. **`mlc merge` keeps every choice in mlcd at once.** Half a file is a draft in the merge record, not a file of the tool's,
+     so quitting, a closed window or a moved target lose nothing, and nothing has to be saved or locked. It is given to an
+     agent only as a whole decision. `--current` and `f` take the whole file; `c` at a conflict takes its lines, and what the
+     other side changed elsewhere in the file stays, as with git. Edited text with markers left is never guessed at.

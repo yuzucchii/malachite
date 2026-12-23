@@ -46,7 +46,7 @@ Hard rules:
 * Core library crates (store, auth, providers, claude-code, adk, policy, vcs, index, memory, search, agent) **do not
   depend on each other**, except `providers → auth`, `claude-code → client` and `memory → index`
   (DECISIONS 48). `mlc-search` depends only on `mlc-protocol`. `mlc-adk` depends only on `mlc-protocol` and `mlc-llm`
-  (DECISIONS 337); `mlc-cli` has it as a dev-dependency only (a test pins `mlc adk`'s copy of the ADK version to it). `mlc-when` (times in English: hron, interim, jiff) is a leaf crate
+  (DECISIONS 337); `mlc-cli` has it as a dev-dependency only (a test pins `mlc adk`'s copy of the ADK version to it), and `mlc-daemon` too (`mlc merge` is tested against the real one). `mlc-when` (times in English: hron, interim, jiff) is a leaf crate
   that only `mlc-protocol` depends on; it is re-exported as `mlc_protocol::when`. Only
   `mlc-daemon` wires them together (it is the one crate that depends on `mlc-search`). `mlc-release` (signed releases) is not one of them and depends only on
   `mlc-protocol`; the exceptions are that `mlc-daemon`, `mlc-cli` and `mlc-subzero` depend on it, the first two with
@@ -901,7 +901,9 @@ uv venv and `google-adk[mcp]==<pin>` into `<data>/adk/venv`, Bounded and tagged,
 `perm ls|allow|deny`, `policy check <cat> <cmd>|blocks|block "<match>" [--instead …]|unblock|instead|reset <name>|
 approvals ls|add|revoke|timeout [<duration>|none|default] [--kind …]|plans @agent [ask|next|always]`,
 `goal set|show|clear|ls`, `nudge set|off|ls`, `watch ls|add|rm|pause|resume` (all in English; docs/specs/autonomy.md §3.5),
-`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
+`search`, `grep`, `map`, `merge [<branch>|@agent|<merge id>] [--into <branch>]` (`merge/`: what can be merged, merging it, and settling conflicts one
+by one on the terminal or with flags in a script; exit code 2 when files wait; VCS_FINGERPRINT_PLAN.md §6.1),
+`vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
 `memory search|get|add|review|seed-aliases <project|global> …`,
 `schedule add every weekday at 9:30 "<command>" [--to project/#channel|@agent] [--label …]|ls [--cron]|remove|pause|resume <n>`
 (the time in English, without quotes; a quoted cron still works)

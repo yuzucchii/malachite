@@ -350,8 +350,8 @@ The agent doing the merge proposes a resolution for each unresolved file; a pers
   swaps the pick. Picks can be undone like any change.
 
 Surfaces (porcelain only): `PendingMerges`, `Conflicts { merge }`, `ResolveFile { merge, path, pick, why }`,
-`FinishMerge`. CLI: `mlc vcs conflicts <project>`, `mlc vcs pick <project> <file> <change>`,
-`mlc vcs show <project> <file> <change>` (pull code). The UI uses a merge card in the room with one row per file:
+`FinishMerge`. CLI: `mlc merge` (§6.1), and its single steps `mlc vcs conflicts <project>`,
+`mlc vcs pick <project> <file> <change>`, `mlc vcs show <project> <file> <change>` (pull code). The UI uses a merge card in the room with one row per file:
 who, why, Choose another, Show code.
 
 ### 6.1 F2 as built
@@ -369,6 +369,12 @@ Where this differs from the sketch above, the code wins. Decisions made without 
 - `merge_file_parts(id, path)` gives a text file conflict by conflict: the parts that need nobody (`Same`) and the
   conflicts with both sides and the lines both started from. `ConflictParts::assemble(picks)` builds the file from a pick
   per conflict, so nobody has to write the whole file again. A binary, a removed or a too large file is `whole`;
+- `pick_merge_parts(id, path, picks, by, why)` keeps a pick per conflict while the file is only partly decided (a draft in
+  the record; the file waits until no place is open), and `leave_merge_file` marks a file as left to an agent. Both stay
+  when the merge is made again and the file's versions are the same. A whole-file decision replaces a draft, and turning a
+  merge round drops it: half a decision is no decision for somebody else;
+- `preview_merge(branch, into)` says which files a merge would change and which would wait, and moves nothing.
+  `merge_result(id)` compares the target with what a waiting merge would put on it in the files both sides changed;
 - `turn_merge(id, author)` does a waiting merge the other way round, into the branch it came from, and keeps the decisions
   that were made. `land(src, from, into, msg)` moves `into` to `src` only when it already holds `into` and `from` still
   stands where it was read. `undo_change(branch, change, author)` takes one change back wherever it is in the branch.
@@ -376,9 +382,12 @@ Where this differs from the sketch above, the code wins. Decisions made without 
 **Protocol** (additive, `mlc_protocol::merge`): `PendingMerges { category }`, `Conflicts { category, merge }`,
 `ResolveFile { category, merge, path, pick, why }` (`pick`: a side, a change id or unique prefix, `combined`
 with the text, `parts` with a pick per conflict, or `undecided`), `ConflictParts { category, merge, path }`, `ShowVersion { category, merge, path, candidate }` (a side, a change, or the
-decided version), `FinishMerge` and `AbortMerge`. Each candidate is shown as a `ChangesetInfo` (author, message),
-never as contents. **ShowVersion and ConflictParts are the only requests that carry contents:** UTF-8 text up to
-`MAX_VERSION_TEXT` (1 MiB, then `truncated`), and `text: None` for binary files. `Merged` gained an optional
+decided version), `FinishMerge` and `AbortMerge`. With `merge.settle.v1` also: the picks `draft` (a place per conflict,
+some still open), `to_agent` and `file` (contents mlcd reads from a path, for what is no text); `VersionText` (a version from
+byte `offset` on, in pieces of `MAX_VERSION_PIECE`), `MergeResult`, and `MergeableBranches { category, into, branch }`. Each candidate is shown as a `ChangesetInfo` (author, message),
+never as contents. **ShowVersion, VersionText, ConflictParts and MergeResult are the only requests that carry contents:**
+UTF-8 text up to `MAX_VERSION_TEXT` (1 MiB, then `truncated`; `VersionText` gives the rest), and `text: None` for binary
+files. `Merged` gained an optional
 `merge` naming the waiting merge. This updates §5.1, where the shape was unchanged. Events: `MergePending` (a
 merge started waiting), `MergeResolved` (one decision), and `MergeFinished` (landed
 with `landed: Some(changeset)`, also announced as `Committed`, or abandoned or replaced by a newer merge, with
@@ -414,12 +423,33 @@ incoming / both / own text; or `pick` for the whole file: target / incoming / an
 the file from the agent's working copy; plus `why`) and `finish_merge`. `merge` can be left out while one merge waits. The
 guideline is `prompt::MERGE_GUIDELINE`, in every agent prompt (harness and external).
 
-**CLI:** `mlc vcs conflicts <project> [--merge id]`, `mlc vcs pick <project> <file> <version> [--why ..]`
+**CLI: `mlc merge`** (`mlc-cli/src/merge/`; DECISIONS 417) is the tool a person merges with:
+- without a name it lists the branches with work `main` (or `--into`) does not have (agent, age, files, clean or N conflicts)
+  and the merges that wait. With a branch, an `@agent` or the id of a waiting merge it merges: clean is done, with the files
+  and the undo command; else it exits with 2 and the merge waits. The project is `--project`, else the one of the current
+  folder, else the only one, else the one that has the branch, so the line copied from the app works anywhere;
+- on a terminal it asks first (resolve here, let the agent settle it, leave it) and then shows conflict after conflict: both
+  sides under each other with branch, author, message and line numbers, three settled lines around them. Keys: `c` `i` `b`
+  current, incoming, both; `e` the file in `$VISUAL`/`$EDITOR` with git's markers; `n` `p` next, previous; `u` undo; `f` the
+  whole file from one side; `a` leave the file to the agent; `q` save and quit; `?` help. A file without lines to choose from
+  is one question in words. At the end the result is shown and confirmed once;
+- **every choice is saved in mlcd when it is made**, so `q`, Ctrl-C, a closed window or ten minutes without a key lose nothing,
+  and the same command goes on. When the target moved, the merge is made again and only files that changed are asked again;
+- the file in the editor (`markers.rs`) has markers around what is open; what is settled stands as it will be. When it comes
+  back it becomes a choice per conflict again, or the whole file if other lines changed too. Markers are longer than seven
+  characters when the file itself has such lines. Text that is only half settled is never taken: the tool says why and offers
+  to edit on;
+- in a script: `--current|--incoming|--both <path>`, `--resolve-with <file> <path>`, `--continue`, `--abort`, `--agent[=name]`,
+  `--json`. Every path is checked before the first decision is taken;
+- "current everywhere" is the target's file byte for byte when the other side changed nothing outside of the conflicts; else
+  its other changes stay combined, as with git. The whole file of one side (`f`, `--current`) always is that file.
+
+**The single steps:** `mlc vcs conflicts <project> [--merge id]`, `mlc vcs pick <project> <file> <version> [--why ..]`
 (`version`: `target`, `incoming`, `ancestor`, a change id, `combined --from <path>`, or `none` to take the
 decision back), `mlc vcs show <project> <file> [version]` (default: the chosen one), `mlc vcs finish <project>` and
 `mlc vcs abort <project>`. `mlc vcs undo <project> [branch] --change <id>` takes one change back, also when more came
 since. The merge is found from `--merge` (an id prefix), else as the one waiting on the file,
-else as the only one waiting. `mlc vcs merge` prints the waiting merge's id and exits 2.
+else as the only one waiting. `mlc vcs merge` names the files, points to `mlc merge`, and exits 2.
 
 **UI:** `StoreState.merges` (per category) follows the three events and is refetched with everything else.
 `merges_for_room(room)` gives the merges involving the branch of the room's agent; such a room also needs
@@ -432,8 +462,10 @@ answers all six requests.
 
 Tests: `crates/mlc-vcs/tests/merge.rs` (`decisions_can_be_taken_back_and_shown`), `crates/mlc-vcs/tests/landing.rs`,
 `crates/mlc-daemon/tests/merge_decisions.rs` (a person's merge: conflict by conflict, show code, choose
-another, finish, abort; an agent's raced commit decided and finished by the agent), `crates/mlc-daemon/tests/landing.rs`
+another, finish, abort; bit by bit, with a look before and after; an agent's raced commit decided and finished by the agent), `crates/mlc-daemon/tests/landing.rs`
 (agents bringing in, settling, landing at once, undo, the owner's folder, a merge left to an agent),
+`crates/mlc-cli/tests/merge.rs` (`mlc merge` in scripts and by keys on a pseudo terminal, against a real daemon; its
+screens are in `tests/snapshots/merge`, at 80 and 140 columns, with and without colour),
 `crates/mlc-cli/tests/cli.rs` (`vcs_merge_decisions`), `crates/mlc-ui-state/tests/state_reducer.rs`
 (`merges_track_events_and_rooms`, `mock_merge_decisions`), `crates/mlc-ui-chat` (card model,
 `merge_card_shows_code_chooses_and_finishes`), plus unit tests in `mlc-protocol`, `mlc-agent` and `mlc-cli`.
