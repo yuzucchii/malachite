@@ -3,6 +3,8 @@
 One command per platform. The results go to `dist/<platform>/` with a `SHA256SUMS`; nothing is installed, nothing is published, and there is no CI
 yet.
 
+A new clone needs `git submodule update --init` first: `gpui/` is a submodule.
+
 | Command | Makes | Where it runs |
 |---|---|---|
 | `script/build.sh linux` | `mlcd`, `mlc`, `malachite` | anywhere with Docker |

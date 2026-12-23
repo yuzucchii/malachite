@@ -14,6 +14,7 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 die() { echo "build.sh: $*" >&2; exit 1; }
 [ $# -gt 0 ] || { sed -n '2,12p' "$0"; exit 2; }
+[ -f gpui/Cargo.toml ] || die "gpui/ is empty: run \"git submodule update --init\" first"
 
 IMAGE=malachite-build
 VOLUMES=(-v malachite_work:/work -v malachite_cargo_registry:/usr/local/cargo/registry -v malachite_cargo_git:/usr/local/cargo/git)
