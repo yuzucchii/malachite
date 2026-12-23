@@ -1837,3 +1837,8 @@ Taken while the parts were put together:
 410. **Fullscreen ends when another view is opened or focused** (2026-12-22). The alternative, opening it in the fullscreen
      pane, would change the layout the person comes back to. A view that opens as a tab of that pane anyway stays
      fullscreen. "Close view" closes an open header editor and nothing behind it.
+411. **Text that is cut waits for a place that reads the same in two blocks** (2026-12-22). A sentence that would become a
+     heading, a quote or a list at the start of a block stays above, and so do words in quotation marks. The price is that a
+     cut sometimes comes a sentence later. The chat's own parser is the judge (`mlc-ui-chat/tests/settle.rs`).
+412. **Only what is meant is stored** (2026-12-22): of the effort slider the level the keys rest on, of the Pragma budget not
+     what deleting passes. A new model never carries an answer about Pragma: mlcd decides it and tells the room.

@@ -449,16 +449,23 @@ impl ChatWidget {
                             this.compose.effort.dont_ask = *on;
                             cx.notify();
                         })))
-                        .child(space())
-                        // The keyboard starts here: Return never switches Pragma on by itself.
+                        // The two answers stay next to each other, also below the checkbox in a narrow pane.
                         .child(
-                            control("pragma-cancel", PragmaTerms::CANCEL, cx)
-                                .track_focus(&ui.focus)
-                                .px(px(10.))
-                                .child(PragmaTerms::CANCEL)
-                                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_effort(w, cx))),
-                        )
-                        .child(Button::primary("pragma-accept", PragmaTerms::ACCEPT).on_click(cx.listener(|this, _, w, cx| this.accept_pragma(w, cx)))),
+                            row()
+                                .debug_selector(|| "pragma-answers".into())
+                                .flex_none()
+                                .ml_auto()
+                                .gap(px(6.))
+                                // The keyboard starts here: Return never switches Pragma on by itself.
+                                .child(
+                                    control("pragma-cancel", PragmaTerms::CANCEL, cx)
+                                        .track_focus(&ui.focus)
+                                        .px(px(10.))
+                                        .child(PragmaTerms::CANCEL)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_effort(w, cx))),
+                                )
+                                .child(Button::primary("pragma-accept", PragmaTerms::ACCEPT).on_click(cx.listener(|this, _, w, cx| this.accept_pragma(w, cx)))),
+                        ),
                 );
         }
         if chip {

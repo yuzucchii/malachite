@@ -6,7 +6,7 @@ use gpui::{TestAppContext, VisualTestContext};
 use mlc_protocol::pragma::PRAGMA;
 
 use super::*;
-use crate::test_stage::{Docked, Stage, agent, bounds, dock, pump, refresh, start};
+use crate::test_stage::{Docked, Stage, agent, bounds, click, dock, pump, refresh, start};
 
 /// Longer than the keyboard rests on a level it only passes, shorter than the slider waits for an answer.
 const REST: Duration = Duration::from_millis(600);
@@ -108,4 +108,27 @@ fn pragma_is_closed_while_spawning_is_off(cx: &mut TestAppContext) {
     refresh(cx);
     assert!(cx.debug_bounds("effort-panel").is_none(), "nothing is asked");
     assert!(!stored(&stage, atlas).contains(&Some(PRAGMA.into())));
+}
+
+/// The question in panes from the narrowest up: its two answers are next to each other at its right edge, also where they do
+/// not fit beside the checkbox, and nothing reaches over its edges.
+#[gpui::test]
+fn the_answers_of_the_question_stay_together(cx: &mut TestAppContext) {
+    let (store, _stage) = start(cx);
+    let atlas = agent(&store, cx, "Atlas");
+    let pane = dock::<ChatWidget>(cx, crate::CHAT_KIND, json!({ "room": atlas.room }), 360., 460.);
+    let (chat, cx) = (pane.widget, pane.cx);
+    pump(cx, |cx| store.read_with(cx, |s, _| !s.models.is_empty() && s.pragma.loaded));
+    for (width, height) in [(360., 330.), (360., 460.), (400., 460.), (480., 600.), (1000., 700.)] {
+        cx.simulate_resize(gpui::size(px(width), px(height)));
+        refresh(cx);
+        chat.update_in(cx, |c, w, cx| c.choose_effort(atlas.id, Some(PRAGMA.into()), w, cx));
+        refresh(cx);
+        let (panel, answers, cancel) = (bounds(cx, "effort-panel"), bounds(cx, "pragma-answers"), bounds(cx, "pragma-cancel"));
+        assert!(panel.left() >= px(0.) && panel.right() <= px(width) && panel.top() >= px(0.) && panel.bottom() <= px(height), "{width}x{height}: {panel:?}");
+        assert!((panel.right() - px(11.) - answers.right()).abs() <= px(1.), "{width}x{height}: {answers:?} in {panel:?}");
+        assert!(cancel.left() == answers.left() && answers.right() - cancel.right() > px(100.), "{width}x{height}: Cancel, then the button: {cancel:?} in {answers:?}");
+        click(cx, "pragma-cancel");
+        assert!(cx.debug_bounds("effort-panel").is_none());
+    }
 }

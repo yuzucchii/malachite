@@ -66,6 +66,8 @@ impl StoreState {
             Some(m) => (&m.provider, m.model.as_str(), "the model chosen in Settings".to_string()),
             None => (provider, model, format!("a copy of {at}'s own model")),
         };
+        // "OpenAI (ChatGPT sign-in)" stands in brackets of its own.
+        let runs_at = provider.display_name().replace(" (", ", ").replace(')', "");
         let known = self.models.iter().find(|m| m.provider == *provider && m.id == model);
         let price = known.and_then(|m| m.caps.price.as_ref()).filter(|p| p.input.is_some_and(f64::is_finite) && p.output.is_some_and(f64::is_finite));
         let pays = if !provider.uses_api_keys() {
@@ -97,7 +99,7 @@ impl StoreState {
                     "For real work {at} plans in phases and starts a swarm of agents for each one: up to {} at a time and up to {} in one workflow{checked}.",
                     s.max_parallel, s.max_agents
                 ),
-                format!("The agents run on {} ({}), {whose}. {pays}", known.map_or(model, |m| m.display_name.as_str()), provider.display_name()),
+                format!("The agents run on {} ({runs_at}), {whose}. {pays}", known.map_or(model, |m| m.display_name.as_str())),
                 format!("A swarm can use up a plan's limits or cost a lot. {paid}."),
                 "To stop: Cancel on the running workflow in the chat. Moving the slider back starts no new swarms.".into(),
             ],

@@ -421,7 +421,8 @@ impl ChatWidget {
         };
         let raise = button("chat-workflow-raise", "Raise by $50", Some(raised), format!("It may cost {} and goes on", format_usd(raised)), cx);
         let unlimited = button("chat-workflow-no-limit", "No limit", None, "It goes on and never pauses for its cost".into(), cx);
-        Some(line.child(raise).child(unlimited).into_any_element())
+        // Both or none of them go below the words in a narrow pane.
+        Some(line.child(row().flex_none().ml_auto().gap(px(8.)).child(raise).child(unlimited)).into_any_element())
     }
 
     fn workflow_waiting(&self, w: &WorkflowStatus, now: Millis, cx: &mut Context<Self>) -> Option<AnyElement> {

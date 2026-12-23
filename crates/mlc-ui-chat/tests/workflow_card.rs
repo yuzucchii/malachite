@@ -256,6 +256,23 @@ fn the_buttons_stay_in_the_card_at_every_width(cx: &mut TestAppContext) {
     }
 }
 
+/// What a used-up budget offers stays together: both answers are in one line at every width, next to the words or below them.
+#[gpui::test]
+fn the_answers_to_a_used_up_budget_stay_together(cx: &mut TestAppContext) {
+    let r = Rig::new(cx);
+    let id = r.rec.mock.demo_workflow(r.atlas.id).unwrap();
+    let cx = r.open(cx, r.atlas.room);
+    let mut w = r.store.read_with(cx, |s, _| s.workflow(&id).cloned().unwrap());
+    w.paused = Some(WorkflowPause { by: PausedBy::Budget, why: "It has cost $50.45, and you allow $50 for one workflow.".into(), since_ms: now_ms() - 60_000 });
+    r.put(cx, &w);
+    for width in (300..=760).step_by(10) {
+        resize(cx, width as f32, 900.);
+        let mut at = |s: &str| bounds(cx, s).unwrap_or_else(|| panic!("`{s}` at {width}"));
+        let (raise, unlimited, card) = (at("chat-workflow-raise"), at("chat-workflow-no-limit"), at("chat-workflow"));
+        assert!(raise.top() == unlimited.top() && raise.right() < unlimited.left() && unlimited.right() <= card.right(), "{width}: {raise:?} {unlimited:?} in {card:?}");
+    }
+}
+
 /// 200 agents, one list of 190: a line, not 190 rows; the same trouble is one question; the card stays inside the pane.
 #[gpui::test]
 fn two_hundred_agents_are_a_few_lines(cx: &mut TestAppContext) {

@@ -194,6 +194,7 @@ fn the_terms_name_the_limits_the_model_and_who_pays(cx: &mut TestAppContext) {
         costs(ProviderId::Xai),
         "A swarm can use up a plan's limits or cost a lot. What it costs on that model cannot be counted, so neither a budget nor a spend cap stops it."
     );
+    assert!(line(&state, &ProviderId::OpenAi, "codex").starts_with("The agents run on codex (OpenAI, ChatGPT sign-in), a copy"), "no brackets in brackets");
     // A subscription: no dollars, even when the list has a price.
     assert!(line(&state, &ProviderId::ClaudeCode, "opus").ends_with("Their work counts against the plan you are signed in with."));
     // The preset model of Settings replaces the copy.
