@@ -93,6 +93,10 @@ defaults-base/                the last shipped version of each managed file
 ui/builds/                    shipped imports and staged custom UI builds (origin, built_against, release)
 ```
 
+Disk space (`mlc-daemon/src/storage.rs`): `cache/storage/` keeps the last look at the data folder (`index`: folders and
+sizes, no contents; `result`), and can be removed at any time; `.removing/` holds what a cleaning is removing (swept at
+the start of mlcd).
+
 Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot `default`, more slots under
 `auth/keys/<provider>/`; 0600), and `catalog/openrouter-models.json` the refreshed OpenRouter model list.
 
@@ -426,7 +430,11 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   `restore`, `sync_from(branch)` (merge), `close`. A supervisor restarts a crashed actor from the
   op log. Working copies are cloned file by file (APFS `clonefile(2)`, else copied) from one shared cache of
   file contents, `$MLC_HOME/cache/fp`. Moving a working copy to another change re-links only the changed files
-  (`docs/VCS_FINGERPRINT_PLAN.md` §4.1).
+  (`docs/VCS_FINGERPRINT_PLAN.md` §4.1). A large file an agent commits becomes the cache's entry by a clone of it, so
+  the agent's own file, the entry and every later copy are on disk once.
+  `put_away(to, unsaved)` moves a saved working copy out of the way (`PutAway::{Gone, Uncommitted, NotOnBranch,
+  Unsaved}`): only when nothing is uncommitted, its base is on its branch and `unsaved` finds nothing else, looked at
+  again after the move; the next `workspace(..)` lays it out from the branch, with its trash.
 * **Per-file history:** every file in a tree carries a file version `{contents, parents, change}`, so each file
   has its own history (Mercurial filelog style) and its own common ancestor. Explicit moves
   (`commit_changes(.., moves, ..)`, `WorkspaceHandle::move_file`) and exact-content renames carry history.
@@ -863,6 +871,21 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     first come first served; `agents.pragma.builds`, else a number from cores and memory. A chat agent waits in
     `DaemonEnv::exec` before the command's timeout begins, Claude Code in the answer to its permission request. An agent
     has at most one slot. Other agents of the owner never wait.
+  * `storage.rs` (disk space, capability `storage.v1`):
+    * `disk.rs` reads folders with `getattrlistbulk`: blocks, blocks no other file has, clone id and count. `kind.rs` says
+      from names what a file or folder is (pure; the only place with folder names of tools) and whether it can surely be
+      made again. `index.rs` keeps the folders with one record per file; `changes.rs` asks FSEvents which folders changed
+      since the last look, also over a restart. For a file with several names macOS may record another name's folder, so
+      folders with such files are asked for their time (a file that had two names only between two looks escapes that
+      until its folder changes again; a cleaning checks for itself). `sum.rs` adds up: each block once, at the smallest folder that holds
+      everybody who shares it; a file that is also in `cache/fp` belongs to the project. `clean.rs` lists and removes.
+    * One look at a time, on a thread of its own with low CPU and disk priority. Its index is on disk
+      (`cache/storage`), in memory only while it runs; the result stays. Everything is read again after 7 days, when the
+      record of changes is lost, or when `FORMAT` (bump it with `kind.rs`) differs.
+    * A cleaning needs a list (`PlanCleaning`, good once, for an hour) and `CleanStorage`. Each item is checked again when
+      its turn comes: what kind of folder it is, committed files in it, the agent's state (before and after the move), a
+      program that runs there. What goes is renamed into `.removing` first. `storage.clean.{auto,after_days,below_gb}`:
+      hourly, only builds, off by default.
   * `mac.rs`: what this Mac has left (memory, disk, cores, RAM) behind the trait `Mac`, readings kept 2 s; one that
     cannot be taken holds nothing up. `DaemonConfig::with_data_dir` (tests) uses `RoomyMac`, which always has room; a test
     about room sets `DaemonConfig::mac`, and the engine's clocks with `DaemonConfig::swarm`.
@@ -901,6 +924,10 @@ uv venv and `google-adk[mcp]==<pin>` into `<data>/adk/venv`, Bounded and tagged,
 `perm ls|allow|deny`, `policy check <cat> <cmd>|blocks|block "<match>" [--instead …]|unblock|instead|reset <name>|
 approvals ls|add|revoke|timeout [<duration>|none|default] [--kind …]|plans @agent [ask|next|always]`,
 `goal set|show|clear|ls`, `nudge set|off|ls`, `watch ls|add|rm|pause|resume` (all in English; docs/specs/autonomy.md §3.5),
+`storage [--refresh]` (`storage.rs`: disk, kinds, projects, recommendations; waits for the look that runs),
+`storage of <kind|all> [--project P]` (who holds it, the largest things), `storage clean [--builds] [--caches]
+[--releases] [--working-copies] [--agent A] [--dry-run] [--yes]` (the list, one question), `storage auto [on|off]
+[--days N] [--below GB]` (what changes something is refused inside an agent, by the policy too),
 `search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
 `memory search|get|add|review|seed-aliases <project|global> …`,
 `schedule add every weekday at 9:30 "<command>" [--to project/#channel|@agent] [--label …]|ls [--cron]|remove|pause|resume <n>`
@@ -1039,6 +1066,15 @@ All additive; no `API_LEVEL` bump. Caps strings `capabilities.v1` and `usage.v1`
   `AgentSessionConfig.extra_read_dirs`. The mock echoes media as `[media: <mime> <name>]`.
 * `mlc-client`: `harness_services()`, `resolve_capabilities()`, `provides_usage()`, `usage_status`,
   `refresh_usage`, `resume_hold`, `cancel_hold`, `set_spend_cap`, `set_pause_on_warning`, `USAGE_TOO_OLD`.
+
+### mlc-protocol — disk space (`storage.rs`)
+Additive, capability `storage.v1`. `Request::Storage{refresh}` answers `StorageStatus` at once with what is known (disk,
+sizes by `StorageKind` and by project, recommendations with one `AdviceAction` each, the setting, the last cleaning) and
+starts a look; `Event::StorageChanged` carries the same, at most every 500 ms, only to clients whose Hello names the
+capability (the app names it in `UI_WANTS` once it has the page). `KindSize::counting` is true while the first look
+runs. `StorageDetail{kind, category}` → `StorageShare`s (agent, project or Malachite, with the largest `StorageItem`s
+and their paths). `PlanCleaning{what, agents}` → `CleanPlan`; `CleanStorage{plan, items}` → `CleanReport`. `AutoClean`
+and `storage::settings`.
 
 ### mlc-when / mlc-protocol — autonomy contracts (docs/specs/autonomy.md)
 `mlc-when` (leaf crate): `When { Every(Span), Calendar{cron}, Once{at_ms} }`, `parse(text, &Zoned)` (its own parser

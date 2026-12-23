@@ -1827,3 +1827,17 @@ Taken while the parts were put together:
      identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
+423. **Disk space is counted by what becomes free** (2026-12-22). `du` said 48.7 GB for the owner's data folder, but working
+     copies share their blocks since December 17: really about 36.5 GB, and stopped agents' copies next to nothing. So
+     every number answers "how much is free when this is gone": each block once, at the smallest place that holds
+     everybody who shares it. What a file outside shares is not counted and said separately.
+424. **What changed is asked of macOS (FSEvents)**, whose record also covers the time mlcd did not run. An own watcher would
+     have to run all the time for a page that is opened rarely. The index is on disk between looks, not in memory.
+425. **Only folders that can surely be made again are cleaned.** `dist`, `out`, `build` without the tool's project file, a
+     Python environment nobody wrote a list for and `.scratch` count as what they are, are named, and stay: about 26 GB of
+     the owner's folder are scratch images that exist nowhere else. A person decides about those (Show in Finder).
+426. **No sharing of `node_modules` and Python environments by Malachite.** pnpm and uv already clone from their caches;
+     npm and pip write into what they installed, and a folder taken from another agent would carry its state. What goes
+     further is a shared cache per tool, not a shared result.
+427. **A cleaning is one list and one yes**, good once and for an hour; agents may look but not clean (CLI and policy).
+     sub-zero alone keeps removing its old builds of the app, so they are not on the list.
