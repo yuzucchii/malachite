@@ -17,7 +17,6 @@ serde_json.workspace = true
 bytes.workspace = true
 libc.workspace = true
 tracing.workspace = true
-anyhow.workspace = true
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
 tonic-prost = "0.14"
 prost = "0.14"

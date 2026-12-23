@@ -5,8 +5,15 @@
 //! sends [`Command`]s and watches two channels. Dropping the session stops the stream and the companion it started.
 #![cfg(target_os = "macos")]
 
+mod companion;
+mod idb;
+mod input;
+mod keys;
+mod minicap;
+mod process;
 mod session;
 pub mod shape;
+mod simctl;
 
 use tokio::sync::{mpsc, watch};
 
