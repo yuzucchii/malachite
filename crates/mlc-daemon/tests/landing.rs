@@ -438,7 +438,7 @@ async fn a_landing_can_be_taken_back() {
     f.land(&bob).await;
     f.call(undo(&id)).await;
     assert_eq!((f.on_main("a.txt").await.as_deref(), f.on_main("new.txt").await, f.on_main("bob.txt").await.as_deref()), (Some(TEN), None, Some("b\n")));
-    assert!(matches!(f.c.call(undo(&id)).await, Err(mlc_client::ClientError::Rpc(e)) if e.message == "nothing more to undo on main"));
+    assert!(matches!(f.c.call(undo(&id)).await, Err(mlc_client::ClientError::Rpc(e)) if e.message == format!("change {id} is undone on main already")));
     assert!(matches!(f.c.call(undo("feedfeed")).await, Err(mlc_client::ClientError::Rpc(e)) if e.code == ErrorCode::NotFound));
     f.d.shutdown().await;
 }
