@@ -187,6 +187,9 @@ Memory: at most 391 MB while packing (the largest folder), the same while unpack
   8,837 (8,452), the release build 1,304 (888). From 34 MB the large one read 8,138, which is too low: a smaller sample is not
   enough.
 
+The caches outside of projects on the same Mac (GB, `du`): Xcode's derived data 14, uv 6.9, Gradle 6.4, Go 2.3 modules and 1.9 builds,
+Dart 1.8, Bun 1.4, SwiftPM 1.2, Playwright 1.2, cargo 1.0, npm 0.8, pip 0.6. They belong to the user and are only shown.
+
 Tried with the real tools after packing and unpacking: `cargo build` compiles nothing (`tests/cargo.rs`, also without
 `incremental`), `npm install` says "up to date", `pip` in the environment works, `swift build` finds nothing to do in a `.build`
 whose files are new copies with their old times.
