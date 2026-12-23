@@ -291,6 +291,32 @@ async fn a_mac_without_memory_runs_one_at_a_time_and_says_so() {
     f.ends_done(4).await;
 }
 
+/// Agents finish while nobody new may start: every status that is announced has the number of those that work in it, however
+/// long the engine needs to look at them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_number_at_work_is_true_in_every_status() {
+    let mac = FakeMac::new(64 * GB, 500 * GB);
+    let f = Fx::start(Swarm::default(), |c| c.mac = mac.clone()).await;
+    f.run(30).await;
+    f.until("some work", |w| running(w) >= 8).await;
+    mac.memory.store(GB, Ordering::SeqCst);
+    f.until("it says why no more start", |w| w.pace.as_deref().is_some_and(|p| p.ends_with("this Mac has no memory for more."))).await;
+    let mut events = f.d.subscribe();
+    f.swarm.open.store(true, Ordering::SeqCst);
+    loop {
+        let ev = tokio::time::timeout(WAIT, events.recv()).await.expect("they finish");
+        let Ok(Event::WorkflowChanged(w)) = ev else { continue };
+        if w.state.is_finished() {
+            break;
+        }
+        let at_work = w.tasks().filter(|t| t.state == TaskState::Running && !t.queued && t.step == TaskStep::Work).count();
+        if let Some(p) = &w.pace {
+            assert_eq!(p.split(' ').next(), Some(at_work.to_string().as_str()), "{p}");
+        }
+    }
+    f.ends_done(30).await;
+}
+
 /// Little disk: one at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_disk_holds_a_swarm_back() {
