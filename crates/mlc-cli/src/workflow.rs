@@ -10,7 +10,7 @@ use crate::{out, out_json, outln};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::Client;
 use mlc_protocol::usage::{format_usd, parse_usd};
-use mlc_protocol::workflow::TaskStep;
+use mlc_protocol::workflow::{TaskStep, fields};
 use mlc_protocol::workflow::show::{self, Entry, Line};
 use mlc_protocol::workflow::steer::{Act, PausedBy, TaskDecision, WorkflowAction};
 use mlc_protocol::*;
@@ -163,6 +163,11 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: WorkflowCmd) -> Result<i32> {
                     return Ok(2);
                 }
             };
+            let unknown = fields::unknown(&serde_json::from_str(&text)?);
+            if !unknown.is_empty() {
+                eprintln!("error: nothing was started:\n{}", unknown.iter().map(|w| format!("  {w}")).collect::<Vec<_>>().join("\n"));
+                return Ok(2);
+            }
             // Same check the daemon makes, so the teaching message arrives before anything is sent.
             if let Err(why) = spec.validate() {
                 eprintln!("error: this workflow is not ready to start: {why}");

@@ -22,6 +22,7 @@
 //! agents read are `mlc-agent`'s `tools/workflow.rs` and `swarm.rs`.
 
 pub mod faults;
+pub mod fields;
 pub mod graph;
 pub mod review;
 pub mod show;
@@ -1026,10 +1027,11 @@ impl WorkflowStatus {
 
     pub fn task_mut(&mut self, name: &str) -> Option<&mut TaskStatus> { self.phases.iter_mut().flat_map(|p| &mut p.tasks).find(|t| t.name == name) }
 
-    /// `(finished tasks, all tasks)`, for a progress bar: the tasks of the plan, not what the engine adds to check them.
+    /// `(tasks that are done, all tasks)`: the tasks of the plan, not what the engine adds to check them. What failed, was
+    /// skipped or was stopped has ended, and is not done.
     pub fn progress(&self) -> (usize, usize) {
         let all = || self.tasks().filter(|t| t.role.is_worker());
-        (all().filter(|t| t.is_settled()).count(), all().count())
+        (all().filter(|t| t.is_done()).count(), all().count())
     }
 }
 

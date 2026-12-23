@@ -15,7 +15,7 @@ use crate::env::{AgentCtx, AgentEnv};
 use mlc_protocol::usage::format_usd;
 use mlc_protocol::workflow::review::REVIEWS_OFF;
 use mlc_protocol::workflow::steer::{Act, MAX_NOTE_CHARS};
-use mlc_protocol::workflow::{MAX_PHASES, MAX_TASKS, MAX_TASK_CHARS};
+use mlc_protocol::workflow::{fields, MAX_PHASES, MAX_TASKS, MAX_TASK_CHARS};
 use mlc_protocol::{
     FindingState, GuardrailPreset, OnFailure, PhaseSpec, PhaseState, RequirementState, ReviewSpec, Steer, TaskDecision, TaskRole, TaskSpec, TaskState, TaskStatus, ToolDef, WorkflowSpec,
     WorkflowState, WorkflowStatus,
@@ -166,12 +166,6 @@ const MIN_NOTE_CHARS: usize = 20;
 /// Effort values a model can be asked for; which ones a given model accepts is the daemon's to resolve.
 const EFFORTS: &[&str] = &["none", "on", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// `on_failure`, `max_parallel`, `pass_results`, `model` and `guardrails` are understood but not offered: the defaults are
-/// right for a model, and a spec file may set them.
-const WORKFLOW_KEYS: &[&str] = &["name", "goal", "requirements", "context", "phases", "review", "on_failure", "max_parallel"];
-const PHASE_KEYS: &[&str] = &["name", "goal", "tasks", "review", "pass_results"];
-const TASK_KEYS: &[&str] = &["name", "goal", "task", "acceptance", "writes", "check", "effort", "each", "each_from", "needs", "model", "guardrails"];
-const REVIEW_KEYS: &[&str] = &["angles", "rounds", "effort"];
 /// `decide` is also taken under the names models give it.
 const DECIDE: &[&str] = &["decide", "decisions", "tasks"];
 const STEER_KEYS: &[&str] = &["decide", "phases", "context", "review", "decisions", "tasks", "id"];
@@ -263,10 +257,12 @@ fn refusal(e: &anyhow::Error) -> String {
 // reader is a model that has to fix its call, and "invalid type: integer, expected a string at line 1" does not help.
 // What a model means but writes in another shape (one string for a list, a list as a JSON string) is taken as meant.
 
+/// `on_failure`, `max_parallel`, `pass_results`, `model` and `guardrails` are understood but not offered: the defaults are
+/// right for a model, and a spec file may set them.
 fn parse_spec(input: &Value) -> Result<WorkflowSpec, String> {
     let top = input.as_object().ok_or("the arguments must be an object with `name`, `goal`, `requirements`, `context` and `phases`")?;
     let at = "the workflow";
-    check_keys(top, WORKFLOW_KEYS, at)?;
+    fields::check(top, fields::WORKFLOW, at)?;
     let on_failure = match opt_text(top, "on_failure", at)? {
         None => OnFailure::Ask,
         Some(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -308,7 +304,7 @@ fn parse_phase(index: usize, v: &Value) -> Result<PhaseSpec, String> {
     let at0 = format!("phase {}", index + 1);
     let o = v.as_object().ok_or_else(|| format!("{at0} must be an object with `name`, `goal` and `tasks`"))?;
     let at = format!("phase {} (\"{}\")", index + 1, shown(o.get("name")));
-    check_keys(o, PHASE_KEYS, &at)?;
+    fields::check(o, fields::PHASE, &at)?;
     let pass_results = match o.get("pass_results") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
@@ -329,7 +325,7 @@ fn parse_task(phase_at: &str, index: usize, v: &Value) -> Result<TaskSpec, Strin
         Some(Value::String(_)) => format!("{phase_at}, task \"{}\"", shown(o.get("name"))),
         _ => format!("{phase_at}, task {}", index + 1),
     };
-    check_keys(o, TASK_KEYS, &at)?;
+    fields::check(o, fields::TASK, &at)?;
     let model = opt_text(o, "model", &at)?.map(|m| model_ref(m, &at)).transpose()?;
     let guardrails = opt_text(o, "guardrails", &at)?.map(|g| guardrails(g, &at)).transpose()?;
     let each = strings(o, "each", &at)?;
@@ -365,21 +361,12 @@ fn review(o: &Map<String, Value>, at: &str) -> Result<Option<ReviewSpec>, String
         Some(_) => return Err(format!("{at}: `review` must be an object with `angles`, `rounds` and `effort` ({{}} takes the defaults)")),
     };
     let at = format!("{at}, `review`");
-    check_keys(r, REVIEW_KEYS, &at)?;
+    fields::check(r, fields::REVIEW, &at)?;
     let rounds = match r.get("rounds") {
         None | Some(Value::Null) => ReviewSpec::default().rounds,
         Some(v) => v.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or_else(|| format!("{at}: `rounds` must be a whole number from 0 to 5"))?,
     };
     Ok(Some(ReviewSpec { angles: strings(r, "angles", &at)?.unwrap_or_default(), rounds, effort: opt_text(r, "effort", &at)?.map(|e| effort(e, &at)).transpose()? }))
-}
-
-/// A key the schema does not have is almost always a misspelt one (`accept`, `passResults`): silently ignoring it
-/// would drop the setting, so name it and list the right ones.
-fn check_keys(o: &Map<String, Value>, allowed: &[&str], at: &str) -> Result<(), String> {
-    match o.keys().find(|k| !allowed.contains(&k.as_str())) {
-        None => Ok(()),
-        Some(k) => Err(format!("{at}: unknown field `{}`. The fields are: {}.", clip(k, 30), allowed.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(", "))),
-    }
 }
 
 /// An array, also when it was sent as a JSON string.
@@ -513,7 +500,7 @@ fn parse_decision(index: usize, v: &Value) -> Result<TaskDecision, String> {
     if o.contains_key("acceptance") || o.contains_key("goal") {
         return Err(format!("{at} looks like a new task: new tasks go into a phase of `phases`; `decide` says what becomes of one that failed"));
     }
-    check_keys(o, DECISION_KEYS, &at)?;
+    fields::check(o, DECISION_KEYS, &at)?;
     let task = opt_text(o, "task", &at)?.unwrap_or_default().trim().trim_start_matches('@').to_ascii_lowercase();
     if task.is_empty() {
         return Err(format!("{at}: missing `task`: the name of the task you decide about"));
@@ -551,6 +538,8 @@ fn render_steered(w: &WorkflowStatus, s: &Steer) -> String {
     if !open.is_empty() {
         out.push_str(&format!("Still waiting for a decision: {}. What needs them does not start before that.\n", open.join(", ")));
     }
+    // (`to_plan`, from the status alone: the answer to a client has no plan.)
+    let unwritten = w.phases.iter().position(|p| p.tasks.is_empty()).filter(|i| w.phases[..*i].iter().flat_map(|p| &p.tasks).all(TaskStatus::is_settled));
     let running: Vec<&str> = w.phases.iter().filter(|p| p.state == PhaseState::Running).map(|p| p.name.as_str()).collect();
     if !running.is_empty() {
         out.push_str(&format!("Running now: {}.\n", running.iter().map(|n| format!("phase \"{n}\"")).collect::<Vec<_>>().join(", ")));
@@ -566,7 +555,10 @@ fn render_steered(w: &WorkflowStatus, s: &Steer) -> String {
     } else {
         format!("Next: {}.\n", next.join(", then "))
     });
-    out.push_str("End your turn now: you are woken when you are needed, and at the end.");
+    out.push_str(&match unwritten.map(|i| &w.phases[i].name) {
+        Some(p) => format!("Phase \"{p}\" is still yours to write, and everything before it has ended: call steer_workflow with `phases` now, everything that should still run ([] when nothing more should)."),
+        None => "End your turn now: you are woken when you are needed, and at the end.".to_string(),
+    });
     cut(out, MAX_TEXT)
 }
 

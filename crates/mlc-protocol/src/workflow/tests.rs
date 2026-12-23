@@ -424,10 +424,13 @@ fn status_starts_waiting_and_counts_the_tasks_of_the_plan() {
     assert!(st.tasks().all(|t| t.state == TaskState::Waiting));
     st.phases[0].tasks[0].state = TaskState::Done { summary: "ok".into() };
     st.phases[0].tasks[1].state = TaskState::Failed { error: "no".into() };
-    assert_eq!(st.progress(), (2, 3));
-    // What the engine adds to check the work is not progress, and a task somebody has to decide about is not over.
+    assert_eq!(st.progress(), (1, 3));
+    // What the engine adds to check the work is not progress, and a task somebody has to decide about is not done.
     st.phases[0].tasks.push(TaskStatus { name: "check-auth".into(), role: TaskRole::Checker, state: TaskState::Done { summary: "holds".into() }, ..Default::default() });
     st.phases[0].tasks[1].ask = Some(TaskAsk { fault: faults::TaskFault::GaveUp, why: "no".into(), owner: false, since_ms: 1 });
+    assert_eq!(st.progress(), (1, 3));
+    // Stopped: what never ran has ended, and is not done.
+    st.phases[1].tasks.iter_mut().for_each(|t| t.state = TaskState::Cancelled);
     assert_eq!(st.progress(), (1, 3));
     let back: WorkflowStatus = serde_json::from_value(serde_json::to_value(&st).unwrap()).unwrap();
     assert_eq!(back, st);

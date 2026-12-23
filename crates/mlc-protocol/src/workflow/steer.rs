@@ -90,9 +90,10 @@ impl Steer {
         }
         match &self.phases {
             Some(p) => plan = replan(&plan, status, p.clone())?,
-            // Nothing new, and the next phase is still to be written: that is what it was asked for.
+            // Nothing at all, and the next phase is still to be written: that is what it was asked for. (A decision about a task
+            // counts, and the phase stays open.)
             None => {
-                if let Some(i) = to_plan(&plan, status).filter(|_| answers) {
+                if let Some(i) = to_plan(&plan, status).filter(|_| answers && self.tasks.is_empty()) {
                     return Err(format!("phase \"{}\" has no tasks yet, and everything before it has ended: give `phases`, everything that should still run ([] when nothing more should).", shown(&plan.phases[i].name)));
                 }
                 // The phases stand as they are; only the words for the whole workflow are new.

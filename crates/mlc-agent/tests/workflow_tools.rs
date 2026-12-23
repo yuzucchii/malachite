@@ -249,7 +249,7 @@ async fn status_is_compact_text_with_phases_task_states_and_summaries() {
     let (is_err, text) = call(&env, "workflow_status", json!({})).await;
     assert!(!is_err, "{text}");
     assert!(text.find("wf_b").unwrap() < text.find("wf_a").unwrap(), "newest first: {text}");
-    assert!(text.contains("[running] 2/3 tasks done"), "{text}");
+    assert!(text.contains("[running] 1/3 tasks done"), "{text}");
     assert!(text.contains("phase 1 \"survey\" [done]") && text.contains("phase 2 \"fix\" [running] <- now") || text.contains("phase 2 \"fix\" [running]"), "{text}");
     assert!(text.contains("- auth-notes [done]: Wrote notes/auth-notes.md with 12 functions"), "summaries are one line: {text}");
     assert!(text.contains("- billing-notes [failed]: tests would not compile"), "{text}");
@@ -430,6 +430,14 @@ async fn an_answer_to_a_waiting_workflow_is_checked_and_says_what_comes() {
     *env.running.lock() = Some(running());
     let (is_err, text) = call(&env, "steer_workflow", json!({"phases": [], "decisions": [{"task": "billing-notes", "do": "skip", "note": "Not needed."}]})).await;
     assert!(!is_err && text.contains("Nothing more is planned"), "{text}");
+    // Only the task is decided, and a phase is due: that is still its own to write.
+    let (mut spec, mut st) = running();
+    spec.phases.truncate(1);
+    spec.phases.push(PhaseSpec { name: "last".into(), goal: "The rest.".into(), ..Default::default() });
+    workflow::graph::follow(&spec, &mut st);
+    *env.running.lock() = Some((spec, st));
+    let (is_err, text) = call(&env, "steer_workflow", json!({"decide": {"task": "billing-notes", "do": "skip", "note": "Not needed."}})).await;
+    assert!(!is_err && text.contains("Phase \"last\" is still yours to write") && !text.contains("End your turn now"), "{text}");
 
     let before = env.steered.lock().len();
     let bad: Vec<(Value, &[&str])> = vec![

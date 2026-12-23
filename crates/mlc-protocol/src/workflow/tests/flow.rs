@@ -284,6 +284,19 @@ fn a_phase_without_tasks_is_written_when_its_turn_comes() {
 }
 
 #[test]
+fn a_task_is_decided_while_a_phase_is_still_to_be_written() {
+    let mut r = run(ask_mode(plan(vec![phase("one", vec![task("a", "a")]), phase("two", vec![]), phase("side", vec![needs(task("docs", "docs"), &[])])])));
+    r.done(&["a"]).set("docs", TaskState::Running);
+    r.ask("docs", TaskFault::GaveUp);
+    assert_eq!(Questions::of(&r.spec, &r.st), Questions { tasks: strings(&["docs"]), plan: Some(1), ..Default::default() });
+    r.steer(Steer { tasks: vec![decide("docs", Act::Retry, "The words are in notes/.")], context: Some("Look in notes/ first.".into()), ..Default::default() }).unwrap();
+    assert_eq!(r.ready(), ["docs"]);
+    assert_eq!(Questions::of(&r.spec, &r.st), Questions { plan: Some(1), ..Default::default() }, "the phase is still asked for");
+    let e = r.steer(Steer { context: Some("Nothing new.".into()), ..Default::default() }).unwrap_err();
+    assert!(e.contains("phase \"two\" has no tasks yet"), "{e}");
+}
+
+#[test]
 fn a_task_that_waits_for_its_second_agent_stays_in_the_plan() {
     let mut r = run(ask_mode(plan(vec![phase("one", vec![task("a", "a")]), phase("two", vec![task("b", "b")])])));
     r.ask("a", TaskFault::GaveUp);

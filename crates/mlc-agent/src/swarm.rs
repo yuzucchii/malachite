@@ -462,9 +462,7 @@ Then check your whole task against its acceptance again, and call finish_task wi
     }
 
     fn so_far(&self, now: Millis) -> String {
-        // What failed or was stopped has ended too, and is not done.
-        let done = self.status.tasks().filter(|t| t.role == TaskRole::Worker && t.is_done()).count();
-        let (_, all) = self.status.progress();
+        let (done, all) = self.status.progress();
         let sp = &self.status.spend;
         let cost = if sp.micro_usd > 0 { format!(", {}{}", format_usd(sp.micro_usd), if sp.estimated { " (est.)" } else { "" }) } else { String::new() };
         format!("{done} of {all} tasks done, {} agents, {}{cost}", sp.agents, took(now.saturating_sub(self.status.created_ms)))
