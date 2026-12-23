@@ -499,7 +499,8 @@ pub fn permission_subject_summary(subject: &PermissionSubject) -> String {
         PermissionSubject::Network { host } => format!("network {host}"),
         PermissionSubject::Tool { name, input } => {
             let s = tool_input_summary(name, input);
-            if s.is_empty() { name.clone() } else { format!("{name} {s}") }
+            let name = if own_tool(name) == "merge_branch" { "merge" } else { name.as_str() };
+            if s.is_empty() { name.into() } else { format!("{name} {s}") }
         }
     }
 }
@@ -977,6 +978,8 @@ mod tests {
 
     #[test]
     fn tool_summaries() {
+        let merge = PermissionSubject::Tool { name: "merge_branch".into(), input: serde_json::json!({"branch": "agent/ann", "into": "main"}) };
+        assert_eq!(permission_subject_summary(&merge), "merge agent/ann into main");
         assert_eq!(tool_input_summary("bash", &json!({"command": "ls -la\nmore"})), "ls -la");
         assert_eq!(tool_input_summary("x", &json!({"limit": 3})), "{\"limit\":3}");
         assert_eq!(tool_input_summary("x", &json!({})), "");

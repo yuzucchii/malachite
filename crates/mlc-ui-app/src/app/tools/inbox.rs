@@ -292,7 +292,7 @@ impl Inbox {
                         .child(div().font_family(icons::FONT).text_color(c.warning).child(icons::SHIELD))
                         .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(agent.spec.name.clone())),
                 )
-                .when(!p.reason.is_empty(), |d| d.child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(p.reason.clone())))
+                .when(!p.reason.is_empty(), |d| d.child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(p.why())))
                 .child(
                     row()
                         .items_start()

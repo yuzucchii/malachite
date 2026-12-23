@@ -10,6 +10,7 @@ use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, Chip, Label, ScrollExt
 
 use super::*;
 use crate::attachment::truncate_middle;
+use crate::model::relative_time;
 use crate::parts::text_width;
 
 /// Space between tiles and around the grid (logical px).
@@ -351,7 +352,10 @@ impl GalleryWidget {
         self.ensure_thumb(&item.attachment, cx);
         let s = self.store.read(cx);
         let author = item.author().map(|a| s.author_name(*a)).unwrap_or_else(|| "Someone".into());
-        let ago = mlc_ui_kit::elapsed_text(now_ms().saturating_sub(item.created_ms));
+        let when = match relative_time(item.created_ms, now_ms()).as_str() {
+            "now" => "just now".to_string(),
+            t => format!("{t} ago"),
+        };
         let room = s.room_title(item.room());
         let t = cx.theme();
         let c = &t.colors;
@@ -395,7 +399,10 @@ impl GalleryWidget {
                     .border_2()
                     .border_color(if selected { c.accent } else { c.border })
                     .hover(|d| d.border_color(c.border_strong))
-                    .child(Checkerboard::new().cell(8.))
+                    // Behind a picture with nothing to see through, the squares would only look like transparency.
+                    .when(alpha.is_some_and(|a| a != Alpha::Opaque), |d| {
+                        d.child(div().absolute().top_0().left_0().size_full().debug_selector(move || format!("gallery-checker-{ix}")).child(Checkerboard::new().cell(8.)))
+                    })
                     .child(div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(picture))
                     .when(fresh, |d| {
                         d.child(div().absolute().top(px(6.)).left(px(6.)).size(px(9.)).rounded_full().bg(c.accent).border_1().border_color(c.surface))
@@ -421,7 +428,7 @@ impl GalleryWidget {
                         d.child(div().absolute().bottom(px(4.)).left(px(4.)).child(Badge::new(a.label()).color(c.info)))
                     }),
             )
-            .child(Label::new(format!("{author} · {ago} ago")).small().truncate())
+            .child(Label::new(format!("{author} · {when}")).small().truncate())
             .child(Label::faint(if room.is_empty() { caption } else { format!("{room} · {caption}") }).small().truncate())
             .into_any_element()
     }

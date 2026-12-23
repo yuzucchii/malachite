@@ -189,7 +189,7 @@ fn loose_permission_requests_get_a_card(cx: &mut TestAppContext) {
         agent: agent.id,
         category: agent.category,
         subject: PermissionSubject::Tool { name: "WebFetch".into(), input: serde_json::json!({"url": "https://example.com"}) },
-        reason: "unknown tool".into(),
+        reason: "unknown tool `WebFetch`".into(),
         signature: "WebFetch".into(),
         resolution: PermissionResolution::Pending,
         created_ms: 1,
@@ -201,7 +201,8 @@ fn loose_permission_requests_get_a_card(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     let loose = vcx.update(|_, cx| chat.read(cx).loose_permissions(cx));
     assert_eq!(loose.len(), before + 1);
-    assert!(loose.iter().any(|p| p.id == request.id));
+    let shown = loose.iter().find(|p| p.id == request.id).expect("the request");
+    assert_eq!(shown.why(), "unknown tool WebFetch", "a card shows no Markdown marks");
     draw(vcx, &chat);
 
     src.emit(Event::PermissionResolved(PermissionRequest {
