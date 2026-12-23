@@ -1843,3 +1843,5 @@ Taken while the parts were put together:
      further is a shared cache per tool, not a shared result.
 427. **A cleaning is one list and one yes**, good once and for an hour; agents may look but not clean (CLI and policy).
      sub-zero alone keeps removing its old builds of the app, so they are not on the list.
+     The Storage page follows Apple's: the bar shows the whole disk to scale, so Malachite's parts are thin when the disk is
+     large (never under 3 px). Projects beyond the seventh share one grey, and no color is used twice.

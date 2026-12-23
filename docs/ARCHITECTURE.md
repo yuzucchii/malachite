@@ -1071,7 +1071,7 @@ All additive; no `API_LEVEL` bump. Caps strings `capabilities.v1` and `usage.v1`
 Additive, capability `storage.v1`. `Request::Storage{refresh}` answers `StorageStatus` at once with what is known (disk,
 sizes by `StorageKind` and by project, recommendations with one `AdviceAction` each, the setting, the last cleaning) and
 starts a look; `Event::StorageChanged` carries the same, at most every 500 ms, only to clients whose Hello names the
-capability (the app names it in `UI_WANTS` once it has the page). `KindSize::counting` is true while the first look
+capability (the app does, in `UI_WANTS`). `KindSize::counting` is true while the first look
 runs. `StorageDetail{kind, category}` → `StorageShare`s (agent, project or Malachite, with the largest `StorageItem`s
 and their paths). `PlanCleaning{what, agents}` → `CleanPlan`; `CleanStorage{plan, items}` → `CleanReport`. `AutoClean`
 and `storage::settings`.
@@ -1248,6 +1248,13 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
     held agents shown as Waiting in the sidebar, the agents list and forum posts.
   * app: Settings → Models (cmd-7: helpers, PDF text, web search, every model's badges) and Settings → Usage (Limits;
     Cost & caps), the status bar's usage item.
+* **Disk space** (Settings → Storage, cmd-9): `storage.rs` in the state crate (`AppStore::storage`, `refresh_storage`,
+  `storage_shares`, `plan_cleaning`, `clean_storage`, `set_auto_clean`) asks only once a page asks, because asking makes
+  mlcd count; then `StorageChanged` keeps it current, and an answer overtaken by an event is dropped. The page is
+  `mlc-ui-app/src/app/settings/storage.rs`: the disk as one bar to scale, recommendations, one row per type or project,
+  the cleaning by itself. `storage/lists.rs` takes the overview's place: who holds a row, or the list of a cleaning with
+  its one yes; Back and Escape return to the row. `storage/stop.rs` scrolls a control into view when Tab reaches it (GPUI
+  does not). The mock (`mock/storage.rs`) derives every number from one list of folders, so they add up.
 * **mlc-ui-scroll**: scroll arbitration, one wheel event moves one scroll container (docs/specs/scroll.md): `ScrollExt`
   (`div().scroll_y(id)`, `scroll_x`, `scroll_xy`, `scroll_axes`), `ScrollArea`, `guard_scroll` for `uniform_list` and
   `gpui::list`, `ScrollGuard`, `ScrollProbe`, `ScrollLatch`. Depends only on gpui; re-exported by the kit, used directly by
@@ -1255,7 +1262,9 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   bugs repeat, and a checklist: docs/GPUI-PITFALLS.md.
 * **mlc-ui-kit**: `scroll` (re-export of `mlc-ui-scroll`); `layout` (`row`, `column`, `section`, and `responsive`, the one
   way to switch a layout by size, in the frame being drawn); `sweep` and `test_scene` (layout and scroll test helpers)
-  behind `test-support`. `checker.rs`: `Backdrop` (Checker / Black / White) and the `Checkerboard` element put behind images
+  behind `test-support`. `SegmentBar` (parts of a whole to scale, with the rest labelled in its end) and `region`
+  (`size`, `count`: the number marks of this Mac's region, the Finder's units); `Theme::series()` has the nine chart
+  colors, chosen to stay apart for color-blind eyes next to each other. `checker.rs`: `Backdrop` (Checker / Black / White) and the `Checkerboard` element put behind images
   so transparency shows (squares grow on huge areas, at most 12,000 per paint). Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar (initials, colored by
   `color_for`), StatusDot, Kbd, Spinner, Label, SectionHeader, HighlightedLabel, TextInput (single-line, based on
   examples/input.rs; `field(label)`, context menu and Shift+F10 through `ControlMenu`), TextArea composer
