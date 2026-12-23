@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn numbers_follow_the_region() {
         let german = Region { decimal: ",".into(), grouping: ".".into() };
-        assert_eq!((german.size(848_410_000_000).as_str(), german.count(1_410_910).as_str()), ("848,41 GB", "1.410.910"));
+        assert_eq!((german.size(848_410_000_000).as_str(), german.count(1_410_910).as_str()), ("848,41\u{a0}GB", "1.410.910"));
         let swiss = Region { decimal: ".".into(), grouping: "’".into() };
         assert_eq!((swiss.count(410_910).as_str(), swiss.count(999).as_str()), ("410’910", "999"));
     }
@@ -117,6 +117,6 @@ mod tests {
     fn this_macs_region_is_read() {
         let r = Region::current();
         assert!(!r.decimal.is_empty() && r.decimal != r.grouping, "{r:?}");
-        assert_eq!(size(1_500_000_000), format!("1{}5 GB", r.decimal));
+        assert_eq!(size(1_500_000_000), format!("1{}5\u{a0}GB", r.decimal));
     }
 }
