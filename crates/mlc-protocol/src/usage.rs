@@ -357,12 +357,14 @@ impl UsageHold {
     /// It resumes by itself (it has a reset time and has not used up its automatic re-holds).
     pub fn auto_resumes(&self) -> bool { self.until_ms.is_some() && self.rehold_count < MAX_AUTO_REHOLDS }
 
-    /// When it resumes by itself: [`RESUME_SLACK_MS`] after the reset.
+    /// When it resumes by itself: [`RESUME_SLACK_MS`] after a limit's reset, which is a time of the provider's clock; at
+    /// the time itself when mlcd chose it (the provider broke off).
     pub fn resume_at_ms(&self) -> Option<u64> {
         if !self.auto_resumes() {
             return None;
         }
-        self.until_ms.map(|t| t.saturating_add(RESUME_SLACK_MS))
+        let slack = if self.reason == HoldReason::Other { 0 } else { RESUME_SLACK_MS };
+        self.until_ms.map(|t| t.saturating_add(slack))
     }
 
     /// Time to resume by itself at `now_ms`.
@@ -665,6 +667,8 @@ mod tests {
         h.until_ms = Some(10_000);
         assert!(!h.is_due(10_000 + RESUME_SLACK_MS - 1));
         assert!(h.is_due(10_000 + RESUME_SLACK_MS));
+        let broke_off = UsageHold { reason: HoldReason::Other, ..h.clone() };
+        assert_eq!(broke_off.resume_at_ms(), Some(10_000), "the time that is shown is the time it goes on");
         let m = MessageId::new();
         assert!(h.queue(m));
         assert!(!h.queue(m), "once");
