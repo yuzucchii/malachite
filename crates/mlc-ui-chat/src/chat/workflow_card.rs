@@ -17,7 +17,7 @@ use mlc_protocol::workflow::show::{self, Entry, Line};
 use mlc_protocol::workflow::steer::{Act, PausedBy, TaskDecision, WorkflowAction};
 use mlc_protocol::*;
 use mlc_ui_kit::layout::{column, row};
-use mlc_ui_kit::{Button, ButtonSize, IconButton, InputEvent, Label, LabelColor, ScrollExt, TextInput, Tooltip, elapsed_text, icons};
+use mlc_ui_kit::{Button, ButtonSize, IconButton, InputEvent, Label, LabelColor, ScrollExt, TextInput, Tooltip, elapsed_text, icons, select};
 use mlc_ui_theme::ActiveTheme;
 
 use super::ChatWidget;
@@ -401,7 +401,7 @@ impl ChatWidget {
             .py(px(4.))
             .when(warn, |d| d.bg(tint.opacity(0.08)))
             .child(glyph(icon).text_color(tint))
-            .child(div().flex_1().min_w(px(120.)).when(!warn, |d| d.text_color(tint)).child(text))
+            .child(div().flex_1().min_w(px(120.)).when(!warn, |d| d.text_color(tint)).child(select::words("text", text)))
             .children(since.map(|s| Label::faint(s).size(small)))
     }
 
@@ -597,7 +597,7 @@ impl ChatWidget {
             let words = if w.notes.len() == 1 { "1 note".to_string() } else { format!("{} notes", w.notes.len()) };
             rows.push(self.workflow_fold(("chat-workflow-part", "notes"), fold, shown, true, 10., words, String::new(), LabelColor::Faint, "What was done differently from the plan", cx));
             let small = cx.theme().metrics.text_xs;
-            rows.extend(w.notes.iter().filter(|_| shown).map(|n| div().flex_none().w_full().min_w_0().pl(px(32.)).pr(px(10.)).py(px(3.)).child(Label::muted(n.clone()).size(small)).into_any_element()));
+            rows.extend(w.notes.iter().filter(|_| shown).map(|n| div().flex_none().w_full().min_w_0().pl(px(32.)).pr(px(10.)).py(px(3.)).child(Label::muted(n.clone()).size(small).selectable(SharedString::from(n.clone()))).into_any_element()));
         }
         div()
             .debug_selector(|| "chat-workflow-tasks".into())
@@ -757,7 +757,7 @@ impl ChatWidget {
             .child(
                 column()
                     .flex_1()
-                    .child(div().w_full().min_w_0().child(Label::muted(text).size(small)))
+                    .child(div().w_full().min_w_0().child(Label::muted(text.clone()).size(small).selectable(SharedString::from(text))))
                     .when(!about.is_empty(), |d| d.child(div().w_full().min_w_0().child(Label::faint(about).size(small).truncate()))),
             )
             .child(div().flex_none().max_w(relative(0.4)).child(Label::new(word).color(color).size(small)))
