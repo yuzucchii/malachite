@@ -30,6 +30,10 @@ imara-diff.workspace = true
 # Terminal drawer (A3): the runner's output wake channel.
 futures.workspace = true
 
+# The Simulator widget exists on macOS only (docs/specs/simulator.md §0.1).
+[target.'cfg(target_os = "macos")'.dependencies]
+mlc-ui-sim.workspace = true
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 mlc-ui-kit = { workspace = true, features = ["test-support"] }

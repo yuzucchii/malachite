@@ -1,0 +1,25 @@
+[package]
+name = "mlc-sim"
+description = "The iOS / iPadOS Simulator: simctl, Meta's idb_companion (video and touch). macOS only; empty elsewhere."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mlc-protocol.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+libc.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
+tonic-prost = "0.14"
+prost = "0.14"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
