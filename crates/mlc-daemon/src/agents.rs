@@ -102,7 +102,7 @@ impl KeptWork {
         );
         if !self.packed.is_empty() {
             let folders: Vec<String> = self.packed.iter().map(|p| p.display().to_string()).collect();
-            text += &format!(" These folders in it could not be restored and are still compressed in Malachite's data: {}.", folders.join(", "));
+            text += &format!(" These folders in it could not be restored and are still compressed: {}. `mlc storage builds restore '{}'` in a terminal restores them.", folders.join(", "), self.path.display());
         }
         text
     }

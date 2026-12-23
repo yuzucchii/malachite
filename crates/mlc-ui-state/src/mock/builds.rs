@@ -66,9 +66,12 @@ impl MockInner {
                 let ids: Vec<AgentId> = db.agents.iter().map(|a| a.id).filter(|id| agent.is_none_or(|a| a == *id)).collect();
                 db.builds.compressed.extend(ids);
             }
-            BuildsRequest::Restore { agent } => {
-                known(db, agent)?;
-                db.builds.compressed.remove(&agent);
+            BuildsRequest::Restore { agent, folder } => {
+                if let Some(id) = agent {
+                    known(db, id)?;
+                }
+                let at = |id: &AgentId| folder.as_ref().is_none_or(|f| f.ends_with(id.to_string()));
+                db.builds.compressed.retain(|id| agent.is_some_and(|a| a != *id) || !at(id));
             }
             BuildsRequest::Delete { agents } => db.builds.deleted.extend(agents),
         }

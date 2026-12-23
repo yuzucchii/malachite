@@ -441,7 +441,7 @@ async fn scenario(dir: &Path) {
     assert!(packed(&r.ask(BuildsRequest::Compress { agent: None }).await).contains(&"python"));
     let st = r.ask(BuildsRequest::Delete { agents: vec![r.agent.id] }).await;
     assert_eq!((packed(&st), st.kept.len()), (vec!["python"], 0), "{st:?}");
-    r.ask(BuildsRequest::Restore { agent: r.agent.id }).await;
+    r.bash("sh build.sh").await;
     assert!(py.join("lib/x.bin").exists());
     std::fs::remove_dir_all(&py).unwrap();
 
@@ -527,7 +527,7 @@ async fn scenario(dir: &Path) {
     std::fs::remove_dir_all(&kout).unwrap();
     r.bash("sh kc.sh").await;
     r.ask(BuildsRequest::Compress { agent: None }).await;
-    r.ask(BuildsRequest::Restore { agent: r.agent.id }).await;
+    r.ask(BuildsRequest::Restore { agent: Some(r.agent.id), folder: None }).await;
     r.ask(delete.clone()).await;
     assert!(!kout.join("big.kx").exists() && kout.join("app").exists());
     r.bash("sh kc.sh").await;

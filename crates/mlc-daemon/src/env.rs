@@ -200,7 +200,7 @@ impl AgentEnv for DaemonEnv {
         crate::builds::reach(&self.core, ctx, path).await?;
         let mut all = mlc_agent::fs::list(path).await?;
         // One that is compressed is as much there as before.
-        for name in crate::builds::packed_in(&self.core, ctx.agent, path) {
+        for name in crate::builds::packed_in(&self.core, path) {
             if !all.iter().any(|e| e.name == name) {
                 let at = all.partition_point(|e| e.is_dir && e.name < name);
                 all.insert(at, DirEntry { name, is_dir: true, size: 0 });

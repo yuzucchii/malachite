@@ -106,7 +106,7 @@ pub(super) async fn plan(core: &Arc<Core>, what: Vec<CleanWhat>, agents: Vec<Age
                     plan.items.push(i);
                 }
                 if agents.is_empty() {
-                    let reason = "Builds of agents at rest, compressed already. How much space they may take is chosen under Builds of agents, and `mlc storage builds delete` deletes them.".into();
+                    let reason = "Builds of agents at rest, compressed already. How much space they may take is chosen under Builds of agents. `mlc storage builds restore` brings them back, and `mlc storage builds delete` deletes them.".into();
                     plan.kept.push(KeptItem { owner: ITSELF.into(), agent: None, path: data.join("builds"), bytes: counted.compressed.bytes, reason });
                 }
             }

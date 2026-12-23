@@ -75,8 +75,14 @@ pub enum BuildsCmd {
     Set(SetArgs),
     /// Compress the builds of agents at rest now (of one agent, or of all).
     Compress { agent: Option<String> },
-    /// Restore the builds of an agent before it needs them.
-    Restore { agent: String },
+    /// Bring compressed builds back, for a terminal or the Finder (agents get theirs by themselves). They stay for an hour at least.
+    ///
+    /// Without a name everything comes back, also what was kept of an agent that is gone. Do that before you go back to a
+    /// version of Malachite that does not know compressed builds.
+    Restore {
+        /// An agent, or a folder: what is compressed in it, at it or around it.
+        what: Option<String>,
+    },
     /// Delete the builds of agents at rest. They are built again when needed; finished results stay.
     Delete {
         #[arg(required = true)]
@@ -161,6 +167,7 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: KeptCmd) -> Result<i32> {
         KeptCmd::Languages { caches, cmd } => return languages(ctx, c, caches, cmd).await,
     };
     let before = ask(c, BuildsRequest::Status).await?;
+    let mut code = 0;
     let st = match cmd {
         None => before,
         Some(BuildsCmd::Estimate) => {
@@ -194,7 +201,19 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: KeptCmd) -> Result<i32> {
             };
             ask(c, BuildsRequest::Compress { agent }).await?
         }
-        Some(BuildsCmd::Restore { agent }) => ask(c, BuildsRequest::Restore { agent: resolve_agent(c, &agent).await?.id }).await?,
+        Some(BuildsCmd::Restore { what }) => {
+            let (agent, folder) = match what {
+                Some(w) => match folder_in(&w)? {
+                    Some(f) => (None, Some(f)),
+                    None => (Some(resolve_agent(c, &w).await?.id), None),
+                },
+                None => (None, None),
+            };
+            let st = ask(c, BuildsRequest::Restore { agent, folder }).await?;
+            // Whoever wants everything back must not take a rest for all.
+            code = i32::from(!st.kept.is_empty());
+            st
+        }
         Some(BuildsCmd::Delete { agents, yes }) => {
             let mut ids = Vec::new();
             for a in &agents {
@@ -220,7 +239,13 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: KeptCmd) -> Result<i32> {
         let Response::Categories(projects) = names else { return Err(unexpected(&names)) };
         out(&text(&st, &projects, now_ms()));
     }
-    Ok(0)
+    Ok(code)
+}
+
+/// `what` as a folder, when it is written like a path; else it is the name of an agent.
+fn folder_in(what: &str) -> Result<Option<std::path::PathBuf>> {
+    let path = what.contains('/') || matches!(what, "." | "..");
+    path.then(|| std::path::absolute(what).with_context(|| what.to_string())).transpose()
 }
 
 async fn ask(c: &Client, what: BuildsRequest) -> Result<BuildsStatus> {
@@ -480,8 +505,15 @@ mod tests {
 
     #[test]
     fn what_changes_something_is_the_owners() {
-        for (line, owner) in [("mlc storage builds", false), ("mlc storage builds estimate", false), ("mlc storage builds set small", true), ("mlc storage builds compress", true), ("mlc storage builds restore @a", true), ("mlc storage builds delete @a @b", true), ("mlc storage languages", false), ("mlc storage languages --caches", false), ("mlc storage languages add kc.toml", false), ("mlc storage languages remove kc", true)] {
+        for (line, owner) in [("mlc storage builds", false), ("mlc storage builds estimate", false), ("mlc storage builds set small", true), ("mlc storage builds compress", true), ("mlc storage builds restore @a", true), ("mlc storage builds restore", true), ("mlc storage builds delete @a @b", true), ("mlc storage languages", false), ("mlc storage languages --caches", false), ("mlc storage languages add kc.toml", false), ("mlc storage languages remove kc", true)] {
             assert_eq!(owners(&parse(line)), owner, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_folder_to_restore_is_written_like_a_path() {
+        for (what, folder) in [("ada", false), ("@ada", false), ("node_modules", false), ("./node_modules", true), ("/w/a/node_modules", true), (".", true)] {
+            assert_eq!(folder_in(what).unwrap().is_some_and(|f| f.is_absolute()), folder, "{what}");
         }
     }
 

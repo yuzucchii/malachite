@@ -36,6 +36,7 @@ const ESTIMATE_LASTS_MS: u64 = 24 * 60 * 60 * 1000;
 const CONTROL_W: f32 = 260.;
 /// No choice of one's own.
 const AS_BEFORE: &str = "";
+const RESTORE: &str = "Agents get a compressed build back when they use it. For your terminal or the Finder: mlc storage builds restore <agent or folder>, or without a name for all.";
 
 /// One of the choices under "Details".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,6 +453,7 @@ impl Render for BuildSpace {
             .child(self.head(cx))
             .child(self.levels(cx))
             .children(self.about(cx))
+            .when(self.status.as_ref().is_some_and(|s| s.compressed_from > 0), |d| d.child(self.line("builds:restore", RESTORE, cx)))
             .when_some(self.note.clone(), |d, note| d.child(self.line("builds:note", note, cx).text_color(warning)))
             .child(self.details(cx))
     }

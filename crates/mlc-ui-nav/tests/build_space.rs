@@ -90,6 +90,7 @@ fn a_level_is_chosen_with_its_estimate_in_view(cx: &mut TestAppContext) {
     click(&mut rig, "builds:compress");
     assert!(daemon.status().saved() > 0);
     assert!(rig.region("builds:compress").is_none(), "nothing is left to compress");
+    assert!(rig.region("builds:restore").is_some(), "how they come back is said");
 
     // Refused: said in a line, and the row shows what holds.
     daemon.refuse.store(true, Ordering::SeqCst);

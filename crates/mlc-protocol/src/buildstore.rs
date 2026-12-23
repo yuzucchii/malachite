@@ -297,8 +297,13 @@ pub enum BuildsRequest {
     Estimate,
     /// Compress the builds of agents at rest now, whatever the time since their last use. `agent`: only of that one.
     Compress { agent: Option<AgentId> },
-    /// Restore the builds of an agent, before it needs them.
-    Restore { agent: AgentId },
+    /// Restore builds before somebody needs them: of an agent, in, at or around a folder, or all, also those in the kept
+    /// working copy of an agent that is gone. They are not compressed again by themselves for an hour.
+    Restore {
+        agent: Option<AgentId>,
+        #[serde(default)]
+        folder: Option<PathBuf>,
+    },
     /// Delete builds of agents at rest: what can be made again; finished results stay. Never one of an agent at work.
     Delete { agents: Vec<AgentId> },
 }
@@ -349,7 +354,7 @@ pub struct BuildsStatus {
     /// What the store does right now, in words ("compresses the Rust build of rigger").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
-    /// Answer to [`BuildsRequest::Compress`]: which builds stayed as they are, and why, a sentence each.
+    /// Answer to [`BuildsRequest::Compress`] and `Restore`: which builds stayed as they are, and why, a sentence each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
     /// The languages there are builds or rules of, by name. [`crate::languages::LanguagesRequest::List`] has all.

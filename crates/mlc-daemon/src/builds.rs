@@ -7,6 +7,7 @@
 //! * Whatever may use a build enters first ([`enter`]): a shell command, a workflow's check, a file tool that reaches into
 //!   a packed folder, a tool of Claude Code before it is allowed. Entering stops a pack at work on this agent's build and
 //!   unpacks what is packed. Commands that only look at files need no builds, or only those they would show ([`needs`]).
+//! * Other agents that name a path in a build, or have a link to it, are served in the same way (`shared`).
 //! * A packed folder that cannot be restored now (no room, an error of the disk) stays packed, and the command that needs it
 //!   does not run: it would make another folder in its place. Only a damaged one is gone, and its agent's room is told.
 //! * Everything else happens in [`pass`], once a minute and when an agent comes to rest, one build at a time, and never to an
@@ -28,6 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+mod shared;
+
 /// How often builds are looked at.
 const TICK: Duration = Duration::from_secs(60);
 /// Below this much free disk, builds at rest are packed without waiting (nothing is lost by it).
@@ -39,6 +42,8 @@ const WORTH: u64 = 8 << 20;
 const OWN_SHARE: u64 = 4;
 /// A folder smaller than this is not worth a line: a project can have hundreds (`__pycache__`).
 const SMALL: u64 = 1 << 20;
+/// What somebody asked to have restored is not packed by itself for this long, whatever the level.
+const RESTORED: Millis = 3_600_000;
 /// How many commands of an agent are remembered, to learn from ([`Mine::runs`]).
 const RUNS: usize = 500;
 /// What an estimate reads.
@@ -88,9 +93,17 @@ struct Mine {
     edits: Mutex<HashSet<PathBuf>>,
     /// Builds that cannot be packed, and when they were last used then: they are not read again and again for nothing.
     refused: Mutex<HashMap<PathBuf, Millis>>,
+    /// Other agents that came for something in its working copy, and how many of their commands run ([`shared::Guest`]).
+    guests: Mutex<HashMap<AgentId, usize>>,
+    /// Where links in its working copy lead in those of others, and when it was last used then.
+    links: Mutex<Option<(Millis, Arc<BTreeSet<PathBuf>>)>>,
+    /// When somebody asked for its builds to be restored.
+    restored: Mutex<Millis>,
 }
 
 impl Mine {
+    fn just_restored(&self) -> bool { now_ms().saturating_sub(*self.restored.lock()) < RESTORED }
+
     /// Files are written from now until the answer is dropped.
     fn writes(self: &Arc<Self>, by: By) -> Writes {
         let mut r = self.runs.lock();
@@ -205,6 +218,8 @@ impl Use {
 pub(crate) struct Running {
     mine: Arc<Mine>,
     writes: Option<Writes>,
+    /// What it uses of other agents.
+    _guests: Vec<shared::Guest>,
 }
 
 impl Drop for Running {
@@ -231,69 +246,76 @@ impl Drop for Wanted {
     fn drop(&mut self) { self.0.wanted.fetch_sub(1, Ordering::SeqCst); }
 }
 
-/// `ctx.agent` is about to run `command` in `cwd` (`None`: nobody knows where): its builds are there when this returns. The
-/// error is for the agent.
+/// `ctx.agent` is about to run `command` in `cwd` (`None`: nobody knows where): its builds, and those of other agents that
+/// the command names or its working copy links to, are there when this returns. The error is for the agent.
 pub(crate) async fn enter(core: &Arc<Core>, ctx: &AgentCtx, command: &str, cwd: Option<&Path>) -> anyhow::Result<Option<Use>> {
     if core.build_store().is_none() {
         return Ok(None);
     }
+    let (text, at) = (command.to_string(), cwd.unwrap_or(&ctx.workdir).to_path_buf());
+    let named = tokio::task::spawn_blocking(move || shared::named(&text, &at)).await?;
+    let guests = shared::enter(core, ctx, command, cwd, &named).await?;
     let mine = core.mine(ctx.agent);
     let _wanted = Wanted::new(&mine);
     // What is packed changes only behind the gate: it is asked while this holds it.
     let mut gate = mine.gate.clone().read_owned().await;
     let needs = {
         let packed = mine.packed.lock().clone();
-        if packed.is_empty() { Vec::new() } else { needs(command, cwd, &ctx.workdir, &packed) }
+        if packed.is_empty() { Vec::new() } else { needs(command, cwd, &ctx.workdir, &packed, &named.paths) }
     };
     if !needs.is_empty() {
         drop(gate);
-        gate = unpack(core, ctx, &mine, Some(&needs)).await?;
+        gate = unpack(core, ctx.agent, &mine, Some(&needs)).await?;
     }
     let writes = made_by(command).map(|by| mine.writes(by));
-    Ok(Some(Use { run: Running { mine, writes }, _gate: gate }))
+    Ok(Some(Use { run: Running { mine, writes, _guests: guests }, _gate: gate }))
 }
 
 /// `agent` writes `path` with a tool of its own: no command makes that again.
 pub(crate) fn edited(core: &Core, agent: AgentId, path: &Path) { core.mine(agent).edits.lock().insert(path.to_path_buf()); }
 
-/// A file tool of `ctx.agent` is about to look at `path`: a packed folder it lies in, by its name or through a link, is there
-/// when this returns.
+/// A file tool of `ctx.agent` is about to look at `path`: a packed folder it lies in, whose ever it is, by its name or
+/// through a link, is there when this returns.
 pub(crate) async fn reach(core: &Arc<Core>, ctx: &AgentCtx, path: &Path) -> anyhow::Result<()> {
-    fetch(core, ctx, |folder| path.starts_with(folder) || real_path(path).starts_with(real_path(folder))).await
+    let real = real_path(path);
+    fetch(core, ctx, path, |folder, at| path.starts_with(folder) || real.starts_with(at)).await
 }
 
 /// The same for whoever takes everything at `path`: also the packed folders in it.
 pub(crate) async fn reach_all(core: &Arc<Core>, ctx: &AgentCtx, path: &Path) -> anyhow::Result<()> {
     let real = real_path(path);
-    fetch(core, ctx, |folder| {
-        let of = real_path(folder);
-        path.starts_with(folder) || folder.starts_with(path) || real.starts_with(&of) || of.starts_with(&real)
-    })
-    .await
+    fetch(core, ctx, path, |folder, at| path.starts_with(folder) || folder.starts_with(path) || real.starts_with(at) || at.starts_with(&real)).await
 }
 
 /// The same for files that match `pattern` in `base`.
 pub(crate) async fn reach_glob(core: &Arc<Core>, ctx: &AgentCtx, base: &Path, pattern: &str) -> anyhow::Result<()> {
-    let all = base.join(pattern);
-    fetch(core, ctx, |folder| leads_into(&all, folder) || leads_into(&real_path(base).join(pattern), &real_path(folder))).await
+    let (all, real) = (base.join(pattern), shared::below(base, pattern));
+    fetch(core, ctx, &real, |folder, at| leads_into(&all, folder) || leads_into(&real, at) || real.starts_with(at)).await
 }
 
-async fn fetch(core: &Arc<Core>, ctx: &AgentCtx, wanted: impl Fn(&Path) -> bool) -> anyhow::Result<()> {
-    let mine = core.mine(ctx.agent);
-    let packed = mine.packed.lock().clone();
-    let folders: Vec<PathBuf> = packed.into_iter().filter(|f| wanted(f)).collect();
-    if folders.is_empty() {
+/// `wanted` is asked with the name of a packed folder, and with its place without links.
+async fn fetch(core: &Arc<Core>, ctx: &AgentCtx, path: &Path, wanted: impl Fn(&Path, &Path) -> bool) -> anyhow::Result<()> {
+    if core.build_store().is_none() {
         return Ok(());
     }
-    let _wanted = Wanted::new(&mine);
-    unpack(core, ctx, &mine, Some(&folders)).await.map(drop)
+    let _guest = shared::visit(core, ctx.agent, path);
+    let mut folders: HashMap<AgentId, Vec<PathBuf>> = HashMap::new();
+    for (owner, folder, real) in shared::all_packed(core) {
+        if wanted(&folder, &real) {
+            folders.entry(owner).or_default().push(folder);
+        }
+    }
+    for (owner, folders) in folders {
+        shared::fetch(core, owner, &folders).await?;
+    }
+    Ok(())
 }
 
 /// The names of the packed folders in `dir`: who lists it is told that they are there.
-pub(crate) fn packed_in(core: &Core, agent: AgentId, dir: &Path) -> Vec<String> {
-    let packed = core.mine(agent).packed.lock().clone();
+pub(crate) fn packed_in(core: &Core, dir: &Path) -> Vec<String> {
     let real = real_path(dir);
-    packed.iter().filter(|f| f.parent().is_some_and(|p| p == dir || real_path(p) == real)).filter_map(|f| Some(f.file_name()?.to_str()?.to_string())).collect()
+    let inside = |(_, folder, at): (AgentId, PathBuf, PathBuf)| (at.parent() == Some(&real)).then(|| folder.file_name()?.to_str().map(str::to_string)).flatten();
+    shared::all_packed(core).into_iter().filter_map(inside).collect()
 }
 
 /// Can files in `folder` match `pattern`, which names the folder itself or stands for its name? A `**` that would only run
@@ -343,13 +365,15 @@ fn say(core: &Core, ctx: &AgentCtx, line: String) {
     core.publish(Event::MessageCreated(text_message(ctx.category, ctx.room, Author::System, &line)));
 }
 
-/// Unpack `only` these folders, or all of the agent's. They stay while the answer lives.
-async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Arc<Mine>, only: Option<&[PathBuf]>) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+/// Unpack `only` these folders of `owner`, or all it has. They stay while the answer lives.
+async fn unpack(core: &Arc<Core>, owner: AgentId, mine: &Arc<Mine>, only: Option<&[PathBuf]>) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
     let alone = mine.gate.clone().write_owned().await;
     let Some(store) = core.build_store() else { return Ok(alone.downgrade()) };
     let mut folders: Vec<PathBuf> = mine.packed.lock().iter().filter(|f| only.is_none_or(|o| o.contains(f))).cloned().collect();
     folders.sort();
     let some = !folders.is_empty();
+    // Of an agent that is gone there may be packs, and no room to tell.
+    let ctx = core.agent_info(owner).ok().map(|i| AgentCtx::from_info(&i));
     *mine.found.lock() = None;
     // The files are written now, and were made by whatever made them before.
     let _writes = some.then(|| mine.writes(By::Nobody));
@@ -365,9 +389,12 @@ async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Arc<Mine>, only: Option
             Ok((Ok(None), true, _)) => {}
             Ok((Ok(back), ..)) => {
                 if let Some(b) = back {
-                    tracing::info!("unpacked {} for {}: {} files, {} MB in {} ms", folder.display(), ctx.name, b.files, b.len / 1_000_000, started.elapsed().as_millis());
+                    tracing::info!("unpacked {} of {owner}: {} files, {} MB in {} ms", folder.display(), b.files, b.len / 1_000_000, started.elapsed().as_millis());
                     if !b.missing.is_empty() {
-                        say_missing(core, ctx, &folder, &b.missing);
+                        tracing::warn!("{} files of {} are lost: their pack was damaged", b.missing.len(), folder.display());
+                        if let Some(ctx) = &ctx {
+                            say_missing(core, ctx, &folder, &b.missing);
+                        }
                     }
                 }
                 mine.packed.lock().remove(&folder);
@@ -377,13 +404,15 @@ async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Arc<Mine>, only: Option
                 folder.display(),
                 gb(needs),
                 gb(free),
-                ctx.agent
+                owner
             ),
             // The store has let it go.
             Ok((Err(e @ Error::Damaged { .. }), _, again)) => {
                 tracing::warn!("unpack {}: {e}", folder.display());
                 mine.packed.lock().remove(&folder);
-                say_gone(core, ctx, &folder, again);
+                if let Some(ctx) = &ctx {
+                    say_gone(core, ctx, &folder, again);
+                }
             }
             // That says nothing about the pack, which may be the only copy.
             Ok((Err(e), ..)) => anyhow::bail!(
@@ -408,27 +437,40 @@ const LOOKS: &[&str] = &[
     "whoami", "uname", "jq", "diff", "cmp", "rg", "grep", "egrep", "fgrep", "sed", "column",
 ];
 
-/// Which of the `packed` builds does `command` need? One that only looks at files or prints something needs those it would
-/// show, or show to be missing; any other may need all.
-fn needs(command: &str, cwd: Option<&Path>, workdir: &Path, packed: &HashSet<PathBuf>) -> Vec<PathBuf> {
-    let all = || packed.iter().cloned().collect();
-    // By name, or through the variable that says where cargo builds.
-    let named = |f: &PathBuf| f.file_name().and_then(|n| n.to_str()).is_none_or(|n| command.contains(n));
-    if ["CARGO_TARGET_DIR", "*", "env"].iter().any(|w| command.contains(w)) || packed.iter().any(named) {
-        return all();
-    }
-    let parsed = mlc_policy::parse::parse_full(command);
-    let only_looks = !parsed.syntax_error
+/// Does every part of the command only look at files that it names, or print something?
+fn only_looks(parsed: &mlc_policy::parse::Parsed) -> bool {
+    !parsed.syntax_error
         && parsed.commands.iter().all(|c| {
             let recursive = || c.args().iter().any(|a| a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains(['r', 'R'])));
             // `rg` leaves out what the project ignores, unless told otherwise.
             let everything = || c.args().iter().any(|a| a.starts_with("--no-ignore") || a.starts_with("-u"));
             c.opaque.is_none() && c.redirects.iter().all(|r| !r.dynamic) && LOOKS.contains(&c.name()) && !(recursive() && c.name() != "sort") && !(c.name() == "rg" && everything())
-        });
-    if !only_looks {
+        })
+}
+
+/// Which of the `packed` builds in `workdir` does `command` need? One that only looks at files or prints something needs those
+/// it would show, or show to be missing; any other may need all. `named`: the paths in it, without links.
+fn needs(command: &str, cwd: Option<&Path>, workdir: &Path, packed: &HashSet<PathBuf>, named: &[PathBuf]) -> Vec<PathBuf> {
+    let all = || packed.iter().cloned().collect();
+    // By name, or through the variable that says where cargo builds.
+    let by_name = |f: &PathBuf| f.file_name().and_then(|n| n.to_str()).is_none_or(|n| command.contains(n));
+    if ["CARGO_TARGET_DIR", "*", "env"].iter().any(|w| command.contains(w)) || packed.iter().any(by_name) {
         return all();
     }
-    // `ls` shows what is in a folder.
+    let parsed = mlc_policy::parse::parse_full(command);
+    if !only_looks(&parsed) {
+        return all();
+    }
+    let mut out = shown(&parsed, cwd, workdir, packed);
+    // Through a link that has another name.
+    out.extend(packed.iter().filter(|f| named.iter().any(|n| n.starts_with(real_path(f)))).cloned());
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The packed folders that would be missing in what `ls` prints.
+fn shown(parsed: &mlc_policy::parse::Parsed, cwd: Option<&Path>, workdir: &Path, packed: &HashSet<PathBuf>) -> Vec<PathBuf> {
     let lists: Vec<_> = parsed.commands.iter().filter(|c| c.name() == "ls").collect();
     if lists.is_empty() {
         return Vec::new();
@@ -533,7 +575,7 @@ pub(crate) async fn forget(core: &Arc<Core>, ctx: &AgentCtx, kept: bool) -> Vec<
     delete_cargo(core, ctx).await;
     let mine = core.mine(ctx.agent);
     let _alone = mine.gate.clone().write_owned().await;
-    let (still, folders): (Vec<PathBuf>, Vec<PathBuf>) = mine.packed.lock().drain().partition(|f| kept && f.starts_with(&ctx.workdir));
+    let (still, folders): (HashSet<PathBuf>, HashSet<PathBuf>) = mine.packed.lock().drain().partition(|f| kept && f.starts_with(&ctx.workdir));
     if let Some(store) = core.build_store() {
         let _ = blocking(move || {
             for f in folders {
@@ -546,10 +588,14 @@ pub(crate) async fn forget(core: &Arc<Core>, ctx: &AgentCtx, kept: bool) -> Vec<
         })
         .await;
     }
-    core.builds.agents.lock().remove(&ctx.agent);
+    if still.is_empty() {
+        core.builds.agents.lock().remove(&ctx.agent);
+    } else {
+        *mine.packed.lock() = still.clone();
+    }
     core.learner().forget_owner(&ctx.agent.to_string()).unwrap_or_else(|e| tracing::warn!("what was learned about builds: {e}"));
     core.builds.look_again();
-    still
+    still.into_iter().collect()
 }
 
 /// A project was deleted with everything in its folder: nobody unpacks its builds any more.
@@ -757,6 +803,10 @@ pub(crate) fn delete_one(core: &Core, info: &AgentInfo, folder: &Path) -> Result
         below(info, folder).and_then(|rel| kinds::one(&info.workdir, &core.presets(), &info.category.to_string(), &rel))
     };
     let kind = kind.filter(|k| deletable(core, &store, info, folder, k)).ok_or("It is no longer a folder that can be made again.")?;
+    shared::look_at_links(core, &core.list_agents(None).map_err(|e| e.message)?);
+    if let Some(who) = shared::user_name(core, info.id, Some(folder)) {
+        return Err(format!("{who} is at work and uses it."));
+    }
     if mlc_buildstore::in_use(&[&info.workdir, folder]).is_some() {
         return Err("A program still runs there.".into());
     }
@@ -783,6 +833,7 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
     let _one = core.builds.passing.lock().await;
     let settings = core.build_settings();
     let agents = core.list_agents(None)?;
+    look_at_links(core, &agents).await?;
     let tight = core.cfg.mac.disk_free(&core.cfg.data_dir).is_some_and(|f| f < TIGHT);
     let mut due: Vec<(Millis, AgentInfo, Found, BuildPolicy)> = Vec::new();
     for info in &agents {
@@ -797,13 +848,13 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
             continue;
         }
         let used = last_used(core, info);
-        let idle_min = now_ms().saturating_sub(used) / 60_000;
         // "When its agent stops": its task is over, or it is off.
         let over = core.agent_rt(info.id).is_none() || core.mine(info.id).ended.load(Ordering::SeqCst);
         let smallest = |language: &str| settings.policy(info.category, language).level == BuildLevel::Smallest;
         let now = Some((used, settings.clone()));
         let mine = core.mine(info.id);
-        if over && now_for.is_none() && settings.chooses(BuildLevel::Smallest) && *mine.emptied.lock() != now {
+        let restored = now_for.is_none() && mine.just_restored();
+        if over && !restored && shared::user(core, info.id, None).is_none() && now_for.is_none() && settings.chooses(BuildLevel::Smallest) && *mine.emptied.lock() != now {
             match delete_builds(core, info, &|_, l| smallest(l)).await {
                 Ok((n, _)) => {
                     *mine.emptied.lock() = now;
@@ -817,7 +868,14 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
         for f in builds_of(core, info).await.unwrap_or_default() {
             let p = settings.policy(info.category, &f.kind.language);
             let after = p.compress_after_min.map(|m| if tight { 0 } else { u64::from(m) });
-            if !asked && (after.is_none_or(|m| idle_min < m) || mine.refused.lock().get(&f.path) == Some(&used)) {
+            if let Some(who) = shared::user_name(core, info.id, Some(&f.path)) {
+                if asked {
+                    kept.push(format!("The {} build of {} stays as it is: {who} is at work and uses it.", f.kind.language, info.spec.name));
+                }
+                continue;
+            }
+            let idle_min = now_ms().saturating_sub(used.max(shared::linked_use(core, info.id, &f.path))) / 60_000;
+            if !asked && (restored || after.is_none_or(|m| idle_min < m) || mine.refused.lock().get(&f.path) == Some(&used)) {
                 continue;
             }
             if f.own >= WORTH && f.own >= f.all / OWN_SHARE {
@@ -832,6 +890,10 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
     for (used, info, f, p) in due {
         if core.is_shutting_down() {
             return Ok(kept);
+        }
+        // Meanwhile somebody asked for it.
+        if now_for.is_none() && core.mine(info.id).just_restored() {
+            continue;
         }
         *core.builds.doing.lock() = Some(format!("compresses the {} build of {}", f.kind.language, info.spec.name));
         if let Err(e) = pack(core, &store, &info, &f, &p, used).await {
@@ -862,13 +924,22 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
     Ok(kept)
 }
 
+async fn look_at_links(core: &Arc<Core>, agents: &[AgentInfo]) -> RpcResult<()> {
+    let (c, agents) = (core.clone(), agents.to_vec());
+    blocking(move || {
+        shared::look_at_links(&c, &agents);
+        Ok(())
+    })
+    .await
+}
+
 /// Pack one build, unless its agent wants it meanwhile.
 async fn pack(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo, f: &Found, p: &BuildPolicy, used: Millis) -> Result<(), Error> {
     let mine = core.mine(info.id);
     // Somebody put something in its place while it was packed: first it is one folder again.
     if mine.packed.lock().contains(&f.path) {
         let _wanted = Wanted::new(&mine);
-        unpack(core, &AgentCtx::from_info(info), &mine, Some(std::slice::from_ref(&f.path))).await.map_err(|e| Error::Refused(format!("{e:#}")))?;
+        unpack(core, info.id, &mine, Some(std::slice::from_ref(&f.path))).await.map_err(|e| Error::Refused(format!("{e:#}")))?;
         return Err(Error::Changed(f.path.clone()));
     }
     let (s, m, c, path, kind) = (store.clone(), mine.clone(), core.clone(), f.path.clone(), f.kind.clone());
@@ -881,7 +952,8 @@ async fn pack(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo, f: &Found,
     let work = move || {
         // Reading needs no gate: whoever wants the build stops this, and what changed meanwhile is not taken.
         let go = |_: Step| m.wanted.load(Ordering::SeqCst) == 0 && !c.is_shutting_down();
-        let quiet = || !at_work(&c, agent) && mlc_buildstore::in_use(&[&workdir, &path]).is_none();
+        let unused = || !at_work(&c, agent) && shared::user(&c, agent, Some(&path)).is_none();
+        let quiet = || unused() && mlc_buildstore::in_use(&[&workdir, &path]).is_none();
         if !quiet() {
             return Err(Error::Stopped);
         }
@@ -908,7 +980,7 @@ async fn pack(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo, f: &Found,
         }
         // Known as packed before it is gone: a file tool that looks for it in between waits for the gate.
         m.packed.lock().insert(path.clone());
-        let swapped = s.swap(&packed, &|step| step != Step::Aside || (go(step) && !at_work(&c, agent)));
+        let swapped = s.swap(&packed, &|step| step != Step::Aside || (go(step) && unused()));
         if swapped.is_err() {
             m.packed.lock().remove(&path);
         }
@@ -1007,6 +1079,7 @@ async fn delete_builds(core: &Arc<Core>, info: &AgentInfo, which: &(dyn Fn(&Path
     if let Some(why) = core.at_work(info) {
         return Err(RpcError::new(ErrorCode::Conflict, format!("nothing of {} was deleted. {why}", info.spec.name)));
     }
+    look_at_links(core, &core.list_agents(None)?).await?;
     let mine = core.mine(info.id);
     let places: Vec<Place> = all_of(core, &store, info).await.into_iter().filter(|p| which(&p.path, &p.language)).collect();
     if places.is_empty() {
@@ -1021,6 +1094,10 @@ async fn delete_builds(core: &Arc<Core>, info: &AgentInfo, which: &(dyn Fn(&Path
         // Its finished results move.
         let _writes = m.writes(By::Nobody);
         for Place { path, language, kind } in places {
+            if let Some(who) = shared::user_name(&c, info.id, Some(&path)) {
+                problems.push(format!("The {language} build of {} was not deleted: {who} is at work and uses it.", info.spec.name));
+                continue;
+            }
             let packed = kind.is_none();
             let kind = kind.map_or_else(|| kind_of_packed(&c, &store, &info, &path), |k| Ok(Some(k)));
             let done = match kind {
@@ -1076,14 +1153,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: BuildsRequest) -> RpcResult<Re
             }
             kept = pass(core, Some(agent)).await?;
         }
-        BuildsRequest::Restore { agent } => {
-            let info = core.agent_info(agent)?;
-            let mine = core.mine(agent);
-            let _wanted = Wanted::new(&mine);
-            let _there = unpack(core, &AgentCtx::from_info(&info), &mine, None).await.map_err(|e| RpcError::internal(format!("{e:#}")))?;
-            // It counts as used: the next pass would pack it again.
-            *mine.used.lock() = now_ms();
-        }
+        BuildsRequest::Restore { agent, folder } => kept = restore(core, agent, folder.as_deref()).await?,
         BuildsRequest::Delete { agents } => {
             let infos: Vec<AgentInfo> = agents.into_iter().map(|a| core.agent_info(a)).collect::<RpcResult<_>>()?;
             if let Some(i) = infos.iter().find(|i| at_work(core, i.id)) {
@@ -1095,6 +1165,53 @@ pub(crate) async fn handle(core: &Arc<Core>, req: BuildsRequest) -> RpcResult<Re
         }
     }
     status(core, &store).await.map(|st| Response::Builds(BuildsStatus { kept, ..st }))
+}
+
+/// Restore what is packed, of `agent` or in, at or around `folder`; of both `None`: everything, also of agents that are gone.
+/// What stays packed, in a sentence each.
+async fn restore(core: &Arc<Core>, agent: Option<AgentId>, folder: Option<&Path>) -> RpcResult<Vec<String>> {
+    let real = folder.map(real_path);
+    let wanted = || -> Vec<(AgentId, PathBuf)> {
+        let all = shared::all_packed(core).into_iter();
+        let there = |at: &Path| real.as_ref().is_none_or(|r| at.starts_with(r) || r.starts_with(at));
+        all.filter(|(owner, _, at)| agent.is_none_or(|a| a == *owner) && there(at)).map(|(owner, folder, _)| (owner, folder)).collect()
+    };
+    let mut hosts: HashSet<AgentId> = wanted().into_iter().map(|(owner, _)| owner).collect();
+    if let Some(a) = agent.filter(|a| !hosts.contains(a)) {
+        core.agent_info(a)?;
+        hosts.insert(a);
+    }
+    if agent.is_none() && folder.is_none() {
+        hosts.extend(core.list_agents(None)?.iter().map(|i| i.id));
+    }
+    let hosts: Vec<Arc<Mine>> = hosts.into_iter().map(|id| core.mine(id)).collect();
+    // It counts as used, and stays for a while: the next pass would pack it again.
+    let now = || hosts.iter().for_each(|m| (*m.used.lock(), *m.restored.lock()) = (now_ms(), now_ms()));
+    now();
+    let _wanted: Vec<Wanted> = hosts.iter().map(Wanted::new).collect();
+    // Whatever is on its way into the store stops, and nothing follows it.
+    let _one = core.builds.passing.lock().await;
+    let mut folders: HashMap<AgentId, Vec<PathBuf>> = HashMap::new();
+    wanted().into_iter().for_each(|(owner, f)| folders.entry(owner).or_default().push(f));
+    if folders.is_empty()
+        && let Some(f) = folder
+    {
+        return Ok(vec![format!("Nothing at {} is compressed.", f.display())]);
+    }
+    let mut problems = Vec::new();
+    // One that fails is no reason to leave the others.
+    for (owner, folders) in &folders {
+        for f in folders {
+            if let Err(e) = shared::fetch(core, *owner, std::slice::from_ref(f)).await {
+                problems.push(format!("{e:#}"));
+            }
+        }
+    }
+    now();
+    if !problems.is_empty() {
+        return Err(RpcError::internal(problems.join("\n")));
+    }
+    Ok(wanted().into_iter().map(|(_, f)| format!("{} stays compressed: a file or a link has its place, or the folder it was in is gone.", f.display())).collect())
 }
 
 async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus> {
@@ -1115,6 +1232,14 @@ async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus>
         builds.extend(builds_of(core, info).await?.into_iter().map(|f| entry(&f.kind.language, f.path, BuildState::Plain, f.own)));
         let owner = info.id.to_string();
         builds.extend(packs.iter().filter(|p| p.owner == owner).map(|p| entry(&p.language, p.folder.clone(), BuildState::Compressed, p.freed)));
+    }
+    // Of an agent that is gone, whose working copy was kept.
+    for p in &packs {
+        if let (Ok(agent), Ok(project)) = (p.owner.parse(), p.project.parse())
+            && !agents.iter().any(|i| i.id == agent)
+        {
+            builds.push(AgentBuild { agent, agent_name: "a removed agent".into(), project, language: p.language.clone(), path: p.folder.clone(), state: BuildState::Compressed, bytes: p.freed, last_used_ms: p.used_ms });
+        }
     }
     let t = store.totals().map_err(|e| RpcError::internal(e.to_string()))?;
     let settings = core.build_settings();

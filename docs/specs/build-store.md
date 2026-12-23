@@ -113,7 +113,7 @@ and 256 MB more. Packing asks for the length of the files and 1 GB: that is more
 A folder that cannot be moved away (its parent may not be written) is no pack: it stays, and `mlcd` tries again when it was used.
 
 When an agent is removed its packs go with its working copy. Where that is kept, because its work could not be saved, the packed
-folders in it are unpacked first; one that cannot be stays in the store, and the notice names it.
+folders in it are unpacked first; one that cannot be stays in the store, and the notice names it and the command that brings it back.
 
 **A crash at any moment leaves the folder or its pack whole.** A folder that was on its way out goes back to its place when the store
 opens; one that was filled in part is filled further the next time. An unpacked folder keeps its pack until its files are on the disk itself (`sync_volume_np`); if the
@@ -141,6 +141,16 @@ written again (`Store::tidy`).
   come back, unless the command only looks at files that are in none of them (`needs`: `cat`, `rg`, `grep` without `-r`, …). An `ls`
   of the folder a packed one is in brings back that one. So does every tool that reaches into it: files, pictures, conversions,
   files sent to another agent (also with a folder it is in), a pattern that names it (`**/*.js` does not). `list_dir` names packed folders and leaves them packed.
+* **Other agents** (`src/builds/shared.rs`). Agents of a project read, link to and run what lies in each other's working copies. A
+  command, `run_code` or file tool of any agent that names a path in the copy of another, below a folder that `ls` would show, or
+  through a link, is served like one of the agent the copy belongs to, with the same gate. What a command names is read from its
+  text, from the paths in it with their links worked out, and from the files it names up to 1 MB (a script says itself where it goes).
+  A folder that holds the working copies of all agents (`find ..`) brings nothing back.
+  Whatever runs a program also gets the folders that links in its own working copy lead to.
+* **A folder was used last when its agent, or an agent whose working copy has a link to it, was last active.** So one that is linked
+  from a copy that was active in the last hour is not packed. While an agent that has such a link, or came for something in the copy, is
+  at work, nothing there is packed or deleted, whatever the level. Links are looked up again before anything is packed, in the
+  copies whose agent did something since. A link that a program makes to a folder that is packed already is known after a minute.
 * **Once a minute**, and when an agent comes to rest: pack what is due, delete what the owner's choices say, tidy. One folder
   at a time, on half of the cores, in the background class of macOS. With less than 20 GB free, builds at rest are packed
   without waiting.
@@ -176,8 +186,13 @@ folders took, and the size of the store with its index.
 ## 6. Where it is seen
 
 * `mlc storage builds`, `estimate`, `set <level> [--limit …] [--compress-after …] [--delete-after …] [--compression …] [--language l |
-  --project p] [--clear]`, `compress [agent]`, `restore <agent>`, `delete <agent>…`; `--json`. What changes something is refused to
+  --project p] [--clear]`, `compress [agent]`, `restore [agent | folder]`, `delete <agent>…`; `--json`. What changes something is refused to
   agents, by `mlc` and by the policy.
+* **A terminal and the Finder** are served by nobody: a packed folder is missing there. `mlc storage builds restore <agent>` brings an
+  agent's folders back, `… restore <folder>` (with a `/`) what is packed in it, at it or around it, and `mlc storage builds restore` everything, also
+  packs in the kept working copy of an agent that is gone. What was restored is not packed by itself for an hour, at any level; `set
+  fastest` keeps it for good. It ends with 1 when something stayed packed. **Before going back to a version without a build store**, run it
+  without a name and stop `mlcd`: that is all.
 * `mlc storage languages` (`--caches`: how large the Mac's own caches are, and each tool's command that clears it), `show <name>`,
   `check <file> [--in <folder>]`, `add <file>`, `remove <name>`. An agent may add a preset that names folders no preset knows yet, under a
   name that is not taken. What lets a build or a part of it be deleted (`again`, `speed`), settings, caches, a file that is there already and `remove` are the owner's. The shell of an agent in the
