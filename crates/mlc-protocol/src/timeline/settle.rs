@@ -10,7 +10,10 @@
 //! shown on one side first and on the other later.
 //!
 //! When in doubt it says no: the text then goes on in the old block until the next sure place (at the latest the next
-//! paragraph). It never divides a word, an emphasis, a link, an inline code, a fence, a table, a quote or a list item.
+//! paragraph). It never divides a word, an emphasis, a link, an inline code, a fence, a table, a quote, words in quotation
+//! marks, HTML or a list item, and never where the new block would read differently: a sentence that begins with `- ` or
+//! `# ` is a list or a heading at the start of a block. `mlc-ui-chat/tests/settle.rs` holds it against the parser the
+//! chat draws with.
 
 /// Abbreviations that a full stop does not end a sentence after (besides `e.g.`, `U.S.` and initials).
 const ABBREVIATIONS: &[&str] = &[
@@ -41,9 +44,12 @@ struct Scan<'a> {
 enum Block {
     /// Between two blocks: the start, after a blank line, a heading, a rule or a closed fence.
     Between,
+    /// Also a table (`Inline::whole`).
     Paragraph(Inline),
-    /// A table, a quote or HTML: ends at a blank line.
-    Solid,
+    /// A quote. `open`: it ends with a paragraph, which the next line goes on with, also without a `>`.
+    Quote { open: bool },
+    /// Nothing else begins in it until it ends.
+    Html(HtmlEnd),
     /// Code by indentation: ends at the first line that is not indented (blank lines don't end it).
     Indented,
     /// An outermost list. Lines indented to `content` are inside its current item.
@@ -57,6 +63,30 @@ enum Marker {
     Number { next: u64 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HtmlEnd {
+    Blank,
+    /// The line that contains one of these (blank lines don't end it).
+    Mark(&'static [&'static str]),
+}
+
+/// An open code fence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fence {
+    mark: u8,
+    len: usize,
+    /// Where the text of the list item it is in begins (0 outside of lists).
+    base: usize,
+}
+
+impl Fence {
+    /// Whether `line`, indented by `indent`, closes it. Further in it is a line of the code.
+    fn closed_by(&self, line: &str, indent: usize) -> bool {
+        let n = line.bytes().take_while(|b| *b == self.mark).count();
+        indent <= self.base + 3 && n >= self.len && line[n..].trim().is_empty()
+    }
+}
+
 /// The inline state of a paragraph up to the last visible character.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Inline {
@@ -67,8 +97,10 @@ struct Inline {
     strike: bool,
     square: u32,
     round: u32,
-    /// It may be the header of a table.
-    pipes: bool,
+    /// The mark that ends the quotation in progress.
+    said: Option<char>,
+    /// It is drawn as one: a table (or what may be the header of one), or it begins with a tag.
+    whole: bool,
     /// The last word ended a sentence (closing quotes, brackets and emphasis may follow).
     ended: bool,
     /// ... with a full stop that needs no space after it (。！？).
@@ -80,12 +112,32 @@ struct Inline {
 impl Inline {
     /// Nothing is open that a break would tear apart.
     fn balanced(&self) -> bool {
-        self.code == 0 && !self.strong && !self.emphasis && !self.strike && self.square == 0 && self.round == 0 && !self.pipes
+        self.code == 0 && !self.strong && !self.emphasis && !self.strike && self.square == 0 && self.round == 0 && self.said.is_none() && !self.whole
     }
 }
 
 /// Whether a sentence can begin with `c` (a small letter goes on with one: "approx. five", "e.g. this").
 fn begins(c: char) -> bool { !c.is_lowercase() }
+
+/// Whether `c` in the middle of a line is text, but at the start of a block may be a mark that is not shown (a heading, a
+/// quote, a list, a rule, a fence, a table, a link's address) or HTML.
+fn marks_a_block(c: char) -> bool { matches!(c, '#' | '>' | '-' | '+' | '*' | '_' | '`' | '~' | '|' | '<' | '[') || c.is_ascii_digit() }
+
+/// The mark that ends a quotation which `c` begins after `prev`.
+fn quotation(c: char, prev: Option<char>) -> Option<char> {
+    let opens = prev.is_none_or(|p| p.is_whitespace() || matches!(p, '(' | '[' | '*' | '_' | '~' | '/' | '-' | '–' | '—'));
+    match c {
+        '"' | '”' | '»' if !opens => None,
+        '"' | '”' => Some(c),
+        '“' => Some('”'),
+        '„' => Some('“'),
+        '«' => Some('»'),
+        '»' => Some('«'),
+        '「' => Some('」'),
+        '『' => Some('』'),
+        _ => None,
+    }
+}
 
 fn closes(c: char) -> bool { matches!(c, ')' | ']' | '"' | '\'' | '”' | '’' | '»' | '」' | '』' | '）' | '】' | '》') }
 
@@ -142,17 +194,52 @@ fn is_heading(line: &str) -> bool {
     (1..=6).contains(&marks) && line.as_bytes().get(marks).is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r'))
 }
 
-/// The fence a line opens: its character and length.
-fn fence_of(line: &str) -> Option<(u8, usize)> {
-    let c = *line.as_bytes().first().filter(|b| matches!(b, b'`' | b'~'))?;
-    let len = line.bytes().take_while(|b| *b == c).count();
+/// The fence a line opens in a block whose text begins at `base`.
+fn fence_of(line: &str, base: usize) -> Option<Fence> {
+    let mark = *line.as_bytes().first().filter(|b| matches!(b, b'`' | b'~'))?;
+    let len = line.bytes().take_while(|b| *b == mark).count();
     // "```a``` b" is inline code in a paragraph.
-    (len >= 3 && !(c == b'`' && line[len..].contains('`'))).then_some((c, len))
+    (len >= 3 && !(mark == b'`' && line[len..].contains('`'))).then_some(Fence { mark, len, base })
 }
 
-fn closes_fence(line: &str, (c, len): (u8, usize)) -> bool {
-    let n = line.bytes().take_while(|b| *b == c).count();
-    n >= len && line[n..].trim().is_empty()
+/// Tags that begin a block of HTML wherever a line begins with them.
+const HTML_BLOCKS: &[&str] = &[
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div",
+    "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html",
+    "iframe", "legend", "li", "link", "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section", "summary",
+    "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+];
+
+/// The block of HTML a line opens, and what ends it.
+fn html_of(line: &str, in_paragraph: bool) -> Option<HtmlEnd> {
+    let rest = line.strip_prefix('<')?;
+    let marked: [(&str, &[&str]); 4] = [("!--", &["-->"]), ("?", &["?>"]), ("![CDATA[", &["]]>"]), ("!", &[">"])];
+    if let Some((_, end)) = marked.iter().find(|(m, _)| rest.starts_with(m) && (*m != "!" || rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()))) {
+        return Some(HtmlEnd::Mark(end));
+    }
+    let closing = rest.starts_with('/');
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let name = &rest[..rest.bytes().take_while(u8::is_ascii_alphanumeric).count()];
+    let after = &rest[name.len()..];
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let is = |tags: &[&str]| tags.iter().any(|t| name.eq_ignore_ascii_case(t));
+    let ends = after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || c == '>');
+    if ends && !closing && is(&["pre", "script", "style", "textarea"]) {
+        return Some(HtmlEnd::Mark(&["</pre>", "</script>", "</style>", "</textarea>"]));
+    }
+    if (ends || after.starts_with("/>")) && is(HTML_BLOCKS) {
+        return Some(HtmlEnd::Blank);
+    }
+    // Any other tag, if it is alone on its line and no text goes on with it.
+    let alone = after.starts_with(|c: char| c.is_whitespace() || matches!(c, '>' | '/' | '-')) && after.trim_end().ends_with('>');
+    (alone && !in_paragraph && after.matches('>').count() == 1).then_some(HtmlEnd::Blank)
+}
+
+fn ends_html(line: &str, marks: &[&str]) -> bool {
+    let line = line.to_ascii_lowercase();
+    marks.iter().any(|m| line.contains(&m.to_ascii_lowercase()))
 }
 
 impl Scan<'_> {
@@ -170,7 +257,9 @@ impl Scan<'_> {
     fn run(&mut self) {
         let mut block = Block::Between;
         // The open fence, and the block to go on with once it is closed.
-        let mut fence: Option<((u8, usize), Block)> = None;
+        let mut fence: Option<(Fence, Block)> = None;
+        // Where the text of the open list items begins, outermost first.
+        let mut items: Vec<usize> = Vec::new();
         let mut after_blank = false;
         let mut start = 0;
         for raw in self.text.split_inclusive('\n') {
@@ -182,33 +271,44 @@ impl Scan<'_> {
             let line = raw.trim_start();
             let line_at = ls + (raw.len() - line.len());
             let line = line.trim_end_matches('\n');
-            if line.trim().is_empty() {
-                if fence.is_none() {
-                    after_blank = true;
-                    if matches!(block, Block::Paragraph(_) | Block::Solid) {
-                        block = Block::Between;
-                    }
-                }
-                continue;
-            }
+            let indent: usize = raw[..line_at - ls].chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
             if let Some((f, then)) = fence {
-                if closes_fence(line, f) {
+                if f.closed_by(line, indent) {
                     (block, fence) = (then, None);
                     after_blank = false;
                 }
                 continue;
             }
-            let indent: usize = raw[..line_at - ls].chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+            if let Block::Html(HtmlEnd::Mark(marks)) = block {
+                if ends_html(line, marks) {
+                    block = Block::Between;
+                }
+                continue;
+            }
+            if line.trim().is_empty() {
+                after_blank = true;
+                if matches!(block, Block::Paragraph(_) | Block::Quote { .. } | Block::Html(_)) {
+                    block = Block::Between;
+                }
+                continue;
+            }
+            if matches!(block, Block::Html(_)) {
+                continue;
+            }
             let first = line.chars().next().unwrap_or(' ');
             let blank = std::mem::take(&mut after_blank);
 
             // 1. May the text be divided in front of this line? Only its indentation and first character count.
             let inside_item = matches!(block, Block::List { content, .. } if indent >= content);
             let here = match block {
-                Block::Between => true,
-                Block::Solid => false,
-                Block::Indented => indent < 4,
-                Block::Paragraph(i) => (i.ended || i.colon) && i.balanced() && indent <= 3 && begins(first) && !matches!(first, '=' | '|'),
+                Block::Between | Block::Indented => indent < 4,
+                Block::Html(_) | Block::Quote { open: true } => false,
+                Block::Quote { open: false } => indent < 4 && first != '>',
+                // What cannot begin a block inside a paragraph is text there and must stay text: a number other than 1,
+                // a link's address, a tag.
+                Block::Paragraph(i) => {
+                    (i.ended || i.colon) && i.balanced() && indent <= 3 && begins(first) && !matches!(first, '=' | '|' | '[' | '<' | '0' | '2'..='9')
+                }
                 Block::List { .. } if inside_item => false,
                 Block::List { marker, .. } => {
                     indent <= 3
@@ -227,23 +327,44 @@ impl Scan<'_> {
             // 2. What is the line part of?
             if inside_item {
                 // Only a fence matters: code with less indentation than the item must not look like its end.
-                let inner = list_marker(line).map_or(line, |(_, w)| line.get(w..).unwrap_or(""));
-                if let Some(f) = fence_of(line).or_else(|| fence_of(inner)) {
-                    fence = Some((f, block));
+                let mut mark = list_marker(line);
+                if !blank && mark.is_none() && fence_of(line, 0).is_none() {
+                    continue; // text, also when it is indented less than the item it goes on with
+                }
+                while items.len() > 1 && items.last().is_some_and(|c| *c > indent) {
+                    items.pop();
+                }
+                let (mut at, mut inner) = (indent, line);
+                while at <= items.last().map_or(0, |c| c + 3) {
+                    if let Some(f) = fence_of(inner, items.last().copied().unwrap_or(0)) {
+                        fence = Some((f, block));
+                    }
+                    let Some((_, width)) = mark else { break };
+                    at += width;
+                    inner = inner.get(width..).unwrap_or("");
+                    items.push(at);
+                    mark = list_marker(inner);
                 }
                 continue;
             }
             let in_paragraph = matches!(block, Block::Paragraph(_));
-            let in_list = matches!(block, Block::List { .. }) && !blank;
-            if indent >= 4 && !in_paragraph && !in_list {
-                block = Block::Indented;
+            // Text goes on with the paragraph of a list item or a quote.
+            let lazy = matches!(block, Block::List { .. }) && !blank || block == Block::Quote { open: true };
+            if indent >= 4 {
+                // Code, or text of the paragraph before it.
+                match &mut block {
+                    Block::Paragraph(i) => *i = self.sentences(line_at, line, *i),
+                    _ if lazy => {}
+                    _ => block = Block::Indented,
+                }
                 continue;
             }
-            if let Some(f) = fence_of(line) {
+            if let Some(f) = fence_of(line, 0) {
                 fence = Some((f, Block::Between));
                 continue;
             }
-            if is_heading(line) || is_rule(line) || (in_paragraph && line.trim_end().bytes().all(|b| b == b'=')) {
+            let underline = in_paragraph && line.trim_end().bytes().all(|b| b == b'=');
+            if is_heading(line) || is_rule(line) || underline {
                 block = Block::Between;
                 continue;
             }
@@ -255,23 +376,42 @@ impl Scan<'_> {
                         (Block::List { marker: Marker::Number { next }, .. }, Marker::Number { .. }) => Marker::Number { next: next + 1 },
                         _ => marker,
                     };
-                    block = Block::List { marker, content: indent + width };
-                    if let Some(f) = line.get(width..).and_then(fence_of) {
+                    let (mut at, mut inner, mut width) = (indent, line, width);
+                    items.clear();
+                    loop {
+                        at += width;
+                        inner = inner.get(width..).unwrap_or("");
+                        items.push(at);
+                        match list_marker(inner) {
+                            Some((_, w)) => width = w,
+                            None => break,
+                        }
+                    }
+                    block = Block::List { marker, content: items[0] };
+                    if let Some(f) = fence_of(inner, at) {
                         fence = Some((f, block));
                     }
                     continue;
                 }
             }
-            if matches!(first, '>' | '|') || (first == '<' && !in_paragraph) {
-                block = Block::Solid;
+            if let Some(end) = html_of(line, in_paragraph || lazy) {
+                block = match end {
+                    HtmlEnd::Mark(marks) if ends_html(line, marks) => Block::Between,
+                    end => Block::Html(end),
+                };
                 continue;
             }
-            if in_list {
-                continue; // a paragraph of the item that goes on without indentation
+            if first == '>' {
+                let said = line.trim_start_matches(['>', ' ', '\t']);
+                block = Block::Quote { open: !(said.trim().is_empty() || is_heading(said) || is_rule(said) || fence_of(said, 0).is_some()) };
+                continue;
+            }
+            if lazy {
+                continue;
             }
             let inline = match block {
                 Block::Paragraph(i) => i,
-                _ => Inline::default(),
+                _ => Inline { whole: first == '<', ..Default::default() },
             };
             block = Block::Paragraph(self.sentences(line_at, line, inline));
         }
@@ -303,7 +443,8 @@ impl Scan<'_> {
                 continue;
             }
             let spaced = prev.is_some_and(char::is_whitespace);
-            if s.balanced() && ((s.ended && spaced && begins(c)) || (s.ended_wide && !closes(c) && !matches!(c, '。' | '！' | '？'))) {
+            let next = (s.ended && spaced && begins(c)) || (s.ended_wide && !closes(c) && !matches!(c, '。' | '！' | '？'));
+            if next && s.balanced() && !marks_a_block(c) {
                 self.offer(at + i);
             }
             match c {
@@ -359,7 +500,9 @@ impl Scan<'_> {
                         ']' => s.square = s.square.saturating_sub(1),
                         '(' => s.round += 1,
                         ')' => s.round = s.round.saturating_sub(1),
-                        '|' => s.pipes = true,
+                        '|' => s.whole = true,
+                        _ if s.said == Some(c) => s.said = None,
+                        _ if s.said.is_none() => s.said = quotation(c, prev),
                         _ => {}
                     }
                     // A quote opens a sentence as often as it closes one: only one right after the end closes it.
@@ -479,6 +622,41 @@ mod tests {
         // Numbered 1. 1. 1.: the renderer counts, so the list stays whole.
         check("1. on^e\n1. two\n1. three\n\nAfter.", "After.");
         check("  - on^e\n  - two\n    - nested", "  - two\n    - nested");
+    }
+
+    /// A line of ``` that is indented by more than three is code, not the end of it.
+    #[test]
+    fn an_indented_fence_in_code_does_not_close_it() {
+        check("```rust\nlet a^ = 1;\n    ```\n    let b. Two\n```\nAfter it. Good.", "After it. Good.");
+        check("- one^:\n  ```\n  a\n      ```\n  b. C\n  ```\n- two", "- two");
+    }
+
+    /// The end of a quotation in a block of its own reads as the writer's own words.
+    #[test]
+    fn a_quotation_is_not_cut_in_two() {
+        check("> They s^aid. More\nof the same. And more.\n\nAfter.", "After.");
+        check("> They s^aid. More\n    of the same.\n\nAfter.", "After.");
+        check("> They s^aid.\n>\nAfter it.", "After it.");
+        check("He sa^id \"it is. Broken. Now\" to us. We agreed.", "We agreed.");
+        check("He sa^id “It is. Broken” to us. We agreed.", "We agreed.");
+        check("Er sa^gte „Es ist. Kaputt“ dazu. Gut.", "Gut.");
+        check("「は^い。そうです。」次に進みます。", "次に進みます。");
+    }
+
+    #[test]
+    fn html_and_spans_and_tables_are_not_cut_in_two() {
+        check("<details>^\nOne. Two.\nThree.\n\nAfter.", "After.");
+        check("<!-- a^. B.\n\nC. -->\nAfter.", "After.");
+        check("Run `a^. B\nand. C` now. Next.", "Next.");
+        check("a^ | b. C\n--- | ---\nd | e. F\n\nAfter.", "After.");
+    }
+
+    /// At the start of a block these are marks, which are not shown.
+    #[test]
+    fn a_sentence_that_begins_like_a_block_stays() {
+        for sentence in ["# is a mark.", "#12 is next.", "> 5 is a lot.", "- 3 is less.", "+ is plus.", "* is a star.", "1. is one.", "~5 files.", "[x]: yes."] {
+            check(&format!("It is do^ne. {sentence} Next one."), "Next one.");
+        }
     }
 
     #[test]
