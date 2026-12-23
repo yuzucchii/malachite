@@ -634,8 +634,8 @@ pub(crate) fn last_finish(core: &Core, info: &AgentInfo, after: Option<MessageId
 // authored by the parent, with the parent's files attached, handed over by `deliver` (so the files reach the model)
 // and the child brought online first when it was turned off. An image child's requests wait in a per-child ledger
 // and are handed over one at a time, one version (variant) at a time: the child's answer to the request in hand is
-// recognised when it is created (the actor's current input, [`note_answer`]), its files are saved under the request's names, and when
-// every version is in, one report goes to the parent: as the tool's result when it waits (the report is then only
+// recognised when it is created (the actor's current input, [`note_answer`]), its files are saved under the request's
+// names, and when every version is in, one report goes to the parent: as the tool's result when it waits (the report is then only
 // shown in its room), else as a message that wakes it. A report that answers the parent's own request is not counted
 // against the forward limit (it cannot loop). Every change of the ledger is stored (`spawn.requests.<child>`, [`keep`]):
 // after a restart or a crash the requests go on where they were ([`restore_requests`], [`resume_requests`]). Only the
