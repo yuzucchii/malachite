@@ -117,7 +117,13 @@ impl DaemonEnv {
 
 #[async_trait::async_trait]
 impl AgentEnv for DaemonEnv {
-    fn emit(&self, event: Event) { self.core.publish(event); }
+    fn emit(&self, event: Event) {
+        if let Event::MessageCreated(m) = &event {
+            // An answer begins: what it is for is known now, while the turn that writes it has its input.
+            crate::spawn::note_answer(&self.core, m);
+        }
+        self.core.publish(event);
+    }
 
     async fn history(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<Vec<Message>> {
         self.check_category(ctx, room)?;
@@ -324,6 +330,7 @@ impl AgentEnv for DaemonEnv {
     async fn load_waiting(&self, ctx: &AgentCtx) -> Option<String> { crate::resume::load_waiting(&self.core, ctx.agent) }
     async fn load_requests(&self, ctx: &AgentCtx) -> Option<String> { crate::resume::load_requests(&self.core, ctx.agent) }
     async fn message_deleted(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.core.live_message(message).is_none() && matches!(self.core.store.get_message(message), Ok(None)) }
+    async fn request_withdrawn(&self, ctx: &AgentCtx, message: MessageId) -> bool { crate::resume::is_withdrawn(&self.core, ctx.agent, message) }
 
     async fn is_unrecorded(&self, ctx: &AgentCtx, rel: &str) -> bool {
         let (root, path, cat, branch) = (ctx.workdir.clone(), rel.to_string(), self.core.cat_rt(ctx.category), ctx.branch.clone());

@@ -10,6 +10,7 @@
 //! notice for people ([`notices`]), and the workflow engine reads there whether its report was taken ([`taken_at`]).
 //! What a chat agent was asked, and whether it finished it, is kept as `agent.<id>.asks` ([`save_requests`]), and what
 //! waits behind its running turn as `agent.<id>.waiting` ([`save_waiting`]): after a crash its agent does that too.
+//! Requests that were reported as not done are kept as `agent.<id>.withdrawn` ([`withdraw_request`]).
 
 use crate::core::Core;
 use mlc_protocol::usage::CUT_SHORT_NOTICE as CONTINUE;
@@ -181,29 +182,57 @@ pub(crate) fn load_waiting(core: &Core, agent: AgentId) -> Option<String> {
     core.store.get_setting(&waiting_key(agent)).ok().flatten()?.as_str().map(str::to_string)
 }
 
-/// After a crash: a message waited for `agent` that no turn has taken since.
+/// After a crash: a message waited for `agent` that no turn has taken since, or it was between two answers.
 fn left_waiting(core: &Core, agent: AgentId) -> bool {
     #[derive(Deserialize)]
     struct Waits {
         message: MessageId,
+    }
+    if load_requests(core, agent).is_some_and(|r| mlc_agent::was_going_on(&r)) {
+        return true;
     }
     let Some(waiting) = load_waiting(core, agent).and_then(|w| serde_json::from_str::<Vec<Waits>>(&w).ok()) else { return false };
     let taken = load_requests(core, agent).and_then(|r| serde_json::from_str::<Vec<serde_json::Value>>(&r).ok()).unwrap_or_default();
     waiting.iter().any(|w| !taken.iter().any(|a| a.get("message") == Some(&serde_json::json!(w.message))))
 }
 
-/// `agent`, which is off, does not do the request `message` that waited for it: whoever asked was told so.
+fn withdrawn_key(agent: AgentId) -> String { format!("agent.{agent}.withdrawn") }
+
+fn withdrawn(core: &Core, agent: AgentId) -> Vec<MessageId> {
+    core.store.get_setting(&withdrawn_key(agent)).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+/// Whoever sent `agent` the request `message` was told that it is not done: `agent` does not go on with it. It asks
+/// before each turn ([`is_withdrawn`]), so it does not matter whether it runs now.
 pub(crate) fn withdraw_request(core: &Core, agent: AgentId, message: MessageId) {
-    if let Some(left) = load_requests(core, agent).and_then(|r| mlc_agent::without_request(&r, message)) {
-        save_requests(core, agent, left);
+    let _one = NOTICES.lock();
+    let mut all = withdrawn(core, agent);
+    if all.contains(&message) {
+        return;
     }
+    all.push(message);
+    let old = all.len().saturating_sub(MAX_NOTICES);
+    all.drain(..old);
+    let stored = serde_json::to_value(&all).map_err(mlc_store::StoreError::from).and_then(|v| core.store.set_setting(&withdrawn_key(agent), &v));
+    if let Err(e) = stored {
+        tracing::warn!("agent {agent:?}: could not take back a request (it may still be done): {e}");
+    }
+}
+
+pub(crate) fn is_withdrawn(core: &Core, agent: AgentId, message: MessageId) -> bool { withdrawn(core, agent).contains(&message) }
+
+/// Would `agent`, which makes media, have anything to do if it were told to go on?
+pub(crate) fn has_unfinished(core: &Core, agent: AgentId) -> bool {
+    load_requests(core, agent).is_none_or(|r| mlc_agent::has_unfinished(&r, &withdrawn(core, agent)))
 }
 
 /// The conversation of `agent` was cleared.
 pub(crate) fn forget_requests(core: &Core, agent: AgentId) {
     save_waiting(core, agent, None);
-    if let Err(e) = core.store.delete_setting(&requests_key(agent)) {
-        tracing::debug!("forget what agent {agent:?} was asked: {e}");
+    for key in [requests_key(agent), withdrawn_key(agent)] {
+        if let Err(e) = core.store.delete_setting(&key) {
+            tracing::debug!("forget what agent {agent:?} was asked: {e}");
+        }
     }
 }
 

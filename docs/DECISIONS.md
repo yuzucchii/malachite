@@ -1828,11 +1828,14 @@ Taken while the parts were put together:
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
 403. **A request that was reported as not done is not done later, and a paused one keeps those behind it** (2026-12-22).
-     A request to an image agent that is given up (turned off, let go, failed, its conversation cleared) is taken back
-     from the hold and from what the agent was asked, so nothing is drawn and paid for after its parent was told. Whether
+     A request to an image agent that is given up (turned off, let go, stopped, its pause cancelled, its message deleted,
+     its conversation cleared) is taken back from the hold and from what the agent was asked, also when it was half done:
+     nothing is drawn and paid for after its parent was told, and its words and files do not go along with the next one.
+     The agent asks before each turn (`request_withdrawn`), so it does not matter whether it runs. What others asked stays. Whether
      an agent was turned off is decided once whoever stopped it is done, so a changed setting gives nothing up. A request
      that a hold refused waits behind the one the hold stopped and is done at the resume; after Cancel neither is.
-     Requests cut together are chosen one after the other, so that a second one sees what became of the first.
+     Requests cut together are done one after the other, each with a message of its own, so that a second one sees what
+     became of the first, whoever asked gets only what was made for it, and a failure of one takes no other with it.
 404. **A message brings a failed agent back** (2026-12-22, owner's ruling). An agent in error refused everything but
      `/agent on`, so messages to it were lost. Now a message from a person, or from an agent that may write to it, is
      delivered whatever runs the agent, and its next turn is the retry; without an actor (mlcd restarted) one is started.

@@ -52,6 +52,8 @@ pub struct FakeEnv {
     pub waiting: Mutex<Option<String>>,
     /// What `message_deleted` says yes to.
     pub deleted: Mutex<Vec<MessageId>>,
+    /// What `request_withdrawn` says yes to.
+    pub withdrawn: Mutex<Vec<MessageId>>,
     /// A limit holds the agent, as in the daemon ([`FakeHold`]).
     pub hold: Mutex<FakeHold>,
     /// Reading the room waits for this one, when a test sets it.
@@ -251,6 +253,7 @@ pub fn harness() -> Harness {
         requests: Mutex::new(None),
         waiting: Mutex::new(None),
         deleted: Mutex::new(vec![]),
+        withdrawn: Mutex::new(vec![]),
         hold: Default::default(),
         slow_room: Default::default(),
     });
@@ -454,6 +457,7 @@ impl AgentEnv for FakeEnv {
     }
     async fn load_requests(&self, _ctx: &AgentCtx) -> Option<String> { self.requests.lock().clone() }
     async fn message_deleted(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.deleted.lock().contains(&message) }
+    async fn request_withdrawn(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.withdrawn.lock().contains(&message) }
 
     // ── media in ──
     async fn attachment_media(&self, _ctx: &AgentCtx, a: &Attachment) -> Result<MediaInput> {

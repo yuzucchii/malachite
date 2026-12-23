@@ -205,12 +205,12 @@ pub(crate) fn goes_on(core: &Core, agent: AgentId) -> Option<Option<Duration>> {
     Some(hold.until_ms.filter(|_| hold.auto_resumes()).map(|t| Duration::from_millis(t.saturating_sub(now))))
 }
 
-/// Nobody waits for `messages` any more: the hold of `agent` does not hand them over when it ends, and (`paused`) the
-/// agent is not told to go on with the turn that stopped there. The hold itself stays. False: none of it waited.
-pub(crate) fn withdraw(core: &Core, agent: AgentId, messages: &[MessageId], paused: bool) -> bool {
+/// Nobody waits for `messages` any more: the hold of `agent` does not hand them over when it ends, and (`idle`: it has
+/// nothing else to go on with) it is not told to go on. The hold itself stays. False: none of it waited.
+pub(crate) fn withdraw(core: &Core, agent: AgentId, messages: &[MessageId], idle: bool) -> bool {
     let changed = {
         let mut g = inner(core);
-        let mut changed = paused && g.owed.remove(&agent);
+        let mut changed = idle && g.owed.remove(&agent);
         let mut drop_from = |list: &mut Vec<MessageId>| {
             let before = list.len();
             list.retain(|m| !messages.contains(m));
