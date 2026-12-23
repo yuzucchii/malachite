@@ -850,7 +850,7 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
         let used = last_used(core, info);
         // "When its agent stops": its task is over, or it is off.
         let over = || core.agent_rt(info.id).is_none() || core.mine(info.id).ended.load(Ordering::SeqCst);
-        let smallest = |language: &str| settings.policy(info.category, language).level == BuildLevel::Smallest;
+        let smallest = |language: &str| core.build_settings().policy(info.category, language).level == BuildLevel::Smallest;
         let now = Some((used, settings.clone()));
         let mine = core.mine(info.id);
         let restored = now_for.is_none() && mine.just_restored();
@@ -892,8 +892,9 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
         if core.is_shutting_down() {
             return Ok(kept);
         }
-        // Meanwhile somebody asked for it, or its agent worked again.
-        if now_for.is_none() && (core.mine(info.id).just_restored() || last_used(core, &info) != used) {
+        // Meanwhile somebody asked for it, its agent worked again, or the settings that made it due changed (they wake the
+        // next pass).
+        if now_for.is_none() && (core.mine(info.id).just_restored() || last_used(core, &info) != used || core.build_settings() != settings) {
             continue;
         }
         *core.builds.doing.lock() = Some(format!("compresses the {} build of {}", f.kind.language, info.spec.name));
