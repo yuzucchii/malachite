@@ -261,6 +261,27 @@ async fn what_cannot_be_read_is_not_committed_as_deleted() {
     assert_eq!(repo.list_files(&repo.head("agent/a").unwrap()).unwrap(), ["README.md", "new.txt", "src/lib.rs", "src/util"]);
 }
 
+/// Whoever was told that a workspace is closed (or put away) and opens it again gets one that works, not the old one in
+/// its last moment: an agent is turned on right after something looked through its files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_workspace_can_be_opened_at_once() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let (wd, gone) = (t.path().join("work/a"), t.path().join("gone"));
+    for n in 0..600 {
+        let ws = repo.workspace("main", &wd).await.unwrap();
+        assert!(ws.status().await.is_ok_and(|c| c.is_empty()), "round {n}");
+        if n % 2 == 0 {
+            ws.close().await.unwrap();
+        } else {
+            assert_eq!(ws.put_away(&gone, nothing_unsaved()).await.unwrap(), PutAway::Gone);
+            fs::remove_dir_all(&gone).unwrap();
+        }
+        assert!(ws.is_closed(), "round {n}");
+    }
+}
+
 fn nothing_unsaved() -> mlc_vcs::UnsavedIn { Box::new(|_, _| Vec::new()) }
 
 /// A working copy that was put away is laid out again from its branch, also when the daemon made its empty folder first,

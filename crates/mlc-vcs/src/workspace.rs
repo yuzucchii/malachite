@@ -442,6 +442,7 @@ async fn supervise(initial: ActorState, mut rx: mpsc::Receiver<Msg>, restarts: A
                     .unwrap_or_else(|e| Err(VcsError::Other(e.to_string()))),
                 None => Ok(()),
             };
+            stop_taking(&mut rx);
             let _ = reply.send(r);
             break;
         }
@@ -464,13 +465,15 @@ async fn supervise(initial: ActorState, mut rx: mpsc::Receiver<Msg>, restarts: A
             }
         };
         let handled = tokio::task::spawn_blocking(move || {
-            let here = st.handle(msg);
-            here.then_some(st)
+            let gone = st.handle(msg);
+            (st, gone)
         });
         match handled.await {
-            Ok(Some(st)) => state = Some(st),
-            Ok(None) => {
-                rx.close();
+            Ok((st, None)) => state = Some(st),
+            // There is nothing left to act on.
+            Ok((_, Some(reply))) => {
+                stop_taking(&mut rx);
+                let _ = reply.send(Ok(PutAway::Gone));
                 break;
             }
             Err(e) => {
@@ -484,6 +487,15 @@ async fn supervise(initial: ActorState, mut rx: mpsc::Receiver<Msg>, restarts: A
         let _ = tokio::task::spawn_blocking(move || s.persist()).await;
     }
     repo.inner.actors.remove_if(&workdir, |_, e| e.tx.upgrade().is_none());
+}
+
+/// From here on [`open`] starts a new actor instead of attaching to this one. Before the answer to whoever ended it: they
+/// may open it again at once.
+fn stop_taking(rx: &mut mpsc::Receiver<Msg>) {
+    rx.close();
+    while let Ok(late) = rx.try_recv() {
+        late.fail(VcsError::ActorClosed);
+    }
 }
 
 impl ActorState {
@@ -769,8 +781,8 @@ impl ActorState {
         Ok((working, changes))
     }
 
-    /// `false` once the working copy was put away: there is nothing left to act on.
-    fn handle(&mut self, msg: Msg) -> bool {
+    /// `Some`: the working copy was put away. The answer is the supervisor's to give, once it takes no more messages.
+    fn handle(&mut self, msg: Msg) -> Option<oneshot::Sender<Result<PutAway>>> {
         match msg {
             Msg::Status(r) => {
                 let _ = r.send(self.status(false));
@@ -798,16 +810,17 @@ impl ActorState {
             }
             Msg::PutAway { to, unsaved, reply } => {
                 let r = self.put_away(&to, &unsaved);
-                let here = !matches!(r, Ok(PutAway::Gone));
+                if matches!(r, Ok(PutAway::Gone)) {
+                    return Some(reply);
+                }
                 let _ = reply.send(r);
-                return here;
             }
             Msg::Panic(_r) => panic!("injected workspace actor panic"),
             Msg::Close(r) => {
                 let _ = r.send(self.persist());
             }
         }
-        true
+        None
     }
 
     fn put_away(&mut self, to: &Path, unsaved: &UnsavedIn) -> Result<PutAway> {
