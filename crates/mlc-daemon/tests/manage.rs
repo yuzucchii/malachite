@@ -750,6 +750,14 @@ async fn work_that_cannot_be_saved_is_kept() {
         let o = tool(&c, x.id, "commit", json!({"message": "more"})).await;
         assert!(o.is_error, "{o:?}");
     }
+    // What was installed in it is compressed.
+    std::fs::write(ann.workdir.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(ann.workdir.join("package.json"), "{}").unwrap();
+    let installed = "a line of a package\n".repeat(600_000);
+    std::fs::create_dir_all(ann.workdir.join("node_modules/pkg")).unwrap();
+    std::fs::write(ann.workdir.join("node_modules/pkg/index.js"), &installed).unwrap();
+    let said = c.call(Request::Builds(mlc_protocol::buildstore::BuildsRequest::Compress { agent: None })).await.unwrap();
+    assert!(!ann.workdir.join("node_modules").exists(), "{said:?}");
     let kept_dir = daemon.data_dir().join("categories").join(cat.id.to_string()).join("kept");
     let kept_of = |name: &str| -> Vec<PathBuf> {
         let prefix = format!("{name}-");
@@ -767,6 +775,7 @@ async fn work_that_cannot_be_saved_is_kept() {
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(read(kept[0].join("notes.txt")), "ann\n");
     assert_eq!(read(kept[0].join("draft.txt")), "half done\n");
+    assert!(read(kept[0].join("node_modules/pkg/index.js")) == installed, "what was compressed is kept too");
     let notice = history(&c, ann.room).await.into_iter().rev().find(|m| m.author == Author::System).expect("a notice");
     let text = notice.text();
     assert!(text.contains("@ann") && text.contains("could not be saved") && text.contains("waiting for a merge decision"), "{text}");

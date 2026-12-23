@@ -318,7 +318,7 @@ impl Presets {
     ///
     /// Of several answers a finished result goes first, then a name with what is inside, then a name, then any name, then
     /// the order of the presets. Two tools may share a folder (Maven's and cargo's `target`): what is finished for one of
-    /// them is finished.
+    /// them is finished, and what one of them puts there nobody else did.
     pub fn what_is(&self, project: &str, path: &str, has: &dyn Fn(&str, &str) -> bool) -> Option<Kind> {
         let rank = |k: &Kind| match k.is {
             Is::Result => 0,
@@ -330,7 +330,7 @@ impl Presets {
         let (first, others) = all.split_first()?;
         let mut kind = (*first).clone();
         for k in others {
-            for (all, more) in [(&mut kind.results, &k.results), (&mut kind.programs, &k.programs)] {
+            for (all, more) in [(&mut kind.results, &k.results), (&mut kind.programs, &k.programs), (&mut kind.only, &k.only)] {
                 let new: Vec<String> = more.iter().filter(|m| !all.contains(m)).cloned().collect();
                 all.extend(new);
             }

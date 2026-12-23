@@ -523,12 +523,17 @@ pub(crate) async fn rest(core: &Arc<Core>, ctx: &AgentCtx) {
     core.builds.look_again();
 }
 
-/// The agent goes for good: its builds, packed or not, and their results. (Its working copy is the caller's.)
-pub(crate) async fn forget(core: &Arc<Core>, ctx: &AgentCtx) {
+/// The agent goes for good: its builds, packed or not, and their results. (Its working copy is the caller's.) `kept`: its
+/// working copy stays, so what of it is packed is unpacked first. The answer: what could not be, and stays in the store for
+/// this place.
+pub(crate) async fn forget(core: &Arc<Core>, ctx: &AgentCtx, kept: bool) -> Vec<PathBuf> {
+    if kept && let Err(e) = reach_all(core, ctx, &ctx.workdir).await {
+        tracing::warn!("the builds of {} in its kept working copy: {e:#}", ctx.name);
+    }
     delete_cargo(core, ctx).await;
     let mine = core.mine(ctx.agent);
     let _alone = mine.gate.clone().write_owned().await;
-    let folders: Vec<PathBuf> = mine.packed.lock().drain().collect();
+    let (still, folders): (Vec<PathBuf>, Vec<PathBuf>) = mine.packed.lock().drain().partition(|f| kept && f.starts_with(&ctx.workdir));
     if let Some(store) = core.build_store() {
         let _ = blocking(move || {
             for f in folders {
@@ -544,6 +549,7 @@ pub(crate) async fn forget(core: &Arc<Core>, ctx: &AgentCtx) {
     core.builds.agents.lock().remove(&ctx.agent);
     core.learner().forget_owner(&ctx.agent.to_string()).unwrap_or_else(|e| tracing::warn!("what was learned about builds: {e}"));
     core.builds.look_again();
+    still
 }
 
 /// A project was deleted with everything in its folder: nobody unpacks its builds any more.

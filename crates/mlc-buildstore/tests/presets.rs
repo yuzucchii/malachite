@@ -222,6 +222,20 @@ fn a_folder_is_deleted_only_with_what_it_is_made_from_beside_it() {
     }
 }
 
+/// What a tool does not put into its folder somebody else did.
+#[test]
+fn a_build_with_something_of_somebody_else_in_it_is_not_deleted() {
+    for (project, build, foreign) in [("Cargo.toml", "target/debug/a target/x86_64-apple-darwin/debug/a", "target/src/mine.rs"), ("go.mod", "vendor/modules.txt vendor/example.org/x/x.go", "vendor/patched/mine.go"), ("pom.xml Cargo.toml", "target/classes/a.class target/debug/a", "target/notes/a.md")] {
+        let t = tempfile::tempdir().unwrap();
+        lay(t.path(), project);
+        lay(t.path(), build);
+        let is = || found(t.path(), Presets::shipped()).iter().map(|(f, k)| k.deletable(&t.path().join(f))).collect::<Vec<_>>();
+        assert_eq!(is(), [true], "{build}");
+        lay(t.path(), foreign);
+        assert_eq!(is(), [false], "{foreign}");
+    }
+}
+
 /// Put `folder` into the store, without its parts for speed.
 fn put_away(store: &Store, folder: &Path, kind: &Kind) {
     let job = Job { folder, owner: "a", project: "p", language: &kind.language, level: 1, leave_out: &kind.speed, again: true, threads: 2, used_ms: 0 };
@@ -301,9 +315,9 @@ fn what_is_finished_stays_when_its_build_goes() {
         (
             "Art somebody put into a build",
             "Cargo.toml",
-            "target/debug/deps/a.rlib target/renders/final.PNG target/renders/sheet/01.webp target/voice.wav target/renders/list.json",
+            "target/debug/deps/a.rlib target/debug/renders/final.PNG target/debug/renders/sheet/01.webp target/tmp/voice.wav target/debug/renders/list.json",
             "",
-            "target/renders/final.PNG target/renders/sheet/01.webp target/voice.wav",
+            "target/debug/renders/final.PNG target/debug/renders/sheet/01.webp target/tmp/voice.wav",
         ),
         ("Godot's passwords", "project.godot", ".godot/export_credentials.cfg .godot/imported/a.ctex", "", ".godot/export_credentials.cfg"),
     ] {

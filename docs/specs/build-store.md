@@ -57,7 +57,7 @@ Whatever a preset says, a folder is no build when the version history has or wou
 (`mlc_vcs::recorded_in`, `Repo::list_files`). A folder that is a result for one preset is one for all; then what is
 inside it says more than its name, and a name more than any name (`*`). Where several fit equally (a `target` of Cargo and Maven), the
 results of all of them stay. Pictures, sound, films, models and printed pages in a build stay like its results, whatever the preset says
-(`kinds::WORKS`): nobody can tell which of them a tool made and which an agent put there. A packed folder is asked about in the same way, with the names its pack has. Every shipped preset has a made-up project in `tests/presets.rs`, sources with the names of builds included.
+(`kinds::WORKS`): nobody can tell which of them a tool made and which an agent put there. What a tool does not put into its folder somebody else did: with such a name directly in it (`only`: cargo's and Maven's `target`, Go's `vendor`) a build is packed and never deleted. A packed folder is asked about in the same way, with the names its pack has. Every shipped preset has a made-up project in `tests/presets.rs`, sources with the names of builds included.
 `tests/tools.rs` tries the ones whose tools are here: build, pack, unpack, nothing to do again, delete, build again.
 
 This is the only place that says which folders are builds. `Presets::what_is(project, path, has)` answers for one folder from names
@@ -111,6 +111,9 @@ beside it, one file after the other; where a file has the name of a folder, both
 link, the pack waits. Unpacking begins only with room for what the files take on the disk (by blocks, not by length)
 and 256 MB more. Packing asks for the length of the files and 1 GB: that is more than their pieces need, as small files share frames.
 A folder that cannot be moved away (its parent may not be written) is no pack: it stays, and `mlcd` tries again when it was used.
+
+When an agent is removed its packs go with its working copy. Where that is kept, because its work could not be saved, the packed
+folders in it are unpacked first; one that cannot be stays in the store, and the notice names it.
 
 **A crash at any moment leaves the folder or its pack whole.** A folder that was on its way out goes back to its place when the store
 opens; one that was filled in part is filled further the next time. An unpacked folder keeps its pack until its files are on the disk itself (`sync_volume_np`); if the

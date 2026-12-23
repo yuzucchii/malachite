@@ -87,17 +87,24 @@ pub(crate) struct KeptWork {
     pub error: String,
     /// Where the files are now.
     pub path: PathBuf,
+    /// Folders in it that are compressed and could not be restored: they are in the build store.
+    pub packed: Vec<PathBuf>,
 }
 
 impl KeptWork {
     /// The system notice that tells the person.
     pub fn notice(&self, agent_name: &str) -> String {
-        format!(
+        let mut text = format!(
             "The uncommitted work of {} could not be saved to its branch ({}). Its files were kept at {}.",
             crate::routing::at_name(agent_name),
             self.error,
             self.path.display()
-        )
+        );
+        if !self.packed.is_empty() {
+            let folders: Vec<String> = self.packed.iter().map(|p| p.display().to_string()).collect();
+            text += &format!(" These folders in it could not be restored and are still compressed in Malachite's data: {}.", folders.join(", "));
+        }
+        text
     }
 }
 
@@ -563,7 +570,7 @@ impl Core {
             }
         };
         self.release_task_dirs(&AgentCtx::from_info(info)).await;
-        crate::builds::forget(self, &AgentCtx::from_info(info)).await;
+        let packed = crate::builds::forget(self, &AgentCtx::from_info(info), unsaved.is_some()).await;
         // An ADK agent's session store (gemini.md §9) goes with the agent; nothing there is the person's work.
         let adk_state = crate::adk::paths(&self.cfg).agent_state(&info.id.to_string());
         let _ = blocking(move || {
@@ -576,7 +583,8 @@ impl Core {
         })
         .await;
         if let Some(error) = unsaved {
-            let path = self.keep_workdir(info).await;
+            // What is still packed belongs to this place.
+            let path = if packed.is_empty() { self.keep_workdir(info).await } else { info.workdir.clone() };
             tracing::warn!(
                 "the uncommitted work of agent {} ({:?}) on {} could not be saved ({error}); its files were kept at {}",
                 info.spec.name,
@@ -584,7 +592,7 @@ impl Core {
                 info.branch,
                 path.display()
             );
-            return Some(KeptWork { error, path });
+            return Some(KeptWork { error, path, packed });
         }
         let dir = info.workdir.clone();
         let _ = blocking(move || {

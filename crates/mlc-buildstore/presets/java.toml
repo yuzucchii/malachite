@@ -17,6 +17,7 @@ is = "build"
 beside = ["pom.xml"]
 results = ["*.jar", "*.war", "*.ear"]
 again = "mvn package builds it again"
+only = ["classes", "test-classes", "generated-*", "maven-*", "surefire*", "failsafe*", "antrun", "site", "apidocs", "javadoc*", "jacoco*", "quarkus*", "native*", "*.jar", "*.war", "*.ear", "*.original"]
 
 [[folder]]
 path = "build"

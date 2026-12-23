@@ -279,6 +279,20 @@ async fn finished_results_in_a_build_stay() {
     d.daemon.shutdown().await;
 }
 
+/// What cargo does not put into its folder somebody else did: the list does not offer what the cleaning would leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_folder_with_something_else_in_it_is_not_offered() {
+    let d = Demo::new().await;
+    let a = d.agent("a", "custom:mock").await;
+    let room = d.data().join(format!("categories/{}/target/{}", d.cat.id, a.id));
+    fill(&room.join("debug/x"), 2 * MB);
+    assert_eq!(d.plan(&[CleanWhat::Builds]).await.items.len(), 1);
+    fill(&room.join("notes/mine.md"), MB);
+    let plan = d.plan(&[CleanWhat::Builds]).await;
+    assert!(plan.items.is_empty() && plan.kept.iter().any(|k| k.path == room), "{plan:?}");
+    d.daemon.shutdown().await;
+}
+
 /// Compressed builds have a control of their own (docs/specs/build-store.md): the list says where, and takes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compressed_builds_are_named_and_stay() {
@@ -594,7 +608,7 @@ async fn by_itself_only_when_space_is_short_and_agents_rest() {
     let mut d = Demo::on(mac.clone()).await;
     let (rested, fresh) = (d.agent("rested", "custom:mock").await, d.agent("fresh", "custom:mock").await);
     for a in [&rested, &fresh] {
-        fill(&a.workdir.join("target/app"), 2 * MB);
+        fill(&a.workdir.join("target/debug/app"), 2 * MB);
     }
     // It last worked four days ago; mlcd reads that when it starts.
     let then = now_ms() - 4 * 24 * 3_600_000;
@@ -605,7 +619,7 @@ async fn by_itself_only_when_space_is_short_and_agents_rest() {
     let core = &d.daemon.core;
     core.store.set_agent_active(rested.id, then).unwrap();
 
-    let there = || [&rested, &fresh].map(|a| a.workdir.join("target/app").exists());
+    let there = || [&rested, &fresh].map(|a| a.workdir.join("target/debug/app").exists());
     let auto = |on: bool| core.store.set_setting(mlc_protocol::storage::settings::AUTO, &serde_json::json!(on)).unwrap();
     auto(true);
     clean::by_itself(core).await;

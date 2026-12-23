@@ -19,6 +19,8 @@ speed = ["*/incremental", "*/*/incremental"]
 programs = ["*/*", "*/debug/*", "*/release/*", "*/examples/*"]
 results = ["*/*.a", "*/*.wasm", "*/*/*.a", "*/*/*.wasm", "*/bundle/**", "*/*/bundle/**", "package/*.crate"]
 again = "cargo builds it again"
+# A profile of the project's own may have any name: then its build is compressed and never deleted.
+only = ["debug", "release*", "dist", "profiling", "*-*-*", "doc", "package", "tmp", "build", "nextest", "criterion", "llvm-cov-target", "miri", "rust-analyzer", "flycheck*", "semver-checks", "tests", "bundle", "wix", "debian", "dx", ".*", "CACHEDIR.TAG"]
 
 [[folder]]
 path = "target"
@@ -29,6 +31,8 @@ speed = ["*/incremental", "*/*/incremental"]
 programs = ["*/*", "*/debug/*", "*/release/*", "*/examples/*"]
 results = ["*/*.a", "*/*.wasm", "*/*/*.a", "*/*/*.wasm", "*/bundle/**", "*/*/bundle/**", "package/*.crate"]
 again = "cargo builds it again"
+# A profile of the project's own may have any name: then its build is compressed and never deleted.
+only = ["debug", "release*", "dist", "profiling", "*-*-*", "doc", "package", "tmp", "build", "nextest", "criterion", "llvm-cov-target", "miri", "rust-analyzer", "flycheck*", "semver-checks", "tests", "bundle", "wix", "debian", "dx", ".*", "CACHEDIR.TAG"]
 
 [[setting]]
 name = "CARGO_INCREMENTAL"

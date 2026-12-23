@@ -144,7 +144,7 @@ fn judge(known: &Known, data: &Path, tools: &mut [Tool], before: &[Tool]) {
     let mut by_copy: HashMap<(CategoryId, AgentId), Vec<&mut Tool>> = HashMap::new();
     for t in tools {
         let copy = data.join(format!("categories/{}/work/{}", t.category, t.agent));
-        let kind = if t.room { known.presets.cargo().cloned() } else { known.made_again(&copy, &t.category.to_string(), &t.agent.to_string(), &t.name) };
+        let kind = if t.room { known.presets.cargo().filter(|k| k.deletable(&data.join(&t.path))).cloned() } else { known.made_again(&copy, &t.category.to_string(), &t.agent.to_string(), &t.name) };
         let Some(kind) = kind else { continue };
         t.again = kind.again.as_deref().map(sentence);
         // Every file in it is asked for, so only when something changed.

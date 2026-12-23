@@ -11,6 +11,7 @@ path = "vendor"
 is = "dependencies"
 inside = ["modules.txt"]
 again = "go mod vendor fetches it again"
+only = ["modules.txt", "*.*"]
 
 [[cache]]
 name = "build cache"
