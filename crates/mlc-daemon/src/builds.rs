@@ -1307,7 +1307,7 @@ mod tests {
         let packages = [PathBuf::from("/x/work/a/web/node_modules")];
         let packed = HashSet::from([PathBuf::from("/x/target/01ABC"), packages[0].clone()]);
         let work = Path::new("/x/work/a");
-        let needs = |c: &str, cwd: Option<&Path>| needs(c, cwd, work, &packed);
+        let needs = |c: &str, cwd: Option<&Path>| needs(c, cwd, work, &packed, &shared::named(c, cwd.unwrap_or(work)).paths);
         for (c, cwd) in [("ls web", Some("")), ("ls -la ./web/ src", Some("")), ("ls", Some("web")), ("cat a && ls ..", Some("web/src")), ("cd web && ls", Some("")), ("ls \"$X\"", Some("")), ("ls we?", Some("")), ("ls", None), ("ls /x/work/a/web", None)] {
             assert_eq!(needs(c, cwd.map(|d| work.join(d)).as_deref()), packages, "{c}");
         }
