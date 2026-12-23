@@ -21,6 +21,8 @@ pub struct WorkflowsState {
     pub list: Vec<WorkflowStatus>,
     /// `ListWorkflows` was answered at least once on this connection.
     pub loaded: bool,
+    /// Moves with every change of the list ([`StoreState::meta_revision`] does not: a swarm reports often).
+    pub revision: u64,
 }
 
 impl StoreState {
@@ -32,7 +34,7 @@ impl StoreState {
         }
         self.workflows.list = list;
         self.workflows.loaded = true;
-        self.touch();
+        self.workflows_changed();
         true
     }
 
@@ -46,8 +48,13 @@ impl StoreState {
                 sort_and_trim(&mut self.workflows.list);
             }
         }
-        self.touch();
+        self.workflows_changed();
         true
+    }
+
+    fn workflows_changed(&mut self) {
+        self.workflows.revision += 1;
+        self.touch();
     }
 
     pub fn workflow(&self, id: &str) -> Option<&WorkflowStatus> { self.workflows.list.iter().find(|w| w.id == id) }
@@ -159,6 +166,7 @@ mod tests {
         let ids: Vec<_> = s.workflows.list.iter().map(|w| w.id.as_str()).collect();
         assert_eq!(ids, ["wf_b", "wf_a"]);
         assert_eq!(s.workflow("wf_a").unwrap().state, WorkflowState::Done);
+        assert_eq!(s.workflows.revision, 3, "one step per change");
     }
 
     #[test]

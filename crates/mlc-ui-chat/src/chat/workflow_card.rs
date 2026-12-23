@@ -65,6 +65,8 @@ pub(super) struct WorkflowUi {
     steering: bool,
     /// The clock runs.
     ticking: bool,
+    /// `WorkflowsState::revision` last seen, and whether this chat showed anything of a workflow then.
+    seen: (u64, bool),
 }
 
 struct Deciding {
@@ -81,7 +83,7 @@ impl WorkflowUi {
         if self.shown.as_ref().is_some_and(|(a, w)| *a == agent && w == id) {
             return;
         }
-        *self = Self { shown: Some((agent, id.to_string())), open: self.open, ticking: self.ticking, ..Default::default() };
+        *self = Self { shown: Some((agent, id.to_string())), open: self.open, ticking: self.ticking, seen: self.seen, ..Default::default() };
     }
 
     fn unfolded(&self, key: &str, by_itself: bool) -> bool { self.folds.get(key).copied().unwrap_or(by_itself) }
@@ -126,6 +128,19 @@ fn act_slug(act: Act) -> &'static str {
 fn ticks(w: &WorkflowStatus) -> bool { w.state != WorkflowState::Failed && (w.state.is_finished() || w.paused.is_none()) }
 
 impl ChatWidget {
+    /// Whether a workflow changed that this chat shows, or showed until now. The clock alone does not draw it: it stands
+    /// still while the workflow is paused. `other`: the room or its agent may be another one than at the last look.
+    pub(super) fn sync_workflow(&mut self, other: bool, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        let (revision, showed) = self.workflow.seen;
+        if s.workflows.revision == revision && !other {
+            return false;
+        }
+        let shows = self.agent(cx).is_some_and(|a| self.workflow.shown.as_ref().is_some_and(|(of, _)| *of == a.id) || s.running_workflow(a.id).is_some() || s.works_for(a.id).is_some());
+        self.workflow.seen = (s.workflows.revision, shows);
+        shows || showed
+    }
+
     /// The workflow to show in this room: the one its agent runs, or the one that ended here a moment ago.
     fn shown_workflow(&mut self, now: Millis, cx: &App) -> Option<WorkflowStatus> {
         let Some(agent) = self.agent(cx).map(|a| a.id) else {

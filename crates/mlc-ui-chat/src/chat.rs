@@ -58,6 +58,8 @@ mod fire_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
+mod workflow_tests;
+#[cfg(test)]
 mod scroll_tests;
 // Status and the Chat / Trajectory toggle, shown in the dock's tab strip.
 mod toolbar;
@@ -429,6 +431,7 @@ impl ChatWidget {
             self.refresh_placeholder(cx);
         }
         let queue_changed = self.sync_queue(cx);
+        let workflow_changed = self.sync_workflow(meta_changed || room_changed, cx);
         if meta_changed && !room_changed {
             // The empty transcript shows the channel's topic.
             if let Some(ix) = self.rows.iter().position(|r| matches!(r.kind, RowKind::Empty)) {
@@ -442,7 +445,7 @@ impl ChatWidget {
             self.sync_cards(cx);
         }
         if !room_changed && self.synced_room_rev == Some(room_rev) {
-            return meta_changed || queue_changed;
+            return meta_changed || queue_changed || workflow_changed;
         }
         self.synced_room_rev = Some(room_rev);
 
