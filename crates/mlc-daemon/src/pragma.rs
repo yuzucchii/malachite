@@ -13,7 +13,7 @@ use mlc_protocol::tuning::settings;
 use mlc_protocol::*;
 
 /// Agents may spawn agents here (`agents.spawn.enabled`, and a depth of at least 1).
-fn spawn_on(core: &Core) -> bool {
+pub(crate) fn spawn_on(core: &Core) -> bool {
     let l = crate::tuning::spawn_limits(core);
     l.enabled && l.max_depth > 0
 }

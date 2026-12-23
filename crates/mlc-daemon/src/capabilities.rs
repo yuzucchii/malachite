@@ -383,7 +383,7 @@ fn base_services(core: &Core) -> HarnessServices {
         // The headless shell of the chat loop's sandboxed `bash` (mlc-policy `browsers`); [`route_services`] takes it
         // away where there is no such shell.
         browser: true,
-        spawn: crate::tuning::spawn_limits(core).enabled,
+        spawn: crate::pragma::spawn_on(core),
         ..Default::default()
     }
 }
@@ -1080,5 +1080,8 @@ mod tests {
         assert!(!s.file_text);
         assert_eq!(s.web_search.as_deref(), Some("Firecrawl"));
         assert!(!s.spawn);
+        f.set(settings::SPAWN_ENABLED, json!(true));
+        f.set(settings::SPAWN_MAX_DEPTH, json!(0));
+        assert!(!services(&f.core).await.spawn, "nobody may start an agent below itself");
     }
 }

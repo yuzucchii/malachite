@@ -49,6 +49,8 @@
 mod assist;
 // The effort slider and the question before Pragma.
 mod effort;
+#[cfg(test)]
+mod effort_tests;
 // Popups that hang from the box or from a button in it.
 mod hang;
 mod picker;
@@ -368,7 +370,7 @@ impl Compose {
         // Saved prompts and "show next steps" change only on a person's action.
         subs.push(cx.observe_global::<assist::Library>(|_, cx| cx.notify()));
         // Usage and capabilities move revisions the chat's own sync does not follow (a window's label, a cap, the
-        // helpers): redraw when something shown depends on them.
+        // helpers, spawning): redraw when something shown depends on them.
         if let Some(store) = AppStore::try_global(cx) {
             subs.push(cx.observe(&store, |this: &mut ChatWidget, store, cx| {
                 let s = store.read(cx);
@@ -380,11 +382,13 @@ impl Compose {
                     return;
                 }
                 this.compose.hold.seen = Some(seen);
+                let spawning = s.spawn_on();
+                let turned = std::mem::replace(&mut this.compose.effort.spawn_on, spawning) != spawning;
                 // The editor goes with the hold it was opened for.
                 if this.compose.hold.editor.as_ref().is_some_and(|e| !s.is_held(e.agent)) {
                     this.compose.hold.editor = None;
                 }
-                if held || was_held || !this.assist.attachments.is_empty() {
+                if held || was_held || turned || !this.assist.attachments.is_empty() {
                     cx.notify();
                 }
             }));

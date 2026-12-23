@@ -8,6 +8,8 @@
 //!   ([`StoreState::pragma_terms`]). Only its button switches Pragma on; anything else leaves the effort as it was.
 //! * The picker's effort rows go through the same [`ChatWidget::choose_effort`].
 
+use std::collections::HashMap;
+
 use gpui::{ClickEvent, FocusHandle, MouseButton};
 use mlc_protocol::pragma::{self, is_pragma};
 use mlc_protocol::reasoning::ReasoningCaps;
@@ -24,13 +26,23 @@ pub(super) struct EffortUi {
     asking: Option<AgentId>,
     /// "Don't ask again" is ticked (it counts only with "Turn on Pragma").
     dont_ask: bool,
-    /// The change the daemon has not answered yet: agent, number of the change, the effort asked for.
-    pending: Option<(AgentId, u64, Option<String>)>,
+    /// The newest change of each agent that the daemon has not answered yet.
+    pending: HashMap<AgentId, Change>,
     changes: u64,
+    /// `AppStore::spawn_on` last seen: Pragma is closed while it is off.
+    pub(super) spawn_on: Option<bool>,
     /// Where the slider or the chip is in this frame: the popover hangs from it.
     pub(super) anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Cancel of the question, else the chip's panel.
     focus: FocusHandle,
+}
+
+/// An effort that was chosen and is not in force yet.
+struct Change {
+    number: u64,
+    effort: Option<String>,
+    /// The keyboard may only be passing it: it is not sent before [`KEYS_REST`] is over, and never once something else is chosen.
+    resting: bool,
 }
 
 /// How long the keyboard rests on a level before it is stored: the arrows pass through the levels between.
@@ -38,7 +50,7 @@ const KEYS_REST: std::time::Duration = std::time::Duration::from_millis(400);
 
 impl EffortUi {
     pub(super) fn new(cx: &mut Context<ChatWidget>) -> Self {
-        Self { open: false, asking: None, dont_ask: false, pending: None, changes: 0, anchor: Default::default(), focus: cx.focus_handle().tab_stop(true) }
+        Self { open: false, asking: None, dont_ask: false, pending: HashMap::new(), changes: 0, spawn_on: None, anchor: Default::default(), focus: cx.focus_handle().tab_stop(true) }
     }
 
     /// The chip's slider or the question is shown.
@@ -130,9 +142,9 @@ pub(super) fn flame() -> Div { icon(icons::channel_icon(Some("fire"))) }
 impl ChatWidget {
     /// The stored effort of `a`, or the one on its way to the daemon.
     pub(super) fn effort_of<'a>(&'a self, a: &'a AgentInfo) -> Option<&'a str> {
-        match &self.compose.effort.pending {
-            Some((id, _, effort)) if *id == a.id => effort.as_deref(),
-            _ => a.spec.reasoning_effort.as_deref(),
+        match self.compose.effort.pending.get(&a.id) {
+            Some(change) => change.effort.as_deref(),
+            None => a.spec.reasoning_effort.as_deref(),
         }
     }
 
@@ -271,7 +283,11 @@ impl ChatWidget {
     /// The person chose an effort for agent `id`, on the slider or in the picker. Pragma is not switched on here while
     /// the owner wants to be asked: that opens the question at the slider.
     pub(super) fn choose_effort(&mut self, id: AgentId, effort: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
-        self.compose.effort.asking = None;
+        let ui = &mut self.compose.effort;
+        ui.asking = None;
+        if ui.pending.get(&id).is_some_and(|c| c.resting) {
+            ui.pending.remove(&id);
+        }
         if is_pragma(effort.as_deref()) {
             let s = self.store.read(cx);
             let Some(a) = s.agents.get(&id) else { return };
@@ -325,22 +341,23 @@ impl ChatWidget {
         let ui = &mut self.compose.effort;
         ui.changes += 1;
         let change = ui.changes;
-        ui.pending = Some((id, change, effort.clone()));
+        ui.pending.insert(id, Change { number: change, effort: effort.clone(), resting: rest });
         cx.spawn(async move |this, cx| {
             if rest {
                 cx.background_executor().timer(KEYS_REST).await;
             }
             let task = this.update(cx, |this, cx| {
-                // Another choice for the same agent came during the rest: that one is stored.
-                let passed = rest && this.compose.effort.pending.as_ref().is_some_and(|(a, n, _)| *a == id && *n != change);
-                (!passed).then(|| this.store.update(cx, |s, cx| s.set_effort(id, effort, cx)))
+                if rest {
+                    this.compose.effort.pending.get_mut(&id).filter(|c| c.number == change)?.resting = false;
+                }
+                Some(this.store.update(cx, |s, cx| s.set_effort(id, effort, cx)))
             });
             let Ok(Some(task)) = task else { return };
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
                 // A later change is still on its way: the thumb stays with that one.
-                if this.compose.effort.pending.as_ref().is_some_and(|(_, n, _)| *n == change) {
-                    this.compose.effort.pending = None;
+                if this.compose.effort.pending.get(&id).is_some_and(|c| c.number == change) {
+                    this.compose.effort.pending.remove(&id);
                 }
                 if let Err(e) = res {
                     this.error = Some(effort_error(&e));

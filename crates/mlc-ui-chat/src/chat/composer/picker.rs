@@ -405,10 +405,6 @@ pub(super) fn effort_section(caps: &ReasoningCaps, requested: Option<&str>) -> E
 
 /// The effort an agent takes along to model `m`: what the new model resolves its current choice to.
 fn carried_effort(m: &ModelInfo, current: Option<&str>) -> Option<String> {
-    // Pragma is the agent's level, not the model's: it stays, unless the new model cannot run a swarm.
-    if is_pragma(current) {
-        return m.caps.can_drive_agent().then(|| PRAGMA.to_owned());
-    }
     let caps = reasoning_of(m);
     if !caps.supported {
         return None;
@@ -907,7 +903,6 @@ impl ChatWidget {
         };
         let acc = account(&list, &m.provider, preferred).map(|a| a.id);
         let same = m.provider == agent.spec.provider && m.id == agent.spec.model;
-        let effort = if same { agent.spec.reasoning_effort.clone() } else { carried_effort(&m, self.effort_of(&agent)) };
         if same {
             // Only the account changes (a local preference).
             self.store.update(cx, |s, cx| s.assign_account(agent.id, acc, cx));
@@ -920,6 +915,10 @@ impl ChatWidget {
             cx.notify();
             return;
         }
+        // Pragma is the agent's level, not the model's: it is not part of the change. mlcd keeps it, or turns it off for a
+        // model that cannot run a swarm and says so in the room.
+        let current = self.effort_of(&agent);
+        let effort = (!is_pragma(current)).then(|| carried_effort(&m, current));
         self.configure(agent.id, m.provider, m.id, effort, Some(acc), cx);
     }
 
@@ -931,7 +930,7 @@ impl ChatWidget {
         id: AgentId,
         provider: ProviderId,
         model: String,
-        effort: Option<String>,
+        effort: Option<Option<String>>,
         account: Option<Option<usize>>,
         cx: &mut Context<Self>,
     ) {

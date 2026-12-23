@@ -383,6 +383,30 @@ fn search_finds_models_by_vendor_and_id_and_choosing_carries_the_effort(cx: &mut
     assert_eq!((drawn(vcx, "choose-model", 8), drawn(vcx, "model-group", 8)), (vec![1], vec![0]));
 }
 
+/// Pragma belongs to the agent, not to the model: a new model never changes it here. mlcd turns it off where it cannot work,
+/// and tells the room why.
+#[gpui::test]
+fn choosing_a_model_leaves_pragma_to_mlcd(cx: &mut TestAppContext) {
+    let mut text_only = gateway("z-ai/glm-text", "GLM Text", &["low", "high"]);
+    text_only.caps.tools = Some(false);
+    let (store, rec) = setup(cx, vec![atlas_model(reasoning(false, None, &["low", "high"], None)), text_only, gateway("z-ai/glm-5.2", "GLM 5.2", &["low", "high"])], Vec::new());
+    let atlas = atlas(&store, cx);
+    let on = AgentPatch { reasoning_effort: Some(Some("pragma".into())), ..Default::default() };
+    rec.mock.handle(Request::UpdateAgent { id: atlas.id, patch: on }).unwrap();
+    let (_chat, vcx) = open(cx, &store);
+    for (query, model) in [("glm text", "z-ai/glm-text"), ("glm 5.2", "z-ai/glm-5.2")] {
+        picker(vcx);
+        vcx.simulate_input(query);
+        let rows = drawn(vcx, "choose-model", 8);
+        click(vcx, leak(format!("choose-model-{}", rows[0])));
+        assert_eq!(
+            rec.updates(),
+            [(atlas.id, AgentPatch { provider: Some(ProviderId::OpenRouter), model: Some(model.into()), ..Default::default() })],
+            "{model}"
+        );
+    }
+}
+
 /// A section is a stop of the keyboard cursor while closed: Down reaches its header, Enter opens it, Down and
 /// Enter then choose a model of it.
 #[gpui::test]

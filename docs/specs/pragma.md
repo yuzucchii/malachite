@@ -308,7 +308,8 @@ Additive fields: `WorkflowStatus {waiting, worker_model, max_parallel, notes}`, 
 
 Stops: `mlc_protocol::pragma::effort_stops(&reasoning_of(model), stored, state.can_pragma())`; what a stop stores:
 `pragma::stored_effort(&caps, value)`; `EffortStop::fire("Pragma")` for the last one, `.blocked(state.pragma_block(agent)
-.map(Block::reason))`.
+.map(Block::reason))`. `AppStore::pragma_block` also knows whether spawning is on (`HarnessServices::spawn`), so the stop is
+closed while it is off.
 
 | | |
 |---|---|
@@ -317,14 +318,14 @@ Stops: `mlc_protocol::pragma::effort_stops(&reasoning_of(model), stored, state.c
 | Off | the first stop where the model can be switched off; a switch-only model has Off, On; a model that does not reason has "Standard" |
 | Unnamed default | `selected(None)`: a hollow thumb at the start, tooltip "The model's own default" |
 | Drag | the thumb jumps from stop to stop; **one** `on_choose` when the button goes up on another stop. Nothing is sent while dragging |
-| Keys | left/down, right/up one stop, home/end the ends; the chat stores the last one 400 ms after the last key (Pragma asks at once) |
+| Keys | left/down, right/up one stop, home/end the ends; the chat stores the last one 400 ms after the last key (Pragma asks at once). A level that was only passed is never stored: any other choice, the question about Pragma included, drops it |
 | Click | on a stop or its label |
 | Screen reader | role slider, "Effort, High", value text; the reason of a blocked stop is read |
 | Store | `AppStore::set_effort(id, stored)`; until it answers the thumb shows the choice; a refusal (a busy agent) puts it back and shows the message where the picker's refusals go (`self.error`). Never dropped silently |
 | Busy agent | stays usable, like the picker: mlcd's sentence says to wait or stop the turn |
 | Disabled | not connected ("Not connected"), an mlcd without `UpdateAgent` ("Update mlcd to change this"), an ADK agent is changeable |
 | No `pragma.v1` | no Pragma stop |
-| Picker | its effort list gets "Pragma" as the last row (same question first); `EffortSection` and `carried_effort` keep `"pragma"` for a new model; `effort_text` says "Pragma" |
+| Picker | its effort list gets "Pragma" as the last row (same question first); `EffortSection` keeps `"pragma"`; a new model never changes it (§7); `effort_text` says "Pragma" |
 | Busy line | "thinking on Pragma" |
 
 ## 6. The fire (C)
@@ -364,7 +365,12 @@ uses the composer's `popover` and scrolls in a small window. With `ask` off Prag
 > To stop: Cancel on the running workflow in the chat. Moving the slider back starts no new swarms.
 
 (Line 2 by case: a preset says "the model chosen in Settings"; "It costs $0.6 in and $2.2 out per million tokens, billed
-to your API key."; "That model is free to use."; "Its price is not known here.")
+to your API key."; "That model is free to use."; "Its price is not known here." Line 3 on an API key: nothing is counted for
+a model without a price, unless OpenRouter says what each request cost. Then it does not promise a pause but says "What it
+costs on that model cannot be counted, so neither a budget nor a spend cap stops it.")
+
+The picker changes only the model of an agent on Pragma. mlcd keeps Pragma, or turns it off for a model that cannot call
+tools and says so in the room.
 
 Every other GUI place that can set Pragma (the picker, the dialogs that create and edit agents) shows the same terms before
 it stores it, unless `ask` is off or the agent already is on Pragma.

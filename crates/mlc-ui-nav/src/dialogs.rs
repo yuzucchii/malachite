@@ -1012,8 +1012,8 @@ trait AsksPragma: Sized + 'static {
     }
 }
 
-/// Agents may spawn agents here, when the daemon said (`None`: not known yet).
-fn spawn_on(cx: &App) -> Option<bool> { AppStore::global(cx).read(cx).harness_services().map(|s| s.spawn) }
+/// [`AppStore::spawn_on`].
+fn spawn_on(cx: &App) -> Option<bool> { AppStore::global(cx).read(cx).spawn_on() }
 
 /// The rows of the effort picker. Of them only Pragma has a detail that says why it cannot be chosen: it is greyed out then.
 fn effort_options(rows: Vec<(String, &'static str, Option<&'static str>)>) -> Vec<SelectOption> {

@@ -3,6 +3,7 @@
 
 use gpui::{Entity, Task, TestAppContext};
 use mlc_protocol::pragma::{Block, PragmaSettings};
+use mlc_protocol::tuning::settings;
 use mlc_protocol::*;
 use mlc_ui_state::*;
 use std::sync::Arc;
@@ -120,6 +121,12 @@ fn a_workflow_of_an_agent_on_pragma_is_followed_and_cancelled(cx: &mut TestAppCo
     let mut chord = atlas.clone();
     chord.spec.name = "chordinator".into();
     store.read_with(cx, |s, _| assert_eq!(s.pragma_block(&chord), Some(Block::Coordinator)));
+    // Spawning is switched off and on again in the settings.
+    for (on, block) in [(false, Some(Block::SpawnOff)), (true, None)] {
+        let t = store.update(cx, |s, cx| s.set_setting(settings::SPAWN_ENABLED.into(), on.into(), cx));
+        run(cx, t).unwrap();
+        pump(cx, &store, |s| s.pragma_block(&atlas) == block);
+    }
 
     // Not on Pragma: refused.
     let t = store.update(cx, |s, cx| s.start_workflow(atlas.category, atlas.id, spec(), cx));
@@ -164,6 +171,7 @@ fn the_terms_name_the_limits_the_model_and_who_pays(cx: &mut TestAppContext) {
         model("glm", ProviderId::OpenRouter, price(0.6, 2.2)),
         model("free", ProviderId::OpenRouter, price(0., 0.)),
         model("odd", ProviderId::OpenRouter, None),
+        model("odd", ProviderId::Xai, None),
         model("opus", ProviderId::ClaudeCode, price(5., 25.)),
     ];
     let line = |state: &StoreState, p: &ProviderId, m: &str| state.pragma_terms("Atlas", p, m).lines[1].clone();
@@ -179,6 +187,13 @@ fn the_terms_name_the_limits_the_model_and_who_pays(cx: &mut TestAppContext) {
     assert_eq!(line(&state, &ProviderId::OpenRouter, "glm"), "The agents run on GLM (OpenRouter), a copy of @atlas's own model. It costs $0.6 in and $2.2 out per million tokens, billed to your API key.");
     assert!(line(&state, &ProviderId::OpenRouter, "free").ends_with("That model is free to use."));
     assert!(line(&state, &ProviderId::OpenRouter, "odd").ends_with("Its price is not known here."));
+    // OpenRouter says what each request cost. On another key without a price nothing is counted, and nothing pauses.
+    let costs = |p: ProviderId| state.pragma_terms("Atlas", &p, "odd").lines[2].clone();
+    assert_eq!(costs(ProviderId::OpenRouter), t.lines[2]);
+    assert_eq!(
+        costs(ProviderId::Xai),
+        "A swarm can use up a plan's limits or cost a lot. What it costs on that model cannot be counted, so neither a budget nor a spend cap stops it."
+    );
     // A subscription: no dollars, even when the list has a price.
     assert!(line(&state, &ProviderId::ClaudeCode, "opus").ends_with("Their work counts against the plan you are signed in with."));
     // The preset model of Settings replaces the copy.

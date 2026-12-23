@@ -1031,16 +1031,17 @@ impl AppStore {
         self.update_agent(id, AgentPatch { name: Some(name), ..Default::default() }, cx)
     }
 
-    /// Switch an agent's model: provider, model and reasoning effort (`None` clears it).
+    /// Switch an agent's model: provider, model and reasoning effort (`Some(None)` clears it; `None` leaves it as it is, and
+    /// mlcd says so when the new model cannot have it).
     pub fn configure_agent(
         &mut self,
         id: AgentId,
         provider: ProviderId,
         model: String,
-        reasoning_effort: Option<String>,
+        reasoning_effort: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<AgentInfo, String>> {
-        self.update_agent(id, AgentPatch { name: None, provider: Some(provider), model: Some(model), reasoning_effort: Some(reasoning_effort), tuning: Default::default() }, cx)
+        self.update_agent(id, AgentPatch { name: None, provider: Some(provider), model: Some(model), reasoning_effort, tuning: Default::default() }, cx)
     }
 
     /// Remove an agent (stopped, record and working copy deleted; its branch
