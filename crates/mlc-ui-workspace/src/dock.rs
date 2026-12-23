@@ -662,10 +662,11 @@ impl Dock {
             true
         } else {
             self.focus_active(window, cx);
-            if pane_before != pane {
+            let changed = self.show_active_pane() || pane_before != pane;
+            if changed {
                 cx.notify();
             }
-            pane_before != pane
+            changed
         }
     }
 
@@ -778,7 +779,7 @@ impl Dock {
             return false;
         }
         self.focus_active(window, cx);
-        if before != pane {
+        if self.show_active_pane() || before != pane {
             if self.recentre() {
                 self.changed(cx);
             }
@@ -843,6 +844,18 @@ impl Dock {
         if let Some(n) = self.layout.neighbor(self.layout.active_pane(), d) {
             self.focus_pane(n, window, cx);
         }
+    }
+
+    /// What "close" means while a popover is open: that, not the view behind it. Returns whether one was open.
+    fn dismiss_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.add_menu.is_some() {
+            self.dismiss_launcher(window, cx);
+        } else if self.header_editor.is_some() {
+            self.close_header_editor(window, cx);
+        } else {
+            return false;
+        }
+        true
     }
 
     fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1473,15 +1486,15 @@ impl Render for Dock {
             .on_action(cx.listener(|this, _: &SplitUp, w, cx| this.split_dir(Direction::Up, w, cx)))
             .on_action(cx.listener(|this, _: &SplitDown, w, cx| this.split_dir(Direction::Down, w, cx)))
             .on_action(cx.listener(|this, _: &CloseActiveTab, w, cx| {
-                if this.add_menu.is_some() {
-                    this.dismiss_launcher(w, cx);
-                } else {
+                if !this.dismiss_popover(w, cx) {
                     this.close_active_tab(w, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ClosePane, w, cx| {
-                let p = this.layout.active_pane();
-                this.close_pane(p, w, cx)
+                if !this.dismiss_popover(w, cx) {
+                    let p = this.layout.active_pane();
+                    this.close_pane(p, w, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &ActivateNextTab, w, cx| this.cycle_tab(1, w, cx)))
             .on_action(cx.listener(|this, _: &ActivatePrevTab, w, cx| this.cycle_tab(-1, w, cx)))

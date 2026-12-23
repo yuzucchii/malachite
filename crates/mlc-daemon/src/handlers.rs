@@ -296,8 +296,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 return Err(RpcError::new(ErrorCode::PermissionDenied, why));
             }
             // Files and cards a tool produced are posted here: no writer of mlc-agent owns a Claude Code message.
-            let inv = mlc_agent::invoke_tool_full(&*env, &ctx, &name, input).await;
-            Response::ToolOutput(crate::media::finish_invocation(core, &ctx, inv))
+            let done = crate::core::as_call(&name, &input, async {
+                let inv = mlc_agent::invoke_tool_full(&*env, &ctx, &name, input.clone()).await;
+                crate::media::finish_invocation(core, &ctx, inv)
+            });
+            Response::ToolOutput(done.await)
         }
         Request::AuthorizeTool { agent, name, input } => authorize_tool(core, agent, &name, input).await?,
 

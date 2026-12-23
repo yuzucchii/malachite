@@ -7,7 +7,8 @@
 //!   values (`StoreState::pragma`); the section asks for them again when the page opens and follows them unless a write
 //!   of its own is out.
 //! * A slider's readout follows the thumb at once and is written when a press ends, or 300 ms after the last key; the
-//!   budget a second after the last key, on Return and when the field is left. A write belongs to the store: closing the
+//!   budget a second after the last key, on Return and when the field is left. Deleting passes amounts nobody means ("50"
+//!   and "5" of "500"): what it leaves counts on Return or when the field is left. A write belongs to the store: closing the
 //!   dialog within that time still saves.
 //! * A refused write puts the control back and says why in one line (`pragma:note`).
 //! * An mlcd without `pragma.v1` has no section ([`MalachiteRoot::pragma_section`]).
@@ -29,7 +30,9 @@ use mlc_protocol::pragma::{
 use mlc_protocol::workflow::MAX_ROUNDS;
 use mlc_protocol::reasoning::ModelPrice;
 use mlc_protocol::{AuthState, ModelInfo, ProviderId};
-use mlc_ui_kit::{Button, ButtonSize, InputEvent, ListScrollbar, Slider, Switch, TextInput, Tooltip, icons as ic};
+use mlc_ui_kit::{
+    Button, ButtonSize, InputEvent, ListScrollbar, Slider, Switch, TextInput, Tooltip, UniformListScrollExt as _, icons as ic,
+};
 use mlc_ui_nav::provider_label;
 use mlc_ui_state::AppStore;
 use mlc_ui_theme::ActiveTheme as _;
@@ -158,6 +161,10 @@ pub(super) struct PragmaSection {
     /// The amount of the budget; what it says is no amount while `misread`.
     budget: Entity<TextInput>,
     misread: bool,
+    /// What the field said last.
+    budget_text: String,
+    /// The amount shown is what deleting left: it is written when the field is left.
+    unsaved: bool,
     open: bool,
     /// The highlighted entry of the open list.
     cursor: usize,
@@ -240,6 +247,8 @@ impl PragmaSection {
             note: None,
             budget,
             misread: false,
+            budget_text: String::new(),
+            unsaved: false,
             automatic_builds,
             open: false,
             cursor: 0,
@@ -253,6 +262,12 @@ impl PragmaSection {
         };
         section.show_budget(cx);
         section.reload(cx);
+        cx.on_release(|p, cx| {
+            if p.unsaved {
+                p.store.update(cx, |s, cx| s.set_pragma_budget(p.shown.budget_micro_usd, cx)).detach();
+            }
+        })
+        .detach();
         section
     }
 
@@ -287,10 +302,10 @@ impl PragmaSection {
         cx.notify();
     }
 
-    /// Show what the store holds, unless a write of this section is still out. Says whether anything changed.
+    /// Show what the store holds, unless a write of this section is still out or to come. Says whether anything changed.
     fn follow(&mut self, cx: &mut Context<Self>) -> bool {
         let held = &self.store.read(cx).pragma;
-        if self.in_flight > 0 || !held.loaded || (self.load == Load::Ready && self.shown == held.settings) {
+        if self.in_flight > 0 || self.unsaved || !held.loaded || (self.load == Load::Ready && self.shown == held.settings) {
             return false;
         }
         self.shown = held.settings.clone();
@@ -309,6 +324,9 @@ impl PragmaSection {
         self.note = None;
         self.in_flight += 1;
         let writes = self.writes.clone();
+        if slot == Slot::Budget {
+            self.unsaved = false;
+        }
         let mine = writes[slot as usize].get() + 1;
         writes[slot as usize].set(mine);
         let (store, value) = (self.store.clone(), self.shown.clone());
@@ -379,16 +397,28 @@ impl PragmaSection {
     }
 
     fn typed(&mut self, cx: &mut Context<Self>) {
-        let read = dollars(self.budget.read(cx).text());
+        let text = self.budget.read(cx).text().to_string();
+        let deleted = only_deleted(&self.budget_text, &text);
+        let read = dollars(&text);
+        self.budget_text = text;
         self.misread = read.is_none();
-        if !self.disabled() && read.is_some() && self.shown.budget_micro_usd.is_some() && read != self.shown.budget_micro_usd {
-            self.shown.budget_micro_usd = read;
-            self.save(Slot::Budget, Some(TYPED_AFTER), cx);
-        }
         cx.notify();
+        if self.disabled() || self.shown.budget_micro_usd.is_none() || read == self.shown.budget_micro_usd {
+            return;
+        }
+        if read.is_some() && !deleted {
+            self.shown.budget_micro_usd = read;
+            return self.save(Slot::Budget, Some(TYPED_AFTER), cx);
+        }
+        // An amount still to be written was on the way here. Where nothing can be read, what the daemon holds counts.
+        let writes = &self.writes[Slot::Budget as usize];
+        writes.set(writes.get() + 1);
+        self.unsaved = read.is_some();
+        self.shown.budget_micro_usd = read.or(self.store.read(cx).pragma.settings.budget_micro_usd);
     }
 
     fn left_budget(&mut self, cx: &mut Context<Self>) {
+        self.unsaved = false;
         // What is no amount is not kept in the field as if it counted.
         self.show_budget(cx);
         if self.shown.budget_micro_usd.is_some() {
@@ -658,7 +688,7 @@ impl PragmaSection {
                 count,
                 cx.processor(|p, range: std::ops::Range<usize>, _, cx| range.filter_map(|ix| p.option_row(ix, cx)).collect::<Vec<_>>()),
             )
-            .track_scroll(&self.list_scroll)
+            .guard_scroll(&self.list_scroll)
             .with_decoration(ListScrollbar::new(cx.entity_id(), &self.list_scroll))
             .h(px(OPTION * count.min(LIST_ROWS) as f32))
             .w_full()
@@ -893,6 +923,13 @@ fn words(title: &'static str, detail: impl Into<SharedString>, cx: &App) -> Div 
 }
 
 // ── pure parts ──
+
+/// Whether `new` is `old` without some characters in one place.
+fn only_deleted(old: &str, new: &str) -> bool {
+    let before = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    let after = old.bytes().rev().zip(new.bytes().rev()).take_while(|(a, b)| a == b).count();
+    new.len() < old.len() && before + after >= new.len()
+}
 
 /// An amount in dollars as micro-dollars: "50", "$1,000", "12.5". `None`: not an amount the daemon takes.
 fn dollars(text: &str) -> Option<u64> {

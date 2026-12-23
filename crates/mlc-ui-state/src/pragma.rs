@@ -29,12 +29,6 @@ impl StoreState {
     /// another level.
     pub fn can_pragma(&self) -> bool { self.daemon_build.as_ref().is_some_and(|b| b.provides(caps::PRAGMA_V1)) }
 
-    /// Why this agent cannot be on Pragma, in the daemon's words (`None`: it can).
-    pub fn pragma_block(&self, agent: &AgentInfo) -> Option<Block> {
-        let tools = self.models.iter().find(|m| m.provider == agent.spec.provider && m.id == agent.spec.model).and_then(|m| m.caps.tools);
-        pragma::block(&agent.spec, &agent.meta, tools, None)
-    }
-
     /// Builds of workflow agents at once when the owner set no number; `None` while sub-zero has not said what this Mac is.
     pub fn automatic_builds(&self) -> Option<u8> {
         let mac = &self.subzero.budget.as_ref()?.hardware;
@@ -72,6 +66,8 @@ impl StoreState {
             Some(m) => (&m.provider, m.model.as_str(), "the model chosen in Settings".to_string()),
             None => (provider, model, format!("a copy of {at}'s own model")),
         };
+        // "OpenAI (ChatGPT sign-in)" stands in brackets of its own.
+        let runs_at = provider.display_name().replace(" (", ", ").replace(')', "");
         let known = self.models.iter().find(|m| m.provider == *provider && m.id == model);
         let price = known.and_then(|m| m.caps.price.as_ref()).filter(|p| p.input.is_some_and(f64::is_finite) && p.output.is_some_and(f64::is_finite));
         let pays = if !provider.uses_api_keys() {
@@ -86,12 +82,15 @@ impl StoreState {
             }
         };
         let checked = if s.review_rounds > 0 { ", fresh agents that check the work included" } else { "" };
+        // mlcd counts what OpenRouter says a request cost, and tokens × price for every other key. Without either there is
+        // nothing for a budget or a spend cap to stop at.
+        let counted = !provider.uses_api_keys()
+            || *provider == ProviderId::OpenRouter
+            || known.and_then(|m| m.caps.price.as_ref()).is_some_and(|p| p.input.is_some() || p.output.is_some());
         let paid = match s.budget_micro_usd {
-            Some(b) if provider.uses_api_keys() && price.is_none() => {
-                format!("A workflow pauses at {} (Settings) only if {} says what each answer costs", usd(b as f64 / 1e6), provider.display_name())
-            }
-            Some(b) => format!("On API keys a workflow pauses at {} (Settings)", usd(b as f64 / 1e6)),
-            None => "On API keys no budget stops a workflow (Settings)".to_string(),
+            _ if !counted => "What it costs on that model cannot be counted, so neither a budget nor a spend cap stops it".to_string(),
+            Some(b) => format!("On API keys a workflow pauses at {} (Settings); your spend caps and usage limits still apply", usd(b as f64 / 1e6)),
+            None => "On API keys no budget stops a workflow (Settings); your spend caps and usage limits still apply".to_string(),
         };
         PragmaTerms {
             title: format!("Turn on Pragma for {at}?"),
@@ -100,8 +99,8 @@ impl StoreState {
                     "For real work {at} plans in phases and starts a swarm of agents for each one: up to {} at a time and up to {} in one workflow{checked}.",
                     s.max_parallel, s.max_agents
                 ),
-                format!("The agents run on {} ({}), {whose}. {pays}", known.map_or(model, |m| m.display_name.as_str()), provider.display_name()),
-                format!("A swarm can use up a plan's limits or cost a lot. {paid}; your spend caps and usage limits still apply."),
+                format!("The agents run on {} ({runs_at}), {whose}. {pays}", known.map_or(model, |m| m.display_name.as_str())),
+                format!("A swarm can use up a plan's limits or cost a lot. {paid}."),
                 "To stop: Cancel on the running workflow in the chat. Moving the slider back starts no new swarms.".into(),
             ],
         }
@@ -116,6 +115,15 @@ fn setting(r: Result<Response, String>) -> Result<Option<Value>, String> {
 }
 
 impl AppStore {
+    /// Agents may spawn agents here, when the daemon said (`None`: not known).
+    pub fn spawn_on(&self) -> Option<bool> { self.harness_services().filter(|_| !self.capabilities_estimated()).map(|s| s.spawn) }
+
+    /// Why this agent cannot be on Pragma, in the daemon's words (`None`: it can).
+    pub fn pragma_block(&self, agent: &AgentInfo) -> Option<Block> {
+        let tools = self.models.iter().find(|m| m.provider == agent.spec.provider && m.id == agent.spec.model).and_then(|m| m.caps.tools);
+        pragma::block(&agent.spec, &agent.meta, tools, self.spawn_on())
+    }
+
     /// Ask the daemon for the Pragma settings and keep them. An mlcd without Pragma is not asked.
     pub fn refresh_pragma_settings(&mut self, cx: &mut Context<Self>) -> Task<Result<PragmaSettings, String>> {
         if !self.state.can_pragma() {

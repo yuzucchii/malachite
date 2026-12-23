@@ -5,6 +5,7 @@
 use mlc_protocol::timeline::{Segment, Slice, project};
 use mlc_protocol::*;
 use mlc_ui_kit::DiffLineKind;
+use mlc_ui_kit::scroll::Edits;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -14,8 +15,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 /// virtual list's measured heights / scroll anchor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowKey {
-    /// "Load older messages" / "Beginning of the conversation".
-    Top,
+    /// "Load older messages" / "Beginning of the conversation", above the oldest message that is loaded. Above another
+    /// message it is another row: a page that arrives comes in its place, and the messages in view stay where they are.
+    Top(Option<MessageId>),
     /// Author + time line of a segment: the message, and how many segments of it stand above (0: it begins here).
     Header(MessageId, u32),
     /// A part of a message, or a piece of its text: `(message, part, piece)`, see [`Slice`]. The segment is left out on
@@ -240,7 +242,7 @@ pub fn build_rows(messages: &[Message], history: Option<(bool, bool)>) -> Vec<Ro
 pub fn segment_rows(messages: &[Message], segments: &[Segment], history: Option<(bool, bool)>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(messages.len() * 3 + 1);
     if let Some((has_more, loading)) = history {
-        rows.push(Row::new(RowKey::Top, fingerprint(|h| (has_more, loading).hash(h)), RowKind::Top { has_more, loading }));
+        rows.push(Row::new(RowKey::Top(messages.first().map(|m| m.id)), fingerprint(|h| (has_more, loading).hash(h)), RowKind::Top { has_more, loading }));
     }
     if messages.is_empty() {
         rows.push(Row::new(RowKey::Empty, 0, RowKind::Empty));
@@ -309,86 +311,15 @@ pub fn segment_rows(messages: &[Message], segments: &[Segment], history: Option<
     rows
 }
 
-/// Minimal edit between two row lists for `ListState::splice`:
-/// returns `(old_range, new_count)` covering everything between the common
-/// key prefix and the common key suffix, or `None` if the keys are identical.
-pub fn row_splice(old: &[Row], new: &[Row]) -> Option<(std::ops::Range<usize>, usize)> {
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a.key == b.key).count();
-    if prefix == old.len() && prefix == new.len() {
-        return None;
-    }
-    let max_suffix = old.len().min(new.len()) - prefix;
-    let suffix = old.iter().rev().zip(new.iter().rev()).take(max_suffix).take_while(|(a, b)| a.key == b.key).count();
-    Some((prefix..old.len() - suffix, new.len() - prefix - suffix))
+/// The edits that turn `old` into `new`. Rows that both have, in the same order, stay: so when running turns move below a
+/// newcomer, what stays keeps its measured height, and a reader above or between them stays put.
+pub fn row_edits(old: &[Row], new: &[Row]) -> Edits {
+    Edits::between(old, new, |row| row.key)
 }
 
-/// The edits that turn `old` into `new`, top to bottom, for `ListState::splice` (apply them from the bottom up): old rows
-/// and how many new ones take their place. Rows that both have, in the same order, are in none of them. So when running
-/// turns move below a newcomer, what stays keeps its measured height, and a reader above or between them stays put.
-pub fn row_splices(old: &[Row], new: &[Row]) -> Vec<(std::ops::Range<usize>, usize)> {
-    let Some((range, count)) = row_splice(old, new) else { return Vec::new() };
-    let at = range.start;
-    if range.is_empty() || count == 0 {
-        return vec![(range, count)];
-    }
-    let place: HashMap<RowKey, usize> = new[at..at + count].iter().enumerate().map(|(i, r)| (r.key, at + i)).collect();
-    let both = range.clone().filter_map(|i| Some((i, *place.get(&old[i].key)?))).collect();
-    let mut edits = Vec::new();
-    let (mut o, mut n) = (at, at);
-    for (i, j) in longest_ascending(both).into_iter().chain([(range.end, at + count)]) {
-        if i > o || j > n {
-            edits.push((o..i, j - n));
-        }
-        (o, n) = (i + 1, j + 1);
-    }
-    edits
-}
-
-/// The most pairs, in their order, whose second number ascends (the first ones do).
-fn longest_ascending(pairs: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    // For every length, the pair that ends such a run lowest; and for every pair the one before it in its run.
-    let mut ends: Vec<usize> = Vec::new();
-    let mut before: Vec<Option<usize>> = Vec::with_capacity(pairs.len());
-    for (k, &(_, j)) in pairs.iter().enumerate() {
-        let len = ends.partition_point(|&e| pairs[e].1 < j);
-        before.push(len.checked_sub(1).map(|l| ends[l]));
-        if len == ends.len() {
-            ends.push(k);
-        } else {
-            ends[len] = k;
-        }
-    }
-    let mut run: Vec<(usize, usize)> = std::iter::successors(ends.last().copied(), |&k| before[k]).map(|k| pairs[k]).collect();
-    run.reverse();
-    run
-}
-
-/// Indices (into `new`) of the rows that `edits` ([`row_splices`]) left in place but whose content version changed.
-pub fn changed_after(old: &[Row], new: &[Row], edits: &[(std::ops::Range<usize>, usize)]) -> Vec<usize> {
-    let mut changed = Vec::new();
-    let (mut o, mut n) = (0, 0);
-    for (range, count) in edits.iter().cloned().chain([(old.len()..old.len(), 0)]) {
-        let kept = range.start - o;
-        changed.extend((0..kept).filter(|i| old[o + i].version != new[n + i].version).map(|i| n + i));
-        (o, n) = (range.end, n + kept + count);
-    }
-    changed
-}
-
-/// Where to move the list's scroll anchor after a splice that inserted older
-/// rows right below the `Top` row while the viewport was anchored on it (the
-/// virtual list leaves such an anchor in place, which would jump the view to
-/// the oldest page and keep the Top row visible, cascading more loads).
-/// Returns the new index of the first old row kept after the insertion.
-pub fn prepend_anchor(old: &[Row], range: &std::ops::Range<usize>, count: usize, anchor_ix: usize) -> Option<usize> {
-    let anchored_on_top = old.get(anchor_ix).is_some_and(|r| r.key == RowKey::Top);
-    (anchored_on_top && count > 0 && range.start == anchor_ix + 1 && range.end < old.len()).then_some(range.start + count)
-}
-
-/// Indices (into `new`) of rows whose key is unchanged but whose content
-/// version changed, given that `old` and `new` have identical keys.
-pub fn changed_rows(old: &[Row], new: &[Row]) -> Vec<usize> {
-    old.iter().zip(new).enumerate().filter(|(_, (a, b))| a.key == b.key && a.version != b.version).map(|(i, _)| i).collect()
+/// Indices (into `new`) of the rows that `edits` ([`row_edits`]) left in place but whose content version changed.
+pub fn changed_rows(old: &[Row], new: &[Row], edits: &Edits) -> Vec<usize> {
+    edits.kept().filter(|&(o, n)| old[o].version != new[n].version).map(|(_, n)| n).collect()
 }
 
 // ───────────────────────────── trajectory ─────────────────────────────
@@ -503,8 +434,6 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// One-line human summary of a tool input: the command / path / pattern when
-/// present, otherwise compact JSON.
 /// A Malachite tool by its own name: Claude Code calls it `mcp__malachite__<name>`.
 pub fn own_tool(name: &str) -> &str { name.strip_prefix("mcp__malachite__").unwrap_or(name) }
 
@@ -517,6 +446,16 @@ pub fn program_of<'a>(name: &str, input: &'a serde_json::Value) -> Option<(&'a s
     Some((input.get("language").and_then(|v| v.as_str()).unwrap_or("code"), code))
 }
 
+/// The one line of a call. A merge that is over says what landed: its input is an id, which tells nobody anything.
+pub fn tool_summary(name: &str, input: &serde_json::Value, output: Option<&str>) -> String {
+    match output {
+        Some(output) if own_tool(name) == "finish_merge" => truncate_chars(first_line(output), 160),
+        _ => tool_input_summary(name, input),
+    }
+}
+
+/// One-line human summary of a tool input: the command / path / pattern when
+/// present, otherwise compact JSON.
 pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
     if own_tool(name) == "run_code" {
         let text = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
@@ -526,6 +465,14 @@ pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
     }
     if own_tool(name) == "merge_branch" {
         return truncate_chars(&mlc_protocol::merge::merge_branch_line(input), 160);
+    }
+    if own_tool(name) == "resolve_conflict" {
+        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).map(|s| first_line(s.trim())).filter(|s| !s.is_empty());
+        let line: Vec<&str> = [text("path"), text("why")].into_iter().flatten().collect();
+        return truncate_chars(&line.join(" · "), 160);
+    }
+    if matches!(own_tool(name), "merge_conflicts" | "finish_merge") {
+        return String::new();
     }
     const KEYS: [&str; 10] = ["command", "cmd", "file_path", "path", "pattern", "query", "url", "channel", "message", "text"];
     if let Some(obj) = input.as_object() {
@@ -928,17 +875,18 @@ mod tests {
         let r1 = build_rows(std::slice::from_ref(&m), None);
         m.apply(&PartDelta::Text { index: 0, text: "bc".into() });
         let r2 = build_rows(std::slice::from_ref(&m), None);
-        assert_eq!(row_splice(&r1, &r2), None);
-        assert_eq!(changed_rows(&r1, &r2), vec![1]);
+        let edits = row_edits(&r1, &r2);
+        assert!(edits.is_empty());
+        assert_eq!(changed_rows(&r1, &r2, &edits), vec![1]);
 
         m.apply(&PartDelta::Push { part: Part::Text { text: "x".into() } });
         // `Text` at index 1 is a different part; a new part row appears before the status
         let r3 = build_rows(std::slice::from_ref(&m), None);
-        assert_eq!(row_splice(&r2, &r3), Some((2..2, 1)));
+        assert_eq!(row_edits(&r2, &r3).splices(), [(2..2, 1)]);
 
         m.status = MessageStatus::Complete;
         let r4 = build_rows(std::slice::from_ref(&m), None);
-        assert_eq!(row_splice(&r3, &r4), Some((3..4, 0)));
+        assert_eq!(row_edits(&r3, &r4).splices(), [(3..4, 0)]);
     }
 
     #[test]
@@ -946,17 +894,17 @@ mod tests {
         let a = msg(Author::Human, 0, vec![Part::Text { text: "a".into() }], MessageStatus::Complete);
         let b = msg(agent(), 10_000_000, vec![Part::Text { text: "b".into() }], MessageStatus::Complete);
         let old = build_rows(std::slice::from_ref(&b), Some((true, false)));
-        let new = build_rows(&[a, b], Some((false, false)));
-        // top row key is kept, two rows inserted after it
-        assert_eq!(row_splice(&old, &new), Some((1..1, 2)));
-        // Anchored on the Top row: keep the previously first message in view.
-        assert_eq!(prepend_anchor(&old, &(1..1), 2, 0), Some(3));
-        assert_eq!(new[3].key, old[1].key);
-        // Anchored further down (or at the tail): the list handles it.
-        assert_eq!(prepend_anchor(&old, &(1..1), 2, 1), None);
-        assert_eq!(prepend_anchor(&old, &(1..1), 2, old.len()), None);
-        // Appends at the end never move the anchor.
-        assert_eq!(prepend_anchor(&old, &(old.len()..old.len()), 2, 0), None);
+        let new = build_rows(&[a, b.clone()], Some((false, false)));
+        // The page comes in place of the row above it, and what was there stays as it was drawn.
+        let edits = row_edits(&old, &new);
+        assert_eq!(edits.splices(), [(0..1, 3)]);
+        assert_eq!(edits.kept().collect::<Vec<_>>(), (1..old.len()).map(|i| (i, i + 2)).collect::<Vec<_>>());
+        assert_eq!(changed_rows(&old, &new, &edits), Vec::<usize>::new());
+        // While the page is on its way, that row only says so.
+        let loading = build_rows(std::slice::from_ref(&b), Some((true, true)));
+        let edits = row_edits(&old, &loading);
+        assert!(edits.is_empty());
+        assert_eq!(changed_rows(&old, &loading, &edits), [0]);
     }
 
     #[test]
@@ -1033,6 +981,13 @@ mod tests {
         assert_eq!(tool_input_summary("x", &json!({"limit": 3})), "{\"limit\":3}");
         assert_eq!(tool_input_summary("x", &json!({})), "");
         assert_eq!(tool_input_summary("x", &serde_json::Value::Null), "");
+        // Merges: which file and why, then what landed. Ids say nothing.
+        let settled = json!({"merge": "4d2c", "path": "src/a.rs", "pick": "combined", "why": "both are needed\nmore"});
+        assert_eq!(tool_input_summary("mcp__malachite__resolve_conflict", &settled), "src/a.rs · both are needed");
+        let merge = json!({"merge": "4d2c"});
+        assert_eq!(tool_summary("finish_merge", &merge, None), "");
+        assert_eq!(tool_summary("finish_merge", &merge, Some("agent/a landed on main.\nUndo: …")), "agent/a landed on main.");
+        assert_eq!(tool_summary("bash", &json!({"command": "ls"}), Some("out")), "ls");
         assert_eq!(truncate_chars("héllo", 2), "hé…");
         assert_eq!(truncate_chars("hi", 2), "hi");
         assert_eq!(compact_count(999), "999");

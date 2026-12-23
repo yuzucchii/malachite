@@ -1,6 +1,6 @@
 //! The vertical budget of the chat: what each part of the column keeps when the pane is too short for all of them.
 //!
-//! From top to bottom the chat is the transcript, what waits for the owner (merges, cards, permission requests), what was
+//! From top to bottom the chat is the transcript, what waits for the owner (cards, permission requests, the workflow), what was
 //! said about the last message (an error, the answer to a command, a hold, next steps) and the box with the files, the text
 //! and the controls. While there is room, every part is as high as its content and the transcript takes the rest.
 //!

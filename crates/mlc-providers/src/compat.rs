@@ -608,8 +608,8 @@ impl ChatCompletionsMapper {
 
     fn finalize(&mut self, out: &mut Vec<LlmResult<ChatEvent>>) {
         let has_calls = !self.calls.is_empty();
-        for (i, c) in std::mem::take(&mut self.calls) {
-            let call_id = if c.id.is_empty() { format!("call_{i}") } else { c.id };
+        for c in std::mem::take(&mut self.calls).into_values() {
+            let call_id = if c.id.is_empty() { crate::own_call_id("call_") } else { c.id };
             let arguments = if c.arguments.trim().is_empty() { "{}".to_string() } else { c.arguments };
             out.push(Ok(ChatEvent::ToolCall { call_id, name: c.name, arguments }));
         }

@@ -59,7 +59,7 @@ impl AgentsWidget {
             if row.swarm.is_some() {
                 return;
             }
-            let position = menu_anchor(self.list.bounds_for_item(self.cursor), self.list.viewport_bounds());
+            let position = menu_anchor(self.list.bounds_for_item(self.item_of(self.cursor)), self.list.viewport_bounds());
             mlc_ui_state::show_menu(mlc_ui_state::Surface::Agent(row.id), position, w, cx);
         } else if mods.alt && !mods.shift && !command && key == "d" && !(editing && option_types_ascii(ev)) {
             // Consumed even without a row, so ⌥D never types "∂" into the search
@@ -101,7 +101,7 @@ impl AgentsWidget {
                 }
             {
                 self.cursor = ix;
-                self.list.scroll_to_reveal_item(ix);
+                self.reveal(ix);
                 self.tiles_scroll.scroll_to_item(ix);
             } else {
                 return;

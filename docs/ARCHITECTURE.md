@@ -1308,7 +1308,8 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   does not). The mock (`mock/storage.rs`) derives every number from one list of folders, so they add up.
 * **mlc-ui-scroll**: scroll arbitration, one wheel event moves one scroll container (docs/specs/scroll.md): `ScrollExt`
   (`div().scroll_y(id)`, `scroll_x`, `scroll_xy`, `scroll_axes`), `ScrollArea`, `guard_scroll` for `uniform_list` and
-  `gpui::list`, `ScrollGuard`, `ScrollProbe`, `ScrollLatch`. Depends only on gpui; re-exported by the kit, used directly by
+  `gpui::list`, `ScrollGuard`, `ScrollProbe`, `ScrollLatch`; `Edits` and `keep_top_row` keep what a reader sees in place when
+  the rows of a list change. Depends only on gpui; re-exported by the kit, used directly by
   the dock. Never write `overflow_*_scroll` or a bare list. Test helpers `scene` and `lint` behind `test-support`. Why these
   bugs repeat, and a checklist: docs/GPUI-PITFALLS.md.
 * **mlc-ui-kit**: `scroll` (re-export of `mlc-ui-scroll`); `layout` (`row`, `column`, `section`, and `responsive`, the one
@@ -1448,7 +1449,8 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   project when connected (137); a pinned room unpins when it is deleted, and a restored pin to a missing room says
   "This conversation was deleted" (138, 151). `DiffWidget` (`diff`: commit history with search, file summary,
   folding, colored diff highlighted per row lazily by extension) and `SymbolSearchWidget` (`symbols`: empty query
-  sends nothing, up to 1024 hits, a pinned file lists its `Outline`) share `inspector.rs` (140).
+  sends nothing, up to 1024 hits, a pinned file lists its `Outline`) share `inspector.rs` (140). The app has no merging
+  (408): where one waits, and for a branch in the changes view, there is one line with `mlc merge <branch>` to copy.
   The composer (`chat/composer.rs`, C4): `/` suggestions and commands with inline answers (a busy `/agent off`
   asks, then sends `confirm_busy`), the `@` list (up/down, enter/tab, escape), "Bring online" / unknown-name
   notices after posting, and attachments from the + button (file picker), drag-and-drop and paste (images, file

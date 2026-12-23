@@ -322,6 +322,80 @@ fn a_hidden_fullscreen_button_leaves_the_shortcut_and_a_fullscreen_pane_always_s
     assert!(!prefs(&mut f).is_visible(HeaderButton::Fullscreen), "the preference itself never changed");
 }
 
+/// Two views side by side, "a" and "b"; "a" is the first pane.
+fn side_by_side(cx: &mut gpui::TestAppContext, width: f32, height: f32) -> Fixture<'_> {
+    let half = |label| (0.5, TreeSnapshot::tabs(vec![snap("counted", label)]));
+    setup(cx, &kinds(), LayoutSnapshot::new(TreeSnapshot::split(Axis::Horizontal, vec![half("a"), half("b")])), width, height)
+}
+
+#[gpui::test]
+fn a_view_that_is_opened_or_focused_beside_a_fullscreen_one_is_seen(cx: &mut gpui::TestAppContext) {
+    let mut f = side_by_side(cx, 1000., 600.);
+    let (a, b) = (f.pane_ids()[0], f.pane_ids()[1]);
+    let other = f.tab_titled("b #0");
+    let fill = |f: &mut Fixture| {
+        f.update(|d, w, cx| d.focus_pane(a, w, cx));
+        f.keys("cmd-alt-m");
+        assert_eq!(f.read(|d, _| d.maximized_pane()), Some(a));
+    };
+    let seen = |f: &mut Fixture, how: &str| {
+        let active = f.read(|d, _| d.active_pane());
+        assert!(drawn(f, format!("dock-bar:{}", active.0)), "{how}: the pane with the focus is drawn");
+        assert_ne!(active, a, "{how}");
+        assert_eq!(f.read(|d, _| d.maximized_pane()), None, "{how}");
+    };
+    // One that is open already, in each way it can be asked for.
+    fill(&mut f);
+    f.update(|d, w, cx| d.activate_tab(other, w, cx));
+    seen(&mut f, "its tab");
+    fill(&mut f);
+    f.update(|d, w, cx| d.focus_pane(b, w, cx));
+    seen(&mut f, "its pane");
+    // A new one, wherever new views open.
+    for style in [PlacementStyle::Split, PlacementStyle::Carousel] {
+        f.update(|d, _, cx| d.set_placement(style, cx));
+        fill(&mut f);
+        f.update(|d, w, cx| d.open_snapshot_placed(snap("counted", "new"), None, Some(mlc_ui_workspace::Direction::Right), w, cx));
+        seen(&mut f, "a new view");
+        assert_eq!(f.active_title().as_deref(), Some("new #0"));
+        f.keys(&cmd("w"));
+    }
+
+    // A view that opens in the fullscreen pane is seen there: it stays fullscreen.
+    f.update(|d, _, cx| d.set_placement(PlacementStyle::Split, cx));
+    fill(&mut f);
+    f.update(|d, w, cx| d.open_snapshot_placed(snap("counted", "tab"), None, None, w, cx));
+    assert_eq!((f.read(|d, _| d.maximized_pane()), f.active_title().as_deref()), (Some(a), Some("tab #0")));
+}
+
+#[gpui::test]
+fn an_arrow_that_has_no_room_is_dimmed(cx: &mut gpui::TestAppContext) {
+    let mut f = side_by_side(cx, 1000., 600.);
+    let a = f.pane_ids()[0];
+    let state = |f: &mut Fixture, name: &str| {
+        let on = drawn(f, format!("dock-arrow-glyph:{}:{name}:on", a.0));
+        assert_ne!(on, drawn(f, format!("dock-arrow-glyph:{}:{name}:off", a.0)), "one of the two");
+        on
+    };
+    assert!(state(&mut f, "down") && state(&mut f, "right") && !state(&mut f, "left"));
+    // Too low for two views on top of each other: the frame that draws it says so.
+    f.shell.update(f.vcx, |shell, cx| {
+        shell.size.1 = px(170.);
+        cx.notify();
+    });
+    f.vcx.run_until_parked();
+    assert!(!state(&mut f, "down") && state(&mut f, "right"), "beside each other they still fit");
+    let before = f.read(|d, cx| d.snapshot(cx));
+    click(&mut f, arrow(a.0, "down"));
+    assert_eq!(f.read(|d, cx| d.snapshot(cx)), before);
+
+    // Every arrow that looks usable does something, in one pane of several views too.
+    f.update(|d, w, cx| d.open_snapshot_placed(snap("counted", "c"), Some(a), None, w, cx));
+    assert!(!state(&mut f, "down") && !state(&mut f, "up") && state(&mut f, "right"));
+    click(&mut f, arrow(a.0, "right"));
+    assert_eq!(f.pane_ids().len(), 3);
+}
+
 // ── double-click ───────────────────────────────────────────────────────────────────────────────
 
 #[gpui::test]
@@ -457,6 +531,21 @@ fn the_editor_closes_on_done_outside_clicks_and_when_its_pane_goes(cx: &mut gpui
     f.update(|d, w, cx| d.close_pane(panes[1], w, cx));
     assert_eq!(f.read(|d, _| d.header_editor_pane()), None);
     assert!(!f.update(|d, w, cx| d.open_header_editor(panes[1], w, cx)));
+}
+
+#[gpui::test]
+fn close_closes_the_editor_and_not_the_view_behind_it(cx: &mut gpui::TestAppContext) {
+    let mut f = setup(cx, &kinds(), one_pane(&["a", "b"]), 1000., 600.);
+    let p = f.pane_ids()[0];
+    for keys in [cmd("w"), cmd("alt-w")] {
+        f.update(|d, w, cx| d.open_header_editor(p, w, cx));
+        assert!(drawn(&mut f, "dock-header-editor"));
+        f.keys(&keys);
+        assert_eq!(f.read(|d, _| d.header_editor_pane()), None, "{keys}");
+        assert_eq!(f.panes(), vec![vec!["a #0", "Counted"]], "{keys}: the views are untouched");
+    }
+    f.keys(&cmd("w"));
+    assert_eq!(f.panes()[0].len(), 1, "and then it closes the view");
 }
 
 // ── closing stays possible without the button ──────────────────────────────────────────────────

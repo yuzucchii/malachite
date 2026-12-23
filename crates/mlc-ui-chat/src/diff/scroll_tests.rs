@@ -6,22 +6,30 @@ use mlc_ui_kit::test_scene::{a11y_on, a11y_rect, pause, swipe, wheel};
 use super::*;
 use crate::test_stage::{Docked, Stage, assert_the_list_or_the_dock, dock, pump, refresh, start};
 
+fn commit(i: u8) -> ChangesetInfo {
+    ChangesetInfo {
+        id: ChangesetId([i + 1; 32]),
+        parents: vec![],
+        author: Author::Human,
+        branch: "main".into(),
+        message: format!("change {i}"),
+        created_ms: 1_700_000_000_000 - i as u64 * 60_000,
+        files_changed: 1,
+    }
+}
+
 /// A project with 40 commits, the newest of which changed 120 lines.
-pub(super) fn project(cx: &mut TestAppContext) -> std::sync::Arc<Stage> {
-    let (_, stage) = start(cx);
+pub(super) fn project(cx: &mut TestAppContext) -> std::sync::Arc<Stage> { project_with(cx, |_| None).1 }
+
+/// [`project`], where `answer` comes first.
+fn project_with(
+    cx: &mut TestAppContext,
+    answer: impl Fn(&Request) -> Option<Result<Response, String>> + Send + Sync + 'static,
+) -> (Entity<AppStore>, std::sync::Arc<Stage>) {
+    let (store, stage) = start(cx);
+    stage.answer(answer);
     stage.answer(|request| match request {
-        Request::Log { .. } => {
-            let commit = |i: u8| ChangesetInfo {
-                id: ChangesetId([i + 1; 32]),
-                parents: vec![],
-                author: Author::Human,
-                branch: "main".into(),
-                message: format!("change {i}"),
-                created_ms: 1_700_000_000_000 - i as u64 * 60_000,
-                files_changed: 1,
-            };
-            Some(Ok(Response::Log((0..40).map(commit).collect())))
-        }
+        Request::Log { .. } => Some(Ok(Response::Log((0..40).map(commit).collect()))),
         Request::Diff { .. } => {
             let lines: String = (0..60).map(|i| format!("-old {i}\n+new {i}\n")).collect();
             let change = FileChange { path: "src/lib.rs".into(), kind: FileChangeKind::Modified, diff: Some(format!("@@ -1,60 +1,60 @@\n{lines}")) };
@@ -29,12 +37,16 @@ pub(super) fn project(cx: &mut TestAppContext) -> std::sync::Arc<Stage> {
         }
         _ => None,
     });
-    stage
+    (store, stage)
 }
 
 /// The inspector in a dock of this size, on [`project`].
 fn open(cx: &mut TestAppContext, width: f32, height: f32) -> Docked<'_, DiffWidget> {
     project(cx);
+    inspect(cx, width, height)
+}
+
+fn inspect(cx: &mut TestAppContext, width: f32, height: f32) -> Docked<'_, DiffWidget> {
     let pane = dock::<DiffWidget>(cx, crate::DIFF_KIND, Value::Null, width, height);
     let diff = pane.widget.clone();
     pump(pane.cx, |cx| diff.read_with(cx, |d, _| d.log().len() == 40 && !d.diff_rows().is_empty()));
@@ -153,4 +165,67 @@ fn the_arrow_keys_scroll_the_selected_commit_into_view(cx: &mut TestAppContext) 
     refresh(pane.cx);
     assert!(diff.read_with(pane.cx, |d, _| d.selected_changeset() == Some(d.log()[15].id)));
     assert!(shown(15), "fifteen down: the commit is in view");
+}
+
+/// Somebody commits while the history is read: the new commits come in above, what is in view stays, the branch list that
+/// is open stays open, and the selected commit (out of view) stays selected. At its top the history shows what is new.
+#[gpui::test]
+fn a_commit_does_not_move_the_history_or_close_the_branches(cx: &mut TestAppContext) {
+    let newer = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let count = newer.clone();
+    let (store, stage) = project_with(cx, move |request| match request {
+        Request::Log { .. } => {
+            let newer = count.load(std::sync::atomic::Ordering::SeqCst);
+            Some(Ok(Response::Log((0..newer).rev().map(|i| commit(100 + i)).chain((0..40).map(commit)).collect())))
+        }
+        Request::Branches { .. } => {
+            let newer = count.load(std::sync::atomic::Ordering::SeqCst);
+            let names = std::iter::once("main".to_string()).chain((0..20 + newer).map(|i| format!("agent/{i:02}")));
+            Some(Ok(Response::Branches(names.map(|name| BranchInfo { name, head: commit(0).id, owner: None }).collect())))
+        }
+        _ => None,
+    });
+    let category = store.read_with(cx, |s, _| s.categories.first().unwrap().id);
+    let pane = inspect(cx, 700., 600.);
+    let diff = pane.widget.clone();
+    diff.update(pane.cx, |d, cx| {
+        d.set_pinned_category(Some(category), cx);
+        d.history_open = true;
+        cx.notify();
+    });
+    pump(pane.cx, |cx| diff.read_with(cx, |d, _| d.log().len() == 40 && d.branches().len() == 21));
+    refresh(pane.cx);
+    let list = diff.read_with(pane.cx, |d, _| d.log_list.clone());
+    let selected = diff.read_with(pane.cx, |d, _| d.selected_changeset());
+    let land = |cx: &mut VisualTestContext, n: u8| {
+        newer.store(n, std::sync::atomic::Ordering::SeqCst);
+        stage.mock.emit(Event::Committed { category, changeset: commit(100 + n - 1) });
+        pump(cx, |cx| diff.read_with(cx, |d, _| d.log().len() == 40 + n as usize && d.branches().len() == 21 + n as usize));
+        refresh(cx);
+    };
+    let seen = |cx: &mut VisualTestContext| {
+        let top = list.logical_scroll_top();
+        (diff.read_with(cx, |d, _| d.log()[top.item_ix].id), top.offset_in_item)
+    };
+    land(pane.cx, 1);
+    assert_eq!(seen(pane.cx), (commit(100).id, px(0.)), "at the top the new commit shows");
+
+    let ((x, y), _) = over(&list, 600.);
+    for _ in 0..4 {
+        pane.cx.simulate_event(wheel(x, y, -200.));
+        refresh(pane.cx);
+    }
+    let reading = seen(pane.cx);
+    assert!(list.logical_scroll_top().item_ix > 5);
+    let branches = diff.read_with(pane.cx, |d, _| d.branch_select.clone());
+    a11y_on(pane.cx);
+    let open = |cx: &mut VisualTestContext| a11y_rect(cx, Some(gpui::Role::ListBox), "Select").is_some();
+    pane.cx.update(|window, cx| window.focus(&branches.focus_handle(cx), cx));
+    pane.cx.simulate_keystrokes("down");
+    refresh(pane.cx);
+    assert!(open(pane.cx), "the branches are listed");
+    land(pane.cx, 3);
+    assert_eq!(seen(pane.cx), reading, "what was in view is in view");
+    assert!(open(pane.cx), "and the branches are still listed");
+    assert_eq!(diff.read_with(pane.cx, |d, _| d.selected_changeset()), selected);
 }

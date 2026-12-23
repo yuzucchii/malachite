@@ -139,17 +139,6 @@ fn apply_sz_response(state: &mut StoreState, r: &SzResponse) -> bool {
     })
 }
 
-/// The answer to [`AppStore::finish_merge`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FinishedMerge {
-    /// The target's head afterwards (unchanged when the merge waits again).
-    pub head: ChangesetId,
-    /// Files waiting again, if the target moved meanwhile.
-    pub conflicts: Vec<String>,
-    /// The id under which the merge waits again.
-    pub waiting: Option<String>,
-}
-
 /// `expect!(Response::X(v) => v)` builds a `Response -> Result<T, String>` mapper.
 macro_rules! expect {
     ($pat:pat => $e:expr) => {
@@ -1046,16 +1035,17 @@ impl AppStore {
         self.update_agent(id, AgentPatch { name: Some(name), ..Default::default() }, cx)
     }
 
-    /// Switch an agent's model: provider, model and reasoning effort (`None` clears it).
+    /// Switch an agent's model: provider, model and reasoning effort (`Some(None)` clears it; `None` leaves it as it is, and
+    /// mlcd says so when the new model cannot have it).
     pub fn configure_agent(
         &mut self,
         id: AgentId,
         provider: ProviderId,
         model: String,
-        reasoning_effort: Option<String>,
+        reasoning_effort: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<AgentInfo, String>> {
-        self.update_agent(id, AgentPatch { name: None, provider: Some(provider), model: Some(model), reasoning_effort: Some(reasoning_effort), tuning: Default::default() }, cx)
+        self.update_agent(id, AgentPatch { name: None, provider: Some(provider), model: Some(model), reasoning_effort, tuning: Default::default() }, cx)
     }
 
     /// Remove an agent (stopped, record and working copy deleted; its branch
@@ -1274,67 +1264,6 @@ impl AppStore {
             }
             res
         })
-    }
-
-    /// Merge `branch` into `into` (default "main"). Returns `(new head, conflicted paths)`.
-    pub fn merge(&mut self, category: CategoryId, branch: String, into: Option<String>, cx: &mut Context<Self>) -> Task<Result<(ChangesetId, Vec<String>), String>> {
-        self.request(Request::Merge { category, branch, into }, cx, expect!(Response::Merged { head, conflicts, .. } => (head, conflicts)), |_, _, _| {})
-    }
-
-    // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
-
-    /// Refetch the waiting merges of a category (also kept fresh by events).
-    pub fn pending_merges(&mut self, category: CategoryId, cx: &mut Context<Self>) -> Task<Result<Vec<PendingMerge>, String>> {
-        self.request(Request::PendingMerges { category }, cx, expect!(Response::PendingMerges(v) => v), move |s, v, _| {
-            s.state.set_merges(category, v.clone())
-        })
-    }
-
-    /// Decide (or, with [`ConflictChoice::Undecided`], undecide) one file of a waiting merge.
-    pub fn resolve_file(
-        &mut self,
-        category: CategoryId,
-        merge: String,
-        path: String,
-        pick: ConflictChoice,
-        why: String,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<PendingMerge, String>> {
-        self.request(Request::ResolveFile { category, merge, path, pick, why }, cx, expect!(Response::PendingMerge(m) => m), move |s, m, _| {
-            s.state.upsert_merge(category, m.clone())
-        })
-    }
-
-    /// Contents of one version of a file in a waiting merge ("Show code";
-    /// fetched on request only, never kept in the state).
-    pub fn show_version(
-        &mut self,
-        category: CategoryId,
-        merge: String,
-        path: String,
-        candidate: CandidateRef,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<VersionContents, String>> {
-        self.request(Request::ShowVersion { category, merge, path, candidate }, cx, expect!(Response::VersionContents(v) => v), |_, _, _| {})
-    }
-
-    /// Land a merge whose files are all decided. When the target moved
-    /// meanwhile, the merge may wait again under a new id
-    /// ([`FinishedMerge::waiting`]) for the files listed.
-    pub fn finish_merge(&mut self, category: CategoryId, merge: String, cx: &mut Context<Self>) -> Task<Result<FinishedMerge, String>> {
-        let id = merge.clone();
-        self.request(
-            Request::FinishMerge { category, merge },
-            cx,
-            expect!(Response::Merged { head, conflicts, merge } => FinishedMerge { head, conflicts, waiting: merge }),
-            move |s, _, _| s.state.remove_merge(category, &id),
-        )
-    }
-
-    /// Abandon a waiting merge; its target is left as it is.
-    pub fn abort_merge(&mut self, category: CategoryId, merge: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
-        let id = merge.clone();
-        self.request(Request::AbortMerge { category, merge }, cx, expect!(Response::Ok => ()), move |s, _, _| s.state.remove_merge(category, &id))
     }
 
     /// Export `branch` (default "main") to the project's git repo. Resolves to the raw response.

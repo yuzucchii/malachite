@@ -869,6 +869,21 @@ async fn the_owners_model_is_used_for_every_worker() {
     r.nothing_left().await;
 }
 
+/// The app changes the model and says nothing about the effort: Pragma stays with a model that can run a swarm, and goes off
+/// with one that cannot, which the room is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_without_tools_turns_pragma_off_and_the_room_says_so() {
+    let r = Run::start(Swarm::new(), 0).await;
+    let boss = r.boss("boss").await;
+    for (model, effort) in [("mock", Some("pragma")), ("no-tools", None)] {
+        let patch = AgentPatch { model: Some(model.into()), ..Default::default() };
+        let Response::Agent(a) = r.c.call(Request::UpdateAgent { id: boss.id, patch }).await.unwrap() else { panic!() };
+        assert_eq!((a.spec.model.as_str(), a.spec.reasoning_effort.as_deref()), (model, effort));
+        let told = r.history(boss.room).await.iter().any(|m| m.author == Author::System && m.text().contains("Pragma is off: This model cannot call tools"));
+        assert_eq!(told, effort.is_none(), "{model}");
+    }
+}
+
 /// A preset that cannot work: nothing starts, the orchestrator is told which setting it is and why, and once the owner
 /// has mended it the same plan runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

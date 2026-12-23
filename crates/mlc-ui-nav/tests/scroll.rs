@@ -412,6 +412,64 @@ fn moved(before: &[Option<f32>], now: &[Option<f32>]) -> f32 {
     by[0]
 }
 
+/// Agents start and stop all the time, and the list sorts who works to the top. What the reader looks at stays where it
+/// is, also when the group of its row begins right there.
+#[gpui::test]
+fn agents_that_start_and_stop_do_not_move_the_list_that_is_read(cx: &mut TestAppContext) {
+    let (store, src) = demo(cx);
+    let atlas = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Atlas").unwrap().clone());
+    let set = |i: usize, id: AgentId, state: AgentState| {
+        let mut agent = atlas.clone();
+        (agent.id, agent.state) = (id, state);
+        (agent.spec.name, agent.created_ms) = (format!("Agent {i:02}"), i as Millis);
+        src.emit(Event::AgentUpserted(agent));
+    };
+    let ids: Vec<AgentId> = (0..30).map(|_| AgentId::new()).collect();
+    for (i, id) in ids.iter().enumerate() {
+        set(i, *id, if i < 6 { AgentState::Thinking } else { AgentState::Idle });
+    }
+    pump(cx, &store, |s| s.agents.len() == 34);
+    let (mut rig, _) = mount_pane(cx, true, |window, cx| cx.new(|cx| AgentsWidget::new(json!({ "scope": "all" }), window, cx)));
+    rig.resize(420., 420.);
+    let cards: Vec<String> = ids.iter().map(|id| format!("agent-card-{id}")).collect();
+    let (view_top, before) = (100., tops(&mut rig, &cards));
+    for _ in 0..12 {
+        rig.cx.simulate_event(wheel(200., 300., -200.));
+        rig.cx.run_until_parked();
+    }
+    pause(rig.cx);
+    let seen = |rig: &mut Rig<'_>| -> Vec<usize> { (0..30).filter(|i| rig.region(&cards[*i]).is_some_and(|r| r.top() < 420. && r.bottom() > view_top)).collect() };
+    let first = seen(&mut rig)[0];
+    assert!(before[first].is_none(), "the list is scrolled well down, to agent {first}");
+
+    // Out of sight above: one starts, one stops, and one that is listed below starts.
+    for (i, state) in [(first - 3, AgentState::Thinking), (2, AgentState::Idle), (29, AgentState::Thinking), (first - 3, AgentState::Idle)] {
+        let before = tops(&mut rig, &cards);
+        set(i, ids[i], state);
+        rig.cx.run_until_parked();
+        assert_eq!(moved(&before, &tops(&mut rig, &cards)), 0., "agent {i} changed");
+    }
+    // The first one in view goes up to those who work: the others stay.
+    let before = tops(&mut rig, &cards);
+    set(first, ids[first], AgentState::Thinking);
+    rig.cx.run_until_parked();
+    assert_eq!(moved(&before, &tops(&mut rig, &cards)), 0., "the first one in view left");
+}
+
+#[gpui::test]
+fn the_agents_at_their_top_show_the_one_that_comes_in(cx: &mut TestAppContext) {
+    let (store, src) = demo(cx);
+    let state = json!({ "scope": "all", "sort": "newest" });
+    let (mut rig, _) = mount_pane(cx, true, |window, cx| cx.new(|cx| AgentsWidget::new(state, window, cx)));
+    rig.resize(420., 420.);
+    let mut agent = store.read_with(rig.cx, |s, _| s.agents.values().find(|a| a.spec.name == "Atlas").unwrap().clone());
+    (agent.id, agent.created_ms) = (AgentId::new(), now_ms() + 60_000);
+    let card = format!("agent-card-{}", agent.id);
+    src.emit(Event::AgentUpserted(agent));
+    pump(rig.cx, &store, |s| s.agents.len() == 5);
+    assert!(rig.region(&card).is_some_and(|r| r.top() < 200.), "{:?}", rig.region(&card));
+}
+
 /// A window shorter than the smallest pane of a widget makes the dock itself scroll: then every list is a scroller in
 /// a scroller.
 #[gpui::test]

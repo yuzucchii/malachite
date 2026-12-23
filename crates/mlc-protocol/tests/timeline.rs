@@ -1,7 +1,7 @@
 //! Running turns stay the newest entry of their room (docs/specs/live-turn.md): the projection, first by example, then on
 //! thousands of random rooms against the properties the spec promises.
 
-use mlc_protocol::timeline::{Segment, Slice, project, settle, sink, slot};
+use mlc_protocol::timeline::{Call, Segment, Slice, project, settle, sink_below, slot};
 use mlc_protocol::*;
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +16,8 @@ struct Sim {
     clock: u64,
     pending: HashSet<DecisionId>,
     client: Vec<Message>,
+    /// The tool call that posts what is posted now.
+    call: Option<(String, serde_json::Value)>,
 }
 
 impl Sim {
@@ -28,6 +30,7 @@ impl Sim {
             clock: 1_000,
             pending: HashSet::new(),
             client: vec![],
+            call: None,
         }
     }
 
@@ -62,7 +65,9 @@ impl Sim {
         let (id, pos) = (below.id, below.live_pos());
         let pending = self.pending.clone();
         let mut running: Vec<&mut Message> = self.messages.iter_mut().filter(|m| m.status == MessageStatus::Streaming && m.id != id).collect();
-        for moved in sink(&mut running, pos, by, self.clock, &|d| pending.contains(&d)) {
+        let call = self.call.clone();
+        let call = call.as_ref().map(|(name, input)| Call { name, input });
+        for moved in sink_below(&mut running, pos, by, call, self.clock, &|d| pending.contains(&d)) {
             self.emit(Event::MessageCut { id: moved.id, category: self.category, room: self.room, keep: moved.keep, cut: moved.cut });
         }
     }
@@ -328,6 +333,35 @@ fn a_post_of_its_own_cuts_too_and_the_call_that_made_it_stays_above() {
     s.push(t, usage());
     s.finish(t, MessageStatus::Complete);
     assert_eq!(s.drawn(&who), ["a Here. <media ok>", "a [picture]", "a+ <bash ok> (tokens)"]);
+}
+
+/// Two pictures asked for at once: each stays above when *its* picture is in the chat, and the other one still runs.
+#[test]
+fn of_two_calls_the_one_that_posted_stays_above() {
+    let (a, _, who) = cast();
+    let named = |id: &str| Part::ToolCall { call_id: id.into(), name: "mcp__malachite__send_media".into(), input: serde_json::json!({ "path": id }) };
+    let room = |posted: Option<&str>| {
+        let mut s = Sim::new();
+        let t = s.start(a);
+        s.text(t, "Here.");
+        s.push(t, named("one"));
+        s.push(t, named("two"));
+        let input = serde_json::json!({ "path": posted });
+        s.call = posted.map(|_| ("send_media".to_string(), input));
+        s.say(Author::Agent(a), "[picture]");
+        s.drawn(&who)
+    };
+    assert_eq!(room(Some("two")), ["a Here. <two>", "a [picture]", "a+ <one> ..."]);
+    assert_eq!(room(Some("one")), ["a Here. <one>", "a [picture]", "a+ <two> ..."]);
+    // Nobody said which: calls of one answer run one after the other.
+    assert_eq!(room(None), ["a Here. <one>", "a [picture]", "a+ <two> ..."]);
+    // A call the turn does not have (yet): neither of them is done.
+    let mut s = Sim::new();
+    let t = s.start(a);
+    s.push(t, named("one"));
+    s.call = Some(("convert_media".into(), serde_json::json!({})));
+    s.say(Author::Agent(a), "[picture]");
+    assert_eq!(s.drawn(&who), ["a [picture]", "a <one> ..."]);
 }
 
 #[test]

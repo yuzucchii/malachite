@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use mlc_protocol::workflow::faults::{TaskAsk, TaskFault};
 use mlc_protocol::workflow::steer::{Act, PausedBy, TaskDecision, WorkflowAction, WorkflowPause};
-use mlc_protocol::workflow::{PhaseState, PhaseStatus, TaskRole, TaskStatus};
+use mlc_protocol::workflow::{PhaseState, PhaseStatus, TaskCheck, TaskRole, TaskStatus};
 use mlc_protocol::*;
 use mlc_ui_chat::ChatWidget;
 use mlc_ui_state::{AppStore, BoxFuture, ConnectionState, DataSource, MockOptions, MockSource, SourceEvent};
@@ -207,6 +207,70 @@ fn cancel_asks_once_and_a_workers_chat_says_whom_it_works_for(cx: &mut TestAppCo
     click(cx, "chat-workflow-stop");
     assert_eq!(r.sent(), [Request::CancelWorkflow { id }]);
     assert!(drawn(cx, "chat-workflow-dismiss"));
+}
+
+/// Long names, every mark, checkers and the numbers of a long run: what can be pressed stays inside the card, and nothing is
+/// painted over it, at every width between narrow and wide.
+#[gpui::test]
+fn the_buttons_stay_in_the_card_at_every_width(cx: &mut TestAppContext) {
+    let r = Rig::new(cx);
+    let id = r.rec.mock.demo_workflow(r.atlas.id).unwrap();
+    let cx = r.open(cx, r.atlas.room);
+    let mut w = r.store.read_with(cx, |s, _| s.workflow(&id).cloned().unwrap());
+    w.name = "move-every-handler-to-the-new-router".into();
+    w.created_ms = now_ms() - (12 * 60 + 34) * 60_000;
+    (w.spend.micro_usd, w.spend.estimated) = (123_450_000, true);
+    let name = "handler-for-refunds-and-partial-refunds";
+    let task = TaskStatus {
+        name: name.into(),
+        goal: "Refunds go through the new router".into(),
+        state: TaskState::Failed { error: "The check failed.".into() },
+        agent: Some(AgentId::new()),
+        tried: vec![TaskTry::new(AgentId::new(), TaskFault::CheckFailed, "The check failed.", None, now_ms())],
+        check: Some(TaskCheck { passed: false, tail: String::new(), ms: 0 }),
+        review: Some(TaskReview { state: ReviewState::Unchecked, ..Default::default() }),
+        ask: Some(TaskAsk { fault: TaskFault::CheckFailed, why: "The check failed.".into(), owner: false, since_ms: now_ms() }),
+        ..Default::default()
+    };
+    let checker = TaskStatus { name: "look-1".into(), role: TaskRole::Checker, of: Some(name.into()), ..Default::default() };
+    w.phases = vec![PhaseStatus { name: "all".into(), goal: "every handler".into(), state: PhaseState::Running, tasks: vec![task, checker] }];
+    w.current_phase = 0;
+    let menu = format!("chat-workflow-menu-{name}");
+    let checks = format!("chat-workflow-checks-{name}");
+    for paused in [None, Some(WorkflowPause { by: PausedBy::Owner, why: String::new(), since_ms: now_ms() })] {
+        let button = if paused.is_some() { "chat-workflow-resume" } else { "chat-workflow-pause" };
+        w.paused = paused;
+        r.put(cx, &w);
+        for width in (300..=760).step_by(10) {
+            resize(cx, width as f32, 900.);
+            let card = bounds(cx, "chat-workflow").expect("the card");
+            let mut at = |s: &str| bounds(cx, s).unwrap_or_else(|| panic!("`{s}` at {width}"));
+            let (menu, checks, button, cancel, head) = (at(&menu), at(&checks), at(button), at("chat-workflow-cancel"), at("chat-workflow-head"));
+            assert!(menu.right() <= card.right() && checks.right() <= menu.left(), "{width}: {checks:?} {menu:?} in {card:?}");
+            assert!(head.right() <= button.left() && cancel.right() <= card.right(), "{width}: {head:?} {button:?} {cancel:?} in {card:?}");
+            if width >= 530 {
+                let cost = at("chat-workflow-cost");
+                assert!(cost.right() <= button.left(), "{width}: {cost:?} is painted over {button:?}");
+            }
+        }
+    }
+}
+
+/// What a used-up budget offers stays together: both answers are in one line at every width, next to the words or below them.
+#[gpui::test]
+fn the_answers_to_a_used_up_budget_stay_together(cx: &mut TestAppContext) {
+    let r = Rig::new(cx);
+    let id = r.rec.mock.demo_workflow(r.atlas.id).unwrap();
+    let cx = r.open(cx, r.atlas.room);
+    let mut w = r.store.read_with(cx, |s, _| s.workflow(&id).cloned().unwrap());
+    w.paused = Some(WorkflowPause { by: PausedBy::Budget, why: "It has cost $50.45, and you allow $50 for one workflow.".into(), since_ms: now_ms() - 60_000 });
+    r.put(cx, &w);
+    for width in (300..=760).step_by(10) {
+        resize(cx, width as f32, 900.);
+        let mut at = |s: &str| bounds(cx, s).unwrap_or_else(|| panic!("`{s}` at {width}"));
+        let (raise, unlimited, card) = (at("chat-workflow-raise"), at("chat-workflow-no-limit"), at("chat-workflow"));
+        assert!(raise.top() == unlimited.top() && raise.right() < unlimited.left() && unlimited.right() <= card.right(), "{width}: {raise:?} {unlimited:?} in {card:?}");
+    }
 }
 
 /// 200 agents, one list of 190: a line, not 190 rows; the same trouble is one question; the card stays inside the pane.

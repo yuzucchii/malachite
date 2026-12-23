@@ -2,7 +2,7 @@
 //!
 //! * [`seed`] — the default demo the tests rely on (exact names and counts):
 //!   `malachite` and `website`, Atlas / Quill / Bolt / Iris, one pending
-//!   permission, a merge waiting for decisions and supervised processes.
+//!   permission, and supervised processes.
 //! * [`showcase`] — the demo plus the archive's preview data: `#code-review`,
 //!   224 library projects (`seed/library.rs`), the favorite models and, in
 //!   [`super::MockInner`], the symbol catalog (`symbol_catalog.in`) and the
@@ -257,8 +257,9 @@ fn demo(inner: &Arc<MockInner>, db: &mut Db) -> Demo {
 
     db.settings.insert("ui.demo".into(), json!(true));
 
-    // Quill's branch merged into main waits for decisions (one proposed, one asked).
-    super::merges::seed_merge(inner, db, mal.id, &quill, &atlas);
+    // Work that landed, and work that is still on Quill's branch.
+    inner.commit(db, mal.id, "main", Author::Agent(atlas.id), "Atlas: match `env` wrappers before flags", 1, None);
+    inner.commit(db, mal.id, &quill.branch, Author::Agent(quill.id), "Quill: handle xargs wrappers", 2, None);
 
     seed_processes(db, &[&atlas, &quill, &bolt, &iris]);
     Demo { malachite: mal.id, atlas: atlas.id, quill: quill.id, bolt: bolt.id }

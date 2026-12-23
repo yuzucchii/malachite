@@ -157,7 +157,7 @@ fn arrows_pull_a_widget_and_the_dock_checks_the_room(cx: &mut gpui::TestAppConte
     let before = f.read(|d, cx| d.snapshot(cx));
 
     // `a` is already the strip on the left edge: the arrow is dimmed and does nothing.
-    assert!(!f.read(|d, _| d.can_pull(a, Direction::Left)));
+    assert!(!f.read(|d, cx| d.can_pull(a, Direction::Left, cx)));
     let moved = f.update(|d, w, cx| d.pull_pane(a, Direction::Left, false, w, cx));
     assert!(!moved);
     assert_eq!(f.read(|d, cx| d.snapshot(cx)), before, "a disabled arrow changes nothing");
@@ -172,7 +172,7 @@ fn arrows_pull_a_widget_and_the_dock_checks_the_room(cx: &mut gpui::TestAppConte
     let order = |f: &mut Fixture| f.panes().into_iter().map(|p| p.join("+")).collect::<Vec<_>>();
     assert_eq!(order(&mut f), ["a #0", "b #0", "d #0+Counted", "c #0"].map(String::from));
     // At the right end of a full-width row the arrow is dimmed: nothing is left to pull.
-    assert!(!f.read(|d, _| d.can_pull(c, Direction::Right)));
+    assert!(!f.read(|d, cx| d.can_pull(c, Direction::Right, cx)));
     // The opposite arrow undoes the swap.
     f.keys("cmd-ctrl-alt-left");
     assert_eq!(order(&mut f), ["a #0", "b #0", "c #0", "d #0+Counted"].map(String::from));

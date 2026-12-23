@@ -4708,6 +4708,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "imara-diff",
  "libc",
  "mlc-client",
  "mlc-protocol",

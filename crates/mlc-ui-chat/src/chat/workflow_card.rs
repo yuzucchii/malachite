@@ -65,6 +65,8 @@ pub(super) struct WorkflowUi {
     steering: bool,
     /// The clock runs.
     ticking: bool,
+    /// `WorkflowsState::revision` last seen, and whether this chat showed anything of a workflow then.
+    seen: (u64, bool),
 }
 
 struct Deciding {
@@ -81,7 +83,7 @@ impl WorkflowUi {
         if self.shown.as_ref().is_some_and(|(a, w)| *a == agent && w == id) {
             return;
         }
-        *self = Self { shown: Some((agent, id.to_string())), open: self.open, ticking: self.ticking, ..Default::default() };
+        *self = Self { shown: Some((agent, id.to_string())), open: self.open, ticking: self.ticking, seen: self.seen, ..Default::default() };
     }
 
     fn unfolded(&self, key: &str, by_itself: bool) -> bool { self.folds.get(key).copied().unwrap_or(by_itself) }
@@ -111,7 +113,7 @@ fn look(t: &TaskStatus) -> (&'static str, LabelColor) {
 fn answer_words(act: Act) -> (&'static str, &'static str, &'static str) {
     match act {
         Act::Retry => ("Try again", "", "Try again"),
-        Act::Accept => ("Take it as it is", "Its work is merged as it is.", "Take it"),
+        Act::Accept => ("Take it as it is", "Its work is used as it is.", "Take it"),
         Act::Skip => ("Go on without it", "Its work is left out, and what needs it starts anyway.", "Go on"),
     }
 }
@@ -128,6 +130,19 @@ fn act_slug(act: Act) -> &'static str {
 fn ticks(w: &WorkflowStatus) -> bool { w.state != WorkflowState::Failed && (w.state.is_finished() || w.paused.is_none()) }
 
 impl ChatWidget {
+    /// Whether a workflow changed that this chat shows, or showed until now. The clock alone does not draw it: it stands
+    /// still while the workflow is paused. `other`: the room or its agent may be another one than at the last look.
+    pub(super) fn sync_workflow(&mut self, other: bool, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        let (revision, showed) = self.workflow.seen;
+        if s.workflows.revision == revision && !other {
+            return false;
+        }
+        let shows = self.agent(cx).is_some_and(|a| self.workflow.shown.as_ref().is_some_and(|(of, _)| *of == a.id) || s.running_workflow(a.id).is_some() || s.works_for(a.id).is_some());
+        self.workflow.seen = (s.workflows.revision, shows);
+        shows || showed
+    }
+
     /// The workflow to show in this room: the one its agent runs, or the one that ended here a moment ago.
     fn shown_workflow(&mut self, now: Millis, cx: &App) -> Option<WorkflowStatus> {
         let Some(agent) = self.agent(cx).map(|a| a.id) else {
@@ -408,7 +423,8 @@ impl ChatWidget {
         };
         let raise = button("chat-workflow-raise", "Raise by $50", Some(raised), format!("It may cost {} and goes on", format_usd(raised)), cx);
         let unlimited = button("chat-workflow-no-limit", "No limit", None, "It goes on and never pauses for its cost".into(), cx);
-        Some(line.child(raise).child(unlimited).into_any_element())
+        // Both or none of them go below the words in a narrow pane.
+        Some(line.child(row().flex_none().ml_auto().gap(px(8.)).child(raise).child(unlimited)).into_any_element())
     }
 
     fn workflow_waiting(&self, w: &WorkflowStatus, now: Millis, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -418,10 +434,10 @@ impl ChatWidget {
         if wait.kind == WaitKind::Paused && w.paused.is_some() || wait.kind == WaitKind::Owner && asked(wait.agent) {
             return None;
         }
-        // A merge is decided in this chat, in its card above; the rest in the worker's room.
+        // A merge is settled by the agent of this chat; the rest is in the worker's room.
         let room = if wait.kind == WaitKind::Merge { None } else { self.other_room(wait.agent, cx) };
         let (icon, warn) = match wait.kind {
-            WaitKind::Merge => (icons::BRANCH, true),
+            WaitKind::Merge => (icons::BRANCH, false),
             WaitKind::Plan | WaitKind::Room => (icons::CLOCK, false),
             WaitKind::Limit | WaitKind::Provider => (icons::CLOCK, true),
             WaitKind::Owner | WaitKind::Paused | WaitKind::Other => (icons::WARNING, true),
@@ -460,7 +476,7 @@ impl ChatWidget {
         let (radius, small) = (cx.theme().metrics.radius, cx.theme().metrics.text_xs);
         let c = &cx.theme().colors;
         let (surface, border, accent) = (c.surface, c.border, c.accent);
-        let calm = |k: WaitKind| matches!(k, WaitKind::Plan | WaitKind::Room);
+        let calm = |k: WaitKind| matches!(k, WaitKind::Plan | WaitKind::Room | WaitKind::Merge);
         let edge = match w.state {
             _ if asks.is_some() || paused.is_some() || w.waiting.as_ref().is_some_and(|x| running && !calm(x.kind)) => c.warning.opacity(0.5),
             WorkflowState::Failed => c.danger.opacity(0.5),
@@ -663,18 +679,19 @@ impl ChatWidget {
                     }))
                     .child(glyph(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }).text_color(muted))
                     .child(glyph(icons::SPAWN).text_color(accent))
-                    // In a narrow pane the phase would be three letters: the name takes its place, and the list says it.
+                    // In a narrow pane the phase would be three letters: the name takes its place, and the list says it. Where
+                    // not all fits, the name gives way: the numbers and the buttons are always there.
                     .map(|d| {
                         let name = Label::new(w.name.clone()).bold().small().truncate();
                         if narrow && running {
                             return d.child(div().flex_1().min_w_0().child(name));
                         }
-                        d.child(div().flex_none().max_w(relative(0.4)).min_w_0().child(name))
+                        d.child(div().max_w(relative(0.4)).min_w_0().child(name))
                             .child(div().flex_1().min_w_0().child(Label::new(words).color(color).size(small).truncate()))
                     })
                     .child(div().flex_none().child(Label::muted(count).size(small)))
                     .child(div().flex_none().child(Label::faint(time).size(small)))
-                    .children(cost.map(|c| div().flex_none().child(Label::faint(c).size(small)))),
+                    .children(cost.map(|c| div().flex_none().debug_selector(|| "chat-workflow-cost".into()).child(Label::faint(c).size(small)))),
             )
             .child(end)
     }
@@ -860,13 +877,14 @@ impl ChatWidget {
                     d.child(div().flex_1().min_w_0().child(name)).children(checks)
                 } else {
                     let about_color = if matches!(t.state, TaskState::Failed { .. }) && t.ask.is_none() { LabelColor::Danger } else { LabelColor::Muted };
-                    d.child(div().flex_none().max_w(relative(0.35)).min_w_0().child(name))
+                    // The words give way to what can be pressed.
+                    d.child(div().max_w(relative(0.35)).min_w_0().child(name))
                         .child(div().flex_1().min_w_0().child(Label::new(about).color(about_color).size(small).truncate()))
-                        .when(!marks.is_empty(), |d| d.child(div().flex_none().child(Label::faint(marks).size(small))))
+                        .when(!marks.is_empty(), |d| d.child(div().min_w_0().child(Label::faint(marks).size(small).truncate())))
                         .children(checks)
                 }
             })
-            .child(div().flex_none().max_w(relative(0.5)).min_w_0().child(Label::new(time).color(color).size(small).truncate()))
+            .child(div().max_w(relative(0.5)).min_w_0().child(Label::new(time).color(color).size(small).truncate()))
             .children(menu)
             .into_any_element()
     }
@@ -903,5 +921,19 @@ impl ChatWidget {
                 }),
         );
         Some((line.into_any_element(), ABOVE + WORKS_FOR))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The app offers no merging, so no answer may sound like it.
+    #[test]
+    fn the_answers_do_not_speak_of_merging() {
+        for act in [Act::Retry, Act::Accept, Act::Skip] {
+            let (button, question, yes) = answer_words(act);
+            assert!(![button, question, yes].concat().to_lowercase().contains("merg"), "{question}");
+        }
     }
 }

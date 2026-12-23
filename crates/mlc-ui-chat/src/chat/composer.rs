@@ -49,6 +49,8 @@
 mod assist;
 // The effort slider and the question before Pragma.
 mod effort;
+#[cfg(test)]
+mod effort_tests;
 // Popups that hang from the box or from a button in it.
 mod hang;
 mod picker;
@@ -115,9 +117,10 @@ pub const THUMBNAIL_SELECTOR: &str = "chat-attachment-thumbnail";
 /// Side of a chip's image thumbnail.
 const THUMBNAIL_PX: f32 = 66.;
 
-/// The composer hint, shown when there is room and no popover is open.
-fn hint() -> String {
-    format!("{} to send · {} for newline · / for commands · @ to mention", keys::label("enter"), keys::label("shift-enter"))
+/// The composer hint, shown when no popover is open: as many of its parts as are not wider than `room` together.
+fn hint(room: Pixels, width: impl Fn(&str) -> Pixels) -> String {
+    let parts = [format!("{} to send", keys::label("enter")), format!("{} for newline", keys::label("shift-enter")), "/ for commands".into(), "@ to mention".into()];
+    (0..=parts.len()).rev().map(|n| parts[..n].join(" · ")).find(|text| text.is_empty() || width(text) <= room).unwrap_or_default()
 }
 
 /// What the suggestion list above the composer shows.
@@ -368,7 +371,7 @@ impl Compose {
         // Saved prompts and "show next steps" change only on a person's action.
         subs.push(cx.observe_global::<assist::Library>(|_, cx| cx.notify()));
         // Usage and capabilities move revisions the chat's own sync does not follow (a window's label, a cap, the
-        // helpers): redraw when something shown depends on them.
+        // helpers, spawning): redraw when something shown depends on them.
         if let Some(store) = AppStore::try_global(cx) {
             subs.push(cx.observe(&store, |this: &mut ChatWidget, store, cx| {
                 let s = store.read(cx);
@@ -380,11 +383,13 @@ impl Compose {
                     return;
                 }
                 this.compose.hold.seen = Some(seen);
+                let spawning = s.spawn_on();
+                let turned = std::mem::replace(&mut this.compose.effort.spawn_on, spawning) != spawning;
                 // The editor goes with the hold it was opened for.
                 if this.compose.hold.editor.as_ref().is_some_and(|e| !s.is_held(e.agent)) {
                     this.compose.hold.editor = None;
                 }
-                if held || was_held || !this.assist.attachments.is_empty() {
+                if held || was_held || turned || !this.assist.attachments.is_empty() {
                     cx.notify();
                 }
             }));
@@ -2234,12 +2239,12 @@ impl ChatWidget {
             None => px(0.),
         };
         // What the row has left when everything that always shows has the width it needs.
-        let (named, with_tokens, offline_whole, model_floor, effort_form) = {
+        let (named, with_tokens, offline_whole, model_floor, effort_form, hint) = {
             let (xs, sm) = (t.metrics.text_xs, t.metrics.text_sm);
             let mode = agent.map(|a| mode_widths(a.spec.permission_mode, xs, window));
             let offline = if connected { px(0.) } else { text_width("Not connected", sm, FontWeight::NORMAL, window) + gap };
-            let hint = px(if compact || !has_room { 0. } else { HINT_INSET });
-            let always = px(ATTACH_BUTTON + PROMPT_BUTTON + CONTROL_ROW) + mode.map_or(px(0.), |(icon, _)| icon + gap) + model_least + offline + hint + gap * 4.;
+            let inset = px(if compact || !has_room { 0. } else { HINT_INSET });
+            let always = px(ATTACH_BUTTON + PROMPT_BUTTON + CONTROL_ROW) + mode.map_or(px(0.), |(icon, _)| icon + gap) + model_least + offline + inset + gap * 4.;
             let tokens = tokens.as_ref().map_or(px(0.), |text| text_width(text, sm, FontWeight::NORMAL, window) + gap);
             let mode = mode.map_or(px(0.), |(_, name)| name);
             let mut room = pane.width - side * 2. - px(2.) - always;
@@ -2266,7 +2271,12 @@ impl ChatWidget {
             // Neither of the two while the level has no name.
             let level_named = matches!(form, Some(effort::EffortForm::Slider | effort::EffortForm::Word));
             let (named, with_tokens) = if effort.is_none() || level_named { optional_controls(room, mode, tokens) } else { (false, false) };
-            (named, with_tokens, offline_whole, model_floor, form)
+            // The hint has what is left once the model's name is whole.
+            for (taken, wide) in [(named, mode), (with_tokens, tokens), (form != Some(effort::EffortForm::Slider), model_more)] {
+                room -= if taken { wide } else { px(0.) };
+            }
+            let hint = hint(room, |text| text_width(text, sm, FontWeight::NORMAL, window));
+            (named, with_tokens, offline_whole, model_floor, form, hint)
         };
         let mode_chip = agent.map(|a| self.mode_chip(a, "chat-mode-chip-composer", named, cx));
 
@@ -2295,7 +2305,7 @@ impl ChatWidget {
             .child(
                 space()
                     .overflow_hidden()
-                    .when(show_tips && !compact && has_room, |d| d.pl(px(HINT_INSET)).child(Label::faint(hint()).small().truncate())),
+                    .when(show_tips && !compact && has_room, |d| d.pl(px(HINT_INSET)).child(Label::faint(hint).small().truncate())),
             )
             .children(tokens.filter(|_| with_tokens).map(|text| div().flex_none().debug_selector(|| "chat-tokens".into()).child(Label::faint(text).small())))
             .when(!connected, |d| {
@@ -2902,6 +2912,21 @@ impl ChatWidget {
 
 #[cfg(test)]
 mod measure_tests {
+    /// A cut hint ("⏎ to send · ⇧…") says nothing.
+    #[test]
+    fn the_hint_shows_whole_parts() {
+        let width = |text: &str| gpui::px(text.chars().count() as f32);
+        let shown = |room: f32| super::hint(gpui::px(room), width);
+        let all = shown(1000.);
+        assert!(all.ends_with("/ for commands · @ to mention"), "{all}");
+        for room in 0..90 {
+            let text = shown(room as f32);
+            assert!(text.is_empty() || text.chars().count() <= room && all.starts_with(&text) && !text.ends_with('·'), "{room}: {text}");
+            assert!(text == all || all[text.len()..].starts_with(" · ") || text.is_empty(), "{room}: {text} is cut");
+        }
+        assert_eq!(shown(8.), "");
+    }
+
     use super::*;
 
     #[test]

@@ -17,9 +17,6 @@ use mlc_ui_theme::{ActiveTheme, color_for};
 
 use crate::model::{self, StatusRow};
 
-/// Horizontal padding of blocks drawn outside the prose column's rows (merge cards).
-pub const ROW_PX: f32 = 16.;
-
 /// Debug selector of the hover "Copy message" button (`VisualTestContext::debug_bounds`).
 pub const MESSAGE_COPY_SELECTOR: &str = "message-copy";
 
@@ -293,6 +290,10 @@ pub fn tool_label(name: &str) -> &str {
         "bash" | "Bash" | "shell" | "exec_command" => "Run",
         "run_tests" => "Run tests",
         "merge_branch" => "Merge",
+        "merge_conflicts" => "Merge conflicts",
+        "show_version" => "Show version",
+        "resolve_conflict" => "Settle conflict",
+        "finish_merge" => "Finish merge",
         _ => name,
     }
 }
@@ -304,6 +305,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "edit_file" | "Edit" | "Write" | "write_file" => icons::PENCIL,
         "read_file" | "Read" => icons::FILE,
         "bash" | "Bash" | "shell" | "exec_command" | "run_tests" => icons::TERMINAL,
+        "merge_branch" | "merge_conflicts" | "show_version" | "resolve_conflict" | "finish_merge" => icons::BRANCH,
         _ => icons::TOOL,
     }
 }
@@ -377,7 +379,7 @@ fn tool_output(id: ElementId, output: &str, error: bool, cx: &App) -> CodeBlock 
 
 pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElement {
     let c = &cx.theme().colors;
-    let summary = model::tool_input_summary(v.name, v.input);
+    let summary = model::tool_summary(v.name, v.input, v.result.map(|(output, _)| output));
     let (state, status): (&str, AnyElement) = match (v.running, v.result) {
         (true, _) => (
             "running",

@@ -56,6 +56,9 @@ impl DiffWidget {
         if current.is_none() {
             self.current_row.set(None);
         }
+        // The branch is read here and merged in the terminal. A low pane keeps to the changes.
+        let branch = self.branch.as_ref().filter(|b| *b != merge::MAIN && !self.compact);
+        let merge = branch.map(|b| merge::command_line(MERGE_SELECTOR, "Merge in the terminal".into(), merge::command(b, merge::MAIN), cx));
         let place = self.current_row.clone();
         column()
             .size_full()
@@ -64,6 +67,7 @@ impl DiffWidget {
             .when(!self.history_open, |d| d.track_focus(&self.search.focus_handle(cx)))
             .capture_key_down(cx.listener(Self::keys))
             .when(self.category.is_some(), |d| d.child(self.toolbar(window, cx).debug_selector(|| "diff-toolbar".into())))
+            .children(merge)
             .when_some(
                 self.error.as_ref().filter(|_| !self.rows.is_empty() || (self.history_open && !self.matching.is_empty())),
                 |d, e| {

@@ -244,6 +244,12 @@ impl ScrollGuard<E: Element> { pub fn new(inner: E, probe: impl Into<ScrollProbe
 impl ScrollProbe { pub fn custom(read: impl Fn(&App) -> Point<Pixels> + 'static) -> Self;
                    pub fn restoring(self, restore: impl Fn(Point<Pixels>, &mut App) + 'static) -> Self;
                    pub fn position(&self, cx: &App) -> Point<Pixels>; }   // From<&ScrollHandle | &UniformListScrollHandle | &ListState>
+// rows that change under a reader (mlc_ui_kit::scroll):
+pub enum AtStart { ShowNew, KeepRow }
+impl Edits { pub fn between(old: &[R], new: &[R], key: impl Fn(&R) -> K) -> Self; pub fn is_empty(&self) -> bool;
+             pub fn splices(&self) -> &[(Range<usize>, usize)]; pub fn kept(&self) -> impl Iterator<Item = (usize, usize)>;
+             pub fn apply(&self, &ListState, AtStart); }
+pub fn keep_top_row(&UniformListScrollHandle, rows: usize, place: impl FnOnce(usize) -> Option<usize>);
 // the pure core, not at the kit's root but in mlc_ui_kit::scroll: ScrollLatch, GesturePhase, Verdict, Pointer, POINTER_SLACK
 ```
 
@@ -308,6 +314,24 @@ before: list(self.list.clone(), render).flex_1().w_full()
 after:  list(self.list.clone(), render).guard_scroll(&self.list, "chat-transcript").flex_1().w_full()
 ```
 
+**Rows that change while somebody reads** (`gpui::list`): never `reset`, and never `scroll_to_reveal_item` because data
+arrived. A list keeps its place by the item under the reader's eyes, not by its offset.
+
+```text
+before: self.rows = rows; self.list.reset(self.rows.len()); self.list.scroll_to_reveal_item(selected)
+after:  let edits = Edits::between(&self.rows, &rows, Row::key); self.rows = rows; edits.apply(&self.list, AtStart::ShowNew);
+        // and `remeasure_items` for each of `edits.kept()` whose contents, and so maybe its height, are others
+```
+
+The key names the row, not its place: a heading, "load more" or a separator needs one too. A row that stands for "all that is
+above" is keyed by what follows it, so that it is another row when a page came in. `AtStart` says what a list shows that is
+at its very top: the new rows (`ShowNew`: history, agents), or what it showed (`KeepRow`: a page loaded above).
+A reveal is the answer to something the person did (a selection, a key), once.
+
+**The same in a `uniform_list`**: before the rows are replaced, `keep_top_row(&self.scroll, old.len(), |top| place of old
+row top among the new ones)`. Rows without a key of their own, the lines of a file, need a line diff for that
+(`explorer/code.rs`, `Changes`): one commit changes a file in several places.
+
 **A scroller with its own `on_scroll`**: chain it after `scroll_y(..)` unchanged; the handler still runs, after the delta
 was applied (fact 4). It does not hear events an inner container consumed (§9).
 
@@ -347,6 +371,8 @@ Order rules: `Div`-only methods (`on_children_prepainted`, `image_cache`, `with_
 5. After moving a handle by hand (`set_offset`, `scroll_to_item`) the next frame lays out the new position; tests must
    redraw before the next simulated event.
 6. Strips of tabs or chips want `.wheel_pans()`; blocks of content in a vertical page do not.
+7. Rows that can change while the list is open go through `Edits` or `keep_top_row` (§5), and a test scrolls to the middle,
+   changes them and finds the same row at the same place.
 
 ## 7. Migration and enforcement
 
@@ -495,6 +521,11 @@ guard with the kit's `ListScrollbar` is tested in the kit (`src/scrollbar.rs`).
 Which way a gesture goes (`tests/direction.rs`, 6, with real pauses between the events): a slow and a fast scroll down that
 start with a pixel to the side, over a single list, over a list in a dock that pans, over a code block in a page and in a
 transcript; a sideways pan that starts downwards; a flick with tilted events never moves the dock; a turn in the middle.
+
+Rows that change (`tests/keep.rs`, 4): the fewest splices, the row in view stays whatever comes and goes above and below
+it, the next one holds the place when it goes itself, and a list at its top. Each list has its own test on the real view: the
+chat (`chat/scroll_tests.rs`), the trajectory, the history and its branches (`diff/scroll_tests.rs`), the agents (`mlc-ui-nav/tests/scroll.rs`),
+the file preview (`explorer/tests.rs`) and an open `Select` (`form.rs`).
 
 Mutation check (each edit applied alone, the file restored byte for byte afterwards; failing tests, unit plus
 integration). It was run while the module was still part of the kit; the move into this crate changed doc comments only.

@@ -79,6 +79,9 @@ impl Stage {
         }
     }
 
+    /// What `f` makes of the requests so far.
+    pub fn requests<T>(&self, f: impl Fn(&Request) -> Option<T>) -> Vec<T> { self.seen.lock().unwrap().iter().filter_map(f).collect() }
+
     /// How many requests so far `f` says yes to.
     pub fn count(&self, f: impl Fn(&Request) -> bool) -> usize { self.seen.lock().unwrap().iter().filter(|r| f(r)).count() }
 }

@@ -696,7 +696,7 @@ mod scroll_tests {
     }
 
     /// The transcript is a bottom-aligned `gpui::list` whose rows hold code blocks: the same nesting as the chat's
-    /// tool output, permission and merge cards.
+    /// tool output and permission cards.
     #[gpui::test]
     fn a_capped_block_in_a_transcript_list_moves_alone_and_the_list_gets_the_wheel_at_its_end(cx: &mut TestAppContext) {
         let state = ListState::new(12, ListAlignment::Top, px(200.));

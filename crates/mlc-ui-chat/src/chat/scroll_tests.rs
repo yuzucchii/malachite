@@ -824,6 +824,33 @@ fn the_top_of_the_transcript_loads_the_page_before_and_stays_where_it_is(cx: &mu
     assert_eq!((loaded(pane.cx), older(&stage)), (125, 2), "the last page is short: nothing more is asked for");
 }
 
+/// A flick up that is longer than what GPUI has measured above the view. Messages nobody has drawn yet are not 0 px high:
+/// the flick goes about as far as it pushes, and not over everything at once to the top, where the next page is asked for.
+/// First from the end of a room that was just opened, then on the page that has just arrived.
+#[gpui::test]
+fn a_hard_flick_up_does_not_skip_the_messages_nobody_has_drawn(cx: &mut TestAppContext) {
+    let (pane, stage) = open(cx, 700., 600., |s| s.chatter(125));
+    let chat = pane.widget.clone();
+    let room = chat.read_with(pane.cx, |c, _| c.room.unwrap());
+    let older = |stage: &Stage| stage.count(|r| matches!(r, Request::RoomPage { room: asked, before: Some(_), .. } if *asked == room));
+    let top = |cx: &mut VisualTestContext| chat.read_with(cx, |c, _| c.list.logical_scroll_top().item_ix);
+    let (x, y) = middle(pane.cx, TRANSCRIPT, TRANSCRIPT);
+    let start = chat.read_with(pane.cx, |c, _| c.rows.len());
+    pane.cx.simulate_event(wheel(x, y, 1500.));
+    assert!(top(pane.cx) > start / 4, "1,500 px up from the end of {start} rows, now at row {}", top(pane.cx));
+    assert_eq!(older(&stage), 0, "the oldest message of the page is far away");
+
+    show_row(&chat, pane.cx, 0);
+    pane.cx.simulate_event(wheel(x, y, 1.));
+    pump(pane.cx, |cx| chat.read_with(cx, |c, cx| c.store.read(cx).messages(room).len() == 100));
+    refresh(pane.cx);
+    let before = top(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, 900.));
+    pane.cx.simulate_event(wheel(x, y, 1.));
+    assert!(top(pane.cx) > before / 4, "900 px up from row {before}, now at row {}", top(pane.cx));
+    assert_eq!(older(&stage), 1, "the page that has just arrived is not at its top");
+}
+
 /// A tool output as the first thing of the transcript: at its own top it passes the wheel on, and the transcript asks for
 /// the page before.
 #[gpui::test]
@@ -958,31 +985,6 @@ fn assert_the_block_moves_alone_then_the_panel(pane: &mut Docked<ChatWidget>, pa
     pause(pane.cx);
     pane.cx.simulate_event(wheel(x, y, 5000.));
     assert_eq!(all(pane), (0., 0., 0., (0., 0.)), "and then the panel to its own start, and no further");
-}
-
-/// "Show code" of a merge: the file (320 px at most) in the cards (420 px at most).
-#[gpui::test]
-fn the_code_of_a_merge_card_moves_alone_then_the_cards(cx: &mut TestAppContext) {
-    let version = |r: &Request| match r {
-        Request::ShowVersion { path, .. } => Some(Ok(Response::VersionContents(VersionContents {
-            path: path.clone(),
-            side: None,
-            change: None,
-            kind: CandidateKind::File,
-            size: 9,
-            text: Some(lines(80)),
-            truncated: false,
-        }))),
-        _ => None,
-    };
-    let (mut pane, _, quill) = open_agent(cx, "Quill", (900., 1000.), |stage, _| stage.answer(version), |s, _| s.chatter(12));
-    let chat = pane.widget.clone();
-    pump(pane.cx, |cx| chat.read_with(cx, |c, cx| !c.merges(cx).is_empty()));
-    let m = chat.read_with(pane.cx, |c, cx| c.merges(cx)[0].clone());
-    assert_eq!(m.from.as_ref(), Some(&quill.branch));
-    chat.update(pane.cx, |c, cx| c.show_code((m.id.clone(), m.files[0].path.clone()), CandidateRef::Decided, cx));
-    refresh(pane.cx);
-    assert_the_block_moves_alone_then_the_panel(&mut pane, "chat-merges");
 }
 
 /// A command that waits for permission and that no message shows.
@@ -1477,6 +1479,41 @@ fn the_steps_of_the_trajectory_or_the_dock(cx: &mut TestAppContext) {
     let over = (f32::from(view.center().x), f32::from(view.top()) + 10.);
     assert!(over.1 < 235., "the steps are in view: {view:?}");
     assert_the_list_or_the_dock(&mut pane, over, move |_| f32::from(list.scroll_px_offset_for_scrollbar().y));
+}
+
+/// The steps of a task are read while the agent works on it: each new one makes the heading count one more, and what is in
+/// view does not move.
+#[gpui::test]
+fn a_new_step_does_not_move_the_trajectory_that_is_read(cx: &mut TestAppContext) {
+    let (pane, stage) = open(cx, 700., 500., |s| {
+        s.say(Author::Human, text("do it"));
+        for i in 0..40 {
+            s.say(agent_author(), tool(format!("done {i}")));
+        }
+    });
+    let chat = pane.widget.clone();
+    chat.update(pane.cx, |c, cx| c.set_tab(ChatTab::Trajectory, cx));
+    refresh(pane.cx);
+    let (room, category) = chat.read_with(pane.cx, |c, cx| (c.room.unwrap(), c.store.read(cx).category_of_room(c.room.unwrap()).unwrap()));
+    let list = chat.read_with(pane.cx, |c, _| c.traj_list.clone());
+    let over = list.viewport_bounds().center();
+    pane.cx.simulate_event(wheel(over.x.into(), over.y.into(), -333.));
+    let place = |list: &ListState| (list.logical_scroll_top().item_ix, list.logical_scroll_top().offset_in_item, list.scroll_px_offset_for_scrollbar().y);
+    let reading = place(&list);
+    assert_eq!(reading.2, px(-333.));
+    for i in 0..3 {
+        let before = list.item_count();
+        let mut step = Script::new(category, room);
+        step.say(agent_author(), tool(format!("more {i}")));
+        let mut step = step.messages.remove(0);
+        step.created_ms = now_ms() + i;
+        step.place.seq = 1000 + i;
+        stage.mock.emit(Event::MessageCreated(step));
+        pane.cx.run_until_parked();
+        refresh(pane.cx);
+        assert_eq!(list.item_count(), before + 1, "the step is there");
+        assert_eq!(place(&list), reading, "and nothing in view has moved");
+    }
 }
 
 /// The image viewer covers the window: the wheel zooms the image, and the transcript under it stays.

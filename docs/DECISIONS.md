@@ -1968,3 +1968,20 @@ Taken while the parts were put together:
      rules as one that is there, so packing never makes something deletable. An `ls` restores what it would show; before, it
      hid the folder, and an agent would have installed the packages again. Nobody but the owner says anything of a folder that
      a preset knows already.
+408. **The app does not merge** (2026-12-22, the owner: agents settle merges, the app does not offer them). No merge cards,
+     choosers, buttons, badges or "needs you" entries. A merge that waits is one quiet line with the command to copy
+     (`mlc merge <branch>`), in its room and on the branch in the changes view, whose diff stays read only. What an agent
+     lands is one line in the chat.
+409. **A list keeps the row that is read, and an open choice stays open** (2026-12-22). Lists compare their rows by a key and
+     hold the row at the top of the view (`mlc_ui_scroll::Edits`); only a list at its very top shows what is new. New
+     options no longer close an open `Select`: the cursor and the selection follow their values.
+410. **Fullscreen ends when another view is opened or focused** (2026-12-22). The alternative, opening it in the fullscreen
+     pane, would change the layout the person comes back to. A view that opens as a tab of that pane anyway stays
+     fullscreen. "Close view" closes an open header editor and nothing behind it.
+411. **Text that is cut waits for a place that reads the same in two blocks** (2026-12-22). A sentence that would become a
+     heading, a quote or a list at the start of a block stays above, and so do words in brackets and quotation marks of any
+     kind. In doubt (an apostrophe after an s, a number whose first digit is all there is) it stays above too. The price is
+     that a cut sometimes comes a sentence or a list item later. The chat's own parser is the judge
+     (`mlc-ui-chat/tests/settle.rs`).
+412. **Only what is meant is stored** (2026-12-22): of the effort slider the level the keys rest on, of the Pragma budget not
+     what deleting passes. A new model never carries an answer about Pragma: mlcd decides it and tells the room.

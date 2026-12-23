@@ -63,6 +63,17 @@ fn heading(title: &'static str, count: usize, first: bool, cx: &App) -> gpui::Di
         )
 }
 
+/// The color of an activity; the heading above a family has that of its most urgent member, not of the parent alone.
+fn tone(activity: AgentActivity, cx: &App) -> gpui::Hsla {
+    let c = &cx.theme().colors;
+    match activity {
+        AgentActivity::Waiting => c.warning,
+        AgentActivity::Error => c.danger,
+        AgentActivity::Busy => c.accent,
+        _ => c.text_muted,
+    }
+}
+
 impl AgentsWidget {
     /// One agent as a tile of the grid or card view (no section headings, no indentation).
     pub(super) fn render_tile(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
@@ -70,33 +81,28 @@ impl AgentsWidget {
             return self.swarm_card(ix, swarm, focused, cx).border_color(cx.theme().colors.border).into_any_element();
         }
         match self.build_card(ix, focused, Some(self.view), cx) {
-            Some((card, ..)) => card.into_any_element(),
+            Some(card) => card.into_any_element(),
             None => div().into_any_element(),
         }
     }
 
-    pub(super) fn render_row(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
-        if let Some((row, swarm)) = self.rows.get(ix).and_then(|row| Some((row, row.swarm.as_ref()?))) {
-            return stack()
-                .w_full()
-                .pb(px(4.))
-                .when_some(row.section.filter(|_| self.sort == AgentSort::Activity), |d, (title, count)| d.child(heading(title, count, ix == 0, cx)))
-                .child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(self.swarm_card(ix, swarm, focused, cx)))
-                .into_any_element();
+    /// Item `ix` of the list: a heading, an agent, or the agents of a workflow.
+    pub(super) fn render_item(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
+        let Some((item, ix)) = self.items.get(ix).map(|(item, row)| (item, *row)) else { return div().into_any_element() };
+        let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
+        if matches!(item, Item::Heading(_)) {
+            let Some((title, count)) = row.section else { return div().into_any_element() };
+            return heading(title, count, ix == 0, cx).when(row.swarm.is_none(), |d| d.text_color(tone(row.group, cx))).into_any_element();
         }
-        let Some((card, row, section_color)) = self.build_card(ix, focused, None, cx) else {
-            return div().into_any_element();
+        let card = match &row.swarm {
+            Some(swarm) => self.swarm_card(ix, swarm, focused, cx),
+            None => match self.build_card(ix, focused, None, cx) {
+                Some(card) => card,
+                None => return div().into_any_element(),
+            },
         };
-        stack()
-            .w_full()
-            .pb(px(4.))
-            .when_some(
-                row.section.filter(|_| self.sort == AgentSort::Activity),
-                |d, (title, count)| d.child(heading(title, count, ix == 0, cx).text_color(section_color)),
-            )
-            // Children sit under their parent; headings only ever belong to top-level rows.
-            .child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(card))
-            .into_any_element()
+        // Children sit under their parent.
+        stack().w_full().pb(px(4.)).child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(card)).into_any_element()
     }
 
     /// The one row of a workflow's agents: "csv-reports: 23 agents, 18 at work"; a click lists them.
@@ -139,7 +145,7 @@ impl AgentsWidget {
         focused: bool,
         tile: Option<ItemView>,
         cx: &Context<Self>,
-    ) -> Option<(gpui::Stateful<gpui::Div>, &PanelRow, gpui::Hsla)> {
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         let row = self.rows.get(ix)?;
         let state = self.store.read(cx);
         let a = state.agents.get(&row.id)?;
@@ -147,18 +153,10 @@ impl AgentsWidget {
         let c = &cx.theme().colors;
         let selected = state.selected_room == Some(a.room);
         let expanded = self.expanded == Some(a.id) && !compact;
-        let tone = |activity| match activity {
-            AgentActivity::Waiting => c.warning,
-            AgentActivity::Error => c.danger,
-            AgentActivity::Busy => c.accent,
-            _ => c.text_muted,
-        };
         // An agent on hold waits (for a limit's reset, the owner or a raised cap): never Idle, Error or Offline.
         let activity = row.activity.held(a);
         let held = row.requests.is_empty() && crate::status::shown_hold(a).is_some();
-        let heading_color = tone(activity);
-        // The heading above a family describes its most urgent member, not the parent alone.
-        let section_color = tone(row.group);
+        let status_color = tone(activity, cx);
         let id = a.id;
         let room = a.room;
         let pending = row
@@ -176,7 +174,7 @@ impl AgentsWidget {
             agent_state_long(&a.state)
         };
         let hover = c.hover;
-        let list = self.list.clone();
+        let (list, item) = (self.list.clone(), self.item_of(ix));
         let card = stack()
             .id(SharedString::from(format!("agent-card-{id}")))
             .debug_selector(|| format!("agent-card-{id}"))
@@ -210,7 +208,7 @@ impl AgentsWidget {
             })
             .on_key_down(move |ev, w, cx| {
                 if context_key(ev) {
-                    let position = menu_anchor(list.bounds_for_item(ix), list.viewport_bounds());
+                    let position = menu_anchor(list.bounds_for_item(item), list.viewport_bounds());
                     mlc_ui_state::show_menu(mlc_ui_state::Surface::Agent(id), position, w, cx);
                 }
             })
@@ -267,7 +265,7 @@ impl AgentsWidget {
                         .gap(px(7.))
                         .ml(px(46.))
                         .text_size(cx.theme().metrics.text_xs)
-                        .text_color(heading_color)
+                        .text_color(status_color)
                         .child(glyph(
                             match activity {
                                 AgentActivity::Error => icons::WARNING,
@@ -288,7 +286,7 @@ impl AgentsWidget {
             .when(!compact, |d| d.child(self.badges(row, a, expanded, cx)))
             .children(pending)
             .when(expanded, |d| d.child(self.inspector(a, cx)));
-        Some((card, row, section_color))
+        Some(card)
     }
 
     /// Folding control for parents, then what the agent was told to be: who spawned it, its guardrail preset,

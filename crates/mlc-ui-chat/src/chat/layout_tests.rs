@@ -21,7 +21,7 @@ struct Look {
     cards: usize,
     /// Permission requests that no message shows, each with a long command.
     asks: usize,
-    /// The merge of Quill's branch, with the code of a version.
+    /// A merge of the agent's branch, whose name is long, waits while the agent is at rest.
     merge: bool,
     /// Lines of the draft.
     draft: usize,
@@ -47,6 +47,22 @@ struct Look {
     offline: bool,
 }
 
+/// A merge of `a`'s branch into another one, that waits.
+fn pending_merge(a: &AgentInfo) -> PendingMerge {
+    PendingMerge {
+        id: "4d2c".into(),
+        into: "agent/another-one-with-a-long-name".into(),
+        from: Some(a.branch.clone()),
+        ours: ChangesetId([1; 32]),
+        theirs: ChangesetId([2; 32]),
+        author: Author::Human,
+        message: "merge".into(),
+        created_ms: 0,
+        files: vec![ConflictFile { path: "a.rs".into(), candidates: vec![], decision: None, question: None }],
+        combined: vec![],
+    }
+}
+
 /// A stage with everything a [`Look`] needs; [`Set::mount`] shows it.
 struct Set {
     store: Entity<AppStore>,
@@ -61,8 +77,8 @@ struct Set {
 impl Set {
     fn new(cx: &mut TestAppContext, look: Look) -> Self {
         let (store, stage) = if look.offline { start_with_a_line(cx) } else { start(cx) };
-        // The seeded project: Quill's branch waits to be merged, Bolt has spent $4.62.
-        let a = agent(&store, cx, if look.merge { "Quill" } else if look.cap { "Bolt" } else { "Atlas" });
+        // The seeded project: Bolt has spent $4.62.
+        let a = agent(&store, cx, if look.cap { "Bolt" } else { "Atlas" });
         let mut s = Script::new(a.category, a.room);
         s.chatter(30);
         s.say(Author::Agent(a.id), text("Done: the parser handles `xargs` wrappers now."));
@@ -82,6 +98,10 @@ impl Set {
             let spec = AgentSpec { model: "a-model-that-no-list-knows".into(), reasoning_effort: Some("none".into()), ..a.spec.clone() };
             stage.mock.emit(Event::AgentUpserted(AgentInfo { spec, ..a.clone() }));
             pump(cx, |cx| store.read_with(cx, |s, _| s.agents[&a.id].spec.reasoning_effort.is_some()));
+        }
+        if look.merge {
+            stage.mock.emit(Event::MergePending { category: a.category, merge: pending_merge(&a) });
+            pump(cx, |cx| store.read_with(cx, |s, _| s.merges_for_room(a.room).len() == 1));
         }
         if look.hold {
             let mut h = UsageHold::new(ProviderId::OpenAi, SUBSCRIPTION, HoldReason::LimitReached, now_ms());
@@ -118,12 +138,6 @@ impl Set {
         ];
         stage.answer(move |r| {
             matches!(r, Request::PostMessage { .. }).then(|| Ok(Response::Posted(mention::PostResult { message: message.clone(), mentions: mentions.clone(), route: routing::RouteOutcome::Addressed })))
-        });
-        stage.answer(|r| match r {
-            Request::ShowVersion { path, .. } => {
-                Some(Ok(Response::VersionContents(VersionContents { path: path.clone(), side: None, change: None, kind: CandidateKind::File, size: 9, text: Some(lines(60)), truncated: false })))
-            }
-            _ => None,
         });
     }
 
@@ -173,10 +187,6 @@ impl Set {
             if look.trajectory {
                 c.set_tab(ChatTab::Trajectory, cx);
             }
-            if look.merge {
-                let m = c.merges(cx)[0].clone();
-                c.show_code((m.id.clone(), m.files[0].path.clone()), CandidateRef::Decided, cx);
-            }
             cx.notify();
         })
         .unwrap();
@@ -195,7 +205,7 @@ impl Set {
 /// The parts of the page, top to bottom, and what the one with the waiting things holds (it scrolls).
 const SECTIONS: [&str; 4] = [TRANSCRIPT, "chat-waiting", "chat-notes", "chat-composer"];
 const TRANSCRIPT: &str = "chat-transcript";
-const WAITING: [&str; 3] = ["chat-merges", PENDING_CARDS_SELECTOR, "chat-loose"];
+const WAITING: [&str; 3] = [PENDING_CARDS_SELECTOR, "chat-loose", MERGE_SELECTOR];
 /// The controls under the text, left to right.
 const CONTROLS: [&str; 9] = ["chat-attach", "prompt-button", "chat-mode", "chat-tokens", "chat-offline", "chat-effort", "chat-effort-chip", "model-picker", "chat-send"];
 /// What the model button holds, left to right.
@@ -805,4 +815,33 @@ fn the_suggestions_are_not_cut_off_by_a_narrow_pane(cx: &mut TestAppContext) {
     let mut found = Findings::default();
     found.inside("a narrow pane", &panel, &pane);
     found.assert_clean("the suggestions");
+}
+
+/// A merge that waits is no card, no question and no badge: one line with the command for the terminal, which it copies,
+/// and none while the agent is at work (it settles the merge itself).
+#[gpui::test]
+fn a_merge_that_waits_is_one_quiet_line_with_its_command(cx: &mut TestAppContext) {
+    let set = Set::new(cx, Look { merge: true, ..PLAIN });
+    let (mut rig, _chat) = set.mount(cx);
+    let line = rig.region(MERGE_SELECTOR).expect("the line");
+    assert_eq!(line.height(), merge::LINE);
+    assert!(!set.store.read_with(rig.cx, |s, _| s.room_needs_attention(set.agent.room)), "nobody has to come");
+
+    let copy = rig.region(merge::COPY_SELECTOR).expect("the button").bounds.center();
+    rig.cx.simulate_click(copy, gpui::Modifiers::default());
+    let copied = rig.cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied, Some(format!("mlc merge {} --into agent/another-one-with-a-long-name", set.agent.branch)));
+
+    let working = |state| Event::AgentUpserted(AgentInfo { state, ..set.agent.clone() });
+    for (state, shown) in [(AgentState::Thinking, false), (AgentState::Idle, true)] {
+        set.stage.mock.emit(working(state.clone()));
+        pump(rig.cx, |cx| set.store.read_with(cx, |s, _| s.agents[&set.agent.id].state == state));
+        rig.resize(1001., 700.);
+        rig.resize(1000., 700.);
+        assert_eq!(rig.region(MERGE_SELECTOR).is_some(), shown, "{state:?}");
+    }
+    set.stage.mock.emit(Event::MergeFinished { category: set.agent.category, merge: "4d2c".into(), into: "main".into(), landed: None });
+    pump(rig.cx, |cx| set.store.read_with(cx, |s, _| s.merges_for_room(set.agent.room).is_empty()));
+    rig.resize(1001., 700.);
+    assert!(rig.region(MERGE_SELECTOR).is_none());
 }

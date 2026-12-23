@@ -28,6 +28,7 @@ use gpui::{
 use mlc_protocol::files::{FileContents, FileEntry, MAX_READ_FILE_LIMIT};
 use mlc_protocol::{CategoryId, ChangesetId, GrepHit, Request, Response, SymbolHit, SymbolKind};
 use mlc_ui_chat::{DiffWidget, SymbolSearchWidget, effective_category};
+use mlc_ui_kit::scroll::keep_top_row;
 use mlc_ui_kit::{
     Button, ButtonSize, CopyButton, IconButton, InputEvent, ListScrollbar, Menu, Select, SelectEvent, SelectOption, TextInput,
     UniformListScrollExt as _, icons as ic,
@@ -505,18 +506,28 @@ impl Explorer {
         cx.notify();
     }
 
-    /// (Re)read the previewed file from the shown branch.
+    /// (Re)read the previewed file from the shown branch. Read for the first time, it is shown at its line.
     fn load_preview(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(preview)) = (self.category(), self.preview.as_mut()) else { return };
         let path = preview.path.clone();
         let branch = self.branch.clone();
+        // What is shown now stays until this reading is there (a newer one takes its place).
+        let shown = if let Body::Text(code) = &preview.body { Some(code.clone()) } else { None };
         let task = self.store.update(cx, |s, cx| s.read_file(id, path.clone(), branch, Some(PREVIEW_LIMIT), cx));
         preview._task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
+            let mut changes = None;
             let body = match result {
                 Ok(FileContents { text: Some(text), truncated, size, .. }) => {
                     let lang_path = path.clone();
-                    Body::Text(Arc::new(cx.background_spawn(async move { Code::new(&lang_path, text, truncated, size) }).await))
+                    let read = cx.background_spawn(async move {
+                        let code = Code::new(&lang_path, text, truncated, size);
+                        let changes = shown.map(|old| (old.lines.len(), old.changes(&code)));
+                        (Arc::new(code), changes)
+                    });
+                    let code;
+                    (code, changes) = read.await;
+                    Body::Text(code)
                 }
                 Ok(FileContents { size, .. }) => Body::Binary(size),
                 Err(e) if is_unsupported(&e) => Body::Failed(NO_READ_FILE.into()),
@@ -524,8 +535,11 @@ impl Explorer {
             };
             let _ = this.update(cx, |this, cx| {
                 let Some(preview) = this.preview.as_mut().filter(|p| p.path == path) else { return };
-                if let (Body::Text(_), Some(line)) = (&body, preview.line) {
-                    preview.scroll.scroll_to_item_strict(line.saturating_sub(1) as usize, ScrollStrategy::Center);
+                match (changes, &body, preview.line) {
+                    // The file was read again (somebody committed): the line at the top of the view stays there.
+                    (Some((lines, changes)), ..) => keep_top_row(&preview.scroll, lines, |top| Some(changes.place(top))),
+                    (None, Body::Text(_), Some(line)) => preview.scroll.scroll_to_item_strict(line.saturating_sub(1) as usize, ScrollStrategy::Center),
+                    _ => {}
                 }
                 preview.body = body;
                 preview._task = None;
