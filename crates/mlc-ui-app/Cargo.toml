@@ -25,6 +25,8 @@ anyhow.workspace = true
 mlc-client.workspace = true
 tokio.workspace = true
 libc.workspace = true
+# Where a line of the file preview is after a commit.
+imara-diff.workspace = true
 # Terminal drawer (A3): the runner's output wake channel.
 futures.workspace = true
 

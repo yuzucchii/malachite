@@ -275,7 +275,7 @@ fn the_branch_picker_lists_a_branch_and_previews_from_it(cx: &mut TestAppContext
 }
 
 /// A preview that was opened at a line is read on from there. Somebody commits: the file is read again, and the line at the
-/// top of the view stays there, also when lines came in above it. A line chosen from the outline is still gone to.
+/// top of the view stays there, also when lines came in above it and others changed below it. A line chosen from the outline is still gone to.
 #[gpui::test]
 fn a_commit_does_not_move_the_preview_that_is_read(cx: &mut TestAppContext) {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -284,7 +284,8 @@ fn a_commit_does_not_move_the_preview_that_is_read(cx: &mut TestAppContext) {
     let source = TestSource::new("mock", move |r| match r {
         Request::ReadFile { .. } => {
             let new = (0..above.load(Ordering::SeqCst)).map(|i| format!("new {i}\n"));
-            let text: String = new.chain((1..=300).map(|i| format!("line {i}\n"))).collect();
+            let changed = |i| if i == 290 { format!(", with {} above", above.load(Ordering::SeqCst)) } else { String::new() };
+            let text: String = new.chain((1..=300).map(|i| format!("line {i}{}\n", changed(i)))).collect();
             Some(Ok(Response::FileContents(FileContents { path: "notes.txt".into(), branch: None, size: text.len() as u64, text: Some(text), truncated: false })))
         }
         _ => None,

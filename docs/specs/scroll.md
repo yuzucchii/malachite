@@ -329,7 +329,8 @@ at its very top: the new rows (`ShowNew`: history, agents), or what it showed (`
 A reveal is the answer to something the person did (a selection, a key), once.
 
 **The same in a `uniform_list`**: before the rows are replaced, `keep_top_row(&self.scroll, old.len(), |top| place of old
-row top among the new ones)`.
+row top among the new ones)`. Rows without a key of their own, the lines of a file, need a line diff for that
+(`explorer/code.rs`, `Changes`): one commit changes a file in several places.
 
 **A scroller with its own `on_scroll`**: chain it after `scroll_y(..)` unchanged; the handler still runs, after the delta
 was applied (fact 4). It does not hear events an inner container consumed (§9).
