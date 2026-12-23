@@ -752,7 +752,8 @@ fn the_showcase_waits_for_claudes_limit_and_resume_starts_the_window_over(cx: &m
     let bar = store.read_with(cx, |s, _| s.hold_text(quill.id, now_ms())).unwrap();
     assert!(bar.ends_with(" · 1 message queued"), "{bar}");
     let notice = history(&src, quill.room).last().map(text_of).unwrap();
-    assert!(notice.starts_with("Paused: Claude's 5-hour limit. Resumes at "), "{notice}");
+    // "Resumes at 1:12 pm.", or "Resumes Tue 12:44 am." when that is after midnight.
+    assert!(notice.starts_with("Paused: Claude's 5-hour limit. Resumes "), "{notice}");
 
     let tokens = quill.input_tokens;
     assert_eq!(ask(cx, &store, |s, cx| s.resume_hold(Some(quill.id), None, cx)), Ok(()));

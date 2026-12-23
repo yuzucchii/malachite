@@ -400,7 +400,7 @@ fn manifest_refuses_mismatched_or_missing_binaries_and_writes_nothing() {
     // And so must the channel.
     let m = run(
         env.home(),
-        &["manifest", "--bin-dir", p(&env.bin), "--channel", "beta", "--store-schema", "4", "-o", p(&env.feed())],
+        &["manifest", "--bin-dir", p(&env.bin), "--platform", "macos-aarch64", "--channel", "beta", "--store-schema", "4", "-o", p(&env.feed())],
     );
     assert_eq!(m.code, 1);
     assert!(m.err.contains("channel"), "{}", m.err);
