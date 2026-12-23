@@ -2050,3 +2050,10 @@ Taken while the parts were put together:
 447. **A file is made outside of the working copy and moved in with one rename** (`cache/fp/placing`). Before, it had a temporary
      name beside its place, and a crash left that name where the agent's next commit took it into the project. (Found by the
      swarm whose daemon dies every few seconds.) What a crash leaves there goes with the next clean-up of the history.
+448. **A compressed folder comes back for every agent that uses it, not only for its own** (2026-12-23). Whoever names a path in the
+     working copy of another agent, or has a link that leads there, is served like that agent. A folder counts as used when an agent
+     whose copy links to it was last active: links are the one sign of a use that no command names. Paths in configuration files
+     that no command names are not looked for; there a restore by hand helps.
+449. **One command brings compressed folders back for a terminal**: `mlc storage builds restore`, of an agent, a folder or
+     everything, also what was kept of a removed agent. What was asked for stays for an hour at every level, so that Small or a full
+     disk does not take it away again before it was used. It is all that going back to 2dc2e89 needs.
