@@ -673,3 +673,94 @@ fn decisions_can_be_taken_back_and_shown() {
     assert_eq!(read(&repo, &done.head, "g"), "ga\n");
     assert_clean(&repo);
 }
+
+// ───────────────────────────── conflict by conflict, over several sittings ─────────────────────────────
+
+/// What a person chose in half a file is kept: over a restart, and when the merge is made again because its branch moved
+/// (as long as the file's versions are the same). Only a file with nothing open is decided.
+#[test]
+fn choices_in_half_a_file_are_kept() {
+    use mlc_protocol::merge::PartPick::{Both, Ours, Theirs};
+    let t = tempfile::tempdir().unwrap();
+    let (repo, _) = fork(t.path(), &[("f", "1\n2\n3\n4\n5\n"), ("g", "g\n")]);
+    commit(&repo, "A", "f", "a\n2\n3\n4\na\n");
+    commit(&repo, "B", "f", "b\n2\n3\n4\nb\n");
+    let id = repo.merge("B", "A").unwrap().pending.unwrap();
+    assert_eq!(repo.merge_file_parts(&id, "f").unwrap().picks, [None, None]);
+    let pm = repo.pick_merge_parts(&id, "f", vec![None, Some(Both)], Author::Human, "").unwrap();
+    assert_eq!(pm.unresolved(), ["f"], "one conflict is open");
+    assert!(repo.pick_merge_parts(&id, "f", vec![Some(Ours)], Author::Human, "").is_err(), "a place per conflict");
+    drop(repo);
+    let repo = open(t.path());
+    assert_eq!(repo.merge_file_parts(&id, "f").unwrap().picks, [None, Some(Both)]);
+
+    // The branch gets another change and is merged again.
+    commit(&repo, "B", "h", "h\n");
+    let id = repo.merge("B", "A").unwrap().pending.unwrap();
+    assert_eq!(repo.merge_file_parts(&id, "f").unwrap().picks, [None, Some(Both)]);
+
+    // The last choice decides the file, the choices stay readable, and one can be taken back.
+    let pm = repo.pick_merge_parts(&id, "f", vec![Some(Theirs), Some(Both)], Author::Human, "").unwrap();
+    assert!(pm.unresolved().is_empty());
+    assert_eq!(repo.merge_file_contents(&id, "f", MergeVersion::Decided).unwrap().unwrap(), b"b\n2\n3\n4\na\nb\n");
+    assert_eq!(repo.merge_file_parts(&id, "f").unwrap().picks, [Some(Theirs), Some(Both)]);
+    let pm = repo.pick_merge_parts(&id, "f", vec![None, Some(Both)], Author::Human, "").unwrap();
+    assert_eq!(pm.unresolved(), ["f"]);
+    // A decision on the whole file replaces them.
+    repo.resolve_merge_file(&id, "f", MergeChoice::Side(MergeSide::Ours), Author::Human, "").unwrap();
+    assert_eq!(repo.merge_file_parts(&id, "f").unwrap().picks, [None, None]);
+    // Left to the agent: it waits, and says so; taken back, nothing is left of it.
+    assert_eq!(repo.leave_merge_file(&id, "f").unwrap().unresolved(), ["f"]);
+    assert!(repo.merge_file_parts(&id, "f").unwrap().to_agent);
+    repo.clear_merge_decision(&id, "f").unwrap();
+    assert!(!repo.merge_file_parts(&id, "f").unwrap().to_agent);
+    repo.pick_merge_parts(&id, "f", vec![Some(Ours), Some(Theirs)], Author::Human, "").unwrap();
+    let done = repo.finish_merge(&id).unwrap();
+    assert_eq!(read(&repo, &done.head, "f"), "a\n2\n3\n4\nb\n");
+    assert_clean(&repo);
+}
+
+/// What a merge would do is known before it is made, and looking changes nothing.
+#[test]
+fn a_merge_can_be_looked_at_before_it_is_made() {
+    let t = tempfile::tempdir().unwrap();
+    let (repo, base) = fork(t.path(), &[("f", "f\n"), ("g", "g\n"), ("h", "h\n")]);
+    assert_eq!(repo.preview_merge("A", "main").unwrap(), None, "main has all of it");
+    change_as(&repo, "A", &[("f", Some(b"fa\n")), ("g", None)], &[], Author::Human, "a");
+    let p = repo.preview_merge("A", "main").unwrap().unwrap();
+    assert_eq!((p.files, p.conflicts), (vec!["f".to_string(), "g".into()], vec![]), "main only has to move forward");
+    change_as(&repo, "B", &[("f", Some(b"fb\n")), ("h", Some(b"hb\n"))], &[], Author::Human, "b");
+    let p = repo.preview_merge("B", "A").unwrap().unwrap();
+    assert_eq!((p.files, p.conflicts), (vec!["f".to_string(), "h".into()], vec!["f".to_string()]));
+    let stored = repo.store().len();
+    repo.preview_merge("B", "A").unwrap();
+    assert_eq!(repo.store().len(), stored, "asking again stores nothing new");
+    assert_eq!(repo.head("main").unwrap(), base);
+    assert!(repo.pending_merges().unwrap().is_empty());
+}
+
+/// The result before it lands: files decided so far and files combined on their own, against the target.
+#[test]
+fn the_result_of_a_waiting_merge_can_be_read() {
+    let t = tempfile::tempdir().unwrap();
+    let ten = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    let (repo, _) = fork(t.path(), &[("f", "f\n"), ("g", "g\n"), ("both", ten), ("mine", "m\n")]);
+    change_as(&repo, "A", &[("f", Some(b"fa\n")), ("g", Some(b"ga\n")), ("both", Some(ten.replace("1\n2", "one\n2").as_bytes()))], &[], Author::Human, "a");
+    change_as(&repo, "B", &[("f", Some(b"fb\n")), ("g", None), ("both", Some(ten.replace("9\n", "nine\n").as_bytes())), ("mine", Some(b"mb\n"))], &[], Author::Human, "b");
+    let id = repo.merge("B", "A").unwrap().pending.unwrap();
+    let paths = |id: &str| repo.merge_result(id).unwrap().into_iter().map(|c| c.path).collect::<Vec<_>>();
+    assert_eq!(paths(&id), ["both"]);
+    repo.resolve_merge_file(&id, "f", MergeChoice::Side(MergeSide::Theirs), Author::Human, "").unwrap();
+    repo.resolve_merge_file(&id, "g", MergeChoice::Side(MergeSide::Theirs), Author::Human, "").unwrap();
+    let r = repo.merge_result(&id).unwrap();
+    assert_eq!(r.iter().map(|c| (c.path.as_str(), c.kind)).collect::<Vec<_>>(), [
+        ("both", mlc_protocol::FileChangeKind::Modified),
+        ("f", mlc_protocol::FileChangeKind::Modified),
+        ("g", mlc_protocol::FileChangeKind::Removed),
+    ]);
+    assert!(r[0].diff.as_ref().unwrap().contains("+nine") && !r[0].diff.as_ref().unwrap().contains("+one"));
+    assert!(r[1].diff.as_ref().unwrap().contains("-fa\n+fb"));
+    // What stays as the target has it is no change.
+    repo.resolve_merge_file(&id, "f", MergeChoice::Side(MergeSide::Ours), Author::Human, "").unwrap();
+    assert_eq!(paths(&id), ["both", "g"]);
+}

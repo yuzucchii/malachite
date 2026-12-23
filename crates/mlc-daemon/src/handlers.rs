@@ -451,6 +451,9 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::FinishMerge { .. }
         | Request::AbortMerge { .. }
         | Request::ConflictParts { .. }
+        | Request::VersionText { .. }
+        | Request::MergeResult { .. }
+        | Request::MergeableBranches { .. }
         | Request::SettleMerge { .. }) => return crate::merges::handle(core, req).await,
 
         // ── agentic UI (docs/specs/agentic-ui.md); each line replaces its stub ──

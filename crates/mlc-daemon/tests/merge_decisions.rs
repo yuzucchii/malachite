@@ -87,7 +87,105 @@ async fn merge_decisions() {
 
     decide_show_finish_and_abort(&c, &project(home.path(), "decide")).await;
     an_agent_decides_and_finishes_a_merge_into_its_own_branch(&c, &project(home.path(), "race")).await;
+    bit_by_bit_with_a_look_before_and_after(&c, &project(home.path(), "bits")).await;
     d.shutdown().await;
+}
+
+/// What `mlc merge` stands on: how a merge would go before it is made, choices kept while a file is only half decided,
+/// a file left to the agent, contents from disk, long versions in pieces, and the result before it lands.
+async fn bit_by_bit_with_a_look_before_and_after(c: &Client, project: &std::path::Path) {
+    std::fs::write(project.join("two.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+    std::fs::write(project.join("long.txt"), "base\n").unwrap();
+    let Response::Category(cat) = call(c, Request::CreateCategory { name: "bits".into(), root: project.into() }).await else { panic!("category") };
+    let long = |who: &str| (0..300_000).map(|i| format!("{who} {i} \u{e9}\n")).collect::<String>();
+    let mut agents = Vec::new();
+    for name in ["Ann", "Bob"] {
+        let spec = AgentSpec {
+            name: name.into(),
+            provider: "custom:mock".parse().unwrap(),
+            model: String::new(),
+            system_prompt: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            reasoning_effort: None,
+            tuning: Default::default(),
+        };
+        let spawn = Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None };
+        let Response::Agent(a) = call(c, spawn).await else { panic!("agent") };
+        std::fs::write(a.workdir.join("two.txt"), format!("1\n{name} two\n3\n4\n5\n6\n7\n{name} eight\n9\n")).unwrap();
+        std::fs::write(a.workdir.join("long.txt"), long(name)).unwrap();
+        std::fs::write(a.workdir.join(format!("{name}.txt")), "own\n").unwrap();
+        let o = tool(c, a.id, "commit", json!({"message": format!("{name}'s")})).await;
+        assert!(!o.is_error, "{o:?}");
+        agents.push(a);
+    }
+    let [ann, bob] = agents.as_slice() else { unreachable!() };
+    let look = async |branch: Option<String>| match call(c, Request::MergeableBranches { category: cat.id, into: None, branch }).await {
+        Response::MergeableBranches(v) => v,
+        other => panic!("{other:?}"),
+    };
+    let v = look(None).await;
+    assert_eq!(v.iter().map(|b| (b.agent, b.files.len(), b.conflicts.len())).collect::<Vec<_>>(), [(Some(bob.id), 3, 0), (Some(ann.id), 3, 0)], "newest first");
+    call(c, Request::Merge { category: cat.id, branch: bob.branch.clone(), into: None }).await;
+    // Work that is in no commit is said, not left out silently.
+    std::fs::write(ann.workdir.join("later.txt"), "not committed\n").unwrap();
+    let v = look(Some(ann.branch.clone())).await;
+    assert_eq!((v.len(), v[0].conflicts.as_slice()), (1, &["long.txt".to_string(), "two.txt".into()][..]));
+    assert!(v[0].note.as_ref().is_some_and(|n| n.contains("`later.txt`")), "{v:?}");
+    assert_eq!(look(None).await.len(), 1, "Bob has nothing left to bring");
+
+    let Response::Merged { merge: Some(id), head, .. } = call(c, Request::Merge { category: cat.id, branch: ann.branch.clone(), into: None }).await else {
+        panic!("waits")
+    };
+    let resolve = |path: &str, pick| Request::ResolveFile { category: cat.id, merge: id.clone(), path: path.into(), pick, why: String::new() };
+    let parts = async |path: &str| match call(c, Request::ConflictParts { category: cat.id, merge: id.clone(), path: path.into() }).await {
+        Response::ConflictParts(p) => p,
+        other => panic!("{other:?}"),
+    };
+    let decided = |r: Response, path: &str| match r {
+        Response::PendingMerge(m) => m.file(path).unwrap().is_decided(),
+        other => panic!("{other:?}"),
+    };
+    // Half a file: kept, and still open. The rest: decided.
+    let half = vec![Some(PartPick::Theirs), None];
+    assert!(!decided(call(c, resolve("two.txt", ConflictChoice::Draft { picks: half.clone() })).await, "two.txt"));
+    assert_eq!(parts("two.txt").await.picks, half);
+    let e = call_err(c, resolve("two.txt", ConflictChoice::Draft { picks: vec![None] })).await;
+    assert!(e.code == ErrorCode::BadRequest && e.message.contains("2 conflict(s)"), "{e:?}");
+    assert!(!decided(call(c, resolve("two.txt", ConflictChoice::ToAgent)).await, "two.txt"));
+    assert!(parts("two.txt").await.to_agent);
+    let whole = ConflictChoice::Draft { picks: vec![Some(PartPick::Theirs), Some(PartPick::Both)] };
+    assert!(decided(call(c, resolve("two.txt", whole)).await, "two.txt"));
+
+    // A version longer than one answer, piece by piece.
+    let piece = async |offset| match call(c, Request::VersionText { category: cat.id, merge: id.clone(), path: "long.txt".into(), candidate: CandidateRef::Side { side: CandidateSide::Theirs }, offset }).await {
+        Response::VersionContents(v) => v,
+        other => panic!("{other:?}"),
+    };
+    let first = Request::ShowVersion { category: cat.id, merge: id.clone(), path: "long.txt".into(), candidate: CandidateRef::Side { side: CandidateSide::Theirs } };
+    let Response::VersionContents(first) = call(c, first).await else { panic!("show") };
+    let start = first.text.clone().unwrap();
+    assert!(first.truncated && start.len() <= MAX_VERSION_TEXT);
+    let rest = piece(start.len() as u64).await;
+    assert!(!rest.truncated && start + rest.text.as_deref().unwrap() == long("Ann"));
+    let e = call_err(c, Request::VersionText { category: cat.id, merge: id.clone(), path: "long.txt".into(), candidate: CandidateRef::Side { side: CandidateSide::Theirs }, offset: 7 }).await;
+    assert!(e.message.contains("inside a character"), "{e:?}");
+
+    // Contents from a file on disk, which need not be text.
+    let e = call_err(c, resolve("long.txt", ConflictChoice::File { path: project.join("nowhere") })).await;
+    assert!(e.code == ErrorCode::BadRequest && e.message.contains("no such file"), "{e:?}");
+    std::fs::write(project.join("mine.bin"), b"\0\xffmine").unwrap();
+    assert!(decided(call(c, resolve("long.txt", ConflictChoice::File { path: project.join("mine.bin") })).await, "long.txt"));
+
+    // The result, before anything has moved.
+    let Response::Diff(d) = call(c, Request::MergeResult { category: cat.id, merge: id.clone() }).await else { panic!("result") };
+    assert_eq!(d.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["long.txt", "two.txt"]);
+    let two = d[1].diff.as_deref().unwrap();
+    assert!(two.contains("-Bob two\n+Ann two\n") && two.contains(" Bob eight\n+Ann eight\n"), "{two}");
+    let Response::Log(l) = call(c, Request::Log { category: cat.id, branch: Some("main".into()), limit: 1 }).await else { panic!("log") };
+    assert_eq!(l[0].id, head);
+    let Response::Merged { merge: None, .. } = call(c, Request::FinishMerge { category: cat.id, merge: id.clone() }).await else { panic!("lands") };
+    // Only what is not committed is left of Ann's work, and that is no work to merge.
+    assert!(look(Some(ann.branch.clone())).await.is_empty());
 }
 
 fn project(home: &std::path::Path, name: &str) -> std::path::PathBuf {

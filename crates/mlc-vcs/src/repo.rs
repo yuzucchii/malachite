@@ -95,6 +95,15 @@ pub struct MergeOutcome {
     pub premerged: Vec<String>,
 }
 
+/// How a merge would go ([`Repo::preview_merge`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergePreview {
+    /// What the branch changed, sorted.
+    pub files: Vec<String>,
+    /// What would need a decision, sorted. Empty: it merges cleanly.
+    pub conflicts: Vec<String>,
+}
+
 /// What [`Repo::land`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Landed {
@@ -1282,6 +1291,38 @@ impl Repo {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// How merging `branch` into `into` would go, without doing it: the files
+    /// the branch changed since both had the same state, and those that would
+    /// wait for a decision. `None` when `into` has all of the branch.
+    pub fn preview_merge(&self, branch: &str, into: &str) -> Result<Option<MergePreview>> {
+        let _busy = self.porcelain_op();
+        // What the merge engine writes on the way stays unreferenced and goes with the next sweep.
+        let _ticket = self.inner.store.write_ticket();
+        let (src, dst) = (self.head(branch)?, self.head(into)?);
+        if self.is_ancestor(&src, &dst)? {
+            return Ok(None);
+        }
+        let store = &self.inner.store;
+        let base = self.merge_base(&src, &dst)?;
+        let (bt, ot, tt) = (self.tree_of(&base)?, self.tree_of(&dst)?, self.tree_of(&src)?);
+        let files: Vec<String> = tree_ops::diff_trees(store, &bt, &tt)?.into_iter().map(|(p, ..)| p).collect();
+        let mut conflicts = Vec::new();
+        if base != dst {
+            let mut w = store.writer();
+            let header = ChangeHeader {
+                parents: vec![dst, src],
+                author: author_to_string(&Author::System),
+                branch: into.to_string(),
+                message: String::new(),
+                // Fixed, so that asking again writes nothing new.
+                time_ms: self.load_changeset(&src)?.time_ms,
+            };
+            let res = merge_trees(store, &mut w, &bt, &ot, &tt, &mut header.versions([], HashMap::new()))?;
+            conflicts = res.unresolved.into_iter().map(|c| c.path).collect();
+        }
+        Ok(Some(MergePreview { files, conflicts }))
     }
 
     /// Move `into` to change `src` of branch `from`, if `src` already holds

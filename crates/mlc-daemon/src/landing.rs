@@ -82,7 +82,7 @@ async fn find_branch(core: &Arc<Core>, ctx: &AgentCtx, what: &str) -> RpcResult<
 }
 
 /// What the agent of a branch has not put on it yet.
-async fn not_in_it(core: &Arc<Core>, agent: Option<AgentInfo>) -> Option<String> {
+pub(crate) async fn not_in_it(core: &Arc<Core>, agent: Option<AgentInfo>) -> Option<String> {
     let a = agent?;
     let rt = core.agent_rt(a.id).filter(|rt| rt.handle.is_alive() && !rt.ws.is_closed())?;
     let busy = rt.handle.info().state.lifecycle() == lifecycle::Lifecycle::Busy;

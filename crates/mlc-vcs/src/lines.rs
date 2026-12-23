@@ -175,6 +175,142 @@ mod tests {
         assert_eq!(merge_clean(b"a\nb\nc\n", b"a\nb\nc", b"A\nb\nc\n").as_deref(), Some("A\nb\nc"));
     }
 
+    /// Files built block by block, so that what must come out is known: every block is unchanged, changed by one side,
+    /// the same way by both, or differently. Any mix of choices gives exactly the chosen lines, whatever the line
+    /// ends are, with or without a newline at the end, and with lines that look like conflict markers.
+    #[test]
+    fn any_mix_of_choices_gives_exactly_the_chosen_lines() {
+        use mlc_protocol::merge::{ConflictParts, PartPick};
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut settled = 0;
+        for round in 0..3000 {
+            let eol = ["\n", "\r\n"][rnd(2) as usize];
+            let line = |tag: &str, i: u64| match i % 5 {
+                0 => format!("<<<<<<< {tag}{i}{eol}"),
+                1 => format!("======={tag}{i}{eol}"),
+                2 => format!(">>>>>>> {tag}{i}{eol}"),
+                _ => format!("{tag}{i}{eol}"),
+            };
+            let two_way = rnd(3) == 0;
+            let (mut base, mut ours, mut theirs) = (String::new(), String::new(), String::new());
+            // Per block: the text all agree on, or the two sides of a conflict.
+            let mut want: Vec<Result<String, (String, String)>> = Vec::new();
+            // Did the other side change something no choice is asked about?
+            let (mut from_theirs, mut from_ours) = (false, false);
+            for b in 0..1 + rnd(6) {
+                // Lines nobody touched keep the blocks apart.
+                let rest: String = (0..2).map(|i| line("same", 10 * b + i)).collect();
+                for f in [&mut base, &mut ours, &mut theirs] {
+                    f.push_str(&rest);
+                }
+                want.push(Ok(rest));
+                let (mut old, mut mine, mut other) = (String::new(), String::new(), String::new());
+                for i in 0..1 + rnd(3) {
+                    old.push_str(&line("old", 10 * b + i));
+                }
+                for i in 0..rnd(4) {
+                    mine.push_str(&line("mine", 10 * b + i));
+                }
+                for i in 0..rnd(4) {
+                    other.push_str(&line("other", 10 * b + i));
+                }
+                let (o, t) = match rnd(5) {
+                    0 => (old.clone(), old.clone()),
+                    1 => (mine, old.clone()),
+                    2 => (old.clone(), other),
+                    3 => (mine.clone(), mine),
+                    _ => (mine, other),
+                };
+                from_theirs |= !two_way && o == old && t != old;
+                from_ours |= !two_way && t == old && o != old;
+                want.push(if o == t || (!two_way && t == old) {
+                    Ok(o.clone())
+                } else if !two_way && o == old {
+                    Ok(t.clone())
+                } else {
+                    Err((o.clone(), t.clone()))
+                });
+                base.push_str(&old);
+                ours.push_str(&o);
+                theirs.push_str(&t);
+            }
+            let tail = line("end", 3);
+            // The end of the file: with a newline or without one, the same for all.
+            let tail = if rnd(2) == 0 { tail.trim_end().to_string() } else { tail };
+            for f in [&mut base, &mut ours, &mut theirs] {
+                f.push_str(&tail);
+            }
+            want.push(Ok(tail));
+
+            let parts = if two_way { merge2(&ours, &theirs) } else { merge3(&base, &ours, &theirs) };
+            let file = ConflictParts { path: "f".into(), parts, whole: None, picks: vec![], to_agent: false };
+            let open = want.iter().filter(|w| w.is_err()).count();
+            assert_eq!(file.conflicts(), open, "round {round}: base {base:?} ours {ours:?} theirs {theirs:?}");
+            let picks: Vec<PartPick> = (0..open)
+                .map(|k| match rnd(4) {
+                    0 => PartPick::Ours,
+                    1 => PartPick::Theirs,
+                    2 => PartPick::Both,
+                    _ => PartPick::Text { text: format!("by hand {k}{eol}") },
+                })
+                .collect();
+            let mut k = 0;
+            let expected: String = want
+                .iter()
+                .map(|w| match w {
+                    Ok(t) => t.clone(),
+                    Err((o, t)) => {
+                        k += 1;
+                        match &picks[k - 1] {
+                            PartPick::Ours => o.clone(),
+                            PartPick::Theirs => t.clone(),
+                            PartPick::Both => format!("{o}{t}"),
+                            PartPick::Text { text } => text.clone(),
+                        }
+                    }
+                })
+                .collect();
+            assert_eq!(file.assemble(&picks).unwrap(), expected, "round {round}");
+            // The same side everywhere is that side's file, byte for byte, where the other changed nothing elsewhere.
+            if !from_theirs {
+                assert_eq!(file.assemble(&vec![PartPick::Ours; open]).unwrap(), ours, "round {round}");
+                settled += open;
+            }
+            if !from_ours {
+                assert_eq!(file.assemble(&vec![PartPick::Theirs; open]).unwrap(), theirs, "round {round}");
+            }
+        }
+        assert!(settled > 1000, "{settled}");
+    }
+
+    /// Two files that end differently: one side everywhere is still that side's file, byte for byte.
+    #[test]
+    fn one_side_everywhere_is_that_file_also_at_its_end() {
+        use mlc_protocol::merge::{ConflictParts, PartPick};
+        for (base, ours, theirs) in [
+            (Some("a\nb\n"), "a\nx", "a\ny\n"),
+            (Some("a\r\nb\r\n"), "a\r\nb\r\nx", "a\r\nb\r\ny\r\nz\r\n"),
+            (None, "a\nb", "a\nb\n"),
+            (None, "", "a\n"),
+            (Some(""), "x", "y"),
+            // Only the line ends differ.
+            (None, "a\r\nb\r\n", "a\nb\n"),
+        ] {
+            let parts = base.map_or_else(|| merge2(ours, theirs), |b| merge3(b, ours, theirs));
+            let f = ConflictParts { path: "f".into(), parts, whole: None, picks: vec![], to_agent: false };
+            let n = f.conflicts();
+            assert!(n > 0, "{ours:?} {theirs:?}");
+            assert_eq!(f.assemble(&vec![PartPick::Ours; n]).unwrap(), ours);
+            assert_eq!(f.assemble(&vec![PartPick::Theirs; n]).unwrap(), theirs);
+        }
+    }
+
     #[test]
     fn without_an_ancestor_every_difference_is_a_conflict() {
         let parts = merge2("a\nx\nb\n", "a\ny\nb\nz\n");

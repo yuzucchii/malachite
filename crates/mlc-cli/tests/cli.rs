@@ -202,7 +202,8 @@ fn fake_merge_answer(w: &World, req: Request) -> Result<Response, RpcError> {
                 ConflictChoice::Change { change } => Some(ConflictPick::Side {
                     side: f.candidate_by_change(&change).map_err(RpcError::bad_request)?.side,
                 }),
-                ConflictChoice::Combined { .. } | ConflictChoice::Parts { .. } => Some(ConflictPick::Combined),
+                ConflictChoice::Draft { .. } | ConflictChoice::ToAgent => None,
+                ConflictChoice::Combined { .. } | ConflictChoice::Parts { .. } | ConflictChoice::File { .. } => Some(ConflictPick::Combined),
             };
             f.decision = pick.map(|pick| ConflictDecision { pick, result: CandidateKind::File, by: Author::Human, why, decided_ms: now_ms() });
             Ok(Response::PendingMerge(merges[i].clone()))

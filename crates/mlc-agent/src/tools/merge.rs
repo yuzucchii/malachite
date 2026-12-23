@@ -581,13 +581,15 @@ mod tests {
             path: "a.rs".into(),
             parts: vec![same("1\n2\n3\n4\n"), conflict("mine\n", "", 5), same("6\n7\n8\n9\n"), conflict("x\n", "y\n", 10)],
             whole: None,
+            picks: vec![],
+            to_agent: false,
         };
         let s = render_parts(&p, 1);
         assert!(s.contains("a.rs: 2 conflict(s)") && s.contains("`conflicts` = 2 entries in this order"), "{s}");
         assert!(s.contains("=== conflict 1 of 2: target line 5, incoming line 6\n  2\n  3\n  4\n--- target:\nmine\n--- incoming: (no lines)\n--- both started from:\nold\n---\n  6\n  7\n  8\n"), "{s}");
         let s = render_parts(&p, 2);
         assert!(!s.contains("conflict 1 of 2") && s.contains("conflict 2 of 2"), "{s}");
-        let whole = ConflictParts { path: "a.png".into(), parts: vec![], whole: Some("it is a binary file".into()) };
+        let whole = ConflictParts { path: "a.png".into(), parts: vec![], whole: Some("it is a binary file".into()), picks: vec![], to_agent: false };
         assert!(render_parts(&whole, 1).contains("as a whole: it is a binary file"));
     }
 
@@ -595,7 +597,7 @@ mod tests {
     #[test]
     fn many_and_long_conflicts_come_in_pages() {
         let long = "a line of the file\n".repeat(400);
-        let p = ConflictParts { path: "a.rs".into(), parts: (0..40).map(|i| conflict(&long, "short\n", i)).collect(), whole: None };
+        let p = ConflictParts { path: "a.rs".into(), parts: (0..40).map(|i| conflict(&long, "short\n", i)).collect(), whole: None, picks: vec![], to_agent: false };
         let first = render_parts(&p, 1);
         assert!(first.len() < super::super::MAX_TOOL_OUTPUT, "{}", first.len());
         assert!(first.contains("[250 more lines not shown; show_version has the whole file]"), "{first}");

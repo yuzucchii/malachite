@@ -4,8 +4,8 @@
 //! (`mlc_vcs::PendingMerge`). This module is everything mlcd does with them:
 //!
 //! * the porcelain requests (`PendingMerges`, `Conflicts`, `ConflictParts`,
-//!   `ResolveFile`, `ShowVersion`, `FinishMerge`, `AbortMerge`, `SettleMerge`)
-//!   and the `Merge` request;
+//!   `ResolveFile`, `ShowVersion`, `VersionText`, `MergeResult`, `FinishMerge`,
+//!   `AbortMerge`, `SettleMerge`, `MergeableBranches`) and the `Merge` request;
 //! * the protocol view ([`present`]): every version of a file is shown as the
 //!   change that made it (author, message), never as contents. Contents leave
 //!   the daemon only through `ShowVersion` ("show code");
@@ -140,6 +140,7 @@ async fn resolve(
     let rt = core.cat_rt(category)?;
     let why = one_line(&why);
     let (m, path) = blocking(move || {
+        let bad = RpcError::bad_request;
         let current = get_blocking(&rt.repo, &merge)?;
         let path = file_of(&current, &path)?.path.clone();
         let choice = match pick {
@@ -150,8 +151,20 @@ async fn resolve(
             }
             ConflictChoice::Combined { text } => MergeChoice::Contents(text.into_bytes()),
             ConflictChoice::Parts { picks } => {
-                let parts = rt.repo.merge_file_parts(&current.id, &path).map_err(vcs_err)?;
-                MergeChoice::Contents(parts.assemble(&picks).map_err(RpcError::bad_request)?.into_bytes())
+                let m = picked(&rt.repo, &current.id, &path, picks.into_iter().map(Some).collect(), by, &why)?;
+                return Ok((m, path));
+            }
+            ConflictChoice::Draft { picks } => return Ok((picked(&rt.repo, &current.id, &path, picks, by, &why)?, path)),
+            ConflictChoice::ToAgent => {
+                let m = rt.repo.leave_merge_file(&current.id, &path).map_err(vcs_err)?;
+                return Ok((present(m), path));
+            }
+            ConflictChoice::File { path: from } => {
+                let size = std::fs::metadata(&from).ok().filter(|m| m.is_file()).map(|m| m.len()).ok_or_else(|| bad(format!("cannot read {}: no such file", from.display())))?;
+                if size > mlc_vcs::MAX_IMPORT_FILE {
+                    return Err(bad(format!("{} is larger than {} MB, the most a file of a project can have", from.display(), mlc_vcs::MAX_IMPORT_FILE >> 20)));
+                }
+                MergeChoice::Contents(std::fs::read(&from).map_err(|e| bad(format!("cannot read {}: {e}", from.display())))?)
             }
             ConflictChoice::Undecided => {
                 let m = rt.repo.clear_merge_decision(&current.id, &path).map_err(vcs_err)?;
@@ -164,6 +177,12 @@ async fn resolve(
     .await?;
     core.publish(Event::MergeResolved { category, merge: m.clone(), path });
     Ok(m)
+}
+
+/// Choose conflict by conflict; the file is decided when nothing is open.
+fn picked(repo: &Repo, merge: &str, path: &str, picks: Vec<Option<PartPick>>, by: Author, why: &str) -> RpcResult<PendingMerge> {
+    repo.merge_file_parts(merge, path).map_err(vcs_err)?.takes(picks.len()).map_err(RpcError::bad_request)?;
+    repo.pick_merge_parts(merge, path, picks, by, why).map(present).map_err(vcs_err)
 }
 
 /// One pending merge.
@@ -183,8 +202,8 @@ async fn parts(core: &Arc<Core>, category: CategoryId, merge: String, path: Stri
     .await
 }
 
-/// "Show code": the contents of one version.
-async fn show(core: &Arc<Core>, category: CategoryId, merge: String, path: String, candidate: CandidateRef) -> RpcResult<VersionContents> {
+/// "Show code": the contents of one version, at most `max` bytes of its text from byte `offset` on.
+async fn show(core: &Arc<Core>, category: CategoryId, merge: String, path: String, candidate: CandidateRef, offset: u64, max: usize) -> RpcResult<VersionContents> {
     let rt = core.cat_rt(category)?;
     blocking(move || {
         let current = get_blocking(&rt.repo, &merge)?;
@@ -209,16 +228,13 @@ async fn show(core: &Arc<Core>, category: CategoryId, merge: String, path: Strin
         let size = bytes.as_ref().map_or(0, |b| b.len() as u64);
         let (text, truncated) = match bytes {
             Some(b) if !mlc_vcs::is_binary(&b) => match String::from_utf8(b) {
-                Ok(mut t) => {
-                    let cut = t.len() > MAX_VERSION_TEXT;
-                    if cut {
-                        let mut end = MAX_VERSION_TEXT;
-                        while !t.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        t.truncate(end);
+                Ok(t) => {
+                    let from = usize::try_from(offset).unwrap_or(usize::MAX).min(t.len());
+                    if !t.is_char_boundary(from) {
+                        return Err(RpcError::bad_request(format!("byte {offset} of {} is inside a character", file.path)));
                     }
-                    (Some(t), cut)
+                    let end = t.floor_char_boundary(from.saturating_add(max));
+                    (Some(t[from..end].to_string()), end < t.len())
                 }
                 Err(_) => (None, false),
             },
@@ -435,6 +451,44 @@ pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String
         arrived(core, category, &branch, &into, before, after).await;
     }
     Ok(Response::Merged { head: ran.outcome.head, conflicts: ran.outcome.conflicts, merge: ran.outcome.pending })
+}
+
+/// Branches with work `into` does not have, newest first, and how merging each would go. Nothing moves.
+async fn mergeable(core: &Arc<Core>, category: CategoryId, into: Option<String>, only: Option<String>) -> RpcResult<Vec<MergeableBranch>> {
+    let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+    let agents = core.list_agents(Some(category))?;
+    let on = |branch: &str| agents.iter().find(|a| a.branch == branch).cloned();
+    let (rt, one) = (core.cat_rt(category)?, only.clone());
+    let found = blocking(move || {
+        rt.repo.head(&into).map_err(vcs_err)?;
+        let branches = match one {
+            Some(b) => vec![rt.repo.branch(&b).map_err(vcs_err)?],
+            None => rt.repo.branches(),
+        };
+        let mut out = Vec::new();
+        for b in branches.into_iter().filter(|b| b.name != into) {
+            // A branch that went away meanwhile is none to list.
+            let Some(p) = (match rt.repo.preview_merge(&b.name, &into) {
+                Err(e) if e.is_not_found() => None,
+                r => r.map_err(vcs_err)?,
+            }) else {
+                continue;
+            };
+            if !p.files.is_empty() {
+                out.push((b.name, rt.repo.changeset(&b.head).map_err(vcs_err)?, p));
+            }
+        }
+        out.sort_by_key(|(_, last, _)| std::cmp::Reverse(last.created_ms));
+        Ok(out)
+    })
+    .await?;
+    let mut list = Vec::new();
+    for (branch, last, p) in found {
+        let agent = on(&branch);
+        let note = if only.is_some() { crate::landing::not_in_it(core, agent.clone()).await } else { None };
+        list.push(MergeableBranch { branch, agent: agent.map(|a| a.id), last, files: p.files, conflicts: p.conflicts, note });
+    }
+    Ok(list)
 }
 
 // ───────────────────────────── workflows ─────────────────────────────
@@ -725,8 +779,16 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             Response::PendingMerge(resolve(core, category, merge, path, pick, why, Author::Human).await?)
         }
         Request::ShowVersion { category, merge, path, candidate } => {
-            Response::VersionContents(show(core, category, merge, path, candidate).await?)
+            Response::VersionContents(show(core, category, merge, path, candidate, 0, MAX_VERSION_TEXT).await?)
         }
+        Request::VersionText { category, merge, path, candidate, offset } => {
+            Response::VersionContents(show(core, category, merge, path, candidate, offset, MAX_VERSION_PIECE).await?)
+        }
+        Request::MergeResult { category, merge } => {
+            let rt = core.cat_rt(category)?;
+            Response::Diff(blocking(move || rt.repo.merge_result(&get_blocking(&rt.repo, &merge)?.id).map_err(vcs_err)).await?)
+        }
+        Request::MergeableBranches { category, into, branch } => Response::MergeableBranches(mergeable(core, category, into, branch).await?),
         Request::FinishMerge { category, merge } => {
             let (_, o) = finish(core, category, merge).await?;
             Response::Merged { head: o.head, conflicts: o.conflicts, merge: o.pending }
@@ -760,7 +822,7 @@ async fn agent_merge(core: &Arc<Core>, ctx: &AgentCtx, merge: &str) -> RpcResult
 
 pub(crate) async fn agent_show(core: &Arc<Core>, ctx: &AgentCtx, merge: &str, path: &str, candidate: CandidateRef) -> RpcResult<VersionContents> {
     let m = agent_merge(core, ctx, merge).await?;
-    show(core, ctx.category, m.id, path.to_string(), candidate).await
+    show(core, ctx.category, m.id, path.to_string(), candidate, 0, MAX_VERSION_TEXT).await
 }
 
 pub(crate) async fn agent_parts(core: &Arc<Core>, ctx: &AgentCtx, merge: &str, path: &str) -> RpcResult<ConflictParts> {

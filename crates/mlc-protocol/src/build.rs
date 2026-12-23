@@ -106,7 +106,8 @@ pub mod caps {
     pub const LIVE_TURN_V1: &str = "live-turn.v1";
 
     /// Merges settled by agents and by hunks: `Request::SettleMerge`, `Request::ConflictParts` with
-    /// `ConflictChoice::Parts`, `Request::UndoChange`.
+    /// `ConflictChoice::Parts`, `Request::UndoChange`; and what `mlc merge` needs: `Request::MergeableBranches`,
+    /// `MergeResult`, `VersionText`, `ConflictChoice::Draft` / `ToAgent` / `File`.
     pub const MERGE_SETTLE_V1: &str = "merge.settle.v1";
 
     /// Everything mlcd provides.

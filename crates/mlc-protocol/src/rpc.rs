@@ -297,6 +297,17 @@ pub enum Request {
     /// Leave a pending merge to an agent: it decides what is still open (decisions already taken stay) and lands it.
     /// `agent`: one that works on either branch of the merge; `None` picks it. Answers [`Response::MergeSettling`].
     SettleMerge { category: CategoryId, merge: String, agent: Option<AgentRef> },
+    /// A version's text from byte `offset` on, up to `MAX_VERSION_PIECE`: nothing of a long file is out of reach.
+    /// `truncated` says that more follows (go on at `offset` + the length of the text). Answers
+    /// [`Response::VersionContents`].
+    VersionText { category: CategoryId, merge: String, path: String, candidate: CandidateRef, offset: u64 },
+    /// What a pending merge changes on its target in the files both sides changed: those decided so far, and those
+    /// combined on their own. Answers [`Response::Diff`].
+    MergeResult { category: CategoryId, merge: String },
+    /// Branches with work that `into` (default `main`) does not have, newest first, and how merging each would go.
+    /// Nothing moves. `branch`: only this one (an empty list when `into` has all of it). Answers
+    /// [`Response::MergeableBranches`].
+    MergeableBranches { category: CategoryId, into: Option<String>, branch: Option<String> },
     /// Undo the one step that brought `branch` (default `main`) to `change` (an id or a unique prefix), also when more
     /// landed since: then a new change takes it out again. Answers [`Response::Undone`].
     UndoChange { category: CategoryId, branch: Option<String>, change: String },
@@ -692,6 +703,7 @@ pub enum Response {
     VersionContents(VersionContents),
     ConflictParts(ConflictParts),
     MergeSettling(MergeSettling),
+    MergeableBranches(Vec<MergeableBranch>),
     // ── agentic UI ──
     AgentSwitched(AgentSwitch),
     AgentStatuses(Vec<AgentStatusEntry>),
