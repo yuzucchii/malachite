@@ -16,6 +16,8 @@ fn row_fits_at_minimum_width(cx: &mut TestAppContext) {
 ```
 Also `vcx.simulate_click(point, Modifiers::default())`, `simulate_keystrokes("down enter")`, `simulate_input("text")`. Pump the `MockSource` first (`pump` in `crates/mlc-ui-nav/tests/ui.rs`). Test at the kind's `KindTraits::min_size`, at zoom 4 (`Theme::desktop_for(Appearance::Dark, 4, false)`) and in the light theme.
 
+For every size at once use `mlc_ui_kit::sweep` (feature `test-support`): `mount_pane`, `sizes`, `rig.resize_first_frame(w, h)` (a new rig per size; closures the widget draws hold `cx.weak_entity()`, not the entity), `Findings::{stacked, check, assert_clean}`. The whole test: `docs/specs/widgets.md` §4.2.
+
 ### Level 2: render to pixels (`HeadlessAppContext`)
 A scratch crate **outside the repository**, with its own `CARGO_TARGET_DIR` (the build is several GB: reuse one, delete it afterwards). Seed its `Cargo.lock` from the repo's and build with `--offline`.
 ```toml
@@ -81,7 +83,7 @@ elif cmd == "ascii": # ascii <name> [columns]: luminance map, shows panels, gaps
     for y in range(step, h, step * 2):
         print("".join(ramp[lum(x, y) * 9 // 255] for x in range(step // 2, w, step)).rstrip())
 ```
-* If you can view images (the `Read` tool of Claude Code reads a PNG), convert and look at it; crop to the area that matters, the full window is large (the capture is in device pixels, 2x on Retina).
-* The harness's file-reading tool cannot show images (it answers "PNG image, WxH … text only"). Then rely on level 1 and the `ascii` map.
-* A box where an icon should be: wrong code point, or a root without `ui_font()`. Text cut at a pane edge: missing `min_w_0()` / `truncate()`.
-* Look at what you changed, not the whole app; say in your note what you verified. Keep the scratch crate and images out of the commit.
+* If your model sees images, your file-reading tool shows a PNG: convert and look at it; crop to the area that matters, the full window is large (the capture is in device pixels, 2x on Retina).
+* If the tool answers that it returns text only, your model cannot see it: rely on level 1 and the `ascii` map.
+* A box where an icon should be: wrong code point, or a root without `ui_font()`.
+* Say in your note what you verified. Keep the scratch crate and images out of the commit.
