@@ -351,10 +351,13 @@ key-carrying request follows a redirect.
   `env`/`nohup`/`time`/`nice`/`command`/`exec`/`xargs`/`timeout` wrappers, and `find -exec`/`-delete`.
   argv0 is normalized by basename (`/bin/rm` → `rm`). A dynamic command name (`$X`) or a parse error → Ask, unless the
   name is certain: a variable set in the same command (`vars.rs`), a program in an unknown folder (`"$D/bin/python"`),
-  `"$(command -v python3)"`, the harness's own `"$CHROME_PATH"`. The locks go by the same name (`"$D/rm"` is denied).
+  `"$(command -v python3)"`, the harness's own `"$CHROME_PATH"`. The locks go by the same name (`"$D/rm"` is denied), in
+  any letter case (`/bin/RM` is `rm` on this disk).
   Here-docs are cut out before the grammar sees the text (`heredoc.rs`, by the shell's rule: only a line that *is* the
-  delimiter ends one). A body is data unless a shell reads it (`bash <<'E'`, `cat <<'E' | sh`); of an unquoted one the
-  `$(…)` count as commands.
+  delimiter ends one, and one opened in `<(…)` ends with it). A body is data unless a shell reads it (`bash <<'E'`,
+  `cat <<'E' | sh`, `{ bash; } <<'E'`); of an unquoted one the `$(…)` count as commands. Everything a shell gets as stdin
+  is read, since zsh runs all of it and Claude Code's commands run in the owner's shell. Where the lexer is not sure it
+  says so, which is a parse error. `tests/heredocs.rs` runs such texts in bash and zsh and compares.
 * `Policy` (Arc, Send+Sync): `check_command(&CommandCtx, &str) -> PolicyDecision` and
   `check_write(&CommandCtx, &Path)`. `CommandCtx { agent, category, workdir, mode }`.
   * **Blocked commands (Deny, can't be approved; docs/specs/autonomy.md §4):** one table, `mlc_protocol::locks::
@@ -380,8 +383,11 @@ key-carrying request follows a redirect.
     commands (`Policy::set_enclosed`, set by the daemon from `DaemonConfig::enclosed`), a `cd` or path that cannot be
     resolved, a link to another working copy of the project and a dev tool run in one pass in `WorkspaceWrite` and
     `FullAuto`: Seatbelt bounds writes by the real path (`tests/places.rs` runs them). Still asked: a certain place
-    outside the workspace, `.git/hooks`, `.mcp.json` and `.claude/` after an unknown `cd`, and a link or copy whose file
-    name is unknown (it could be a blocked program). Without a sandbox, and in `ReadOnly`, nothing of this passes.
+    outside the workspace, `.git/hooks`, `.mcp.json` and `.claude/` after an unknown `cd` (also when the unknown folder is
+    itself `.git` or `.claude`) or through a link, and a link or copy whose file name is unknown (it could be a blocked
+    program). Without a sandbox, and in `ReadOnly`, nothing of this passes; `ReadOnly` also asks for every program in an
+    unknown folder. Claude Code's profile has to leave some secrets readable (`OPEN_TO_CLAUDE`: `~/.zshrc`, `~/.claude*`,
+    the keychains), so a command that names one of them in an unknown place is asked in every mode.
   * **Signatures:** `argv0 [subcommand] [sorted flags]`, e.g. `cargo test`, `git commit -m`.
     Approvals are keyed on the signature and the scope (`Agent`/`Category`/`Global`), so approving
     "always" means you are never asked again. `approve()`, `revoke()`, `load_approvals(iter)`.

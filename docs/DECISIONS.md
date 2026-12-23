@@ -1831,15 +1831,21 @@ Taken while the parts were put together:
      full-auto and workspace-write). The sandbox bounds writes by the real path, so a `cd` or path the policy cannot
      resolve, a link to a working copy of the same project and running in one pass while it encloses the command;
      without a sandbox and in read-only mode they are judged as before. Programs whose name is certain and only the
-     folder unknown (`"$M/bin/python"`, `"$(command -v node)"`) are judged by the name, and so are the locks. Replaying
-     the 6,983 commands: 219 questions became 139 (of the 366 once asked, 104 became 49), and nothing else changed.
+     folder unknown (`"$M/bin/python"`, `"$(command -v node)"`) are judged by the name, and so are the locks, in any
+     letter case. Code that is unknown (`python3 -c "$X"`) is an uncertain program. Files that Claude Code's sandbox has
+     to leave readable (`~/.zshrc`, `~/.claude*`, the keychains) stay a question in an uncertain place. Replaying the
+     6,983 commands with 419 and 420: 219 questions became 105 (of the 366 once asked, 104 became 37), none is new, and
+     read-only mode asks as often as before (3,994).
 419. **Here-docs are read by the shell's rule, before the grammar** (2026-12-22). tree-sitter-bash ended the body of
      `<<'E'` at any line that begins with `E`, so in a Python script with `EPS = 1` the next `dd = 2` was the disk tool
-     and refused. `mlc-policy/src/heredoc.rs` cuts the bodies out first; what a shell reads is still judged as commands.
+     and refused. `mlc-policy/src/heredoc.rs` cuts the bodies out first; what a shell reads is still judged as commands,
+     by what bash or zsh would run. The grammar also joined lines (`ls`, then `\rm x`; `a | b | c`, then `rm x 2>f`) and
+     did not see the program on the second one: they are parted now.
 420. **Converting files of the workspace is no question** (2026-12-22). `python convert.py` ran and `sips`, `ffmpeg`,
      `djpeg`, `cwebp` and `afconvert` doing the same in the same sandbox asked (40 commands in four days). They are dev
-     tools now and what they write is checked as what `cp` writes is. Still asked: ImageMagick (its files can be
-     programs), `sips --js`, camera, microphone and speakers, a network address. The denied forms stay denied.
+     tools now and what they write is checked as what `cp` writes is. A question in workspace-write as before: ImageMagick
+     (its files can be programs), `sips --js`, camera, microphone and speakers, a network address, `-f tee` and a format
+     that is unknown. Read-only mode knows none of them, as before. The denied forms stay denied.
 421. **A turn is as long as its work** (2026-12-22). Chat agents stopped after 64 steps in the middle of their work and
      waited to be told to go on. 64 (Moderate 32) is now where a turn makes way for a message that waits; with none it
      goes on to 512 (256), under the same spending limits, loop guards and compaction. And they may look at any number
