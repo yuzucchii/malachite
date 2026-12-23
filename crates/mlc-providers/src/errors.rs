@@ -121,7 +121,8 @@ pub fn from_http(status: u16, retry_after_header: Option<&str>, body: &str) -> L
             retry_after_ms: header_ms.or(resets).or_else(|| retry_hint_ms(body)),
         },
         400 | 413 | 422 if is_context_error(code.as_deref(), &message) || status == 413 => LlmError::ContextOverflow(message),
-        _ => LlmError::Http { status, body: body.chars().take(4000).collect() },
+        // The provider's words, not the JSON around them: people read this.
+        _ => LlmError::Http { status, body: message },
     }
 }
 
@@ -148,7 +149,8 @@ mod tests {
             LlmError::ContextOverflow(_)
         ));
         assert!(matches!(from_http(400, None, r#"{"detail":"Unsupported parameter"}"#), LlmError::Http { status: 400, .. }));
-        assert!(matches!(from_http(500, None, "oops"), LlmError::Http { status: 500, .. }));
+        assert_eq!(from_http(500, None, "oops").to_string(), "http 500: oops");
+        assert_eq!(from_http(500, None, r#"{"error":{"message":"The server had an error","type":"server_error"}}"#).to_string(), "http 500: The server had an error");
     }
 
     /// Inside a stream the status is only in the error object. A drop upstream is no refusal of the request
