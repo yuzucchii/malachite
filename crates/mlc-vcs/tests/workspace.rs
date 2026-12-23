@@ -337,11 +337,38 @@ async fn put_away_never_takes_unsaved_work() {
     // Somebody writes into the folder after it was looked through (an open terminal, a program that still runs).
     let wd2 = gone.clone();
     let writes: mlc_vcs::UnsavedIn = Box::new(move |dir, saved| {
-        assert_eq!(dir, wd2);
-        write(dir, "late.txt", "late\n");
-        if saved("late.txt") { vec![] } else { vec!["late.txt".into()] }
+        if dir == wd2 {
+            write(dir, "late.txt", "late\n");
+        }
+        if saved("late.txt") || !dir.join("late.txt").exists() { vec![] } else { vec!["late.txt".into()] }
     });
     assert_eq!(ws.put_away(&gone, writes).await.unwrap(), PutAway::Unsaved(vec!["late.txt".into()]));
     assert_eq!(fs::read_to_string(wd.join("late.txt")).unwrap(), "late\n");
     assert_eq!(ws.status().await.unwrap().len(), 1);
+}
+
+/// What history does not have is looked for before anything moves (a crash after the move would find a folder that was
+/// not checked), and a check that fails altogether brings the working copy back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_working_copy_moves_only_after_it_was_looked_through() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let (wd, gone) = (t.path().join("work/a"), t.path().join("gone"));
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    write(&wd, ".gitignore", "out/\n");
+    write(&wd, "out/film.mov", "only here\n");
+    ws.commit(Author::Human, "ignore").await.unwrap().unwrap();
+    let (home, to) = (wd.clone(), gone.clone());
+    let find: mlc_vcs::UnsavedIn = Box::new(move |dir, _| {
+        assert!(dir == home && !to.exists(), "it was moved before it was looked through");
+        vec!["out/film.mov".into()]
+    });
+    assert_eq!(ws.put_away(&gone, find).await.unwrap(), PutAway::Unsaved(vec!["out/film.mov".into()]));
+
+    let to = gone.clone();
+    let fails: mlc_vcs::UnsavedIn = Box::new(move |dir, _| if dir == to { panic!("the check fails") } else { vec![] });
+    assert!(ws.put_away(&gone, fails).await.is_err());
+    assert!(wd.join("out/film.mov").exists() && !gone.exists());
+    assert!(ws.status().await.unwrap().is_empty(), "it goes on as before");
 }

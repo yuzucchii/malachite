@@ -2,9 +2,12 @@
 //! APFS clonefile.
 
 use crate::error::{IoCtx, Result, VcsError};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Write `data` to `path` atomically (tmp file + rename).
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -117,6 +120,38 @@ pub fn is_ignored(root: &Path, rel: &str) -> bool {
     // Only the folders that lead to it are read.
     b.filter_entry(move |e| e.file_name() != ".git" && to.starts_with(e.path()));
     !b.build().flatten().any(|e| e.path() == file)
+}
+
+/// For each of `folders` (paths below `root`, none inside another): a file in it that a commit records because no ignore
+/// file names it. `None`: it holds nothing of the project. What cannot be read counts as such a file.
+pub fn recorded_in(root: &Path, folders: &[&str]) -> Vec<Option<String>> {
+    let tops: HashMap<PathBuf, usize> = folders.iter().enumerate().map(|(i, f)| (root.join(f), i)).collect();
+    let ways: HashSet<PathBuf> = tops.keys().flat_map(|t| t.ancestors().skip(1)).filter(|a| a.starts_with(root)).map(Path::to_path_buf).collect();
+    let tops = Arc::new(tops);
+    let top = |tops: &HashMap<PathBuf, usize>, p: &Path| p.ancestors().find_map(|a| tops.get(a).copied());
+    // One file is enough: the rest of its folder is not read.
+    let known: Arc<Vec<AtomicBool>> = Arc::new(folders.iter().map(|_| AtomicBool::new(false)).collect());
+    let mut b = rules(root);
+    let (t, k) = (tops.clone(), known.clone());
+    b.filter_entry(move |e| {
+        let wanted = || top(&t, e.path()).is_some_and(|i| !k[i].load(Ordering::Relaxed));
+        e.file_name() != ".git" && (ways.contains(e.path()) || wanted())
+    });
+    let mut out = vec![None; folders.len()];
+    for ent in b.build() {
+        let path = match &ent {
+            Ok(e) if e.file_type().is_some_and(|t| !t.is_dir()) => e.path(),
+            Ok(_) => continue,
+            Err(e) if e.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => continue,
+            Err(e) => path_of(e).unwrap_or(root),
+        };
+        if let Some(i) = top(&tops, path)
+            && !known[i].swap(true, Ordering::Relaxed)
+        {
+            out[i] = Some(path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned());
+        }
+    }
+    out
 }
 
 fn walk_with(root: &Path, unreadable: impl Fn(PathBuf, std::io::Error) -> Result<()>) -> Result<Vec<WalkedFile>> {
@@ -349,5 +384,21 @@ mod tests {
         assert_eq!(ignored, ["out/a.txt", "b.log", "src/gen.rs"]);
         let walked: std::collections::BTreeSet<String> = walk(root).unwrap().into_iter().map(|f| f.rel).collect();
         assert!(ignored.iter().all(|p| !walked.contains(*p)) && walked.len() == 5, "{walked:?}");
+    }
+
+    /// A folder holds nothing of the project when an ignore file names it, or when one in it names everything.
+    #[test]
+    fn a_folder_with_something_a_commit_records_says_what() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let files = [".gitignore", "target/debug/app", "web/.gitignore", "web/build/app.js", "env/.gitignore", "env/bin/python", "jvm/build/src/App.java", "jvm/build/x.log", "kept/out/a", "kept/out/b"];
+        for p in files {
+            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            std::fs::write(root.join(p), if p == "env/.gitignore" { "*\n" } else { "" }).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\nkept/out/*\n!kept/out/b\n").unwrap();
+        std::fs::write(root.join("web/.gitignore"), "/build\n").unwrap();
+        let found = recorded_in(root, &["target", "web/build", "env", "jvm/build", "kept/out", "not/there"]);
+        assert_eq!(found, [None, None, None, Some("jvm/build/src/App.java".into()), Some("kept/out/b".into()), None]);
     }
 }

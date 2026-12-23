@@ -91,9 +91,9 @@ enum Msg {
     Close(oneshot::Sender<Result<()>>),
 }
 
-/// Given the moved working copy and what its base records, names the files that are saved nowhere (one per folder is
-/// enough). See [`WorkspaceHandle::put_away`].
-pub type UnsavedIn = Box<dyn FnOnce(&Path, &dyn Fn(&str) -> bool) -> Vec<String> + Send>;
+/// Given the folder of a working copy (where it is, then where it was moved) and what its base records, names the files
+/// that are saved nowhere (one per folder is enough). See [`WorkspaceHandle::put_away`].
+pub type UnsavedIn = Box<dyn Fn(&Path, &dyn Fn(&str) -> bool) -> Vec<String> + Send>;
 
 /// What [`WorkspaceHandle::put_away`] did. Everything but `Gone` left the working copy as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,9 +222,10 @@ impl WorkspaceHandle {
     }
 
     /// Move the working copy to `to` (on the same volume, not there yet) if nothing in it would be lost: no uncommitted
-    /// change, its last commit on its branch, and `unsaved` finds no file outside history. Checked before the move and
-    /// again after it, so a file written meanwhile brings the working copy back. The actor stops; the next
-    /// [`Repo::workspace`] for the same place lays the files out from the branch again.
+    /// change, its last commit on its branch, and `unsaved` finds no file outside history. All of it is checked before the
+    /// move and again after it, so a file written meanwhile brings the working copy back. What is at `to` when the process
+    /// dies in between was not checked to the end: whoever finds it moves it back. After [`PutAway::Gone`] the actor
+    /// stops; the next [`Repo::workspace`] for the same place lays the files out from the branch again.
     pub async fn put_away(&self, to: &Path, unsaved: UnsavedIn) -> Result<PutAway> {
         let to = to.to_path_buf();
         self.call(|reply| Msg::PutAway { to, unsaved, reply }).await
@@ -280,6 +281,35 @@ struct StateFile {
     /// not read as "every file was deleted".
     #[serde(default)]
     away: bool,
+}
+
+/// A working copy on trial at another place: it goes back unless it is said to stay there, also when the check panics.
+struct Moved {
+    home: PathBuf,
+    to: PathBuf,
+    stays: bool,
+}
+
+impl Moved {
+    fn to(home: &Path, to: &Path) -> Result<Moved> {
+        std::fs::rename(home, to).at(home)?;
+        Ok(Moved { home: home.to_path_buf(), to: to.to_path_buf(), stays: false })
+    }
+
+    fn back(&mut self) -> Result<()> {
+        self.stays = true;
+        std::fs::rename(&self.to, &self.home).at(&self.to)
+    }
+}
+
+impl Drop for Moved {
+    fn drop(&mut self) {
+        if !self.stays
+            && let Err(e) = self.back()
+        {
+            tracing::error!("workspace {}: cannot be moved back: {e}", self.home.display());
+        }
+    }
 }
 
 struct ActorState {
@@ -767,7 +797,7 @@ impl ActorState {
                 let _ = r.send(Ok(self.base));
             }
             Msg::PutAway { to, unsaved, reply } => {
-                let r = self.put_away(&to, unsaved);
+                let r = self.put_away(&to, &unsaved);
                 let here = !matches!(r, Ok(PutAway::Gone));
                 let _ = reply.send(r);
                 return here;
@@ -780,38 +810,46 @@ impl ActorState {
         true
     }
 
-    fn put_away(&mut self, to: &Path, unsaved: UnsavedIn) -> Result<PutAway> {
+    fn put_away(&mut self, to: &Path, unsaved: &UnsavedIn) -> Result<PutAway> {
         self.reconcile()?;
         if self.waiting.is_some() || !self.repo.is_ancestor(&self.base, &self.repo.head(&self.branch)?)? {
             return Ok(PutAway::NotOnBranch);
         }
-        let uncommitted = |c: Vec<TreeChange>| PutAway::Uncommitted(c.into_iter().map(|(path, ..)| path).collect());
-        let (_, changes) = self.changes_vs_base()?;
-        if !changes.is_empty() {
-            return Ok(uncommitted(changes));
+        let stays = self.may_go(unsaved)?;
+        if stays != PutAway::Gone {
+            return Ok(stays);
         }
         // Written down first: a crash after the move finds the folder missing and the reason for it.
         self.persist_as(true)?;
         let home = self.workdir.clone();
-        if let Err(e) = std::fs::rename(&home, to).at(&home) {
-            self.persist()?;
-            return Err(e);
-        }
-        self.workdir = to.to_path_buf();
+        let mut moved = match Moved::to(&home, to) {
+            Ok(m) => m,
+            Err(e) => {
+                self.persist()?;
+                return Err(e);
+            }
+        };
         // Nobody finds it under its name now: what is there is what would go.
-        let found = self.changes_vs_base().map(|(_, changes)| match changes.is_empty() {
-            false => uncommitted(changes),
-            true => match unsaved(to, &|path| self.base_files.contains_key(path)) {
-                files if files.is_empty() => PutAway::Gone,
-                files => PutAway::Unsaved(files),
-            },
-        });
+        self.workdir = to.to_path_buf();
+        let found = self.may_go(unsaved);
         self.workdir = home;
-        if !matches!(found, Ok(PutAway::Gone)) {
-            std::fs::rename(to, &self.workdir).at(to)?;
+        if matches!(found, Ok(PutAway::Gone)) {
+            moved.stays = true;
+        } else {
+            moved.back()?;
             self.persist()?;
         }
         found
+    }
+
+    /// `Gone`: history has everything in the working copy, so it may go.
+    fn may_go(&mut self, unsaved: &UnsavedIn) -> Result<PutAway> {
+        let (_, changes) = self.changes_vs_base()?;
+        if !changes.is_empty() {
+            return Ok(PutAway::Uncommitted(changes.into_iter().map(|(path, ..)| path).collect()));
+        }
+        let files = unsaved(&self.workdir, &|path| self.base_files.contains_key(path));
+        Ok(if files.is_empty() { PutAway::Gone } else { PutAway::Unsaved(files) })
     }
 
     fn status(&mut self, with_diff: bool) -> Result<Vec<FileChange>> {
