@@ -355,7 +355,7 @@ impl Runner {
     /// `finish_task` succeeded during the last turn (its commit already
     /// happened in the tool): post the summary to the agent's room and let
     /// the daemon release the task's resources ([`AgentEnv::release_task`]:
-    /// build dir, sandbox tmp). The agent stays online and idle: its backend
+    /// sandbox tmp, scratchpad code; its builds come to rest). The agent stays online and idle: its backend
     /// session, working copy and branch stay, and the next message is a new
     /// task.
     async fn finish_task(&mut self, summary: String) {

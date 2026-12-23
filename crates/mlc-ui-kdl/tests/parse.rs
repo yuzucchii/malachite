@@ -361,3 +361,14 @@ fn a_box_is_known_by_its_place_in_the_file_not_by_the_data_before_it() {
     assert_eq!(keys_of(3, true), ["root", "0.0.0.0", "0.1.0.0", "0.2.0.0", "1.0.0", "2.1"], "more agents, the same boxes");
     assert_eq!(keys_of(0, false), ["root", "1.1.0", "2.1"], "the other branch is another box");
 }
+
+/// The bullet of docs/ARCHITECTURE.md is the reference that agents of the system category get in their README
+/// (`mlc-daemon/src/system.rs`). It named an action that does not exist.
+#[test]
+fn the_documented_actions_are_the_ones_that_exist() {
+    let arch = include_str!("../../../docs/ARCHITECTURE.md");
+    let bullet = arch.split("* **mlc-ui-kdl**").nth(1).expect("the bullet").split("\n* **").next().unwrap();
+    let actions = bullet.split("fixed set of actions:").nth(1).expect("the actions").split("\n  * ").next().unwrap();
+    let named: Vec<&str> = actions.split('`').skip(1).step_by(2).map(|a| a.split(' ').next().unwrap()).collect();
+    assert_eq!(named, ACTIONS.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+}

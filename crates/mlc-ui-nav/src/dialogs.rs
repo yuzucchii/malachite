@@ -1013,6 +1013,15 @@ trait AsksPragma: Sized + 'static {
 }
 
 /// [`AppStore::spawn_on`].
+/// What an agent may do in a mode, under the dialog's permission field.
+fn mode_words(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::ReadOnly => "Reads and runs commands that change nothing. Asks before every change.",
+        PermissionMode::WorkspaceWrite => "Can edit workspace files. Risky commands need approval.",
+        PermissionMode::FullAuto => "Runs allowed commands without asking for approval.",
+    }
+}
+
 fn spawn_on(cx: &App) -> Option<bool> { AppStore::global(cx).read(cx).spawn_on() }
 
 /// The rows of the effort picker. Of them only Pragma has a detail that says why it cannot be chosen: it is greyed out then.
@@ -1849,11 +1858,7 @@ impl Render for SpawnAgentDialog {
             (self.error.field(&self.fields.provider, cx), self.error.field(&self.fields.model, cx)),
             cx,
         );
-        let permissions = match self.mode {
-            PermissionMode::ReadOnly => "Can read files and rooms. Cannot edit files or run commands.",
-            PermissionMode::WorkspaceWrite => "Can edit workspace files. Risky commands need approval.",
-            PermissionMode::FullAuto => "Runs allowed commands without asking for approval.",
-        };
+        let permissions = mode_words(self.mode);
 
         Modal::new("nav-spawn-agent")
             .title("New agent")
@@ -2531,6 +2536,13 @@ impl Render for ConfirmDialog {
 mod tests {
     use super::*;
     use mlc_ui_state::StoreState;
+
+    /// The dialog said that a read-only agent cannot run commands or edit at all.
+    #[test]
+    fn read_only_is_described_as_the_policy_treats_it() {
+        let words = mode_words(PermissionMode::ReadOnly);
+        assert!(words.contains("commands that change nothing") && words.contains("Asks before every change") && !words.contains("Cannot"), "{words}");
+    }
 
     #[gpui::test]
     fn missing_directory_targets_the_path_and_service_errors_stay_global(cx: &mut App) {

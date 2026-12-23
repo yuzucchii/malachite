@@ -52,7 +52,7 @@ fn task_section(tool: &str) -> String {
         r#"
 
 ## Tasks
-- You stay online in your room between tasks: your workspace, branch and conversation stay. Each request in your room is a task. Do it, verify it, commit, then call `{tool}` with a short summary (what changed, how you verified it, anything left to do). That posts the summary and frees the task's build dir and temp files; then you wait for the next message.
+- You stay online in your room between tasks: your workspace, branch and conversation stay. Each request in your room is a task. Do it, verify it, commit, then call `{tool}` with a short summary (what changed, how you verified it, anything left to do). That posts the summary and frees the task's temp files; then you wait for the next message.
 - Do not grow the task. If you are asked for several independent things, or discover separate follow-up work, do not grind through dozens or hundreds of items yourself: use `post_message` in your room to ask for a separate agent per task (one line each, self-contained), and finish your own part.
 - If you are blocked or need an answer from the human, ask and end your turn without calling `{tool}`."#
     )
@@ -330,6 +330,18 @@ mod tests {
         assert!(!DEFAULT_COORDINATOR_PROMPT.contains("Use `@name` only for agents that should act"));
         let p = coordinator_system_prompt(&c, "You are my coordinator.");
         assert!(p.contains("does not reach that agent") && p.contains("assign_task"), "{p}");
+    }
+
+    /// Builds stay when a task ends (docs/specs/build-store.md). Agents were told that theirs goes.
+    #[test]
+    fn nobody_is_told_that_finishing_a_task_removes_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        for p in [harness_system_prompt(&c), external_system_prompt(&c)] {
+            assert!(p.contains("frees the task's temp files") && !p.contains("build dir"), "{p}");
+        }
+        let finish = crate::tools::tool_defs(false).into_iter().find(|d| d.name == "finish_task").unwrap();
+        assert!(finish.description.contains("frees the task's temp files") && !finish.description.contains("build dir"));
     }
 
     #[test]

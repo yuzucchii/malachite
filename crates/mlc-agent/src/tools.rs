@@ -218,7 +218,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "note": {"type": "string", "description": "One or two lines for the human: what changed and how you tested it."}
             }), &["binary"])),
         def("finish_task",
-            "Call this once your current task is done: it commits any uncommitted work (using the summary as the commit message), posts the summary to your room and frees the task's build dir and temp files. You stay online for the next request; your workspace, branch and conversation stay. Do not call it while you are waiting for an answer from the human.",
+            "Call this once your current task is done: it commits any uncommitted work (using the summary as the commit message), posts the summary to your room and frees the task's temp files. You stay online for the next request; your workspace, branch and conversation stay. Do not call it while you are waiting for an answer from the human.",
             obj(json!({
                 "summary": {"type": "string", "description": "What you did, how you verified it, and anything left to do (a few lines of markdown)."}
             }), &["summary"])),
@@ -1237,7 +1237,7 @@ async fn finish_task(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResu
         None => "Nothing to commit.".to_string(),
     };
     let mut run = ok(format!(
-        "{committed} Task finished: the summary is posted to your room and the task's build dir and temp files are freed after this turn. You stay online for the next request. Do not call any more tools; end your turn now."
+        "{committed} Task finished: the summary is posted to your room and the task's temp files are freed after this turn. You stay online for the next request. Do not call any more tools; end your turn now."
     ));
     run.commit = cs;
     run.finish = Some(summary.to_string());

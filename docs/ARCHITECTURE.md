@@ -1636,10 +1636,10 @@ The crates and what is in them:
   with `scroll_list` (`scroll_list.rs`), and a popup over a dimmed area occludes it (`composer.rs`, `popover`). The
   `scroll_tests` modules mount the widgets in the real dock through `test_stage.rs`.
 * **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
-  * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.
+  * Nodes: `widget` (the root), `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if` with `else`, `divider`, `spacer`.
   * `bind="path"` reads from an AppStore snapshot (`rooms`, `agents`, `procs`, `budget`, `selection`, …).
-  * `on-click="action arg…"` uses a fixed action set (select_room, send_message, spawn_agent, stop_agent,
-    open_widget, …).
+  * `on-click="action arg…"` uses a fixed set of actions: `select_room <room>`, `send_message <text>`, `stop_agent <id>`,
+    `open_widget <kind>`, `sz_kill <pid>`, `sz_extend <pid> <time>`, `sz_ack <pid>`.
   * The widget scrolls as a whole. A `col` or `row` with `scroll=#true` inside it needs a `height` (px), or `scroll=#false`
     on the `widget` node and `grow=#true` on the box; without one it gets only the room the rest leaves. The wheel moves the
     box until it is at its end, then the widget. All properties: `crates/mlc-ui-kdl/src/lib.rs`.

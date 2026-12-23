@@ -28,7 +28,7 @@
 //!   retries with `/agent on`). `finish_task { summary }` commits leftover
 //!   work (summary as the message; "nothing to commit" otherwise); after
 //!   that turn the actor posts the summary to its room and calls
-//!   [`AgentEnv::release_task`] (per-task build dir and sandbox tmp), and the
+//!   [`AgentEnv::release_task`] (sandbox tmp, scratchpad code), and the
 //!   agent stays `Idle` with its working copy, branch, conversation and
 //!   backend session. Claude Code agents call it over MCP
 //!   (`mcp__malachite__finish_task` → daemon → [`invoke_tool`], which
