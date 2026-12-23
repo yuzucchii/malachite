@@ -502,7 +502,8 @@ fn mark_delivered(core: &Core, agent: AgentId, id: DecisionId) {
     });
 }
 
-/// An agent came online (or the daemon started): deliver the answers it was owed, then its notices, in order.
+/// An agent came online (or the daemon started): deliver the answers it was owed, then its notices, in order. All in one
+/// input: its turn would begin on the first of several, and know nothing of the others.
 pub(crate) fn deliver_pending(core: &Core, agent: AgentId) {
     if can_take(core, agent).is_none() {
         return;
@@ -512,20 +513,14 @@ pub(crate) fn deliver_pending(core: &Core, agent: AgentId) {
         .into_iter()
         .filter(|d| !d.delivered && !matches!(d.state, DecisionState::Pending | DecisionState::Expired { .. }))
         .collect();
-    for d in owed {
-        let text = outcome_for(core, &d);
-        if !text.is_empty() && !send_input(core, agent, &text, None) {
-            return;
-        }
-        mark_delivered(core, agent, d.id);
+    let notices = crate::skills::notices_take(core, agent);
+    let texts: Vec<String> = owed.iter().map(|d| outcome_for(core, d)).filter(|t| !t.is_empty()).chain(notices.iter().cloned()).collect();
+    if !texts.is_empty() && !send_input(core, agent, &texts.join("\n\n"), None) {
+        // Not taken: kept for the next time.
+        notices.iter().for_each(|n| crate::skills::notices_push(core, agent, n));
+        return;
     }
-    for (i, n) in crate::skills::notices_take(core, agent).into_iter().enumerate() {
-        if !send_input(core, agent, &n, None) {
-            // Not taken: keep it (and the rest) for the next time.
-            crate::skills::notices_push(core, agent, &n);
-            tracing::debug!("notice {i} for {agent} kept");
-        }
-    }
+    owed.iter().for_each(|d| mark_delivered(core, agent, d.id));
 }
 
 #[cfg(test)]
