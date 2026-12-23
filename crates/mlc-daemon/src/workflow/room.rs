@@ -378,9 +378,7 @@ fn over(core: &Core, live: &Live, mem: &mut Mem) -> Step {
     tracing::info!("workflow {}: its provider answers again; {} more agents go on", live.id, back.len());
     live.change(core, |r| {
         r.outage = None;
-        for t in &back {
-            r.stand(t);
-        }
+        r.stand(&back);
     });
     mem.room.restart();
     Step::Changed

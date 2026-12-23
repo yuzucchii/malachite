@@ -674,7 +674,11 @@ impl Core {
                             tracing::warn!("agent {:?} ({}) not restored: {error}", info.id, info.spec.name);
                             AgentState::Failed { error }
                         }
-                        None => AgentState::Stopped,
+                        None => {
+                            // Not by hand: a workflow it works for may bring it back.
+                            self.activity.set_evicted(info.id, true);
+                            AgentState::Stopped
+                        }
                     };
                     if let Err(e) = self.store.update_agent(info.id, |a| a.state = state) {
                         tracing::warn!("update agent {:?}: {e}", info.id);

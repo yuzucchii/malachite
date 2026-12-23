@@ -131,12 +131,13 @@ fn end(core: &Core, live: &Live) {
     let stand = running(live, |_| true).into_iter().filter(|(_, x)| !answers(core, x, since));
     let stand: Vec<String> = stand.map(|(t, _)| t).collect();
     live.change(core, |r| {
-        stand.iter().for_each(|t| r.stand(t));
+        r.stand(&stand);
         r.status.paused = None;
         if r.status.waiting.as_ref().is_some_and(|w| w.kind == WaitKind::Paused) {
             r.status.waiting = None;
         }
     });
+    super::hand_kept(core, live);
     live.wake.notify_one();
 }
 

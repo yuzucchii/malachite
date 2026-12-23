@@ -297,8 +297,15 @@ fn was_corrected(core: &Core, info: &AgentInfo, message: MessageId) -> bool {
 
 /// It answered somebody else in a turn of its own: that finish is not the one of its task, and it goes on with that.
 fn next_after(core: &Core, live: &Live, task: &str, info: &AgentInfo, words: &str) {
-    // It is told what it has to do when there is a place for it.
-    if live.read(|r| r.task(task).is_some_and(|t| t.queued)) {
+    // One that waits for a place is told when there is one: this, or what it was to be told already.
+    let waits = live.change(core, |r| {
+        let waits = r.task(task).is_some_and(|t| t.queued);
+        if let Some(x) = r.runs.get_mut(task).filter(|x| waits && !x.helped.is_owed()) {
+            x.helped.owe_later(words.into());
+        }
+        waits
+    });
+    if waits {
         return;
     }
     // What it was not told yet says more.
@@ -330,12 +337,11 @@ fn is_same(filed: &str, posted: &str) -> bool {
 fn take(core: &Core, live: &Live, task: &str, agent: AgentId, summary: &str) -> bool {
     let taken = live.change(core, |r| {
         let spec = r.task_spec(task).cloned()?;
-        // One that waits for a place may have been about to report, or the owner had it go on: that is its task.
-        r.task(task).filter(|t| r.works(t) || (t.queued && !r.runs.get(task).is_some_and(|x| x.helped.is_owed())))?;
+        r.task(task).filter(|t| r.may_report(t))?;
         let x = r.runs.get_mut(task).filter(|x| x.agent == agent)?;
         let report = x.filed.take().filter(|f| is_same(&f.summary, summary)).unwrap_or_else(|| TaskReport::of_summary(summary));
         x.report = Some(report.clone());
-        x.nudges = 0;
+        (x.nudges, x.stood_ms) = (0, None);
         x.helped.cut = None;
         if let Some(why) = report.gave_up() {
             return Some(Some(why));
@@ -373,7 +379,7 @@ pub(super) fn after_restart(core: &Core, live: &Live) {
     let runs: Vec<(String, AgentId, Option<MessageId>)> = live.read(|r| r.status.tasks().filter(|t| r.works(t)).filter_map(|t| r.runs.get(&t.name).map(|x| (t.name.clone(), x.agent, x.after))).collect());
     let open: Vec<String> = runs.into_iter().filter(|(_, a, after)| core.agent_info(*a).is_ok_and(|i| finished(core, &i, *after).is_none())).map(|(t, ..)| t).collect();
     if !open.is_empty() {
-        live.change(core, |r| open.iter().for_each(|t| r.stand(t)));
+        live.change(core, |r| r.stand(&open));
     }
 }
 
@@ -599,7 +605,7 @@ fn above(core: &Core, live: &Live) -> bool {
 /// The agent of `task` waits for a place from now on. Whoever gives them out has it go on.
 fn stand(core: &Core, live: &Live, task: &str) -> Seen {
     tracing::info!("workflow {}: more agents work than may, so the one of {task} waits", live.id);
-    live.change(core, |r| r.stand(task));
+    live.change(core, |r| r.stand(&[task.to_string()]));
     Seen::Working
 }
 
@@ -914,8 +920,10 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
             if let Some(s) = finished(core, &info, run.after) {
                 return Seen::Reported(s);
             }
-            // Turned off by hand is the owner's decision, also while it waited for a limit. The online cap's doing is not.
-            if !back && !core.activity.was_evicted(info.id) {
+            // Turned off by hand is the owner's decision, also while it waited for a limit, a place or the end of a restart.
+            // What mlcd turned off or did not bring back is not.
+            if !core.activity.was_evicted(info.id) {
+                mem.restart.remove(task);
                 return Seen::Fault(TaskFault::Stopped, "was turned off before it finished".into());
             }
             if let Some(h) = &info.meta.hold {

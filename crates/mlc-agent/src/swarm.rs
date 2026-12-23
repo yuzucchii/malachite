@@ -65,6 +65,8 @@ pub const GO_ON: &str = "You are back after an interruption. Look at your files,
 pub const NO_CHANGE: &str = "You reported done, but your branch has no change. If you did the work, look where it is and commit it. If you did not, do it now. If nothing had to change, call finish_task with a summary that starts with \"FAILED:\" and says why.";
 /// It answered the owner with finish_task while its task is open.
 pub const NOT_YOUR_TASK: &str = "You answered the owner. Your task is still open: go on with it, and call finish_task when it is done.";
+/// Under a message of a person or an agent to one that waits for a place, or whose workflow is paused: it answers now.
+pub const STANDS_STILL: &str = "(Your task stands still for now: its workflow is paused, or as many agents work as may at once. Answer this message. Do not go on with your task before you are told to, unless this message asks for it.)";
 /// The most messages an agent of a workflow may post in rooms.
 pub const MAX_POSTS: u8 = 10;
 pub const POSTS_OVER: &str = "You have posted 10 messages in this task, the most an agent of a workflow may. Nobody is woken by them. Put the rest into your report (finish_task).";

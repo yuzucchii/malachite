@@ -102,7 +102,8 @@ pub(super) struct Mem {
     pub since: Millis,
     /// Why nothing moves, for `WorkflowStatus::waiting`: filled by the parts, cleared at the start of a look.
     pub waits: Vec<Wait>,
-    /// Tasks that ran when mlcd stopped and were not looked at since.
+    /// Tasks whose agents were stopped by mlcd, a pause or their provider, not by themselves or a person, and were not looked
+    /// at since they may go on.
     pub restart: HashSet<String>,
     /// Since when an agent is idle, and after which of its turns.
     pub idle: HashMap<AgentId, (u64, Instant)>,
@@ -178,7 +179,7 @@ pub(super) fn closing(core: &Core) -> bool { core.is_shutting_down() || *core.sh
 
 pub(super) async fn drive(core: &Arc<Core>, live: &Live, mut events: Receiver<Event>, restarted: bool) {
     let mut shutdown = core.shutdown_tx.subscribe();
-    let restart = if restarted { live.read(|r| r.status.tasks().filter(|t| t.state == TaskState::Running).map(|t| t.name.clone()).collect()) } else { HashSet::new() };
+    let restart = if restarted { live.read(|r| r.status.tasks().filter(|t| r.works(t)).map(|t| t.name.clone()).collect()) } else { HashSet::new() };
     let mut mem = Mem { since: now_ms(), restart, ..Mem::default() };
     loop {
         if closing(core) {
@@ -543,7 +544,7 @@ async fn start(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
         // Nobody can be told anything while mlcd waits for an update.
         let told = !crate::quiesce::is_quiesced(core);
         let queued = r.status.tasks().filter(|t| told && t.queued && t.state == TaskState::Running);
-        let back: Vec<Back> = queued.filter_map(|t| r.runs.get(&t.name).map(|x| Back { task: t.name.clone(), agent: x.agent, told: x.helped.is_owed() })).collect();
+        let back: Vec<Back> = queued.filter_map(|t| r.runs.get(&t.name).map(|x| Back { task: t.name.clone(), agent: x.agent, told: x.helped.is_owed(), stood_ms: x.stood_ms })).collect();
         (back, ready, r.working(), r.at_once(most), r.status.max_parallel, r.provider.clone())
     });
     if shown.map(usize::from) != Some(at_once) {
@@ -572,7 +573,8 @@ async fn start(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
     if told {
         return Started::Some;
     }
-    back.sort_by_key(|b| b.told);
+    // Who had a place last goes on first: a restart gives nobody the place of another.
+    back.sort_by_key(|b| (b.told, std::cmp::Reverse(b.stood_ms)));
     let comes_back = back.len();
     // Places of those that go on a little later: nobody else gets them.
     let mut kept = 0;
@@ -652,6 +654,8 @@ struct Back {
     agent: AgentId,
     /// There is something to tell it (`Record::send_back`); else it goes on where it stopped (`Record::stand`).
     told: bool,
+    /// When it lost its place ([`Record::stand`]).
+    stood_ms: Option<Millis>,
 }
 
 /// There is a place for this agent again: it is told what it has to repair or to combine, or to go on. One that is off, or
@@ -663,13 +667,14 @@ fn go_back(core: &Core, live: &Live, mem: &mut Mem, b: &Back) {
     crate::usage::came_online(core, b.agent);
     if b.told {
         hands::post(core, live, &b.task);
+    }
+    // The owner's answers to its cards.
+    crate::plans::deliver_pending(core, b.agent);
+    if b.told {
         return;
     }
     mem.hands.next = Some(Instant::now() + core.cfg.swarm.apart);
-    // As after a restart. (One that was turned off while it waited is the owner's decision, and `hands` sees that.)
-    if core.agent_info(b.agent).is_ok_and(|i| core.effective_state(&i).lifecycle() != Lifecycle::Offline) {
-        mem.restart.insert(b.task.clone());
-    }
+    mem.restart.insert(b.task.clone());
 }
 
 /// Tasks of a phase in which several failed alike while nothing of it is done: the cause is asked about once, and nobody

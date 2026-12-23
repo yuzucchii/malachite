@@ -435,7 +435,10 @@ impl Core {
             return true;
         }
         // `/skill:command args` of a loaded skill becomes the instruction to run it (skills spec §9.2).
-        let text = &crate::skills::expand_invocation(self, info, msg, text);
+        let mut text = crate::skills::expand_invocation(self, info, msg, text);
+        if let Some(aside) = crate::workflow::aside(self, info.id, msg) {
+            text = format!("{text}\n\n{aside}");
+        }
         let mentioned_by = MentionedBy { author: msg.author, message: msg.id, room: msg.room, mentioned, role, memory };
         let attachments = msg
             .parts
@@ -447,7 +450,7 @@ impl Core {
             .collect();
         let room_label = self.room_label(msg.room);
         // A forked copy's first delivery carries its fork context (crate::fork).
-        self.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::Deliver {
+        self.send_with_fork_context(&rt, text, |text| AgentCommand::Deliver {
             delivery: Delivery { text, mentioned_by, attachments },
             room_label,
         })

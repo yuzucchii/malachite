@@ -1831,7 +1831,9 @@ Taken while the parts were put together:
      limit, an outage or a restart of mlcd, whoever was stopped in the middle of its work waits for a place
      (`TaskStatus::queued`, "Waiting" in the card) with its conversation kept, and `workflow/run.rs::start` alone gives
      places out. When the owner lowers the limit, running turns are not cut: agents finish their turn, then those above
-     the limit wait. An agent he writes to meanwhile answers him, and counts.
+     the limit wait. His answers to cards of agents that wait are handed over with their place. Only a message to one is
+     answered at once, because a person who writes should not wait an hour for "yes": it is told to answer and to leave
+     its task until it has a place, and that turn counts. It can go over the limit by the agents he writes to.
 399. **An orchestrator's "always allow" is looked up for its agents, not copied** (2026-12-22). The copies were in memory
      only: gone after a restart, and still there when the owner took the approval back. `Policy::act_for` says for whom
      an agent works. Turning an agent off no longer makes the policy forget what the owner always allows it: a restart

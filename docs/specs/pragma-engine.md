@@ -79,12 +79,16 @@ because the whole status goes to every client; the full report stays in the reco
 **Work that goes back** (a red check, findings, a conflict) waits for a place like a task that starts: `TaskStatus::queued`, shown
 as "Waiting" with the note "waits for a place, then repairs its work (1 of 2)". Its agent is told when there is one.
 An agent that was stopped in the middle of its work (a pause, a restart, a provider that broke off, a limit that was lowered)
-waits the same way, with its conversation kept (`Record::stand`), and is told to go on when there is a place.
+waits the same way, with its conversation kept (`Record::stand`), and is told to go on when there is a place. Of these, who
+had a place last goes first: a restart gives nobody the place of another. One that is turned off meanwhile is not brought back.
 
 **The limit of agents at once is never exceeded, whatever wakes them**: `run::start` gives out every place. When the owner
 lowers it, agents finish the turn they are in, then those above it wait. A usage limit that ends wakes nobody without a place
-(`workflow::stands`): what it owes the agent is handed over when it gets one. An agent of a workflow that the owner writes to
-answers him all the same.
+(`workflow::stands`): what it owes the agent is handed over when it gets one, and so is the owner's answer to a card of an agent
+that waits, or whose workflow is paused. Only a message is answered at once, places or not: with it the agent is told that its
+task stands still, that it answers now and goes on when it is told to (`workflow::aside`, `swarm::STANDS_STILL`). That turn
+counts as one at work, so nobody else starts for it. When it ends its task in that turn, its report is checked and kept like any
+other (`Record::may_report`); a finish that only answered the owner is none, and it reports again when it has a place.
 
 **Settled** = ended and nobody has to decide (`TaskStatus::is_settled`). Whatever waits for a task waits until it is
 settled. A **need** is met when all of it is settled and at least one is done, or all of it was waived, or it is a review or a repair the engine added; otherwise it is lost when all

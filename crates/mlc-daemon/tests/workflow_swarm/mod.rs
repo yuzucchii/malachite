@@ -75,6 +75,8 @@ pub struct Team {
     open: Mutex<HashSet<&'static str>>,
     /// Every model call: who, and is it the first of a turn.
     asked: Mutex<Vec<(String, bool)>>,
+    /// The message each turn answers.
+    heard: Mutex<Vec<(String, String)>>,
     /// Results of the tools each agent ran.
     results: Mutex<Vec<(String, String)>>,
     briefs: Mutex<HashMap<String, Vec<String>>>,
@@ -130,6 +132,13 @@ impl Team {
     /// How many workers' models think now.
     pub fn thinking(&self) -> usize { self.thinking.lock().unwrap().0.len() }
 
+    /// Whose they are, sorted.
+    pub fn who_thinks(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.thinking.lock().unwrap().0.iter().cloned().collect();
+        all.sort();
+        all
+    }
+
     /// The most that did at once since the last [`Team::count_anew`].
     pub fn most(&self) -> usize { self.thinking.lock().unwrap().1 }
 
@@ -139,6 +148,9 @@ impl Team {
     }
 
     pub fn turns(&self, who: &str) -> usize { self.asked.lock().unwrap().iter().filter(|(w, first)| w == who && *first).count() }
+
+    /// The messages the turns of an agent answered, as its model got them.
+    pub fn heard(&self, who: &str) -> Vec<String> { self.heard.lock().unwrap().iter().filter(|(w, _)| w == who).map(|(_, m)| m.clone()).collect() }
 
     pub fn results(&self, who: &str) -> Vec<String> { self.results.lock().unwrap().iter().filter(|(w, _)| w == who).map(|(_, r)| r.clone()).collect() }
 
@@ -182,6 +194,9 @@ impl Team {
             self.results.lock().unwrap().extend(t.content.iter().filter_map(|c| if let Content::ToolResult { output, .. } = c { Some((who.clone(), output.clone())) } else { None }));
         }
         let message = text(&req.turns[at]);
+        if answered(at) == 0 {
+            self.heard.lock().unwrap().push((who.clone(), message.clone()));
+        }
         let mut step = match worker {
             Some(n) => match self.workers.get(n.as_str()) {
                 _ if self.rule.is_some() => self.rule.as_ref().and_then(|f| f(&n, answered(0), &brief)).or_else(|| looks(answered(0))),

@@ -480,17 +480,23 @@ async fn an_outage_survives_a_restart() {
     f.ends_done(4).await;
 }
 
-/// The owner lowers the limit while the provider does not answer, and mlcd restarts: when it answers again no more than two
-/// go on, and the others after them.
+/// The owner lowers the limit while the provider does not answer: when it answers again no more than two go on, and the
+/// others after them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn after_an_outage_only_as_many_go_on_as_may() {
+async fn after_an_outage_only_as_many_go_on_as_may() { two_go_on_after_an_outage(false).await; }
+
+/// The same when mlcd restarts during the outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_an_outage_and_a_restart_only_as_many_go_on_as_may() { two_go_on_after_an_outage(true).await; }
+
+async fn two_go_on_after_an_outage(restart: bool) {
     let f = Fx::start(Swarm { command: Some(json!({"command": "sleep 2 && echo $TASK"})), twice: true, ..Swarm::default() }, |c| c.swarm.probe_after_ms = |_| 1_000).await;
     f.run(6).await;
     f.until("all six were asked", |_| f.swarm.calls.lock().unwrap().len() == 6).await;
     *f.swarm.broken.lock().unwrap() = Some("API Error: 529 overloaded".into());
     let w = f.until("it waits for the provider", |w| running(w) == 6 && w.waiting.as_ref().is_some_and(|w| w.kind == WaitKind::Provider)).await;
     f.c.call(Request::SteerWorkflow { id: w.id, action: WorkflowAction::Limits { max_parallel: Some(2), budget_micro_usd: None } }).await.unwrap();
-    let f = f.restart().await;
+    let f = if restart { f.restart().await } else { f };
     *f.swarm.broken.lock().unwrap() = None;
     let at_work = |f: &Fx| f.swarm.outputs.lock().unwrap().len();
     f.until("two go on", |_| at_work(&f) >= 2).await;

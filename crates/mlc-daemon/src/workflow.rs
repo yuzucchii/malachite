@@ -216,6 +216,9 @@ struct Run {
     /// Files it wrote that no commit records, because the project ignores them.
     #[serde(default)]
     unrecorded: Vec<String>,
+    /// When it was stopped in the middle of its work, as long as it waits for a place since then ([`Record::stand`]).
+    #[serde(default)]
+    stood_ms: Option<Millis>,
     /// Its task ended and it was turned off (or is gone).
     #[serde(default)]
     released: bool,
@@ -265,6 +268,7 @@ impl Run {
             merged: false,
             merged_head: None,
             unrecorded: Vec::new(),
+            stood_ms: None,
             released: false,
             waits_since: None,
             base: None,
@@ -387,6 +391,11 @@ impl Record {
             }
     }
 
+    /// What its agent hands to `finish_task` now is the report of its task: it works, or it waits for a place and was in the
+    /// middle of its work (a message of the owner may have it end that). One that is told something first, when it has a
+    /// place, reports after that.
+    fn may_report(&self, t: &TaskStatus) -> bool { self.works(t) || (t.state == TaskState::Running && t.queued && !self.runs.get(&t.name).is_some_and(|x| x.helped.is_owed())) }
+
     fn working(&self) -> usize { self.status.tasks().filter(|t| self.works(t)).count() }
 
     /// How many may work at once: the owner's number for this workflow, else that of the plan, which is never above the
@@ -408,13 +417,20 @@ impl Record {
     /// `agent` still has `task`. What was seen of one that was replaced meanwhile (a decision of the owner) says nothing about it.
     fn has(&self, task: &str, agent: Option<AgentId>) -> bool { self.runs.get(task).map(|x| x.agent) == agent }
 
-    /// The agent of `task` is stopped in the middle of its work (a pause, a restart, a limit that was lowered): its place is
-    /// free, and it goes on with its conversation when there is one for it again.
-    fn stand(&mut self, task: &str) {
-        if self.task(task).is_some_and(|t| self.works(t))
-            && let Some(t) = self.task_mut(task)
-        {
-            t.queued = true;
+    /// The agents of `tasks` are stopped in the middle of their work (a pause, a restart, a limit that was lowered): their
+    /// places are free, and they go on with their conversations when there are places again. Who had one last goes first.
+    fn stand(&mut self, tasks: &[String]) {
+        let now = now_ms();
+        for task in tasks {
+            if !self.task(task).is_some_and(|t| self.works(t)) {
+                continue;
+            }
+            if let Some(t) = self.task_mut(task) {
+                t.queued = true;
+            }
+            if let Some(x) = self.runs.get_mut(task) {
+                x.stood_ms = Some(now);
+            }
         }
     }
 
@@ -423,10 +439,11 @@ impl Record {
         let Some(t) = self.task_mut(task).filter(|t| t.queued) else { return };
         t.queued = false;
         t.note = t.note.take().map(|n| n.strip_prefix(PLACE).map(str::to_string).unwrap_or(n));
-        if let Some(x) = self.runs.get_mut(task)
-            && x.helped.choose()
-        {
-            x.after = Some(MessageId::new());
+        if let Some(x) = self.runs.get_mut(task) {
+            x.stood_ms = None;
+            if x.helped.choose() {
+                x.after = Some(MessageId::new());
+            }
         }
     }
 
@@ -691,10 +708,7 @@ pub(crate) fn find(core: &Arc<Core>) -> Found {
     }
     for live in &found.0 {
         hands::after_restart(core, live);
-        // What a usage limit that ended had kept for them, until it was known who has a place ([`stands`]).
-        for agent in live.read(|r| r.runs.values().map(|x| x.agent).collect::<Vec<_>>()) {
-            crate::usage::came_online(core, agent);
-        }
+        hand_kept(core, live);
     }
     found
 }
@@ -736,7 +750,8 @@ pub(crate) fn may_post(core: &Core, ctx: &AgentCtx, text: &str) -> Result<bool> 
 }
 
 /// The agent of a workflow that is paused, or that has no place for it now: it goes on when the workflow has it go on, whatever
-/// else would wake it (a usage limit that is over).
+/// else would wake it (a usage limit that is over, the owner's answer to one of its cards). Only a message to it is answered
+/// at once ([`aside`]).
 pub(crate) fn stands(core: &Core, agent: AgentId) -> bool {
     let Some(role) = core.agent_info(agent).ok().and_then(|i| i.meta.workflow) else { return false };
     let Some(l) = live(core, &role.id) else {
@@ -744,6 +759,26 @@ pub(crate) fn stands(core: &Core, agent: AgentId) -> bool {
         return service(core).is_none() && room::unfinished(core).contains(&role.id);
     };
     l.read(|r| r.runs.get(&role.task).is_some_and(|x| x.agent == agent) && r.task(&role.task).is_some_and(|t| t.state == TaskState::Running && (t.queued || r.status.paused.is_some())))
+}
+
+/// It is known (again) who has a place: whoever has one, or needs none, gets what was kept for it while it had to wait
+/// ([`stands`]), of a usage limit that ended and of the owner's answers. The others get it with their place (`run::go_back`).
+fn hand_kept(core: &Core, live: &Live) {
+    for agent in live.read(|r| r.runs.values().map(|x| x.agent).collect::<Vec<_>>()) {
+        crate::usage::came_online(core, agent);
+        crate::plans::deliver_pending(core, agent);
+    }
+}
+
+/// `msg` goes to an agent that [`stands`]: what it is told with it, so that it answers and does not take up its task without
+/// a place. (What its workflow tells it is for its task.)
+pub(crate) fn aside(core: &Core, agent: AgentId, msg: &Message) -> Option<&'static str> {
+    if msg.author == Author::System || !stands(core, agent) {
+        return None;
+    }
+    let role = core.agent_info(agent).ok()?.meta.workflow?;
+    let own = live(core, &role.id).is_some_and(|l| l.read(|r| r.runs.get(&role.task).is_some_and(|x| x.message == msg.id)));
+    (!own).then_some(mlc_agent::swarm::STANDS_STILL)
 }
 
 /// The build dir of this agent is still needed: its task is not settled, and its check builds there.

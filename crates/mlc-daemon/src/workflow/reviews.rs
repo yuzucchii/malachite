@@ -149,7 +149,7 @@ pub(crate) fn file(core: &Core, ctx: &AgentCtx, report: &TaskReport) -> Result<(
         let run = r.runs.get(task).filter(|x| x.agent == ctx.agent)?.clone();
         // The owner had stopped it, and a message of his has it go on.
         hands::resume(r, task);
-        let t = r.task(task).filter(|t| r.works(t))?;
+        let t = r.task(task).filter(|t| r.may_report(t))?;
         Some((t.role.looks(), run.combining.as_ref().map(|c| c.merge.clone()), r.runs.get(task).cloned().unwrap_or(run)))
     });
     let Some((looks, merge, run)) = open else { return Ok(()) };

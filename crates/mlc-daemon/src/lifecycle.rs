@@ -58,7 +58,8 @@ fn at(info: &AgentInfo) -> String { format!("@{}", mention::handle(&info.spec.na
 #[derive(Default)]
 pub(crate) struct Activity {
     inner: Mutex<HashMap<AgentId, (Millis, Lifecycle)>>,
-    /// Agents the online cap turned off and nobody has turned on, or off by hand, since.
+    /// Agents the online cap turned off, or mlcd did not bring back when it started, and nobody has turned on, or off by
+    /// hand, since.
     evicted: Mutex<HashSet<AgentId>>,
 }
 
@@ -106,7 +107,7 @@ impl Activity {
         self.set_evicted(id, false);
     }
 
-    fn set_evicted(&self, id: AgentId, evicted: bool) {
+    pub fn set_evicted(&self, id: AgentId, evicted: bool) {
         let mut all = self.evicted.lock();
         if evicted {
             all.insert(id);
@@ -115,8 +116,8 @@ impl Activity {
         }
     }
 
-    /// Is it off because the online cap needed its place, not because a person turned it off? (Asked with
-    /// `Core::lifecycle` free or held: the cap marks what it turns off before it lets go of that lock.)
+    /// Is it off because the online cap needed its place or mlcd did not bring it back, not because a person turned it off?
+    /// (Asked with `Core::lifecycle` free or held: the cap marks what it turns off before it lets go of that lock.)
     pub fn was_evicted(&self, id: AgentId) -> bool { self.evicted.lock().contains(&id) }
 
     /// The agent was used (turned on, spawned) now.
