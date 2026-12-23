@@ -1,0 +1,40 @@
+ Merging \e[1magent/ann-1a2b\e[0m into \e[1mmain\e[0m                                                                                            0 of 4 settled
+\e[1m assets/logo.png\e[0m                                                                                                                file 2 of 3
+\e[2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\e[0m
+ Both sides changed this file, and it is a binary file: one of the two stays.
+
+\e[1;32m Current change\e[0m\e[32m  main, you, 2h ago: Limit the depth\e[0m
+ \e[32mc  take the file as it is on main (2.0 KiB)\e[0m
+\e[1;94m Incoming change\e[0m\e[94m  agent/ann-1a2b, Ann, 5m ago: Allow deep nesting\e[0m
+ \e[94mi  take the file as it is on agent/ann-1a2b (4.0 KiB)\e[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\e[2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\e[0m
+ \e[1mc\e[0m current   \e[1mi\e[0m incoming   \e[1mn/p\e[0m next, previous   \e[1mu\e[0m undo   \e[1ma\e[0m leave to Ann   \e[1mq\e[0m save and quit   \e[1m?\e[0m help

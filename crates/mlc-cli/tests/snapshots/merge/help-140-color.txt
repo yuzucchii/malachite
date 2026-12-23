@@ -1,0 +1,40 @@
+ Merging \e[1magent/ann-1a2b\e[0m into \e[1mmain\e[0m                                                                                            0 of 4 settled
+\e[2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\e[0m
+ \e[1mKeys\e[0m
+\e[1m   c              \e[0mtake the current change: the lines of the branch you merge into
+\e[1m   i              \e[0mtake the incoming change: the lines of the branch you bring in
+\e[1m   b              \e[0mtake both: the current lines, then the incoming ones
+\e[1m   e              \e[0mwrite the lines yourself: opens the file in $EDITOR with git's conflict markers
+\e[1m   n p            \e[0mnext and previous conflict, also with the right and left arrow keys
+\e[1m   u              \e[0mundo the choice shown, or else the last one you made
+\e[1m   f              \e[0mtake the whole file from one side, with nothing of the other
+\e[1m   a              \e[0mleave this file to the agent
+\e[1m   q              \e[0msave and quit: your choices are kept, and nothing is merged yet
+\e[1m   up down space  \e[0mscroll, when a conflict is longer than the screen
+
+ Everything between the conflicts is combined already. main does not change before you have seen the result and said yes.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\e[2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\e[0m
+ \e[1many key\e[0m back

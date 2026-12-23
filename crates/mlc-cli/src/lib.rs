@@ -27,6 +27,7 @@ pub mod mcp;
 pub mod nudge;
 pub mod policy;
 pub mod memory;
+pub mod merge;
 pub mod merges;
 pub mod providers;
 pub mod room;

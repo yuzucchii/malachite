@@ -1,0 +1,40 @@
+ Merging \e[1magent/ann-1a2b\e[0m into \e[1mmain\e[0m                                                                                            0 of 4 settled
+\e[1m src/parser/entry.rs\e[0m                                                                                   file 1 of 3, conflict 1 of 2, line 5
+\e[2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\e[0m
+\e[2m         │ fn parse(input: &str) -> Ast {\e[0m
+\e[2m         │     let mut p = Parser::new(input);\e[0m
+\e[2m         │     p.trace = false;\e[0m
+\e[1;32m Current change\e[0m\e[32m  main, you, 2h ago: Limit the depth\e[0m
+\e[32m c     5 │     p.depth = 64;\e[0m
+\e[1;94m Incoming change\e[0m\e[94m  agent/ann-1a2b, Ann, 5m ago: Allow deep nesting in every expression the parser takes\e[0m
+\e[94m i     5 │     p.depth = 512;\e[0m
+\e[94m i     6 │     p.stack = Stack::with_capacity(p.depth * 2); // deep nesting needs room, see the note above on recursion\e[0m
+\e[2m         │     p.run()\e[0m
+\e[2m         │ }\e[0m
+\e[2m         │ \e[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\e[2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\e[0m
+ \e[1mYou also changed lines outside the conflicts, while 2 conflicts still have their markers. Settle them in the editor too, or put those\e[0m
+ \e[1mlines back.\e[0m
+ \e[1me\e[0m edit again   \e[1md\e[0m drop the edit

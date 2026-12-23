@@ -1,0 +1,40 @@
+ Merging agent/ann-1a2b into main                                                                                            1 of 4 settled
+ src/parser/entry.rs                                                                                  file 1 of 3, conflict 2 of 2, line 11
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+         │
+         │ fn other() {}
+         │ fn more() {}
+ Current change  main, you, 2h ago: Limit the depth
+ c    11 │ fn a() {}
+ Incoming change  agent/ann-1a2b, Ann, 5m ago: Allow deep nesting in every expression the parser takes
+ i       │ (these lines are gone here)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Take the whole file from which side? It replaces everything, also what the other side changed elsewhere in src/parser/entry.rs.
+ c current   i incoming   any other key back

@@ -1,0 +1,24 @@
+ Merging agent/ann-1a2b into main                                4 of 4 settled
+────────────────────────────────────────────────────────────────────────────────
+ This is what main gets in the files both sides changed.
+
+ src/parser/entry.rs  both in all 2 conflicts
+  @@ -4,2 +4,3 @@
+       p.depth = 64;
+  +    p.depth = 512;
+
+ assets/logo.png  as it is on agent/ann-1a2b
+  the whole file is replaced
+
+ old.txt  deleted, as on main
+  nothing changes: it stays as it is on main
+
+ src/lib.rs  both sides combined, no choice was needed
+  @@ -1,2 +1,2 @@
+   mod a;
+  -mod b;
+  +mod c;
+ ↓ 2 more lines below: space or the arrow keys
+────────────────────────────────────────────────────────────────────────────────
+ Merge agent/ann-1a2b into main?
+ Enter yes   p back   u undo the last choice   q not now

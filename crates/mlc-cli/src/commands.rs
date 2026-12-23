@@ -19,7 +19,7 @@ use std::time::Duration;
 
 // `mlc vcs status` and `mlc vcs commit`. A path attribute because `lib.rs` is not this package's to edit.
 #[path = "vcs.rs"]
-mod vcs;
+pub(crate) mod vcs;
 
 // `mlc usage`, and the waiting state in `mlc agent ls|status` and `mlc status`. A path attribute for the same reason.
 #[path = "usage.rs"]
@@ -110,6 +110,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
         // Downloading a release or waiting for a probation takes longer than a one-shot command may.
         Cmd::Update { cmd } => update::kind(cmd),
         Cmd::Adk { cmd } => crate::adk::kind(cmd),
+        Cmd::Merge(a) => crate::merge::kind(a, cli.json),
         other => lifetime::kind_of(other),
     };
     ctx.clock.arm(kind);
@@ -301,6 +302,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         Cmd::Goal { cmd } => crate::goal::run(ctx, c, cmd).await,
         Cmd::Nudge { cmd } => crate::nudge::run(ctx, c, cmd).await,
         Cmd::Watch { cmd } => crate::watch::run(ctx, c, cmd).await,
+        Cmd::Merge(a) => crate::merge::run(ctx, c, a).await,
         Cmd::Search {
             project,
             query,
@@ -1976,11 +1978,12 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 for f in &conflicts {
                     outln(&format!("  {} {f}", paint("1;31", "C")));
                 }
-                if let Some(id) = waiting {
-                    outln(&dim(&format!(
-                        "the merge waits as {id}; decide with: mlc vcs conflicts {project}"
-                    )));
-                }
+                outln(&dim(&format!(
+                    "settle it with: mlc merge {}{} --project {}",
+                    vcs::word(&branch),
+                    if target == "main" { String::new() } else { format!(" --into {}", vcs::word(&target)) },
+                    vcs::word(&project),
+                )));
                 return Ok(2);
             }
         }

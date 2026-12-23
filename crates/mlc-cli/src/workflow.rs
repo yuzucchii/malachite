@@ -390,7 +390,7 @@ fn show_text(w: &WorkflowStatus, by: &str, all: bool, now: Millis) -> String {
     if let Some(wait) = w.waiting.as_ref().filter(|x| running && !said(x.kind)) {
         s.push_str(&format!("{} {}\n", yellow("waiting:"), one_line(&wait.text)));
         if wait.kind == WaitKind::Merge {
-            s.push_str(&dim("  see the files with `mlc vcs conflicts`\n"));
+            s.push_str(&dim("  see the files with `mlc merge`\n"));
         }
     }
     if let Some(p) = w.pace.as_ref().filter(|_| running && w.paused.is_none()) {

@@ -1,0 +1,40 @@
+ Merging agent/ann-1a2b into main                                                                                            0 of 4 settled
+ assets/logo.png                                                                                                                file 2 of 3
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Both sides changed this file, and it is a binary file: one of the two stays.
+
+ Current change  main, you, 2h ago: Limit the depth
+ c  take the file as it is on main (2.0 KiB)
+ Incoming change  agent/ann-1a2b, Ann, 5m ago: Allow deep nesting
+ i  take the file as it is on agent/ann-1a2b (4.0 KiB)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ c current   i incoming   n/p next, previous   u undo   a leave to Ann   q save and quit   ? help
