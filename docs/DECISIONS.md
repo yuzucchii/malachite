@@ -1833,6 +1833,8 @@ Taken while the parts were put together:
      everybody who shares it. What a file outside shares is not counted and said separately.
 424. **What changed is asked of macOS (FSEvents)**, whose record also covers the time mlcd did not run. An own watcher would
      have to run all the time for a page that is opened rarely. The index is on disk between looks, not in memory.
+     With 400,000 files (debug build): first look 28 to 49 s, later ones under a second; meanwhile reading a room takes as
+     long as before, 1 in 100 commits up to 0.15 s.
 425. **Only folders that can surely be made again are cleaned.** `dist`, `out`, `build` without the tool's project file, a
      Python environment nobody wrote a list for and `.scratch` count as what they are, are named, and stay: about 26 GB of
      the owner's folder are scratch images that exist nowhere else. A person decides about those (Show in Finder).

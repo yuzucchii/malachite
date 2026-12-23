@@ -249,6 +249,28 @@ fn a_second_look_sees_what_a_first_one_would() {
     assert!(cfg!(not(target_os = "macos")) || shorts > 20, "only {shorts} looks were short");
 }
 
+/// macOS may name the folder of another name than the one that went (seen with files that have several).
+#[test]
+fn a_name_that_went_is_noticed_though_another_folder_is_reported() {
+    let f = Folder::new();
+    let (one, two) = (format!("categories/{PROJECT}/work/{A}/one"), format!("categories/{PROJECT}/work/{A}/two"));
+    f.file(&format!("{one}/x.png"), 5);
+    f.file(&format!("{two}/y.png"), 1);
+    fs::hard_link(f.at(&format!("{one}/x.png")), f.at(&format!("{two}/x.png"))).unwrap();
+    let (mut i, _) = f.whole();
+    let mut images = |reported: &str| {
+        settle();
+        assert_eq!(i.again(f.0.path(), changes::Changed::Folders(vec![(reported.into(), false)]), &mut |_| true), Ok(true));
+        let k = sum::count(&i, 0).kinds[StorageKind::Images as usize];
+        (k.files, k.bytes / 4096)
+    };
+    assert_eq!(images(&one), (3, 6));
+    fs::remove_file(f.at(&format!("{one}/x.png"))).unwrap();
+    assert_eq!(images(&two), (2, 6), "the other name still holds it");
+    fs::remove_file(f.at(&format!("{two}/x.png"))).unwrap();
+    assert_eq!(images(&one), (1, 1), "both names are gone");
+}
+
 /// 400,000 files of 40 agents; 60 % builds and packages, about 12 files in a folder like the real ones.
 pub(super) fn many_files(dir: &Path) {
     for n in 0..400_000 {
