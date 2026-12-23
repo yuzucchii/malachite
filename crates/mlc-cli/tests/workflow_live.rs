@@ -176,7 +176,7 @@ async fn a_running_workflow_does_what_the_commands_say_and_the_app_hears_of_it()
     let shown = mlc(&dir, &["show", id]).await;
     assert!(shown.contains("paused: You paused it.") && shown.contains("up to 1 at once") && !shown.contains("needs you"), "{shown}");
 
-    assert!(mlc(&dir, &["resume", id]).await.contains(&format!("goes on {id}")));
+    assert!(mlc(&dir, &["resume", id]).await.contains(&format!("resumed {id}")));
     app(&mut events, "it goes on", |w| w.paused.is_none()).await;
     until(&c, "one works", |w| running(w) == 1).await;
     // Longer than the next one needs to be let in.

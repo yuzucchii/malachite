@@ -37,7 +37,7 @@ const NAMES: usize = 5;
 /// Most branches listed when a name fits none.
 const BRANCHES: usize = 20;
 
-fn files(n: usize) -> String { if n == 1 { "1 file".into() } else { format!("{n} files") } }
+fn files(n: usize) -> String { mlc_protocol::plural(n, "file") }
 
 /// Some file names in code spans, the rest counted.
 fn named(paths: &[String]) -> String {

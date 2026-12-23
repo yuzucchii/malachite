@@ -868,6 +868,6 @@ pub(super) async fn behind(core: &Arc<Core>, owner: &AgentInfo) -> Option<String
     // Asked for its status, a clean working copy follows its branch.
     match ws.status().await.ok()?.len() {
         0 => None,
-        n => Some(format!("Your working copy has {n} uncommitted file(s), so the merged files are not in it yet: commit first, then check.")),
+        n => Some(format!("Your working copy has {}, so the merged files are not in it yet: commit first, then check.", mlc_protocol::plural(n, "uncommitted file"))),
     }
 }

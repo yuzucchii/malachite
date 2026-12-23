@@ -629,7 +629,7 @@ pub fn render_detail(d: &SkillDetail, body: bool, now: Millis) -> String {
     let mut s = String::new();
     s.push_str(&format!("{}  {}  {}  {}\n", bold(&safe_line(&e.name)), state_painted(e), risk_badge(d.scan.risk), dim(&format!("pinned {}", e.hash.chars().take(12).collect::<String>()))));
     s.push_str(&format!("{}\n", safe_line(&e.description)));
-    s.push_str(&dim(&format!("from {} · installed {} · {} file(s), {}\n", origin_text(&e.origin), ago(e.installed_ms, now), d.scan.files, bytes(d.scan.bytes))));
+    s.push_str(&dim(&format!("from {} · installed {} · {}, {}\n", origin_text(&e.origin), ago(e.installed_ms, now), mlc_protocol::plural(d.scan.files as usize, "file"), bytes(d.scan.bytes))));
     if let Some(r) = &e.reason {
         s.push_str(&format!("{}\n", yellow(&safe_line(r))));
     }

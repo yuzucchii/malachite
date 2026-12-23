@@ -740,6 +740,7 @@ pub(crate) fn vcs_err(e: VcsError) -> RpcError {
         }
         VcsError::Dirty => RpcError::new(ErrorCode::Conflict, "the working copy has uncommitted changes"),
         VcsError::NothingToUndo(b) => RpcError::new(ErrorCode::Conflict, format!("nothing more to undo on {b}")),
+        VcsError::AlreadyUndone { branch, change } => RpcError::new(ErrorCode::Conflict, format!("change {} is undone on {branch} already", change.short())),
         VcsError::InvalidBranchName(b) => RpcError::bad_request(format!("invalid branch name: {b}")),
         VcsError::InvalidPath(p) => RpcError::bad_request(format!("invalid path: {p}")),
         VcsError::NotAGitRepo(p) => RpcError::bad_request(format!("not a git repository: {}", p.display())),
@@ -756,7 +757,7 @@ pub(crate) fn vcs_err(e: VcsError) -> RpcError {
         // Merges that wait for decisions (docs/VCS_FINGERPRINT_PLAN.md §5).
         VcsError::Unresolved(files) => RpcError::new(
             ErrorCode::Conflict,
-            format!("{} file(s) still need a decision: {}", files.len(), files.join(", ")),
+            format!("{} a decision: {}", if files.len() == 1 { "1 file still needs".into() } else { format!("{} files still need", files.len()) }, files.join(", ")),
         ),
         VcsError::MergeBegun { from, into } => RpcError::new(
             ErrorCode::Conflict,
@@ -1061,6 +1062,7 @@ mod tests {
                 | E::ActorCrashed
                 | E::NoLongerAvailable(_)
                 | E::NothingToUndo(_)
+                | E::AlreadyUndone { .. }
                 | E::NotRecoverable(_)
                 | E::Unresolved(_)
                 | E::BuiltOn(_)
@@ -1090,6 +1092,7 @@ mod tests {
             E::ActorCrashed,
             E::NoLongerAvailable(format!("object {}", "cd".repeat(32))),
             E::NothingToUndo("main".into()),
+            E::AlreadyUndone { branch: "main".into(), change: ChangesetId([7; 32]) },
             E::NotRecoverable("agent/fix-1a2b".into()),
             E::Unresolved(vec!["src/lib.rs".into(), "README.md".into()]),
             E::BuiltOn(vec!["src/lib.rs".into()]),

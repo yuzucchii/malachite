@@ -3,12 +3,13 @@
 
 use crate::cli::WorkflowCmd;
 use crate::commands::Ctx;
-use crate::format::{ago, one_line, table, truncate};
+use crate::format::{Names, ago, one_line, table, truncate};
 use crate::room::{Directory, unexpected};
 use crate::style::*;
 use crate::{out, out_json, outln};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::Client;
+use mlc_protocol::plural;
 use mlc_protocol::usage::{format_usd, parse_usd};
 use mlc_protocol::workflow::{TaskStep, fields};
 use mlc_protocol::workflow::show::{self, Entry, Line};
@@ -153,11 +154,11 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: WorkflowCmd) -> Result<i32> {
             if ctx.json {
                 out_json(&w);
             } else {
-                let by = match c.call(Request::ListAgents { category: Some(w.category) }).await? {
-                    Response::Agents(l) => l.into_iter().find(|a| Some(a.id) == w.owner).map(|a| format!("@{}", a.spec.name)),
+                let agents = match c.call(Request::ListAgents { category: Some(w.category) }).await? {
+                    Response::Agents(l) => l,
                     other => return Err(unexpected(&other)),
                 };
-                out(&show_text(&w, by.as_deref().unwrap_or("the orchestrator"), all, now_ms()));
+                out(&show_text(&w, &Names::new(&agents), all, now_ms()));
             }
         }
         WorkflowCmd::Pause { id } => return steer(ctx, c, &id, WorkflowAction::Pause).await,
@@ -215,9 +216,9 @@ async fn steer(ctx: &Ctx, c: &Client, id: &str, action: WorkflowAction) -> Resul
     let w = find(c, id).await?;
     let said = match &action {
         WorkflowAction::Pause => format!("{} {}", yellow("paused"), w.id),
-        WorkflowAction::Resume => format!("{} {}", green("goes on"), w.id),
+        WorkflowAction::Resume => format!("{} {}", green("resumed"), w.id),
         WorkflowAction::Limits { max_parallel, budget_micro_usd } => {
-            let at_once = max_parallel.map(|n| format!("up to {n} agents at once"));
+            let at_once = max_parallel.map(|n| format!("up to {} at once", plural(n as usize, "agent")));
             let budget = budget_micro_usd.map(|b| b.map_or("no budget".into(), |b| format!("a budget of {}", format_usd(b))));
             format!("{} now has {}", w.id, [at_once, budget].into_iter().flatten().collect::<Vec<_>>().join(" and "))
         }
@@ -231,6 +232,7 @@ async fn steer(ctx: &Ctx, c: &Client, id: &str, action: WorkflowAction) -> Resul
             .collect::<Vec<_>>()
             .join("\n"),
     };
+    let pausing = matches!(action, WorkflowAction::Pause);
     let working = w.tasks().filter(|t| t.state == TaskState::Running && !t.queued && matches!(t.step, TaskStep::Work | TaskStep::Other)).count();
     let lowered = matches!(&action, WorkflowAction::Limits { max_parallel: Some(n), .. } if usize::from(*n) < working);
     match c.call(Request::SteerWorkflow { id: w.id.clone(), action }).await? {
@@ -240,7 +242,7 @@ async fn steer(ctx: &Ctx, c: &Client, id: &str, action: WorkflowAction) -> Resul
             if lowered {
                 outln(&dim("agents above that finish their turn, then wait, and go on as places get free"));
             }
-            if let Some(p) = &w.paused {
+            if let Some(p) = w.paused.as_ref().filter(|_| !pausing) {
                 outln(&dim(&format!("it is paused: {}", one_line(&p.why))));
             }
         }
@@ -265,6 +267,15 @@ fn state_colored(s: WorkflowState) -> String {
         WorkflowState::Done => green(w),
         WorkflowState::Failed => red(w),
         WorkflowState::Cancelled => yellow(w),
+    }
+}
+
+/// How it stands: a running one can be paused, or wait for something.
+fn stands(w: &WorkflowStatus) -> String {
+    match w.state {
+        WorkflowState::Running if w.paused.is_some() => yellow("paused"),
+        WorkflowState::Running if w.waiting.is_some() => yellow("waiting"),
+        s => state_colored(s),
     }
 }
 
@@ -298,11 +309,7 @@ fn ls_table(ws: &[WorkflowStatus], now: Millis) -> String {
             vec![
                 w.id.clone(),
                 w.name.clone(),
-                match (&w.waiting, w.state) {
-                    (_, WorkflowState::Running) if w.paused.is_some() => yellow("paused"),
-                    (Some(_), WorkflowState::Running) => yellow("waiting"),
-                    _ => state_colored(w.state),
-                },
+                stands(w),
                 format!("{phase}/{}", w.phases.len()),
                 format!("{done}/{all}"),
                 ago(w.created_ms, now),
@@ -312,15 +319,16 @@ fn ls_table(ws: &[WorkflowStatus], now: Millis) -> String {
     table(&["ID", "NAME", "STATE", "PHASE", "TASKS", "AGE"], &rows)
 }
 
-/// What the card in the chat shows (`show`), as text. `by`: who runs it, as `@name`. `all`: long lists agent by agent, and
+/// What the card in the chat shows (`show`), as text. `all`: long lists agent by agent, and
 /// the agents that checked each task.
-fn show_text(w: &WorkflowStatus, by: &str, all: bool, now: Millis) -> String {
+fn show_text(w: &WorkflowStatus, names: &Names, all: bool, now: Millis) -> String {
+    let by = &w.owner.filter(|a| names.knows(*a)).map_or_else(|| "the orchestrator".to_string(), |a| format!("@{}", names.agent(a)));
     let (done, tasks) = w.progress();
     let running = !w.state.is_finished();
-    let mut s = format!("{} {}  {}\n", bold(&w.name), state_colored(w.state), dim(&format!("{}  {done} of {tasks} tasks done  started {}", w.id, ago(w.created_ms, now))));
+    let mut s = format!("{} {}  {}\n", bold(&w.name), stands(w), dim(&format!("{}  {done} of {tasks} tasks done  started {}", w.id, ago(w.created_ms, now))));
     let cost = show::cost_words(w, true).map(|c| format!(", {c}")).unwrap_or_default();
     let phase = if running { format!("{}, ", show::progress_words(w, true)) } else { String::new() };
-    let agents = if w.spend.agents == 1 { "1 agent so far".to_string() } else { format!("{} agents so far", w.spend.agents) };
+    let agents = format!("{}{}", plural(w.spend.agents as usize, "agent"), if running { " so far" } else { "" });
     s.push_str(&format!("{phase}{agents}{cost}\ngoal: {}\n", one_line(&w.goal)));
     if let Some(m) = &w.worker_model {
         let at_once = w.max_parallel.map(|n| format!(", up to {n} at once")).unwrap_or_default();
@@ -363,7 +371,7 @@ fn show_text(w: &WorkflowStatus, by: &str, all: bool, now: Millis) -> String {
         s.push_str(&format!("\n{} {}  {words}\n  goal: {}\n", bold(&format!("phase {}/{}", i + 1, w.phases.len())), bold(&p.name), one_line(&p.goal)));
         for line in show::lines(p) {
             match line {
-                Line::Task(e) => entry_text(&mut s, &e, by, all, "  ", now),
+                Line::Task(e) => entry_text(&mut s, &e, by, names, all, "  ", now),
                 Line::List { name, tasks } => {
                     let (words, bad) = show::count(tasks.iter().map(|e| e.task));
                     s.push_str(&format!("  {} {}\n", bold(&format!("{name}:")), if bad { red(&words) } else { words }));
@@ -371,7 +379,7 @@ fn show_text(w: &WorkflowStatus, by: &str, all: bool, now: Millis) -> String {
                     let open = |t: &TaskStatus| t.ask.is_some() || matches!(t.state, TaskState::Failed { .. } | TaskState::Running);
                     let shown = |e: &&Entry| all || open(e.task);
                     for e in tasks.iter().filter(shown) {
-                        entry_text(&mut s, e, by, all, "    ", now);
+                        entry_text(&mut s, e, by, names, all, "    ", now);
                     }
                     let hidden = tasks.iter().filter(|e| !shown(e)).count();
                     if hidden > 0 {
@@ -401,7 +409,7 @@ fn show_text(w: &WorkflowStatus, by: &str, all: bool, now: Millis) -> String {
 }
 
 /// A task in two lines (who and how far, what came of it), and with `checks` the agents that looked at it.
-fn entry_text(s: &mut String, e: &Entry, by: &str, checks: bool, pad: &str, now: Millis) {
+fn entry_text(s: &mut String, e: &Entry, by: &str, agents: &Names, checks: bool, pad: &str, now: Millis) {
     let t = e.task;
     let word = match &t.ask {
         Some(a) if a.owner => yellow("waits for you"),
@@ -410,7 +418,7 @@ fn entry_text(s: &mut String, e: &Entry, by: &str, checks: bool, pad: &str, now:
     };
     let mut more = show::marks(t);
     more.extend(t.effort.as_deref().map(|e| format!("effort {e}")));
-    more.extend(t.agent.map(|a| format!("agent {}", crate::format::short_id(&a.to_string()))));
+    more.extend(t.agent.map(|a| if agents.knows(a) { format!("@{}", agents.agent(a)) } else { format!("agent {}", agents.agent(a)) }));
     match (&t.state, t.started_ms) {
         (TaskState::Running, Some(from)) => more.push(format!("started {}", ago(from, now))),
         _ if !e.checkers.is_empty() && !checks => more.push(if e.checkers.len() == 1 { "1 look".into() } else { format!("{} looks", e.checkers.len()) }),
@@ -421,7 +429,7 @@ fn entry_text(s: &mut String, e: &Entry, by: &str, checks: bool, pad: &str, now:
     s.push_str(&format!("{pad}    {}\n", if matches!(t.state, TaskState::Failed { .. }) && t.ask.is_none() { red(&about) } else { about }));
     if checks {
         for c in &e.checkers {
-            entry_text(s, &Entry { task: c, checkers: Vec::new() }, by, false, &format!("{pad}    "), now);
+            entry_text(s, &Entry { task: c, checkers: Vec::new() }, by, agents, false, &format!("{pad}    "), now);
         }
     }
 }

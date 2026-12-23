@@ -821,7 +821,7 @@ pub struct AgentSetArgs {
 #[derive(Args, Debug)]
 pub struct SpawnArgs {
     pub project: String,
-    /// openai | xai | claude-code | mock | custom:<name>
+    /// openai | xai | claude-code | openrouter | <provider with a key, e.g. deepseek> | custom:<name> | mock
     #[arg(short, long)]
     pub provider: String,
     /// Model id (default: the provider's first model).

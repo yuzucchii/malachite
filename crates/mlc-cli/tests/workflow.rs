@@ -53,12 +53,29 @@ fn big() -> WorkflowStatus {
     }
 }
 
+/// The agent of a task, called otherwise than the task.
+fn worker(id: AgentId) -> AgentInfo {
+    AgentInfo {
+        id,
+        category: CategoryId::nil(),
+        room: Room::channel(ChannelId::nil()),
+        spec: AgentSpec { name: "handler-26-2".into(), provider: ProviderId::Custom("mock".into()), model: "mock".into(), system_prompt: None, permission_mode: PermissionMode::FullAuto, reasoning_effort: None, tuning: Default::default() },
+        state: AgentState::Idle,
+        branch: "agent/handler-26-2".into(),
+        workdir: Default::default(),
+        input_tokens: 0,
+        output_tokens: 0,
+        created_ms: 0,
+        meta: Default::default(),
+    }
+}
+
 async fn serve(stream: UnixStream, w: Arc<World>) {
     let (mut rd, mut wr) = stream.into_split();
     while let Ok(Some(frame)) = read_frame::<_, ClientFrame>(&mut rd).await {
         let r = match frame.request {
             Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "fake".into(), build: Some(build::current("mlcd")) },
-            Request::ListAgents { .. } => Response::Agents(vec![]),
+            Request::ListAgents { .. } => Response::Agents(w.w.lock().unwrap().tasks().filter(|t| t.name == "handler-26").filter_map(|t| t.agent).map(worker).collect()),
             Request::ListWorkflows { .. } => Response::Workflows(vec![w.w.lock().unwrap().clone()]),
             Request::SteerWorkflow { id, action } => {
                 assert_eq!(id, "wf_big");
@@ -170,7 +187,8 @@ async fn show_says_what_the_card_shows() {
         "handler: 23 of 40, 1 to decide, 1 failed",
         "handler-24  waits for you",
         "handler-25  failed",
-        "handler-26  running",
+        "handler-26  running · @handler-26-2",
+        "check-bodies running  wf_big",
         "35 more, done or not begun: --all shows them",
         "written when the results before it are in",
         "Reviews proved 1 defect, 1 open",
@@ -196,9 +214,18 @@ async fn show_says_what_the_card_shows() {
     // Paused by its budget: what helps is said, and `ls` says it too.
     w.w.lock().unwrap().paused = Some(WorkflowPause { by: PausedBy::Budget, why: "It has cost $50.".into(), since_ms: now_ms() });
     let (_, out, _) = mlc(dir.path(), &["show", "wf_big"]).await;
+    assert!(out.contains("check-bodies paused  wf_big"), "{out}");
     assert!(out.contains("paused: It has cost $50.\n  mlc workflow limit wf_big --budget USD|none") && !out.contains("no memory for more"), "{out}");
     let (_, out, _) = mlc(dir.path(), &["ls"]).await;
     assert!(out.contains("paused"), "{out}");
+
+    // Over, nothing is "so far".
+    {
+        let mut w = w.w.lock().unwrap();
+        (w.state, w.paused, w.spend.agents) = (WorkflowState::Done, None, 1);
+    }
+    let (_, out, _) = mlc(dir.path(), &["show", "wf_big"]).await;
+    assert!(out.contains("check-bodies done  wf_big") && out.contains("\n1 agent, $12.40"), "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -209,7 +236,7 @@ async fn each_command_sends_its_action_and_a_mistake_sends_nothing() {
     let decide = |act, note: &str, effort: Option<&str>| WorkflowAction::Decide { tasks: vec![TaskDecision { task: "handler-24".into(), act, note: note.into(), effort: effort.map(Into::into) }] };
     let right: Vec<(&[&str], WorkflowAction, &str)> = vec![
         (&["pause", "wf_big"], WorkflowAction::Pause, "paused wf_big"),
-        (&["resume", "wf_big"], WorkflowAction::Resume, "goes on wf_big"),
+        (&["resume", "wf_big"], WorkflowAction::Resume, "resumed wf_big"),
         (&["limit", "wf_big", "--at-once", "12"], limits(Some(12), None), "up to 12 agents at once"),
         (&["limit", "wf_big", "--budget", "$75"], limits(None, Some(Some(75_000_000))), "a budget of $75.00"),
         (&["limit", "wf_big", "--budget", "none", "--at-once", "3"], limits(Some(3), Some(None)), "up to 3 agents at once and no budget"),

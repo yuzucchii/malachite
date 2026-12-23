@@ -399,6 +399,18 @@ async fn the_list_says_what_can_be_merged_and_how_it_would_go() {
     f.ok(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
     assert_eq!(read(&f.main().await, "calm.txt"), "calm\n");
 
+    // Undone it is not on main, though merging it again would do nothing: what brings it back is said, and works.
+    let o = f.mlc(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    assert!(o.code == 1 && o.stderr.contains("is undone on main already") && !o.stderr.contains("Conflict"), "{}", o.stderr);
+    let out = f.ok(&["merge", &cleo.branch]).await;
+    assert!(out.contains("undone there") && !out.contains("already has everything"), "{out}");
+    let back = out.lines().find_map(|l| l.strip_prefix("Bring it back: mlc ")).expect("the command").to_string();
+    let (code, v) = f.json(&["merge", &cleo.branch]).await;
+    assert_eq!((code, v["up_to_date"].as_bool(), v["bring_back"].as_str()), (0, Some(false), Some(format!("mlc {back}").as_str())), "{v}");
+    let back: Vec<String> = back.replace("'my game'", "my_game").split(' ').map(|a| a.replace('_', " ")).collect();
+    let out = f.ok(&back.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    assert!(out.contains("bring back \"") && out.contains("Bring it back: mlc vcs undo"), "{out}");
+    assert_eq!(read(&f.main().await, "calm.txt"), "calmer\n");
     let (code, v) = f.json(&["merge", &cleo.branch]).await;
     assert_eq!((code, v["up_to_date"].as_bool()), (0, Some(true)), "{v}");
     let o = f.mlc(&["merge", "nobody"]).await;

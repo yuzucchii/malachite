@@ -189,12 +189,12 @@ fn relative_to(root: &Path, cwd: Option<&Path>, p: &str) -> Result<Option<String
 
 // ───────────────────────────── words ─────────────────────────────
 
-fn files(n: u32) -> String {
-    if n == 1 {
-        "1 file".to_string()
-    } else {
-        format!("{n} files")
-    }
+fn files(n: u32) -> String { mlc_protocol::plural(n as usize, "file") }
+
+/// The command that undoes `change` on `branch` of `project`.
+pub(crate) fn undo_command(project: &str, branch: &str, change: &ChangesetId) -> String {
+    let branch = if branch == "main" { String::new() } else { format!(" {}", word(branch)) };
+    format!("mlc vcs undo {}{branch} --change {}", word(project), change.short())
 }
 
 /// A project name as one shell word, for the next step a message suggests.

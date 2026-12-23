@@ -35,9 +35,9 @@ fn main() {
 /// `e` and its causes joined by ": ", skipping a cause whose text is already
 /// part of the message (thiserror's `"{0}"` + `#[from]` repeats it otherwise).
 fn error_chain(e: &anyhow::Error) -> String {
-    let mut out = e.to_string();
+    let mut out = words(e.as_ref());
     for cause in e.chain().skip(1) {
-        let c = cause.to_string();
+        let c = words(cause);
         if !out.contains(&c) {
             out.push_str(": ");
             out.push_str(&c);
@@ -46,8 +46,24 @@ fn error_chain(e: &anyhow::Error) -> String {
     out
 }
 
+/// What mlcd refused with, without its code (`Conflict: …`): that is for programs.
+fn words(e: &(dyn std::error::Error + 'static)) -> String {
+    let refused = match e.downcast_ref::<mlc_client::ClientError>() {
+        Some(mlc_client::ClientError::Rpc(r)) => Some(r),
+        _ => e.downcast_ref::<mlc_protocol::RpcError>(),
+    };
+    refused.map_or_else(|| e.to_string(), |r| r.message.clone())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refusal_is_said_without_its_code() {
+        let refused = || mlc_client::ClientError::from(mlc_protocol::RpcError::new(mlc_protocol::ErrorCode::Conflict, "it is busy"));
+        assert_eq!(super::error_chain(&refused().into()), "it is busy");
+        assert_eq!(super::error_chain(&anyhow::Error::new(refused()).context("stopping it")), "stopping it: it is busy");
+    }
+
     #[test]
     fn error_chain_skips_repeats() {
         let inner = std::io::Error::other("disk full");

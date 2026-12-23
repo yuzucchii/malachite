@@ -95,6 +95,9 @@ pub struct MergeOutcome {
     pub premerged: Vec<String>,
 }
 
+/// Before the id of the change it undoes, in the branch's record of an undo of one change.
+const UNDO_OF: &str = "undo of ";
+
 /// How a merge would go ([`Repo::preview_merge`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MergePreview {
@@ -559,6 +562,26 @@ impl Repo {
         PorcelainGuard(&self.inner.porcelain)
     }
 
+    /// The change that took the work of change `head` off `branch` again ([`Self::undo_change`] of the step that brought
+    /// it), when that is how things stand: `branch` counts it as merged, and does not have it. Undoing the answer brings
+    /// it back.
+    pub fn taken_off(&self, head: &ChangesetId, branch: &str) -> Result<Option<ChangesetId>> {
+        let entries = self.inner.refs.entries(Some(branch), 0)?; // newest first
+        let mut undone = HashSet::new();
+        for e in &entries {
+            let Some(of) = e.description.strip_prefix(UNDO_OF).and_then(ChangesetId::from_hex) else { continue };
+            if undone.contains(&e.new) {
+                continue; // undone itself
+            }
+            undone.insert(of);
+            let Some(step) = entries.iter().find(|s| s.new == of && s.op != "undo") else { continue };
+            if self.is_ancestor(head, &of)? && (step.old == ChangesetId::NULL || !self.is_ancestor(head, &step.old)?) {
+                return Ok(Some(e.new));
+            }
+        }
+        Ok(None)
+    }
+
     /// Undo the last (not yet undone) head move of `branch`. Returns the new head.
     /// Stops at the branch's creation, a deletion, or the compaction snapshot.
     pub fn undo(&self, branch: &str) -> Result<ChangesetId> {
@@ -611,7 +634,8 @@ impl Repo {
     pub fn undo_change(&self, branch: &str, change: &ChangesetId, author: Author) -> Result<ChangesetId> {
         let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
-        let step = self.inner.refs.entries(Some(branch), 0)?.into_iter().find(|e| {
+        let entries = self.inner.refs.entries(Some(branch), 0)?;
+        let step = entries.iter().find(|e| {
             e.new == *change && !matches!(e.op.as_str(), "undo" | "create" | "delete" | crate::refs::OP_SNAPSHOT)
         });
         let Some(before) = step.map(|e| e.old) else {
@@ -621,13 +645,18 @@ impl Repo {
             self.touch_changeset(&before)?;
         }
         let store = &self.inner.store;
-        let undone = self.changeset(change)?;
+        // An undo of an undo brings the first change back, and says so.
+        let (mut first, mut back) = (*change, false);
+        while let Some(of) = entries.iter().find(|e| e.new == first).and_then(|e| ChangesetId::from_hex(e.description.strip_prefix(UNDO_OF)?)) {
+            (first, back) = (of, !back);
+        }
+        let undone = self.changeset(&first)?;
         let (from_tree, to_tree) = (self.tree_of(change)?, self.tree_of(&before)?);
-        let message = format!("undo \"{}\"", undone.message.lines().next().unwrap_or_default());
+        let message = format!("{} \"{}\"", if back { "bring back" } else { "undo" }, undone.message.lines().next().unwrap_or_default());
         loop {
             let head = self.head(branch)?;
             if !self.is_ancestor(change, &head)? {
-                return Err(VcsError::NothingToUndo(branch.to_string())); // undone already
+                return Err(VcsError::AlreadyUndone { branch: branch.to_string(), change: *change });
             }
             let head_tree = self.tree_of(&head)?;
             let now = tree_ops::flatten(store, &head_tree)?;
@@ -675,7 +704,7 @@ impl Repo {
                 return Err(VcsError::BuiltOn(built_on));
             }
             if changes.is_empty() {
-                return Err(VcsError::NothingToUndo(branch.to_string()));
+                return Err(VcsError::AlreadyUndone { branch: branch.to_string(), change: *change });
             }
             let gone: Vec<&String> = changes.iter().filter(|(_, m)| m.is_none()).map(|(p, _)| p).collect();
             let deleted = tree_ops::lookup_files(store, &head_tree, gone)?;
@@ -685,7 +714,7 @@ impl Repo {
             let (id, _) = self.write_changeset(&mut w, header, tree, vec![])?;
             self.sync_session(&mut w)?;
             drop(w);
-            match self.inner.refs.cas(branch, head, id, "commit", &message) {
+            match self.inner.refs.cas(branch, head, id, "commit", &format!("{UNDO_OF}{}", change.to_hex())) {
                 Ok(()) => return Ok(id),
                 Err(VcsError::Stale { .. }) => continue,
                 Err(e) => return Err(e),

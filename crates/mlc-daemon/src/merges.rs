@@ -369,8 +369,8 @@ fn notice(m: &PendingMerge) -> String {
     };
     let files: Vec<String> = m.undecided().map(|f| format!("`{}`", f.path)).collect();
     format!(
-        "{what} waits for a decision on {} file(s): {} (merge `{}`). Nothing has moved yet. See both sides with `merge_conflicts`, decide each file with `resolve_conflict`, then call `finish_merge`.",
-        files.len(),
+        "{what} waits for a decision on {}: {} (merge `{}`). Nothing has moved yet. See both sides with `merge_conflicts`, decide each file with `resolve_conflict`, then call `finish_merge`.",
+        mlc_protocol::plural(files.len(), "file"),
         files.join(", "),
         m.id
     )
@@ -501,10 +501,12 @@ async fn mergeable(core: &Arc<Core>, category: CategoryId, into: Option<String>,
         };
         let mut out = Vec::new();
         for (name, head) in sources.into_iter().filter(|(name, _)| *name != into) {
-            let p = rt.repo.preview_merge(&head, &into).map_err(vcs_err)?.unwrap_or_default();
+            let p = rt.repo.preview_merge(&head, &into).map_err(vcs_err)?;
+            let off = if named && p.is_none() { rt.repo.taken_off(&head, &into).map_err(vcs_err)? } else { None };
+            let p = p.unwrap_or_default();
             if named || !p.files.is_empty() {
                 let left = waiting.iter().find(|m| m.brings(&into, &name)).map(|m| m.id.clone());
-                out.push((name, rt.repo.changeset(&head).map_err(vcs_err)?, p, left));
+                out.push((name, rt.repo.changeset(&head).map_err(vcs_err)?, p, left, off));
             }
         }
         out.sort_by_key(|(_, last, ..)| std::cmp::Reverse(last.created_ms));
@@ -512,14 +514,14 @@ async fn mergeable(core: &Arc<Core>, category: CategoryId, into: Option<String>,
     })
     .await?;
     let ((into, found), mut list) = (found, Vec::new());
-    for (branch, last, p, left) in found {
+    for (branch, last, p, left, taken_off) in found {
         let agent = on(&branch);
         let note = if only.as_ref() == Some(&branch) { crate::landing::not_in_it(core, agent.clone()).await } else { None };
         let settling = left.filter(|_| agent.as_ref().is_some_and(|a| settles(core, a, &into)));
-        if p.files.is_empty() && note.is_none() && settling.is_none() {
+        if p.files.is_empty() && note.is_none() && settling.is_none() && taken_off.is_none() {
             continue;
         }
-        list.push(MergeableBranch { branch, agent: agent.map(|a| a.id), last, files: p.files, conflicts: p.conflicts, places: p.places, settling, note });
+        list.push(MergeableBranch { branch, agent: agent.map(|a| a.id), last, files: p.files, conflicts: p.conflicts, places: p.places, settling, taken_off, note });
     }
     Ok(list)
 }
@@ -730,7 +732,7 @@ fn arrived_notice(from: &str, came: &[String], gone: &[String], followed: bool) 
     if came.len() > ARRIVED_NAMES {
         names.push("…".to_string());
     }
-    let mut text = format!("`{from}` was merged into your branch: {} file(s) arrived", came.len());
+    let mut text = format!("`{from}` was merged into your branch: {} arrived", mlc_protocol::plural(came.len(), "file"));
     if !names.is_empty() {
         text.push_str(&format!(" ({})", names.join(", ")));
     }
@@ -988,7 +990,7 @@ mod tests {
 
         let lines = f.system_lines(worker.room);
         let notice = lines.iter().find(|l| l.contains("was merged into your branch")).unwrap_or_else(|| panic!("no notice in {lines:?}"));
-        assert_eq!(notice, "`main` was merged into your branch: 2 file(s) arrived (`art/face.png`, `notes.txt`). Your working copy has them now.");
+        assert_eq!(notice, "`main` was merged into your branch: 2 files arrived (`art/face.png`, `notes.txt`). Your working copy has them now.");
         // The other agent's branch was not the target: it is told nothing.
         assert!(!f.system_lines(other.room).iter().any(|l| l.contains("was merged into your branch")));
         // The worker got it as a message (the mock answers it).
@@ -1003,7 +1005,7 @@ mod tests {
     fn the_notice_names_a_few_files_and_says_where_they_are() {
         let many: Vec<String> = (1..=10).map(|i| format!("f{i}")).collect();
         let t = arrived_notice("main", &many, &["old".into()], false);
-        assert!(t.starts_with("`main` was merged into your branch: 10 file(s) arrived (`f1`, "), "{t}");
+        assert!(t.starts_with("`main` was merged into your branch: 10 files arrived (`f1`, "), "{t}");
         assert!(t.contains("`f8`, …), 1 removed. They reach your working copy at your next commit"), "{t}");
         assert!(!t.contains("`f9`"));
     }

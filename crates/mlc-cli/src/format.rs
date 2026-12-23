@@ -2,6 +2,7 @@
 //! `String` so it can be unit tested; nothing here prints.
 
 use crate::style::*;
+use mlc_protocol::plural;
 use mlc_protocol::timeline::Segment;
 use mlc_protocol::*;
 use std::collections::HashMap;
@@ -36,6 +37,8 @@ impl Names {
     pub fn insert(&mut self, a: &AgentInfo) {
         self.agents.insert(a.id, a.spec.name.clone());
     }
+
+    pub fn knows(&self, id: AgentId) -> bool { self.agents.contains_key(&id) }
 
     /// Plain (uncoloured) name of an agent.
     pub fn agent(&self, id: AgentId) -> String {
@@ -232,6 +235,16 @@ pub fn scope_name(s: PermissionScope) -> &'static str {
     }
 }
 
+/// How long an answer holds, for people.
+pub fn scope_words(s: PermissionScope) -> &'static str {
+    match s {
+        PermissionScope::Once => "once",
+        PermissionScope::Agent => "always, for this agent",
+        PermissionScope::Category => "always, in this project",
+        PermissionScope::Global => "always, in every project",
+    }
+}
+
 pub fn parse_scope(s: &str) -> Result<PermissionScope, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "once" | "o" => Ok(PermissionScope::Once),
@@ -324,6 +337,7 @@ pub fn subject_summary(s: &PermissionSubject) -> String {
         }
         PermissionSubject::WriteOutside { path } => format!("write {}", tilde(path)),
         PermissionSubject::Network { host } => format!("connect to {host}"),
+        PermissionSubject::Tool { name, input } if tool_name(name) == "merge_branch" => format!("merge {}", tool_input_summary(name, input)),
         PermissionSubject::Tool { name, input } => {
             let s = tool_input_summary(name, input);
             if s.is_empty() {
@@ -339,7 +353,7 @@ pub fn resolution_text(r: &PermissionResolution) -> String {
     match r {
         PermissionResolution::Pending => yellow("pending"),
         PermissionResolution::Allowed { scope } => {
-            green(&format!("allowed ({})", scope_name(*scope)))
+            green(&format!("allowed ({})", scope_words(*scope)))
         }
         PermissionResolution::Denied { reason: Some(r) } => red(&format!("denied: {r}")),
         PermissionResolution::Denied { reason: None } => red("denied"),
@@ -360,8 +374,16 @@ pub fn decision(d: &PolicyDecision) -> String {
     }
 }
 
-pub fn auth_line(a: &AuthStatus) -> String {
-    let p = format!("{:<12}", a.provider.to_string());
+pub fn auth_line(a: &AuthStatus) -> String { auth_row(a, 0) }
+
+/// The sign-in state of every provider, in columns.
+pub fn auth_lines(all: &[AuthStatus]) -> Vec<String> {
+    let width = all.iter().map(|a| a.provider.to_string().chars().count()).max().unwrap_or(0);
+    all.iter().map(|a| auth_row(a, width)).collect()
+}
+
+fn auth_row(a: &AuthStatus, width: usize) -> String {
+    let p = format!("{:<width$}", a.provider.to_string());
     let st = match &a.state {
         AuthState::SignedOut => dim("signed out"),
         AuthState::SignedIn {
@@ -400,16 +422,19 @@ fn until(ms: Millis, now: Millis) -> String {
 // ───────────────────────────── tools & parts ─────────────────────────────
 
 /// One-line summary of a tool's input (the interesting argument).
+/// A Malachite tool under its own name, however the agent calls it.
+fn tool_name(name: &str) -> &str { name.strip_prefix("mcp__malachite__").unwrap_or(name) }
+
 pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
-    if name.strip_prefix("mcp__malachite__").unwrap_or(name) == "run_code"
+    if tool_name(name) == "run_code"
         && let Some(t) = ["title", "file", "code"].iter().find_map(|k| input.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
     {
         return tool_input_summary("", &serde_json::json!({ "text": t }));
     }
-    if name.strip_prefix("mcp__malachite__").unwrap_or(name) == "merge_branch" {
+    if tool_name(name) == "merge_branch" {
         return truncate(&mlc_protocol::merge::merge_branch_line(input), 100);
     }
-    const KEYS: [&str; 11] = [
+    const KEYS: [&str; 12] = [
         "command",
         "path",
         "file_path",
@@ -417,6 +442,7 @@ pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
         "query",
         "focus",
         "message",
+        "summary",
         "url",
         "text",
         "channel",
@@ -443,9 +469,11 @@ pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
     truncate(&one_line(&s), 100)
 }
 
-/// One-line summary of a tool result.
+/// One-line summary of a tool result. Of a command: what it printed; that it ended well, or where its error output
+/// begins, is no line of its own.
 pub fn tool_result_summary(output: &str, is_error: bool) -> String {
-    let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
+    let frame = |l: &str| matches!(l, "--- stderr ---" | "[exit code 0]") || l.starts_with("[script: ");
+    let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty() && !frame(l)).collect();
     if lines.is_empty() {
         return if is_error {
             "error".into()
@@ -453,9 +481,9 @@ pub fn tool_result_summary(output: &str, is_error: bool) -> String {
             "ok".into()
         };
     }
-    let first = truncate(lines[0].trim(), 90);
+    let first = truncate(lines[0], 90);
     let more = if lines.len() > 1 {
-        format!(" (+{} lines)", lines.len() - 1)
+        format!(" (+{})", plural(lines.len() - 1, "line"))
     } else {
         String::new()
     };
@@ -527,7 +555,7 @@ pub fn part_lines(part: &Part, verbose: bool) -> Vec<String> {
             magenta("●"),
             magenta(&changeset.short()),
             truncate(&one_line(summary), 80),
-            dim(&format!("({files_changed} files)"))
+            dim(&format!("({})", plural(*files_changed as usize, "file")))
         )],
         // TODO(D2, docs/specs/skills.md): richer lines for plan, form and grant cards.
         Part::Decision { title, .. } => vec![format!("{} {}", yellow("?"), truncate(&one_line(title), 100))],
@@ -793,6 +821,14 @@ mod tests {
             "line1 (+2 lines)"
         );
         assert_eq!(tool_result_summary("boom", true), "error: boom");
+        // A command: what it printed.
+        assert_eq!(tool_result_summary("2000\n[exit code 0]", false), "2000");
+        assert_eq!(tool_result_summary("[exit code 0]", false), "ok");
+        assert_eq!(tool_result_summary("0 0\n1 40\n[exit code 0]\n[script: .scratch/code/a.py]", false), "0 0 (+1 line)");
+        assert_eq!(tool_result_summary("--- stderr ---\nterraform: command not found\n[exit code 127]", true), "error: terraform: command not found (+1 line)");
+        assert_eq!(tool_input_summary("finish_task", &json!({"summary": "Done: it runs."})), "Done: it runs.");
+        let card = PermissionSubject::Tool { name: "merge_branch".into(), input: json!({"branch": "agent/ann", "into": "main"}) };
+        assert_eq!(subject_summary(&card), "merge agent/ann into main");
     }
 
     #[test]
@@ -839,7 +875,7 @@ mod tests {
         assert_eq!(lines[2], "  Hello");
         assert_eq!(lines[3], "  world");
         assert_eq!(lines[4], "  ⚙ bash ls");
-        assert_eq!(lines[5], "    ↳ a (+1 lines)");
+        assert_eq!(lines[5], "    ↳ a (+1 line)");
         assert_eq!(lines[6], "  ● abababababab fix it (2 files)");
         assert_eq!(lines[7], "  ✗ this turn failed: rate limited");
         assert_eq!(lines.len(), 8);

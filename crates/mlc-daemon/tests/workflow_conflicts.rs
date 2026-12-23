@@ -923,7 +923,7 @@ async fn deleted_and_binary_files_arrive_as_decided() {
     let (w, report) = f.ended().await;
     assert_eq!((w.state, w.progress()), (WorkflowState::Done, (3, 3)), "{report}");
     let notice = f.told().await.into_iter().find(|t| t.contains(NOTICE)).unwrap();
-    assert!(notice.contains("on 2 file(s): `argued.txt`, `logo.bin`"), "{notice}");
+    assert!(notice.contains("on 2 files: `argued.txt`, `logo.bin`"), "{notice}");
     let seen = f.on("boss", "seen.txt").await.unwrap_or_default();
     assert_eq!(seen.trim_end(), "README.md\nargued.txt\nlogo.bin\nnew.bin\nshared.txt\npolished\n 50 00 01 ff 4e 00 fe", "exactly the merged state");
     assert_eq!(f.files("boss").await, ["README.md", "argued.txt", "logo.bin", "new.bin", "seen.txt", "seen2.txt", "shared.txt"]);

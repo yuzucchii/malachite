@@ -823,8 +823,8 @@ async fn nothing_in_the_way(core: &Arc<Core>, owner: &AgentInfo, tool: &str) -> 
             names.push_str(", …");
         }
         return Err(conflict(format!(
-            "you have {} uncommitted file(s) ({names}): workers start from your last commit and would not see them. Commit them, then call {tool} again",
-            dirty.len()
+            "you have {} ({names}): workers start from your last commit and would not see them. Commit them, then call {tool} again",
+            mlc_protocol::plural(dirty.len(), "uncommitted file")
         )));
     }
     let (cat, into) = (core.cat_rt(owner.category)?, owner.branch.clone());

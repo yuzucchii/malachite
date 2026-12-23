@@ -1175,7 +1175,7 @@ async fn vcs_undo_deleted_and_recover() {
         o.stdout
     );
     let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "--change", "4f2a"]).await;
-    assert_eq!((o.code, o.stdout.as_str()), (0, "undid change 4f2a on main → abababababab  undo 4f2a\n"), "{}", o.stderr);
+    assert_eq!((o.code, o.stdout.as_str()), (0, "undid change 4f2a on main → abababababab  undo 4f2a\nBring it back: mlc vcs undo demo --change abababababab\n"), "{}", o.stderr);
     let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "fresh"]).await;
     assert_eq!(o.code, 1);
     assert!(
@@ -1286,7 +1286,7 @@ async fn vcs_merge_decisions() {
          every file is decided; land it with: mlc vcs finish demo\n"
     );
     let o = mlc(dir.path(), &sock, &["vcs", "pick", "demo", "notes.txt", "none"]).await;
-    assert_eq!(o.stdout, "notes.txt waits for a decision again\n1 file(s) still wait for a decision\n");
+    assert_eq!(o.stdout, "notes.txt waits for a decision again\n1 file still waits for a decision\n");
     let o = mlc(dir.path(), &sock, &["--json", "vcs", "pick", "demo", "notes.txt", "target", "--merge", "0123"]).await;
     let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
     assert_eq!(v["files"][0]["decision"]["pick"], serde_json::json!({"kind": "side", "side": "ours"}));
@@ -1456,7 +1456,7 @@ async fn chat_answers_permissions_inline() {
             .contains("? coder wants to run `./deploy.sh`")
     );
     stdin.write_all(b"a\n").await.unwrap();
-    wait_for(&buf, "allowed (category)").await;
+    wait_for(&buf, "allowed (always, in this project)").await;
     wait_for(&buf, "  deployed").await;
     stdin.write_all(b"/quit\n").await.unwrap();
     let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
