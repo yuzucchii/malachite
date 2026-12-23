@@ -214,6 +214,7 @@ pub(crate) async fn delete_message(core: &Arc<Core>, id: MessageId) -> RpcResult
         }
     }
     core.erase_message(id)?;
+    crate::spawn::request_deleted(core, id);
     // The dispatch ledger keeps the message: a turn still answering it must
     // not hand it to an agent it already reached (bounded, ids never return).
     core.publish(Event::MessageDeleted { id, category: msg.category, room: msg.room });
@@ -262,6 +263,8 @@ pub(crate) async fn clear_room(core: &Arc<Core>, room: Room) -> RpcResult<()> {
         // A forked copy's context describes the conversation that is gone.
         core.forget_fork_context(a.id);
         crate::resume::forget_requests(core, a.id);
+        crate::usage::conversation_cleared(core, a.id);
+        crate::spawn::conversation_cleared(core, a.id);
     }
     core.publish(Event::RoomCleared { category, room });
     for (a, p) in residents.iter().zip(paused) {

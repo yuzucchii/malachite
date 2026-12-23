@@ -147,15 +147,26 @@ impl Core {
         msg
     }
 
-    /// Hand a posted agent message to the other live agents of its room (what `post_agent_message` does when
-    /// not quiesced, and what `Resume` does for the ones that were held).
+    /// Hand a posted agent message to the other agents of its room that can take it (what `post_agent_message` does
+    /// when not quiesced, and what `Resume` does for the ones that were held).
     pub(crate) fn forward_agent_message(&self, from: AgentId, room: Room, text: &str, message: MessageId) {
-        for rt in self.live_agents_in_room(room) {
-            let to = rt.handle.id();
-            if to == from {
+        let agents = self.room_category(room).and_then(|c| self.list_agents(Some(c))).unwrap_or_else(|e| {
+            tracing::warn!("the agents of a room could not be read: {}", e.message);
+            Vec::new()
+        });
+        for info in agents.into_iter().filter(|a| a.room == room && a.id != from) {
+            if !self.can_take(&info, &self.effective_state(&info)) {
                 continue;
             }
+            let to = info.id;
             if self.may_forward(from, to) {
+                let Some(rt) = self.agent_rt(to).filter(|rt| rt.handle.is_alive()) else {
+                    // In error, with its actor gone: it is brought back for the message.
+                    if let Ok(Some(msg)) = self.store.get_message(message) {
+                        self.deliver_existing(&info, &msg);
+                    }
+                    continue;
+                };
                 self.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::UserMessage {
                     text,
                     author: Author::Agent(from),
@@ -514,7 +525,7 @@ impl Core {
     /// An agent is being deleted (`RemoveAgent`, `DeleteThread`, a fork
     /// rolled back): with its actor already stopped, commit what its working
     /// copy still holds (its branch stays, so nothing done is lost), then free
-    /// its per-task dirs and its working copy. Its record is the caller's to
+    /// its per-task dirs, its inbox and its working copy. Its record is the caller's to
     /// delete.
     ///
     /// Work that can't be committed (the working copy doesn't open, or the
@@ -524,6 +535,17 @@ impl Core {
     /// returned [`KeptWork`] says why and where, for the caller to tell the
     /// person.
     pub(crate) async fn discard_agent_files(self: &Arc<Self>, info: &AgentInfo) -> Option<KeptWork> {
+        // What others sent it are copies, and it was never its work.
+        let inbox = crate::attachments::inbox(self, info.category, info.id);
+        let _ = blocking(move || {
+            match std::fs::remove_dir_all(&inbox) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("remove {}: {e}", inbox.display()),
+            }
+            Ok(())
+        })
+        .await;
         let unsaved = if !info.workdir.is_dir() {
             None
         } else {

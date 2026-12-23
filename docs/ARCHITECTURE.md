@@ -197,7 +197,8 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
   after `resolve`; fast mode is `provider.sort = "throughput"`, routing pins `provider.only/order/allow_fallbacks`
   (`extras.route`), `usage.include`, and with `extras.cache` an ephemeral `cache_control` marker on the system message
   of Anthropic and Google models (the other vendors cache by prefix). `with_base` replaces the API root (https, or http
-  to this machine only). Mid-stream errors inside a `200` stream map to `LlmError`s. `models()` is the catalog.
+  to this machine only). Mid-stream errors inside a `200` stream map to `LlmError`s; one that stands for an HTTP status
+  (a numeric code, `server_error`, `overloaded_error`, …) is that status (`errors.rs`). `models()` is the catalog.
 * `HostedChat` (`hosted.rs`): one backend for every catalog row with a `direct` API of style `open_ai_chat`. Base URL,
   chat and model-list paths, auth header (bearer, or a named header such as `x-api-key`) and reasoning dialect
   (`open_ai_effort`, `thinking_object`, `enable_thinking`, none) come from the row; the body is the compat body plus the
@@ -571,7 +572,7 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   turn before the session starts.
 * Tools (names are stable because they are exported over MCP): `read_file, write_file,
   edit_file, delete_file, list_dir, bash, search_symbols, grep, repo_map, outline,
-  list_channels, read_channel, post_message, commit, vcs_status, vcs_diff`, and `memory_search,
+  list_channels, read_channel, post_message, send_files, commit, vcs_status, vcs_diff`, and `memory_search,
   memory_get, memory_write` (offered only when `AgentEnv::has_memory()`; `memory_get` shows the room
   messages a record points at, through `AgentEnv::memory_messages`).
   `tool_defs(for_external: bool)`: external (Claude Code) agents get only the collaboration,
@@ -644,10 +645,11 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   online cap and LRU eviction (`Activity`, persisted as `agents.last_active_ms`), and restore of online agents on
   start. Spawn, on and off are serialized by `core.lifecycle`. Setting `agents.max_online` applies at once (idle
   agents only). Every running actor counts against the cap, an agent in error included; one with an input
-  waiting counts as busy. Spawn checks the cap first (`room_check`) and evicts only after its branch, working
+  waiting or an open request of its parent counts as busy. Spawn checks the cap first (`room_check`) and evicts only after its branch, working
   copy and room exist (a failed spawn turns nobody off).
 * Mentions and routing (`routing.rs`, DECISIONS 85–86, 89): `post_human` keeps the message, parses its mentions
-  and delivers to each named online agent. Offline and unknown names give `MentionOutcome`s. A message that names
+  and delivers to each named agent that is online or in error (the message is the retry; `lifecycle::revive`
+  starts its actor when none runs). Offline and unknown names give `MentionOutcome`s. A message that names
   no agent follows the rule (`routing.toml` default agent → the room's agents → request → `@chordinator` → chat).
   `Dispatched` is the (message, agent) ledger that makes every path deliver at most once; an entry is released
   when the delivery can't be handed to the actor and when an actor stops before a turn took it
@@ -733,6 +735,8 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   (`<data>/attachments/categories/<cat>/<64hex>`), so an agent reaches only its category's by handle
   (`attachment:att_<12hex>`); Claude Code gets copies `<12hex>-<name>` in
   `<data>/categories/<cat>/inbox/<agent>/` (mode 0700, swept after 30 days), passed with `--add-dir`.
+* Files between agents (`send_files.rs`, docs/specs/agentic-ui.md): checks the paths, clones the files into a folder of
+  the receiver's inbox, posts `Part::FilesSent` in its room and delivers it like any message.
 * Google sign-in (`google.rs`, docs/specs/gemini.md §5): hands the `providers.google-cloud.{project,location,
   fallback_location,base_url}` settings to `GoogleAdc::set_settings` and checks them on `SetSetting`; the
   `hosted:google-cloud` backend is registered only while `google_adc().status()` is SignedIn (no network), re-checked
@@ -805,7 +809,7 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     `updates/applying.json`. Settings (`updates.url|channel|check|apply|drain_minutes`) are read when used.
   * `quiesce.rs`: `Quiesce { deadline_ms }` / `Resume`. While quiesced, new human sends, agent turns and
     hand-offs are refused with `Unavailable` ("mlcd is restarting for an update"); an agent's room message is posted
-    but its forwarding is held until `Resume`; merge proposal requests and schedule runs wait. In memory only: a
+    but its forwarding is held until `Resume`, as are due versions of image requests and kept messages; merge proposal requests and schedule runs wait. In memory only: a
     restarted mlcd starts un-quiesced. Reads, `Hello`, `Subscribe` and `Shutdown` are never gated.
   * `defaults.rs`: the system category's widgets as managed defaults: release assets under `assets/defaults` are the
     `upstream` branch of its VCS, merged into `main` (fast-forward or a pending merge), one notice in `Malachite/#ui`,

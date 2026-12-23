@@ -23,9 +23,10 @@
 //!   The ledger is released when a delivery can't be handed over (the actor is
 //!   gone) and for inputs an actor drops when it stops before a turn took
 //!   them (`AgentEnv::inputs_dropped`), so "Bring online" delivers them.
-//! * **The Chordinator after a failed turn** still takes messages while its
-//!   actor runs: the next turn is the retry (it is always present). Other
-//!   agents in error take nothing until `/agent on`.
+//! * **An agent in error** takes messages: the next turn is the retry, and if
+//!   the cause is still there it fails again and says so. One whose actor is
+//!   gone (its start failed, mlcd restarted since) is brought back for the
+//!   message, which is kept until that works (`Core::revive`).
 //! * **The rule** for a message that names no agent, in order:
 //!   1. `routing.toml` names a default agent for the channel → that agent;
 //!   2. agents live in the room → them (an agent's room is its conversation);
@@ -126,7 +127,7 @@ fn not_online_reason(info: &AgentInfo, state: &AgentState) -> String {
         return format!("{} was let go and did not get this message. Take it back with Rehire, or `mlc agent rehire {at}`.", info.spec.name);
     }
     match state {
-        AgentState::Failed { error } => format!("{} stopped on an error ({error}). Retry with `/agent on {at}`.", info.spec.name),
+        AgentState::Failed { error } => format!("{} stopped on an error ({error}) and did not get this message. Retry with `/agent on {at}`.", info.spec.name),
         _ => format!("{} is offline and did not get this message. Bring it online with `/agent on {at}`.", info.spec.name),
     }
 }
@@ -144,14 +145,10 @@ fn missed(info: &AgentInfo, lifecycle: Lifecycle) -> MentionOutcome {
 }
 
 impl Core {
-    /// Can `info` (in `state`) take a delivery now? Online agents can; so can
-    /// the built-in Chordinator after a failed turn while its actor runs: it is
-    /// always present, and its next turn is the retry.
+    /// Can `info` (in `state`) take a delivery now? Online agents can, and those in error (module docs), unless they
+    /// were let go.
     pub(crate) fn can_take(&self, info: &AgentInfo, state: &AgentState) -> bool {
-        state.lifecycle().is_online()
-            || (is_builtin(info)
-                && matches!(state, AgentState::Failed { .. })
-                && self.agent_rt(info.id).is_some_and(|rt| rt.handle.is_alive()))
+        state.lifecycle().is_online() || (matches!(state, AgentState::Failed { .. }) && info.meta.fired.is_none())
     }
 
     /// How people name a room: `#general`, or `#forum › post title`.
@@ -418,7 +415,6 @@ impl Core {
         mentioned: Vec<MentionedAgent>,
         memory: Vec<MemoryId>,
     ) -> bool {
-        let Some(rt) = self.agent_rt(info.id).filter(|rt| rt.handle.is_alive()) else { return false };
         // The one funnel into an agent's mailbox for mentions, the routing rule, "Bring online", scheduled runs
         // and the Chordinator's hand-offs: while quiesced no turn may be started. `false` reads as "not handed
         // over", so callers release the dispatch claim and a later delivery is possible after `Resume`.
@@ -429,25 +425,32 @@ impl Core {
         if self.is_shutting_down() {
             return false;
         }
+        let Some(rt) = self.agent_rt(info.id).filter(|rt| rt.handle.is_alive()) else {
+            // In error without an actor: what somebody says to it brings it back. What the system says does not.
+            let failed = self.agent_info(info.id).is_ok_and(|i| self.can_take(&i, &self.effective_state(&i)));
+            if !failed || msg.author == Author::System {
+                return false;
+            }
+            crate::usage::keep(self, info.id, msg, text, &role, &mentioned, &memory);
+            self.revive(info.id, msg.room);
+            return true;
+        };
         // Then holds (docs/specs/usage.md §4): a held agent's delivery waits on its hold and is handed over, in order,
         // when it resumes. `true`: the dispatch claim stays, so nothing else hands it over meanwhile.
         if crate::usage::park(self, info, msg, text, &role, &mentioned, &memory) {
             return true;
         }
         // `/skill:command args` of a loaded skill becomes the instruction to run it (skills spec §9.2).
-        let text = &crate::skills::expand_invocation(self, info, msg, text);
+        let mut text = crate::skills::expand_invocation(self, info, msg, text).to_string();
+        // Files another agent sent: where they are.
+        for note in msg.parts.iter().filter_map(|p| if let Part::FilesSent { sent } = p { Some(sent.note()) } else { None }) {
+            text = format!("{}\n\n{note}", text.trim_end()).trim_start().to_string();
+        }
         let mentioned_by = MentionedBy { author: msg.author, message: msg.id, room: msg.room, mentioned, role, memory };
-        let attachments = msg
-            .parts
-            .iter()
-            .filter_map(|p| match p {
-                Part::Attachment { attachment } => Some(attachment.clone()),
-                _ => None,
-            })
-            .collect();
+        let attachments = msg.parts.iter().flat_map(Part::files).cloned().collect();
         let room_label = self.room_label(msg.room);
         // A forked copy's first delivery carries its fork context (crate::fork).
-        self.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::Deliver {
+        self.send_with_fork_context(&rt, text, |text| AgentCommand::Deliver {
             delivery: Delivery { text, mentioned_by, attachments },
             room_label,
         })

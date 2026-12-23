@@ -450,10 +450,11 @@ fn outcome_for(core: &Core, d: &Decision) -> String {
 
 // ───────────────────────────── delivery ─────────────────────────────
 
-/// Can `agent` take an input now? (A live, online actor, and the daemon is not waiting to restart.)
+/// Can `agent` take an input now? (Its actor runs, also after a failed turn, and the daemon is not waiting to restart.)
 fn can_take(core: &Core, agent: AgentId) -> Option<Arc<crate::core::AgentRt>> {
     let rt = core.agent_rt(agent).filter(|rt| rt.handle.is_alive())?;
-    if crate::quiesce::is_quiesced(core) || !rt.handle.info().state.lifecycle().is_online() {
+    let info = core.agent_info(agent).ok()?;
+    if crate::quiesce::is_quiesced(core) || !core.can_take(&info, &info.state) {
         return None;
     }
     Some(rt)

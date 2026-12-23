@@ -285,15 +285,11 @@ fn stream_error(err: &Value) -> LlmError {
         Some(401) => LlmError::Unauthorized(REJECTED_KEY.into()),
         Some(402) => LlmError::Http { status: 402, body: OUT_OF_CREDITS.into() },
         Some(403) => LlmError::Http { status: 403, body: content_refusal(&message) },
-        Some(429) => LlmError::RateLimited { retry_after_ms: errors::retry_hint_ms(&message), message },
         Some(n) => {
-            // errors::from_http knows the context-overflow wording; a plain failure keeps the provider's message.
-            let body = json!({"error": {"message": message}}).to_string();
-            match u16::try_from(n).map(|s| errors::from_http(s, None, &body)) {
-                Ok(LlmError::Http { .. }) | Err(_) if message.is_empty() => LlmError::Other(format!("OpenRouter error {n}")),
-                Ok(LlmError::Http { .. }) | Err(_) => LlmError::Other(message),
-                Ok(other) => other,
+            if message.is_empty() {
+                message = format!("OpenRouter error {n}");
             }
+            errors::from_api_error(Some(&n.to_string()), &message, None)
         }
         None => errors::from_api_error(text_code, &message, None),
     }
@@ -896,12 +892,12 @@ data: [DONE]\n\n";
     fn mid_stream_errors_become_llm_errors() {
         let out = run("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"error\":{\"code\":\"server_error\",\"message\":\"Provider disconnected\"},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n");
         assert_eq!(out.len(), 2);
-        assert!(matches!(&out[1], Err(LlmError::Other(m)) if m.contains("Provider disconnected")), "{:?}", out[1]);
+        assert!(matches!(&out[1], Err(LlmError::Http { status: 500, body }) if body == "Provider disconnected"), "{:?}", out[1]);
         assert!(matches!(run("data: {\"error\":{\"code\":429,\"message\":\"Rate limit exceeded. Please try again in 3s.\"}}\n\n")[0], Err(LlmError::RateLimited { retry_after_ms: Some(3000), .. })));
         assert!(matches!(run("data: {\"error\":{\"code\":402,\"message\":\"x\"}}\n\n")[0], Err(LlmError::Http { status: 402, .. })));
         assert!(matches!(run("data: {\"error\":{\"code\":401,\"message\":\"x\"}}\n\n")[0], Err(LlmError::Unauthorized(_))));
         assert!(matches!(run("data: {\"error\":{\"code\":400,\"message\":\"This endpoint's maximum context length is 8192 tokens\"}}\n\n")[0], Err(LlmError::ContextOverflow(_))));
-        assert!(matches!(&run("data: {\"error\":{\"code\":502,\"message\":\"upstream\"}}\n\n")[0], Err(LlmError::Other(m)) if m == "upstream"));
+        assert!(matches!(&run("data: {\"error\":{\"code\":502,\"message\":\"upstream\"}}\n\n")[0], Err(LlmError::Http { status: 502, body }) if body == "upstream"));
         // A stream that stops without a finish reason is an error, not a silent success.
         assert!(matches!(run("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n").last(), Some(Err(LlmError::Protocol(_)))));
     }
@@ -1191,7 +1187,7 @@ data: {\"error\":{\"code\":502,\"message\":\"upstream\"}}\n\n";
         let evs = run(sse);
         assert_eq!(evs.len(), 2, "{evs:?}");
         assert_eq!(evs[0].as_ref().expect("meter"), &metered(3, 0, 0, 250_000));
-        assert!(matches!(&evs[1], Err(LlmError::Other(m)) if m == "upstream"));
+        assert!(matches!(&evs[1], Err(LlmError::Http { status: 502, body }) if body == "upstream"));
         // A stream cut after the cost but before a finish: the cost, then the protocol error.
         let evs = run("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":{\"cost\":0.5}}\n\n");
         assert!(matches!(evs[1], Ok(ChatEvent::Meter(_))) && matches!(evs[2], Err(LlmError::Protocol(_))), "{evs:?}");

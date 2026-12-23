@@ -87,6 +87,7 @@ pub mod swarm;
 mod tools;
 mod writer;
 
+pub use asks::{has_unfinished, was_going_on};
 pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentOptions};
 pub use env::{
     fs, AgentCtx, AgentEnv, BroughtIn, ChannelListing, CoordinatorAction, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,

@@ -789,7 +789,7 @@ pub(super) fn one_off(core: &Core, agent: &AgentInfo, text_: &str) -> Result<Str
         }
         g.sent.entry(agent.id).or_default().push_back(now);
     }
-    if !core.effective_state(agent).lifecycle().is_online() {
+    if !core.can_take(agent, &core.effective_state(agent)) {
         return Err(format!("{} is offline: bring it online with agent_on first", at_name(&agent.spec.name)));
     }
     if super::nudge(core, agent.id, text_.trim()) {

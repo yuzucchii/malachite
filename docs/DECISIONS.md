@@ -1881,3 +1881,25 @@ Taken while the parts were put together:
      other side changed elsewhere in the file stays, as with git. Edited text with markers left is never guessed at. Text
      that cannot reach mlcd stays in a file whose name is printed. A merge with choices in it is not made again when the
      branch gets more: that comes with the next merge, and is said.
+403. **A request that was reported as not done is not done later, and a paused one keeps those behind it** (2026-12-22).
+     A request to an image agent that is given up (turned off, let go, stopped, its pause cancelled, its message deleted,
+     its conversation cleared) is taken back from the hold and from what the agent was asked, also when it was half done:
+     nothing is drawn and paid for after its parent was told, and its words and files do not go along with the next one.
+     The agent asks before each turn (`request_withdrawn`), so it does not matter whether it runs. What others asked stays. Whether
+     an agent was turned off is decided once whoever stopped it is done, so a changed setting gives nothing up. A request
+     that a hold refused waits behind the one the hold stopped and is done at the resume; after Cancel neither is.
+     Requests cut together are done one after the other, each with a message of its own, so that a second one sees what
+     became of the first, whoever asked gets only what was made for it, and a failure of one takes no other with it.
+404. **A message brings a failed agent back** (2026-12-22, owner's ruling). An agent in error refused everything but
+     `/agent on`, so messages to it were lost. Now a message from a person, or from an agent that may write to it, is
+     delivered whatever runs the agent, and its next turn is the retry; without an actor (mlcd restarted) one is started.
+     If that fails the room says why and the message is kept. Mentions, routing, hand-offs, plans, schedules and watches
+     share the rule (`Core::can_take`). An agent that is off stays off.
+405. **Agents send each other files with `send_files`** (2026-12-22, owner's ruling: "like airdropping things to
+     themselves"). Any file or folder, to any agent of the project, copied into the receiver's inbox without a commit or
+     a merge. A folder is not refused for one bad entry: links to the outside and credentials are left out and named. The
+     chat line shows the files in Finder and never opens one, because an agent chose them. A model that cannot open
+     paths gets the files with the message.
+406. **An image agent with an open request keeps its place** (2026-12-22). The online cap turned off a child that waited
+     for a usage limit, and its request was reported as not done. It now counts as busy. If every place is taken by such
+     agents, turning on one more is refused, as with busy ones: the cap is never exceeded.

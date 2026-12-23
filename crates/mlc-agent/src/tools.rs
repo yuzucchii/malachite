@@ -14,7 +14,7 @@ use std::time::Duration;
 /// Every tool name, in a stable order.
 pub const ALL_TOOLS: &[&str] = &[
     "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "run_code", "stop_process", "search_symbols", "grep", "repo_map",
-    "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
+    "outline", "list_channels", "read_channel", "post_message", "send_files", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
     "finish_task", "delegate",
     // memory (docs/specs/memory-retrieval.md)
     "memory_search", "memory_get", "memory_write",
@@ -40,7 +40,7 @@ pub const MEMORY_TOOLS: &[&str] = &["memory_search", "memory_get", "memory_write
 /// its own Read cannot open (attachment handles, audio, office files): a helper
 /// reads those ([`EXTERNAL_READ_FILE`]).
 pub const EXTERNAL_TOOLS: &[&str] = &[
-    "read_file", "delete_file", "run_code", "stop_process", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
+    "read_file", "delete_file", "run_code", "stop_process", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message", "send_files",
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
     "memory_search", "memory_get", "memory_write",
     "merge_branch", "merge_conflicts", "show_version", "resolve_conflict", "finish_merge",
@@ -56,6 +56,8 @@ mod code;
 pub use code::{SCRATCH_CODE_DIR, SCRATCH_DIR};
 /// `stop_process`: programs the agent left running.
 mod process;
+/// `send_files`: files and folders for another agent (docs/specs/agentic-ui.md).
+mod send_files;
 /// Merging tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
 mod merge;
 
@@ -192,6 +194,13 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "thread": {"type": "string", "description": "Forum post title or id (forum channels only)."},
                 "text": {"type": "string", "description": "Markdown text."}
             }), &["text"])),
+        def(send_files::SEND_FILES,
+            "Send files or whole folders of your workspace to any agent of your project, with a line of text. It gets its own copy at once, without a commit or merge, and is told where; one that is busy or off finds them when it goes on.",
+            obj(json!({
+                "to": {"type": "string", "description": "The agent, as @name (list_channels shows who is there)."},
+                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": mlc_protocol::files_sent::MAX_PATHS, "description": "Files and folders of your workspace. A folder goes whole."},
+                "text": {"type": "string", "description": "What they are and what you want done with them."}
+            }), &["to", "paths", "text"])),
         def("commit",
             "Commit all current changes of your workspace to your branch. Use a clear message: a short imperative summary line, then details if useful.",
             obj(json!({ "message": {"type": "string"} }), &["message"])),
@@ -486,6 +495,7 @@ pub(crate) async fn run_tool(
         "read_channel" => read_channel(env, ctx, &input).await,
         "post_message" => post_message(env, ctx, &input).await,
         "stop_process" => process::run(env, ctx, &input).await,
+        send_files::SEND_FILES => send_files::run(env, ctx, &input).await,
         "commit" => commit(env, ctx, &input).await,
         "vcs_status" => vcs_status(env, ctx).await,
         "vcs_diff" => vcs_diff(env, ctx, &input).await,
@@ -1052,6 +1062,10 @@ fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap
             Part::Commit { changeset, summary, files_changed } => {
                 if !body.is_empty() { body.push('\n'); }
                 body.push_str(&format!("[committed {} — {summary} ({files_changed} files)]", changeset.short()));
+            }
+            Part::FilesSent { sent } => {
+                if !body.is_empty() { body.push('\n'); }
+                body.push_str(&format!("[{}, in {}: {}]", sent.line(), sent.dir.display(), sent.names.join(", ")));
             }
             _ => {}
         }

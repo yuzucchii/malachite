@@ -318,7 +318,7 @@ async fn online_cap_evicts_the_least_recently_active_idle_agent_never_a_busy_one
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_error_is_a_state_and_on_retries() {
+async fn an_error_is_a_state_and_the_next_message_retries() {
     let env = TestEnv::new();
     let flaky = Backend::Chat(Arc::new(Flaky { calls: AtomicUsize::new(0), echo: ScriptedChat::echo() }));
     let (daemon, c) = env.start(vec![flaky]).await;
@@ -333,20 +333,13 @@ async fn an_error_is_a_state_and_on_retries() {
     assert_eq!(row.lifecycle, Lifecycle::Error, "an error is not offline: {row:?}");
     assert!(matches!(row.agent.state, AgentState::Failed { .. }));
 
-    // In error, messages are kept and answered with a notice, not a turn.
+    // The next message is the retry: nobody has to turn it on first, and no notice says so.
     send(&c, a.room, "second").await;
-    let ev = wait_for(&mut events, "the error notice", |e| matches!(e, Event::MessageCreated(m) if m.room == a.room && m.author == Author::System)).await;
-    let Event::MessageCreated(notice) = ev else { unreachable!() };
-    assert!(notice.text().contains("error") && notice.text().contains("/agent on @wobbly"), "{}", notice.text());
-
-    // /agent on retries: online again, and it answers.
-    let sw = on(&c, a.id.into(), None).await;
-    assert_eq!(sw.outcome, SwitchOutcome::Done { evicted: vec![] });
-    assert_eq!(sw.status.lifecycle, Lifecycle::OnlineIdle);
-    send(&c, a.room, "third").await;
-    let ev = wait_for(&mut events, "the answer after the retry", turn_end(a.room)).await;
+    let ev = wait_for(&mut events, "the answer of the retry", turn_end(a.room)).await;
     assert!(matches!(ev, Event::MessageFinished { status: MessageStatus::Complete, .. }), "{ev:?}");
-    assert!(history(&c, a.room).await.last().unwrap().text().contains("echo: third"));
+    let said = history(&c, a.room).await;
+    assert!(said.last().unwrap().text().contains("echo: second") && said.iter().all(|m| m.author != Author::System), "{said:?}");
+    assert_eq!(lifecycle_of(&c, cat.id, a.id).await, Lifecycle::OnlineIdle);
 
     // A provider that is gone: the agent goes to error, not offline.
     off(&c, a.id.into(), false).await;
@@ -356,6 +349,53 @@ async fn an_error_is_a_state_and_on_retries() {
     let err = c.call(Request::AgentOn { agent: a.id.into(), deliver: None }).await.unwrap_err();
     assert!(err.to_string().contains("not available"), "{err}");
     assert_eq!(lifecycle_of(&c, cat.id, a.id).await, Lifecycle::Error);
+    daemon.shutdown().await;
+}
+
+/// Ruling: no message is lost in a failed agent's room. mlcd restarted since the failure, so its actor is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_brings_an_agent_in_error_back_after_a_restart_or_waits_and_says_why() {
+    let env = TestEnv::new();
+    let gone = |env: &TestEnv, id: AgentId| {
+        let store = mlc_store::Store::open(env.dir.join("h").join("malachite.db")).unwrap();
+        store.update_agent(id, |x| x.state = AgentState::Failed { error: "boom".into() }).unwrap();
+    };
+    let calm = || Backend::Chat(Arc::new(Flaky { calls: AtomicUsize::new(1), echo: ScriptedChat::echo() }));
+    let (daemon, c) = env.start(vec![calm()]).await;
+    let cat = create_category(&c, &env).await;
+    let a = spawn(&c, cat.id, spec("wobbly", "custom:flaky")).await;
+    daemon.shutdown().await;
+    drop(c);
+    gone(&env, a.id);
+
+    let (daemon, c) = env.start(vec![calm()]).await;
+    let mut events = c.events();
+    assert_eq!(lifecycle_of(&c, cat.id, a.id).await, Lifecycle::Error);
+    send(&c, a.room, "first").await;
+    wait_for(&mut events, "the answer", turn_end(a.room)).await;
+    assert!(history(&c, a.room).await.last().unwrap().text().contains("echo: first"));
+    daemon.shutdown().await;
+    drop(c);
+    gone(&env, a.id);
+
+    // The cause is still there (its provider is not): the room is told, and the message waits, also over a restart.
+    let (daemon, c) = env.start(vec![]).await;
+    let mut events = c.events();
+    send(&c, a.room, "second").await;
+    let ev = wait_for(&mut events, "the notice", |e| matches!(e, Event::MessageCreated(m) if m.room == a.room && m.author == Author::System)).await;
+    let Event::MessageCreated(notice) = ev else { unreachable!() };
+    assert!(notice.text().contains("not available") && notice.text().contains("The message is kept"), "{}", notice.text());
+    daemon.shutdown().await;
+    drop(c);
+
+    let (daemon, c) = env.start(vec![calm()]).await;
+    let mut events = c.events();
+    send(&c, a.room, "third").await;
+    for _ in 0..2 {
+        wait_for(&mut events, "both answers", turn_end(a.room)).await;
+    }
+    let said: Vec<String> = history(&c, a.room).await.iter().filter(|m| m.author == Author::Agent(a.id)).map(|m| m.text()).collect();
+    assert!(said.len() == 3 && said[1].contains("echo: second") && said[2].contains("echo: third"), "each once, in order: {said:?}");
     daemon.shutdown().await;
 }
 

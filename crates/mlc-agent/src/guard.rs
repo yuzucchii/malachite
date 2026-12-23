@@ -24,7 +24,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "finish_task",
     "spawn_agent", "ask_child", "list_children", "fire_child",
     "run_workflow", "steer_workflow", "workflow_status", "cancel_workflow",
-    "list_channels", "read_channel", "post_message",
+    "list_channels", "read_channel", "post_message", "send_files",
     "memory_search", "memory_get", "memory_write",
     // skills, plans and questions, media out: they only talk to the owner and the chat (docs/specs/skills.md)
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",

@@ -26,7 +26,7 @@ pub const MESSAGE_COPY_SELECTOR: &str = "message-copy";
 /// Hover group of a message row: its actions show while the row is hovered.
 const TEXT_ROW_GROUP: &str = "chat-text-row";
 
-fn glyph(icon: &'static str) -> gpui::Div {
+pub(crate) fn glyph(icon: &'static str) -> gpui::Div {
     div().flex_none().font_family(icons::FONT).text_size(px(16.)).child(icon)
 }
 

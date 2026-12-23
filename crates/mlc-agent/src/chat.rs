@@ -48,6 +48,10 @@ pub(crate) struct ChatState {
     pub(crate) media_refs: HashMap<usize, String>,
     /// What it was asked, and what became of it.
     asks: Asks,
+    /// The requests of the running turn that have their answer, when several were cut together.
+    answered: Vec<Answered>,
+    /// What waited when the process before went, as it was stored then ([`ChatState::recall`]).
+    left: Option<Option<String>>,
     /// The media routes from the model's own facts (`ModelCaps`), read once per model, for when the daemon resolved
     /// none.
     fallback: Option<(String, Routes)>,
@@ -72,8 +76,18 @@ impl ChatState {
             skills_seen: None,
             media_refs: HashMap::new(),
             asks: Default::default(),
+            answered: vec![],
+            left: None,
             fallback: None,
             limits: Default::default(),
+        }
+    }
+
+    /// Read what the process before left waiting. Before the first turn, because from then on the same place holds what
+    /// waits now, and those messages get turns of their own.
+    pub(crate) async fn recall(&mut self, core: &Core) {
+        if self.left.is_none() {
+            self.left = Some(core.env.load_waiting(&core.ctx()).await);
         }
     }
 
@@ -279,7 +293,7 @@ fn close_unanswered(turns: &mut [Turn]) {
     }
 }
 
-/// Between an unfinished request and the words that came after it, for a model that only makes images.
+/// Between an unfinished request and the words that came after it.
 const THEN: &str = "[Malachite: the request above was not finished. Go on with it, or change it, as the next words say; if they ask for something else, do only that.]";
 /// Above the files that a request which was not finished brings again.
 const AGAIN: &str = "[Malachite: files of the request that was not finished, shown again:]";
@@ -287,7 +301,7 @@ const AGAIN: &str = "[Malachite: files of the request that was not finished, sho
 const WORDS: &str = "[Malachite: the request to go on with:]";
 
 /// One request to a model that only makes images: it draws what is in front of it, so what goes along is chosen. The
-/// transcript stays as it is. A turn has one, or one for each request that a restart cut.
+/// transcript stays as it is.
 struct Plan {
     /// The request it is for ([`Asks::list`]).
     ask: Option<usize>,
@@ -297,17 +311,32 @@ struct Plan {
     upto: Option<String>,
     /// What the model gets instead of the turn's message.
     turn: Option<Turn>,
-    /// Turns after the turn's message that belong to the plans before this one.
+    /// Turns after the turn's message that belong to the requests answered before this one.
     done_turns: usize,
+}
+
+/// What a request said, and its answer.
+struct Answered {
+    text: String,
+    answer: Turn,
 }
 
 impl Plan {
     fn new(ask: Option<usize>, talk: bool) -> Plan { Plan { ask, talk, upto: None, turn: None, done_turns: 0 } }
 
-    fn turns(&self, all: &[Turn]) -> Vec<Turn> {
+    /// The turns that go to the model. `answered`: the requests before this one, whose answers the conversation (`all`)
+    /// has behind the turn's message; here each follows its request.
+    fn turns(&self, all: &[Turn], answered: &[Answered]) -> Vec<Turn> {
         let cur = all.iter().rposition(compaction::starts_exchange).unwrap_or(0);
         let end = if self.talk { self.upto.as_deref().and_then(|t| find_request(&all[..cur], t)).unwrap_or(cur) } else { 0 };
         let mut turns = all[..end].to_vec();
+        for a in answered {
+            if let Some(i) = find_request(&turns, &a.text)
+                && turns.get(i + 1).is_none_or(|t| t.role == Role::User)
+            {
+                turns.insert(i + 1, a.answer.clone());
+            }
+        }
         turns.extend(self.turn.clone().or_else(|| all.get(cur).cloned()));
         turns.extend(all.iter().skip(cur + 1 + self.done_turns).cloned());
         close_unanswered(&mut turns);
@@ -315,58 +344,72 @@ impl Plan {
     }
 }
 
-/// The turn of a request in the conversation, by its words (without the line above them that says who wrote them: a
-/// reloaded conversation has another one).
+/// What a turn (or a request) says, without the lines around it that are not its words: who wrote them, the notes of
+/// files, and Malachite's own between two requests. A live conversation and a reloaded one have other ones.
+fn sayings(text: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with('[') && (l.ends_with(']') || l.starts_with("[Attached: ")) {
+            out.push(String::new());
+        } else if let Some(s) = out.last_mut() {
+            s.push_str(line);
+            s.push('\n');
+        }
+    }
+    out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// The turn of a request in the conversation, by its words: all that somebody said there, not a part of it (the room
+/// also has the names it was addressed with).
 fn find_request(turns: &[Turn], text: &str) -> Option<usize> {
-    let words = match text.split_once("]\n") {
-        Some((head, rest)) if head.starts_with('[') => rest.trim(),
-        _ => text.trim(),
-    };
+    let words = sayings(text);
     if words.is_empty() {
         return None;
     }
-    turns.iter().rposition(|t| t.role == Role::User && t.content.iter().any(|c| matches!(c, Content::Text { text } if text.contains(words))))
+    let same = |(said, word): (&String, &String)| said == word || mlc_protocol::mention::parse(said).body.trim() == word;
+    let says = |c: &Content| matches!(c, Content::Text { text } if sayings(text).windows(words.len()).any(|w| w.iter().zip(&words).all(same)));
+    turns.iter().rposition(|t| t.role == Role::User && t.content.iter().any(says))
 }
 
-/// The requests of a turn of a model that only makes images. `goes_on`: the system says to go on with what was cut.
-async fn image_plans(core: &Core, st: &ChatState, ctx: &AgentCtx, words: &str, routes: &Routes, goes_on: bool) -> VecDeque<Plan> {
-    let mut plans = VecDeque::new();
-    for &i in &st.asks.now {
-        let chain = st.asks.chain(i);
-        let own = chain.iter().rposition(|&j| st.asks.list[j].has_picture());
-        let mut plan = Plan::new(Some(i), own.is_none());
-        // The requests it is made of; none: it goes as it came.
-        let parts = match own {
-            Some(p) if goes_on || p + 1 < chain.len() => &chain[p..],
-            None if goes_on => &chain[chain.len() - 1..],
-            _ => &[],
-        };
-        let mut turn = st.transcript.last().cloned();
-        if !parts.is_empty() {
-            let texts: Vec<&str> = parts.iter().map(|&j| st.asks.list[j].text.trim()).filter(|t| !t.is_empty()).collect();
-            let files: Vec<_> = parts.iter().flat_map(|&j| st.asks.list[j].files.iter().cloned()).collect();
-            let shown = perceive::attachments_for_turn(&*core.env, ctx, &files, routes, false, perceive::room_left(&[])).await;
-            let mut text = perceive::with_notes(texts.join(&format!("\n\n{THEN}\n\n")), &shown.notes);
-            if goes_on {
-                text = format!("{text}\n\n{words}");
-            }
-            turn = Some(Turn::user_with_media(text, shown.media.into_iter().map(|(m, _)| m).collect()));
+/// What a model that only makes images gets for the first of [`Asks::now`]. `goes_on`: the system says to go on with
+/// what was cut.
+async fn next_plan(core: &Core, st: &ChatState, ctx: &AgentCtx, words: &str, routes: &Routes, goes_on: bool) -> Plan {
+    let Some(&i) = st.asks.now.first() else { return Plan::new(None, true) };
+    let chain = st.asks.chain(i);
+    let own = chain.iter().rposition(|&j| st.asks.list[j].has_picture());
+    let mut plan = Plan::new(Some(i), own.is_none());
+    // The requests it is made of: from the last one with a picture, else from the first one the conversation does not
+    // have whole any more (that goes along up to there). None: it goes as it came.
+    let last = chain.len() - 1;
+    let first = own.unwrap_or_else(|| {
+        let cur = st.transcript.iter().rposition(compaction::starts_exchange).unwrap_or(0);
+        let native = |a: &mlc_protocol::Attachment| routes.for_kind(input_kind(&a.mime, &a.name)) == Route::Native;
+        let known = |t: &str| find_request(&st.transcript[..cur], t).is_some();
+        chain.iter().position(|&j| (j != i || goes_on) && st.asks.lost(j, native, known)).unwrap_or(last)
+    });
+    let parts = if goes_on || first < last { &chain[first..] } else { &[] };
+    let mut turn = st.transcript.iter().rfind(|t| compaction::starts_exchange(t)).cloned();
+    if !parts.is_empty() {
+        let texts: Vec<&str> = parts.iter().map(|&j| st.asks.list[j].text.trim()).filter(|t| !t.is_empty()).collect();
+        let files: Vec<_> = parts.iter().flat_map(|&j| st.asks.list[j].files.iter().cloned()).collect();
+        let shown = perceive::attachments_for_turn(&*core.env, ctx, &files, routes, false, perceive::room_left(&[])).await;
+        let mut text = perceive::with_notes(texts.join(&format!("\n\n{THEN}\n\n")), &shown.notes);
+        if goes_on {
+            text = format!("{text}\n\n{words}");
         }
-        if own.is_none() {
-            plan.upto = goes_on.then(|| st.asks.list[i].text.clone());
-            if let Some(t) = &mut turn
-                && routes.image == Route::Native
-            {
-                add_pictures(core, ctx, st.asks.pictures_for(i), t).await;
-            }
+        turn = Some(Turn::user_with_media(text, shown.media.into_iter().map(|(m, _)| m).collect()));
+    }
+    if own.is_none() {
+        plan.upto = parts.first().map(|&j| st.asks.list[j].text.clone());
+        if let Some(t) = &mut turn
+            && routes.image == Route::Native
+        {
+            add_pictures(core, ctx, st.asks.pictures_for(i), t).await;
         }
-        plan.turn = turn;
-        plans.push_back(plan);
     }
-    if plans.is_empty() {
-        plans.push_back(Plan::new(None, true));
-    }
-    plans
+    plan.turn = turn;
+    plan
 }
 
 /// Put the pictures a request is about into its turn, each named in the text, as many as one request can carry.
@@ -417,7 +460,8 @@ pub(crate) async fn inputs_dropped(core: &Core, st: &mut ChatState, inputs: &Vec
     let ctx = core.ctx();
     if !st.loaded {
         let room = core.env.history(&ctx, ctx.room, core.opts.history_limit).await.unwrap_or_default();
-        st.asks = asks::load(core, &ctx, &room, &inputs.iter().filter_map(|i| i.message).collect::<Vec<_>>()).await;
+        st.recall(core).await;
+        st.asks = asks::load(core, &ctx, &room, st.left.as_mut().and_then(Option::take), &inputs.iter().filter_map(|i| i.message).collect::<Vec<_>>()).await;
     }
     for i in inputs {
         st.asks.dropped(i, &ctx);
@@ -426,6 +470,17 @@ pub(crate) async fn inputs_dropped(core: &Core, st: &mut ChatState, inputs: &Vec
 }
 
 pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, cancel: CancelToken, queued: &[MessageId]) {
+    st.answered.clear();
+    let mut follows = false;
+    while answer(core, st, &input, &cancel, queued, follows).await {
+        follows = true;
+    }
+}
+
+/// One answer (a message) to `input`. When a model that only makes images goes on with several requests that were cut
+/// together, each has its own: `true` says that another one `follows`, chosen now, since it may be about the picture
+/// that was just made.
+async fn answer(core: &Core, st: &mut ChatState, input: &UserInput, cancel: &CancelToken, queued: &[MessageId], follows: bool) -> bool {
     let ctx0 = core.ctx();
     let window = st.window(core).await;
     // What the daemon resolved for this turn (guardrail preset, speed, compaction, ...), once. A threshold set
@@ -446,18 +501,24 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         st.loaded = true;
         let room = match compaction::restore(core, st, &ctx0).await {
             Some(msgs) => msgs,
-            None => load_history(core, st, &ctx0, &input, queued, &eff).await,
+            None => load_history(core, st, &ctx0, input, queued, &eff).await,
         };
         let own_turn: Vec<MessageId> = queued.iter().copied().chain(input.message).collect();
-        st.asks = asks::load(core, &ctx0, &room, &own_turn).await;
+        st.asks = asks::load(core, &ctx0, &room, st.left.as_mut().and_then(Option::take), &own_turn).await;
     }
     let images_only = only_makes_images(&eff);
     st.asks.images_only = images_only;
     st.asks.reopens = !eff.capabilities.as_ref().is_some_and(|c| c.no_tools());
-    st.asks.forget_deleted(core, &ctx0).await;
     let words = input.turn_text(ctx0.agent, ctx0.room);
-    let goes_on = st.asks.begin(&input, words.clone());
-    core.env.save_requests(&ctx0, st.asks.stored()).await;
+    let mut goes_on = follows;
+    if !follows {
+        st.asks.forget_gone(core, &ctx0).await;
+        goes_on = st.asks.begin(input, words.clone());
+        core.env.save_requests(&ctx0, st.asks.stored()).await;
+    }
+    if goes_on && let Some(asked) = st.asks.answering() {
+        *core.shared.input.lock() = Some(asked);
+    }
     let mut w = MessageWriter::create(core.env.clone(), &ctx0);
     *core.shared.current.lock() = Some(w.id());
     core.set_state(AgentState::Thinking);
@@ -481,17 +542,18 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
     }
 
-    let turn = user_turn(core, st, &mut w, &ctx0, &input, words.clone(), &routes, goes_on, &cancel).await;
-    st.transcript.push(turn);
-    let mut plans = VecDeque::new();
+    if !follows {
+        let turn = user_turn(core, st, &mut w, &ctx0, input, words.clone(), &routes, goes_on, cancel).await;
+        st.transcript.push(turn);
+    }
+    let mut plan = None;
     if images_only {
+        let done_turns = st.transcript.len() - 1 - st.transcript.iter().rposition(compaction::starts_exchange).unwrap_or(0);
         tokio::select! {
-            p = image_plans(core, st, &ctx0, &words, &routes, goes_on) => plans = p,
+            p = next_plan(core, st, &ctx0, &words, &routes, goes_on) => plan = Some(Plan { done_turns, ..p }),
             _ = cancel.cancelled() => {}
         }
     }
-    // Where the parts of the running request's answer start in the message.
-    let mut answer_from = w.msg.parts.len();
 
     let tools = guard::tools_for(&eff, agent_tool_defs_for(&*core.env, &ctx0, false));
     let role = if coordinator { Some(core.env.coordinator_prompt(&ctx0).await) } else { None };
@@ -533,13 +595,15 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     // The steps are used up, and the model did not say that it was done.
     let mut out_of_steps = false;
     let mut refused = false;
+    // The model was asked something.
+    let mut asked = false;
 
     'steps: loop {
         if cancel.is_cancelled() {
             outcome = Outcome::Cancelled;
             break;
         }
-        if images_only && goes_on && st.asks.now.is_empty() && !st.asks.list.is_empty() {
+        if images_only && goes_on && st.asks.now.is_empty() {
             // Asked to go on, an image model would make another picture.
             use mlc_protocol::usage::NOTHING_LEFT_ANSWER;
             w.text(NOTHING_LEFT_ANSWER);
@@ -564,7 +628,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         // Compaction at the threshold (a share of the window, at most `compaction::WORKING_SET_CAP`): old tool outputs
         // are trimmed first (no model call); the older part is summarized only when that does not leave room.
         // A request that goes alone has nothing older to make smaller.
-        let alone = plans.front().is_some_and(|p: &Plan| !p.talk);
+        let alone = plan.as_ref().is_some_and(|p| !p.talk);
         let est = estimate_tokens(&system) as u64 + compaction::estimate_turns(&st.transcript) + tools_tokens;
         if !alone && compaction::due(&eff, est, st.last_prompt_tokens, window) {
             let saved = compaction::trim_tool_results(&mut st.transcript, &eff);
@@ -572,14 +636,14 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             let prompt = est.max(st.last_prompt_tokens);
             st.last_prompt_tokens = st.last_prompt_tokens.saturating_sub(saved);
             if compaction::needs_summary(&eff, prompt, saved, window)
-                && let Err(()) = compaction::compact(core, st, &mut w, window, &cancel, &eff).await {
+                && let Err(()) = compaction::compact(core, st, &mut w, window, cancel, &eff).await {
                     outcome = Outcome::Cancelled;
                     break;
                 }
         }
 
-        let turns = match plans.front() {
-            Some(p) => p.turns(&st.transcript),
+        let turns = match &plan {
+            Some(p) => p.turns(&st.transcript, &st.answered),
             None => st.transcript.clone(),
         };
         let req = ChatRequest {
@@ -592,6 +656,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             session_key: session_key.clone(),
             extras: mlc_llm::ChatExtras { speed: eff.speed, key: eff.key.clone(), route: eff.route.clone(), cache: true },
         };
+        if !asked && !goes_on {
+            st.asks.hold_over();
+        }
+        asked = true;
         let started = tokio::select! {
             r = st.backend.stream(req) => r,
             _ = cancel.cancelled() => { outcome = Outcome::Cancelled; break; }
@@ -612,7 +680,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             }
             Err(LlmError::RateLimited { retry_after_ms, .. }) if rate_retries < RATE_RETRIES => {
                 rate_retries += 1;
-                if !rate_wait(rate_retries, retry_after_ms, &cancel).await {
+                if !rate_wait(rate_retries, retry_after_ms, cancel).await {
                     outcome = Outcome::Cancelled;
                     break;
                 }
@@ -724,7 +792,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         {
             // Refused before anything arrived: wait as the provider asked and ask again.
             rate_retries += 1;
-            if !rate_wait(rate_retries, *retry_after_ms, &cancel).await {
+            if !rate_wait(rate_retries, *retry_after_ms, cancel).await {
                 outcome = Outcome::Cancelled;
                 break;
             }
@@ -769,26 +837,17 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                 break;
             }
         }
+        if calls.is_empty() && !content.is_empty() && let Some(i) = plan.as_ref().and_then(|p| p.ask) {
+            st.answered.push(Answered { text: st.asks.list[i].text.clone(), answer: Turn { role: Role::Assistant, content: content.clone() } });
+        }
         if !content.is_empty() {
             match st.transcript.last_mut() {
-                // The answers to two requests of one turn.
+                // The answers to two requests that were cut together.
                 Some(t) if t.role == Role::Assistant => t.content.extend(content),
                 _ => st.transcript.push(Turn { role: Role::Assistant, content }),
             }
         }
         if calls.is_empty() {
-            // The next of the requests a restart cut, each on its own.
-            if plans.len() > 1
-                && let Some(p) = plans.pop_front()
-            {
-                if let Some(i) = p.ask {
-                    st.asks.end(i, w.id(), pictures_in(&w.msg.parts[answer_from..]), true);
-                }
-                answer_from = w.msg.parts.len();
-                let cur = st.transcript.iter().rposition(compaction::starts_exchange).unwrap_or(0);
-                plans[0].done_turns = st.transcript.len() - cur - 1;
-                continue;
-            }
             break;
         }
 
@@ -950,39 +1009,52 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     }
 
     let finished = matches!(outcome, Outcome::Done) && !out_of_steps;
-    let mut pictures = pictures_in(&w.msg.parts[answer_from..]);
-    // A plan's request was the only one of its answer; else the turn was for all of them, the last one last.
-    let running = plans.front().map_or_else(|| st.asks.now.clone(), |p| p.ask.into_iter().collect());
+    let failed = matches!(outcome, Outcome::Failed(_));
+    let mut pictures: Vec<mlc_protocol::Attachment> = asks::files_of(&w.msg.parts).filter(|a| asks::is_image(a)).cloned().collect();
+    if matches!(outcome, Outcome::Held) && !asked && !goes_on {
+        st.asks.set_back();
+    }
+    // A plan is for one request; else the turn was for all of them, the last one last.
+    let running = plan.as_ref().and_then(|p| p.ask).map_or_else(|| st.asks.now.clone(), |i| vec![i]);
     for &i in running.iter().rev() {
         if refused {
             st.asks.refused(i);
         }
         st.asks.end(i, w.id(), std::mem::take(&mut pictures), finished);
+        if failed && plan.is_some() {
+            st.asks.failed(i);
+        }
     }
-    core.env.save_requests(&ctx0, st.asks.stored()).await;
 
     if !matches!(outcome, Outcome::Cancelled) && core.opts.auto_commit {
         auto_commit(core, &mut w, &input.text).await;
     }
     // After the turn: mask old tool results, persist the rolling summary, and report what the agent did.
-    let failed = matches!(outcome, Outcome::Failed(_));
     compaction::end_of_turn(core, st, &eff).await;
     let mut stats = guard::take_stats(&mut st.guard, failed);
     stats.compactions = st.compaction.this_turn;
     stats.saved_tokens = compaction::saved(&st.compaction);
     core.env.record_stats(&ctx0, stats).await;
+    let mut more = false;
+    if matches!(outcome, Outcome::Held | Outcome::Cancelled) || cancel.is_cancelled() {
+        st.asks.cut();
+    } else if images_only && goes_on {
+        st.asks.forget_gone(core, &ctx0).await;
+        st.asks.go_on();
+        more = !st.asks.now.is_empty();
+    }
+    // With the end of the message: a crash before it asks for this one again, one after it does not.
+    core.env.save_requests(&ctx0, st.asks.stored()).await;
     // Before the turn ends, so the hold is in place when the agent goes idle.
     if let Some(req) = held {
         core.env.limit_reached(&ctx0, req).await;
     }
-    finish_turn(core, &mut w, usage, outcome);
+    finish_turn(core, &mut w, usage, outcome, more);
     if let Some(summary) = finish {
         *core.shared.finish.lock() = Some(summary);
     }
+    more
 }
-
-/// The pictures among the parts of an answer.
-fn pictures_in(parts: &[Part]) -> Vec<mlc_protocol::Attachment> { asks::files_of(parts).filter(|a| asks::is_image(a)).cloned().collect() }
 
 /// The turn of the incoming message: its text, a note per attachment (with its handle), and the files the model
 /// reads itself, then those of a request that goes on with it. Helpers look at the others at the same time; a chip
@@ -990,12 +1062,17 @@ fn pictures_in(parts: &[Part]) -> Vec<mlc_protocol::Attachment> { asks::files_of
 #[allow(clippy::too_many_arguments)]
 async fn user_turn(core: &Core, st: &mut ChatState, w: &mut MessageWriter, ctx: &AgentCtx, input: &UserInput, mut text: String, routes: &Routes, goes_on: bool, cancel: &CancelToken) -> Turn {
     let mut files = input.attachments.clone();
-    // (What a model that only makes images gets again is chosen in [`image_plans`].)
+    // (What a model that only makes images gets again is chosen in [`next_plan`].)
     if !st.asks.images_only {
         let known = |t: &str| find_request(&st.transcript, t).is_some();
+        let lost = st.asks.words_again(goes_on, known);
         if goes_on {
-            for a in st.asks.now.iter().map(|&i| &st.asks.list[i]).filter(|a| !a.text.trim().is_empty() && !known(&a.text)) {
-                text.push_str(&format!("\n\n{WORDS}\n{}", a.text));
+            for words in &lost {
+                text.push_str(&format!("\n\n{WORDS}\n{words}"));
+            }
+        } else {
+            for words in lost.iter().rev() {
+                text = format!("{words}\n\n{THEN}\n\n{text}");
             }
         }
         let native = |a: &mlc_protocol::Attachment| routes.for_kind(input_kind(&a.mime, &a.name)) == Route::Native;
@@ -1064,7 +1141,10 @@ fn not_offered(eff: &EffectiveTuning, name: &str, tools: &[ToolDef]) -> String {
     }
 }
 
-pub(crate) fn finish_turn_status(core: &Core, w: &mut MessageWriter, usage: Usage, status: MessageStatus) {
+pub(crate) fn finish_turn_status(core: &Core, w: &mut MessageWriter, usage: Usage, status: MessageStatus) { finish_message(core, w, usage, status, false) }
+
+/// `more`: only this message ends, the agent goes on with another one.
+fn finish_message(core: &Core, w: &mut MessageWriter, usage: Usage, status: MessageStatus, more: bool) {
     if usage.input_tokens + usage.output_tokens > 0 {
         w.push(Part::Usage { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, cached_tokens: usage.cached_tokens });
         core.add_usage(usage.input_tokens, usage.output_tokens);
@@ -1073,11 +1153,15 @@ pub(crate) fn finish_turn_status(core: &Core, w: &mut MessageWriter, usage: Usag
         MessageStatus::Failed { error } => AgentState::Failed { error: error.clone() },
         _ => AgentState::Idle,
     };
-    core.shared.begun.store(false, std::sync::atomic::Ordering::SeqCst);
+    if !more {
+        core.shared.begun.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     // Update the snapshot first so observers of `MessageFinished` see the final state.
     let info = {
         let mut info = core.shared.info.lock();
-        info.state = state;
+        if !more {
+            info.state = state;
+        }
         info.clone()
     };
     *core.shared.current.lock() = None;
@@ -1086,13 +1170,13 @@ pub(crate) fn finish_turn_status(core: &Core, w: &mut MessageWriter, usage: Usag
     core.env.emit(mlc_protocol::Event::AgentUpserted(info));
 }
 
-fn finish_turn(core: &Core, w: &mut MessageWriter, usage: Usage, outcome: Outcome) {
+fn finish_turn(core: &Core, w: &mut MessageWriter, usage: Usage, outcome: Outcome, more: bool) {
     let status = match outcome {
         Outcome::Done | Outcome::Waiting | Outcome::Held => MessageStatus::Complete,
         Outcome::Cancelled => MessageStatus::Cancelled,
         Outcome::Failed(error) => MessageStatus::Failed { error },
     };
-    finish_turn_status(core, w, usage, status);
+    finish_message(core, w, usage, status, more);
 }
 
 /// Commit leftover changes after a turn and show a `Part::Commit`.
@@ -1210,14 +1294,10 @@ pub(crate) fn message_turns(m: &Message, continued: bool, me: AgentId, coordinat
 }
 
 /// The files of a message in a reloaded conversation: a note with each handle; the files themselves are not sent again.
+/// Those another agent sent (`send_files`): where they are.
 fn attachment_notes(m: &Message, coordinator: bool) -> Vec<String> {
-    m.parts
-        .iter()
-        .filter_map(|p| match p {
-            Part::Attachment { attachment } => Some(perceive::history_note(attachment, coordinator)),
-            _ => None,
-        })
-        .collect()
+    let sent = m.parts.iter().filter_map(|p| if let Part::FilesSent { sent } = p { Some(sent.note()) } else { None });
+    sent.chain(m.parts.iter().flat_map(Part::files).map(|a| perceive::history_note(a, coordinator))).collect()
 }
 
 fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {

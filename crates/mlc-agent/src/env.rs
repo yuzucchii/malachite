@@ -403,6 +403,8 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn load_waiting(&self, _ctx: &AgentCtx) -> Option<String> { None }
     /// Was this message deleted? (Its files are then not sent again.) Default: no.
     async fn message_deleted(&self, _ctx: &AgentCtx, _message: MessageId) -> bool { false }
+    /// Was whoever sent the request `message` told that it is not done? (Then nothing goes on with it.) Default: no.
+    async fn request_withdrawn(&self, _ctx: &AgentCtx, _message: MessageId) -> bool { false }
 
     /// Is the file `rel` (relative to the working copy) one no commit records, because the project ignores it? What an
     /// agent writes there reaches nobody. Default: no.
@@ -647,6 +649,9 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// Before a permission card is shown: is this signature denied or already pending? (Anti-loop, section 7.)
     async fn peek_permission(&self, _ctx: &AgentCtx, _signature: &str) -> PermissionPeek { PermissionPeek::Fresh }
 
+    /// `send_files`: copy files and folders into the inbox of another agent of the project and tell it. Answers the line
+    /// for the sender's chat in `ToolReply::parts`.
+    async fn send_files(&self, _ctx: &AgentCtx, _req: mlc_protocol::SendFilesInput) -> Result<ToolReply> { Ok(ToolReply::error("sending files is not available here")) }
     /// `send_media`: validate (inside the working copy, not a secret, size cap), sniff and store the file; answers
     /// the attachment in `ToolReply::attachments`. Does not post a message.
     async fn send_media(&self, _ctx: &AgentCtx, _req: SendMediaInput) -> Result<ToolReply> { Ok(ToolReply::error("media is not available here")) }

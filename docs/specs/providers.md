@@ -406,18 +406,25 @@ request; `spawn_agent` takes the same `files`, `save_as`, `variants`, `wait` and
   `media::store_workspace_file` (`send_media`'s reader: no `..`, no `.git`, no links, no missing files; the tool
   normalises absolute paths inside the workspace and refuses `attachment:` handles and folders before anything is
   sent). A child that was turned off is brought back online first. Refused, each with its own sentence and nothing
-  posted: not the caller's child, unknown, fired, empty text, more than 8 files, variants outside 1–4, a bad
+  posted: not the caller's child (`send_files` reaches any agent of the project), unknown, fired, empty text, more than 8 files, variants outside 1–4, a bad
   `save_as`, and `save_as` / `variants` / `remove_background` to a child that does not make images.
 * **Reuse.** A second `spawn_agent` on the same image model with no new `name` becomes the next request to the
   parent's live, unfired image child instead of a new child. The first task of a new image child goes through the
   same request path ("Task from @parent: ...").
-* **Ledger.** Per image child, an in-memory queue; the request number is stored across restarts. Requests and their
+* **Ledger.** Per image child, a queue stored with every change (`spawn.requests.<child>`). Requests and their
   versions go to the child one at a time; an answer is matched to the request in hand when it is created. A child
   that fails, is turned off or fired before answering ends that request with a report. Turning the child off or
   stopping it while a version is in hand gives up the rest of that request and everything queued behind it ("the
   other N versions were not made"), and the child stays off; a model error fails only that version. A child paused at
   a limit goes on with the version in hand by itself, and that answer is the one reported; a parent that waits is told
-  at once when the pause is longer than 5 minutes. The ledger is in memory: a restart ends pending waits.
+  at once when the pause is longer than 5 minutes. Cancelling that pause ends the version in hand, also one that only
+  waited for the limit, and the next request goes on. Clearing the child's conversation gives up the request in hand
+  and those behind it. When a child is turned off while an answer is saved or cut out, that answer counts and no further
+  version is made. A request reported as given up is taken back from the child: it is not drawn when a limit resets or
+  the child comes back. After a restart the requests go on; only the waits are over, so their reports come as messages.
+  A child with an open request keeps its place under `agents.max_online`, also while it waits for a limit. What was due
+  while mlcd was quiesced goes on at `Resume`. A child in error gets the next request without being started again. A
+  request that can never be handed over (its message was deleted, the child's queue at a limit is full) is reported.
 * **What the child sees.** The files of this request only; with none, the last picture it made for the parent, all
   versions of it when there were several (skills.md §11). Attach every reference that matters.
 * **Names.** Results go to `save_as` or `generated/<child>/<NNN>[-vK].<ext>` (NNN the request number). The extension
@@ -435,7 +442,7 @@ request; `spawn_agent` takes the same `files`, `save_as`, `variants`, `wait` and
   it). Each file is one line: path, mime, W×H, transparent or not (`media::image_facts`: PNG alpha or `tRNS`, JPEG
   SOF), size. The tool shows up to 4 saved images inline to a parent that sees images (`ToolRun` media), otherwise it
   says to `read_file` them, and ends with "Pick one by copying it to its final name. To change one, ask_child again
-  with it in files."
+  with it in files." An answer in words instead of a picture is quoted ("It said: …"), waited for or not.
 * **Wake limits.** A report that answers the parent's own waited request never counts. Reports to requests the
   parent did not wait for skip the general forward limit but have their own: 10 wakes per child and parent in 10
   minutes; past that they are posted with "(Not passed on to @x ...)" and do not wake it.

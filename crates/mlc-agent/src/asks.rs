@@ -1,9 +1,15 @@
 //! What a chat agent was asked and what became of it (docs/specs/skills.md section 11). A file goes to the model with
-//! the request it came with and is a note after that turn ([`crate::compaction::stub_old_media`]). Two things need more
+//! the request it came with and is a note after that turn ([`crate::compaction::stub_old_media`]). Some things need more
 //! than that, and are decided here for every way a turn can end or be cut, live and after a restart:
 //!
 //! * A request that was not finished (paused by a limit, a dropped connection, stopped, failed, cut by a restart)
 //!   brings its own files again when it goes on ([`Asks::files_again`], [`Asks::chain`]).
+//! * A request that a hold refused before the model saw it waits behind the one the hold stopped, and both are done
+//!   when it ends ([`Asks::set_back`]). A model that only makes images does them one after the other, each with an
+//!   answer (a message) of its own ([`Asks::go_on`]): whoever asked gets what was made for it, and one that fails takes
+//!   no other with it.
+//! * A request that nobody waits for any more (its message was deleted, or whoever asked was told that it is not done)
+//!   is not gone on with ([`Asks::forget_gone`]).
 //! * A model that only makes images gets the picture that a request without one is about ([`Asks::pictures_for`]).
 //!
 //! The list is stored through `AgentEnv::save_requests` when a turn begins and ends, so it survives a crash; without a
@@ -19,7 +25,7 @@ use mlc_protocol::usage::is_continue_notice;
 use mlc_protocol::{mention, Attachment, Author, Message, MessageId, MessageStatus, Part};
 use serde::{Deserialize, Serialize};
 
-/// Requests remembered; older ones are long answered.
+/// Requests remembered, besides those that wait; older ones are long answered.
 const KEEP: usize = 40;
 
 pub(crate) fn is_image(a: &Attachment) -> bool { input_kind(&a.mime, &a.name) == InputKind::Image }
@@ -44,8 +50,14 @@ pub(crate) struct Ask {
     version: Option<(u8, u8)>,
     /// A turn took it.
     started: bool,
-    /// The agent was stopped before a turn took it, and it was not finished since.
+    /// The agent was stopped before a turn took it, or a hold refused that turn, and it was not finished since.
     dropped: bool,
+    /// It is `dropped` for a hold: it goes on with what the hold cut, or not at all ([`Asks::hold_over`]).
+    #[serde(default)]
+    held: bool,
+    /// The agent goes on with it: now, or right after the ones before it. A crash between two of them shows here alone.
+    #[serde(default)]
+    going: bool,
     done: bool,
     /// The model would not have it.
     #[serde(default)]
@@ -58,7 +70,7 @@ pub(crate) struct Ask {
 impl Ask {
     fn new(message: Option<MessageId>, author: Author, text: String, files: Vec<Attachment>) -> Ask {
         let version = version_in(&text);
-        Ask { message, author, text, files, made: vec![], version, started: false, dropped: false, done: false, refused: false, live: false }
+        Ask { message, author, text, files, made: vec![], version, started: false, dropped: false, held: false, going: false, done: false, refused: false, live: false }
     }
     /// An input that no turn has taken. None for a "go on" of the system: it asks for nothing itself.
     pub fn untaken(input: &UserInput, ctx: &AgentCtx) -> Option<Ask> {
@@ -72,7 +84,7 @@ impl Ask {
     pub fn has_picture(&self) -> bool { self.files.iter().any(is_image) }
     fn finish(&mut self) {
         self.done = true;
-        self.dropped = false;
+        (self.dropped, self.going) = (false, false);
         self.text.clear();
         // Kept while no picture was made of it: it is still the one being worked on.
         if self.made.is_empty() { self.files.retain(is_image) } else { self.files.clear() }
@@ -99,8 +111,10 @@ pub(crate) struct Pictures {
 #[derive(Debug, Default)]
 pub(crate) struct Asks {
     pub list: Vec<Ask>,
-    /// Those the running turn is for.
+    /// Those the running turn is for. A model that only makes images is asked for the first one; the others follow.
     pub now: Vec<usize>,
+    /// Those that were cut together with `now` and have had their answer.
+    through: Vec<usize>,
     /// The model only makes images: a request that has its picture is finished, however the turn ended.
     pub images_only: bool,
     /// The model has tools: it can open a file again itself.
@@ -116,8 +130,12 @@ impl Asks {
     fn push(&mut self, a: Ask) -> usize {
         // Handed over again: it is one request.
         self.list.retain(|b| b.message.is_none() || b.message != a.message || !b.made.is_empty());
-        let old = (self.list.len() + 1).saturating_sub(KEEP);
-        self.list.drain(..old);
+        let mut old = (self.list.iter().filter(|a| !a.dropped).count() + 1).saturating_sub(KEEP);
+        self.list.retain(|a| {
+            let keep = a.dropped || old == 0;
+            old -= usize::from(!keep);
+            keep
+        });
         self.list.push(a);
         self.list.len() - 1
     }
@@ -125,29 +143,77 @@ impl Asks {
     /// A turn begins on `input`, whose words are `text`. `true`: the system tells the agent to go on with what was cut.
     pub fn begin(&mut self, input: &UserInput, text: String) -> bool {
         let goes_on = input.author == Author::System && is_continue_notice(&input.text);
-        self.now = if goes_on {
-            self.cut_short()
+        self.through.clear();
+        if goes_on {
+            self.now = self.cut_short();
         } else {
+            self.list.iter_mut().for_each(|a| a.going = false);
             let mut a = Ask::new(input.message, input.author, text, input.attachments.clone());
             (a.live, a.started) = (true, true);
-            vec![self.push(a)]
-        };
-        for &i in &self.now {
-            // It waits until it is finished: the turn may be cut again before it comes to it.
-            self.list[i].dropped = !self.list[i].started;
+            self.now = vec![self.push(a)];
         }
+        for &i in &self.now {
+            let a = &mut self.list[i];
+            a.going = goes_on;
+            // It waits until it is finished: the turn may be cut again before it comes to it.
+            a.dropped |= !a.started;
+        }
+        self.go_on();
         goes_on
     }
 
-    /// The last request a turn took, when it was not finished, and those that waited when the agent was stopped.
+    /// A model that only makes images begins with the first of [`Asks::now`].
+    pub fn go_on(&mut self) {
+        if let Some(&i) = self.now.first().filter(|_| self.images_only) {
+            self.list[i].started = true;
+        }
+    }
+
+    /// The message of the request the running turn answers, when it is one alone.
+    pub fn answering(&self) -> Option<MessageId> { self.now.first().filter(|_| self.images_only).and_then(|&i| self.list[i].message) }
+
+    /// What the agent goes on with, oldest first: what it was going on with when it was cut, else the last request a
+    /// turn took, when it was not finished; and those that waited when the agent was stopped.
     fn cut_short(&self) -> Vec<usize> {
-        let last = self.list.iter().rposition(|a| a.started).filter(|&i| !self.finished(i));
-        let mut now: Vec<usize> = last.into_iter().chain((0..self.list.len()).filter(|&i| self.list[i].dropped && !self.finished(i))).collect();
+        let going = |i: usize| self.list[i].going && !self.finished(i);
+        let last = if (0..self.list.len()).any(going) { None } else { self.list.iter().rposition(|a| a.started).filter(|&i| !self.finished(i)) };
+        let mut now: Vec<usize> = (0..self.list.len()).filter(|&i| Some(i) == last || going(i) || (self.list[i].dropped && !self.finished(i))).collect();
         if now.is_empty() {
             // Read from the room: nothing says that a turn took the last one.
             now.extend(self.list.len().checked_sub(1).filter(|&i| !self.list[i].started && !self.finished(i)));
         }
         now
+    }
+
+    /// A hold ended the turn before the model was asked: its request waits behind the one the hold cut, as if no turn
+    /// had taken it.
+    pub fn set_back(&mut self) {
+        for i in std::mem::take(&mut self.now) {
+            let a = &mut self.list[i];
+            (a.started, a.dropped, a.held) = (false, true, true);
+        }
+    }
+
+    /// A new request reached the model, so no hold is left. What one had set back was not gone on with (the owner ended
+    /// the hold without it): it stays unfinished like a request that was stopped, for its author to come back to.
+    pub fn hold_over(&mut self) {
+        for a in self.list.iter_mut().filter(|a| a.held && !a.done) {
+            (a.started, a.dropped, a.held) = (true, false, false);
+        }
+    }
+
+    /// The turn was cut in these requests (a hold, a stop): what else waited goes on with them, or not at all.
+    pub fn cut(&mut self) {
+        for i in std::mem::take(&mut self.now).into_iter().chain(std::mem::take(&mut self.through)) {
+            let a = &mut self.list[i];
+            (a.held, a.going) = (a.dropped, false);
+        }
+    }
+
+    /// The turn of request `i` failed: whoever asked says whether it is tried again.
+    pub fn failed(&mut self, i: usize) {
+        let a = &mut self.list[i];
+        (a.started, a.dropped, a.held, a.going) = (true, false, false, false);
     }
 
     /// An input no turn took: the agent is being stopped.
@@ -169,7 +235,8 @@ impl Asks {
     }
 
     /// Request `i` and, before it, the unfinished ones it goes on with (oldest first): its author's own, and for a
-    /// person also the one right before it, whoever asked (they see the room).
+    /// person also the one right before it, whoever asked (they see the room). Not those it was cut together with: each
+    /// of them has its own answer.
     pub fn chain(&self, i: usize) -> Vec<usize> {
         let author = self.list[i].author;
         let mut out = vec![i];
@@ -180,7 +247,7 @@ impl Asks {
             let own = self.list[j].author == author;
             let next = author == Author::Human && out.last() == Some(&(j + 1));
             // One that is only known from the room may never have reached the agent.
-            if (!own && !next) || !(self.list[j].started || self.list[j].dropped) {
+            if (!own && !next) || !(self.list[j].started || self.list[j].dropped) || self.now.contains(&j) || self.through.contains(&j) {
                 continue;
             }
             if self.finished(j) {
@@ -209,6 +276,29 @@ impl Asks {
             }
         }
         out
+    }
+
+    /// The words of the requests that [`Asks::files_again`] brings the files of, oldest first, where the conversation
+    /// does not have them any more.
+    pub fn words_again(&self, goes_on: bool, known: impl Fn(&str) -> bool) -> Vec<&str> {
+        let mut out: Vec<&str> = vec![];
+        for &i in &self.now {
+            for j in self.chain(i).into_iter().filter(|&j| j != i || goes_on) {
+                let text = self.list[j].text.trim();
+                if !text.is_empty() && !out.contains(&text) && !known(text) {
+                    out.push(text);
+                }
+            }
+        }
+        out
+    }
+
+    /// Something of request `j` is not in the conversation: its words, or a file (`native` and `known` as in
+    /// [`Asks::files_again`]).
+    pub fn lost(&self, j: usize, native: impl Fn(&Attachment) -> bool, known: impl Fn(&str) -> bool) -> bool {
+        let a = &self.list[j];
+        let there = known(&a.text);
+        (!there && !a.text.trim().is_empty()) || a.files.iter().any(|f| native(f) || !(a.live && there))
     }
 
     /// The pictures request `i`, which brings none, is about: all of the newest answer that has one, or the author's
@@ -264,9 +354,11 @@ impl Asks {
     pub fn end(&mut self, i: usize, reply: MessageId, pictures: Vec<Attachment>, done: bool) {
         self.now.retain(|&n| n != i);
         let mut over = if done { self.chain(i) } else { vec![] };
+        self.through.push(i);
+        self.list[i].going = false;
         self.list[i].made.extend(pictures.into_iter().map(|file| Made { reply, file }));
         if done {
-            over.extend((0..i).filter(|&j| self.list[j].author == self.list[i].author));
+            over.extend((0..i).filter(|&j| self.list[j].author == self.list[i].author && !self.now.contains(&j)));
         }
         for j in over {
             self.list[j].finish();
@@ -286,20 +378,30 @@ impl Asks {
         }
     }
 
-    /// Forget the requests and pictures whose message the owner deleted.
-    pub async fn forget_deleted(&mut self, core: &Core, ctx: &AgentCtx) {
-        for mut a in std::mem::take(&mut self.list) {
-            if let Some(m) = a.message.filter(|_| !a.done)
-                && core.env.message_deleted(ctx, m).await
-            {
-                continue;
+    /// Forget the requests and pictures whose message the owner deleted, and the requests that were taken back. An
+    /// answered request stays, for the pictures made of it, but without its own files.
+    pub async fn forget_gone(&mut self, core: &Core, ctx: &AgentCtx) {
+        let mut at = vec![None; self.list.len()];
+        for (i, mut a) in std::mem::take(&mut self.list).into_iter().enumerate() {
+            if let Some(m) = a.message.filter(|_| !a.done || !a.files.is_empty()) {
+                let deleted = core.env.message_deleted(ctx, m).await;
+                if !a.done && (deleted || (a.made.is_empty() && core.env.request_withdrawn(ctx, m).await)) {
+                    continue;
+                }
+                if deleted {
+                    a.files.clear();
+                }
             }
             for m in std::mem::take(&mut a.made) {
                 if !core.env.message_deleted(ctx, m.reply).await {
                     a.made.push(m);
                 }
             }
+            at[i] = Some(self.list.len());
             self.list.push(a);
+        }
+        for these in [&mut self.now, &mut self.through] {
+            *these = these.iter().filter_map(|&i| at[i]).collect();
         }
     }
 
@@ -349,6 +451,7 @@ impl Asks {
                 }
             }
             s.end(i, m.id, pictures, done);
+            s.through.clear();
             since = s.list.len();
         }
         s.now.clear();
@@ -356,16 +459,27 @@ impl Asks {
     }
 }
 
+/// `stored` (what `AgentEnv::save_requests` was given) without the requests `withdrawn`: is there something an agent
+/// that makes media would go on with, if it were told to? One that cannot be read may hold anything.
+pub fn has_unfinished(stored: &str, withdrawn: &[MessageId]) -> bool {
+    let Ok(mut list) = serde_json::from_str::<Vec<Ask>>(stored) else { return true };
+    list.retain(|a| a.message.is_none_or(|m| !withdrawn.contains(&m)));
+    !Asks { list, images_only: true, ..Default::default() }.cut_short().is_empty()
+}
+
+/// The process that wrote `stored` ended while the agent went on with requests that were cut together, perhaps between
+/// the answer to one and the beginning of the next.
+pub fn was_going_on(stored: &str) -> bool {
+    serde_json::from_str::<Vec<Ask>>(stored).is_ok_and(|list| list.iter().any(|a| a.going && !a.done && a.made.is_empty()))
+}
+
 pub(crate) fn files_of(parts: &[Part]) -> impl Iterator<Item = &Attachment> {
-    parts.iter().filter_map(|p| match p {
-        Part::Attachment { attachment } => Some(attachment),
-        _ => None,
-    })
+    parts.iter().flat_map(Part::files)
 }
 
 /// The requests as they were stored, else as `room` tells them (the messages the conversation is built from).
-/// `own_turn`: messages that get a turn of their own.
-pub(crate) async fn load(core: &Core, ctx: &AgentCtx, room: &[Message], own_turn: &[MessageId]) -> Asks {
+/// `waiting`: what the process before left waiting ([`waiting`]). `own_turn`: messages that get a turn of their own.
+pub(crate) async fn load(core: &Core, ctx: &AgentCtx, room: &[Message], waiting: Option<String>, own_turn: &[MessageId]) -> Asks {
     let read = |what: &str, stored: String| match serde_json::from_str::<Vec<Ask>>(&stored) {
         Ok(list) => Some(list),
         Err(e) => {
@@ -380,7 +494,7 @@ pub(crate) async fn load(core: &Core, ctx: &AgentCtx, room: &[Message], own_turn
             Asks::from_room(&msgs, ctx, &core.env.notices_taken(ctx).await)
         }
     };
-    if let Some(waiting) = core.env.load_waiting(ctx).await.and_then(|s| read("what waited for it", s)) {
+    if let Some(waiting) = waiting.and_then(|s| read("what waited for it", s)) {
         asks.crashed_with(waiting, own_turn);
     }
     asks

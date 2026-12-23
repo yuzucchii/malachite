@@ -257,6 +257,31 @@ async fn tool(c: &Client, agent: AgentId, name: &str, input: serde_json::Value) 
     }
 }
 
+/// Every kind of agent (`custom:ext` runs a CLI like Claude Code, `custom:chat` the chat loop) takes the next message
+/// after a failed turn, of the owner or of another agent. The cause is still there: it fails again and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_agent_takes_the_next_message_whatever_runs_it() {
+    for provider in ["ext", "chat"] {
+        let env = TestEnv::new();
+        let w = Worker::default();
+        let (daemon, c) = env.start(&w, false).await;
+        let cat = env.category(&c).await;
+        let (a, b) = (spawn_on(&c, cat, "wobbly", provider, provider).await, spawn_on(&c, cat, "friend", "chat", "chat").await);
+        let failures = |msgs: &[Message]| msgs.iter().filter(|m| m.author == Author::Agent(a.id) && matches!(m.status, MessageStatus::Failed { .. })).count();
+        *w.fail.lock() = Some("the model is overloaded with rubbish".into());
+        for n in 1..=2 {
+            c.call(Request::PostMessage { room: a.room, text: format!("try {n}"), attachments: vec![] }).await.unwrap();
+            let said = wait_room(&c, a.room, "the failure", |m| failures(m) == n).await;
+            assert_eq!(notices(&said), Vec::<String>::new(), "{provider}");
+        }
+        *w.fail.lock() = None;
+        tool(&c, b.id, "post_message", serde_json::json!({ "channel": "wobbly", "text": "Are you back?" })).await;
+        wait_room(&c, a.room, "the answer to the other agent", |m| m.last().is_some_and(|m| m.author == Author::Agent(a.id) && m.text() == "ok")).await;
+        assert!(w.sent().last().unwrap().contains("Are you back?"), "{provider}: {:?}", w.sent());
+        daemon.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_goal_nudges_its_idle_agent_until_goal_done() {
     let env = TestEnv::new();

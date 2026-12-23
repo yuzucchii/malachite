@@ -315,6 +315,7 @@ impl ChatWidget {
                     .map(|t| (part_id("copy-msg", msg_id, part_ix), SharedString::from(t)));
                 self.render_attachment(attachment, key, copy, cx)
             }
+            (Part::FilesSent { sent }, _) => sent_files::line(part_id("sent-files", msg_id, part_ix), sent, cx),
             (Part::Decision { decision, title, .. }, _) => {
                 let (decision, title) = (*decision, SharedString::from(title.clone()));
                 self.render_decision_part(decision, title, cx)
