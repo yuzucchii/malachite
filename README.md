@@ -40,4 +40,5 @@ To look at the app without an account and without your data: `malachite --mock`.
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it is built, crate by crate.
 * [docs/DECISIONS.md](docs/DECISIONS.md): what was decided, and why.
 * [docs/ROADMAP.md](docs/ROADMAP.md): what is done and what is open.
+* [docs/README.md](docs/README.md): a list of all documents.
 * [CLAUDE.md](CLAUDE.md): commands and rules for work on the code.

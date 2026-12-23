@@ -67,6 +67,7 @@ they stay when a text changes.
 
 | Document | What it is |
 |---|---|
+| [LINUX.md](LINUX.md) | The daemon side on Linux: what stands in the way, what was tried, and the work in steps |
 | [specs/round3-plan.md](specs/round3-plan.md) | Answers read aloud, a browser for agents, voice calls |
 | [specs/ops-and-memory-views.md](specs/ops-and-memory-views.md) | A panel for calls and costs, a panel for memory; what exists instead |
 

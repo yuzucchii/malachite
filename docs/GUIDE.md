@@ -137,7 +137,8 @@ In the app: *Add project* (cmd-shift-n). The `+` of a project makes agents, chan
 what else can be done with a project, a room or an agent.
 
 How rooms are written in the terminal: `'myproj/#review'` (with quotation marks, because of the `#`),
-`'myproj/tasks/Fix the parser'`, or `@ann` for the room where Ann lives.
+`'myproj/tasks/Fix the parser'`, or `@ann` for the room where Ann lives. When two projects have an `ann`, use her id from
+`mlc agent ls`.
 
 An agent can read all rooms of its own project and none of another. Two things are there from the start:
 
@@ -177,7 +178,7 @@ The mode says what an agent may do without asking you.
 |---|---|---|
 | `read-only` | Reading, searching, commands that change nothing | Before every change |
 | `workspace-write` (the default) | Everything in its own copy: edit files, build, test, install packages | Before anything that acts outside, for example publishing a package or an unknown program. Also before it merges into `main`. |
-| `full-auto` | The above, and what `workspace-write` asks about. It merges into `main` by itself when you asked for the result. | Only when Malachite cannot tell which program would run, or before writing to protected places |
+| `full-auto` | The above, what `workspace-write` asks about, and programs that it built itself. It merges into `main` by itself when you asked for the result. | Only when Malachite cannot tell which program would run, or before writing to protected places |
 
 ```sh
 mlc agent mode @ann full-auto
@@ -242,6 +243,10 @@ result on `main`. Otherwise the agent offers it at the end and waits.
 it. The stop button at the text field ends the turn at once.
 
 **In another room**, name the agent: `@ann look at this`. It answers in its own room.
+
+A message with a name in it goes to that agent alone, also when you write it in somebody else's room. "Send your notes
+to @ann" in Ben's room reaches Ann, not Ben. Write "ann" without the `@`, or name both. In the terminal, `mlc send` says
+who got it.
 
 **An agent that is off gets no message.** `mlc send` says so and ends with exit code 3:
 
@@ -381,8 +386,9 @@ mlc workflow cancel <id>                   # what the agents committed stays on 
 One plan has at most 200 tasks in 20 phases. The budget counts only dollars on API keys, not what a plan such as Claude
 or ChatGPT uses. When the price of a model is not known, the budget cannot stop the workflow. The workflow says so.
 
-You can also start a workflow from your own file: `mlc workflow start plan.json --agent @ann`. If the file has a
-mistake, nothing starts, and the message says what is wrong.
+You can also start a workflow from your own file: `mlc workflow start plan.json --agent @ann`. Ann must be on Pragma. A
+short file to begin with is in [specs/pragma.md](specs/pragma.md#42-starting-what-is-refused-in-this-order). If the file
+has a mistake, nothing starts, and the message says what is wrong.
 
 ## Usage limits and costs
 
@@ -424,6 +430,9 @@ mlc vcs diff myproj agent/ann-dfvm           # the last change on a branch; --st
 mlc search myproj total                      # find a function or type
 mlc grep myproj 'TAX'
 ```
+
+`mlc search` and `mlc grep` look in your project folder. They find merged work only after you have
+[brought it there](#your-project-folder).
 
 Agents commit by themselves at the end of a turn. Text in the app can be selected with the mouse and copied with cmd-c.
 
@@ -501,8 +510,9 @@ mlc merge @ann --agent                                 # leave it to Ann
 mlc merge @ann --abort                                 # give it up
 ```
 
-Exit code 2 means that files still wait for a decision. After a workflow, `mlc merge` lists the branches of its agents
-too. Their finished work is already in the branch of the agent on Pragma, so merge that one.
+Exit code 2 means that the merge is not finished: files wait for a decision, or for `--continue`. After a workflow,
+`mlc merge` lists the branches of its agents too. Their finished work is already in the branch of the agent on Pragma,
+so merge that one.
 
 ## Your project folder
 
@@ -574,7 +584,8 @@ Builds are often the largest part. You choose how much space they may take:
 | `smallest` | A build is deleted when its agent stops. The agent builds again when it goes on. |
 
 A compressed build is restored before the next command that needs it. That takes seconds. Finished results, such as a
-program or an app, are kept at every level. Only a deleted build takes no space.
+program or an app, are kept at every level. Only a deleted build takes no space. A build that takes less than 8 MB, or that
+shares most of its files with others, is not compressed, and one under 1 MB is not listed.
 
 ```sh
 mlc storage builds                                 # what builds take, and what was saved
@@ -582,7 +593,12 @@ mlc storage builds estimate                        # what each level would take 
 mlc storage builds set small
 mlc storage builds set fastest --language rust     # one language; or --project myproj
 mlc storage builds set --limit 20                  # at most 20 GB for all builds; the oldest are deleted first
+mlc storage builds restore @ann                    # bring compressed builds back now; without a name, all of them
 ```
+
+Agents never need the last command: a compressed folder comes back by itself for every agent of the project that uses
+it. You need it to look into such a folder in the Finder or a terminal. It stays there for at least an hour. Run it
+without a name before you go back to an older version of Malachite, because that one cannot read compressed builds.
 
 ### Languages
 

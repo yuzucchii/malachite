@@ -1,7 +1,7 @@
 # Widgets: what they can do, how to build, test and install one
 
 **Built and in use:** the dock with splits, tabs, direction arrows, drag and drop, fullscreen and placement styles; the
-customizable header; saved layouts; 15 native widget kinds, the terminal among them; live widgets from KDL files.
+customizable header; saved layouts; 16 native widget kinds, the terminal among them; live widgets from KDL files.
 
 **Planned, no code yet:** everything in §6 (slim header, smaller minimum sizes, sidebar rail, "tile everything", a real
 PTY terminal, more abilities for KDL widgets) and the iOS Simulator widget (`docs/specs/simulator.md`).
@@ -540,7 +540,8 @@ cargo build -p mlc-ui-app --bin malachite-ui      # the program is $CARGO_TARGET
 ```
 
 2. An agent hands it over with the tool `stage_ui_build {"binary": "<path>", "note": "<what changed, which tests passed>"}`. The file must be an
-   executable Mach-O program inside the working copy or the build folder.
+   executable Mach-O program inside the working copy or the build folder. Agents on the preset Moderate do not have this tool:
+   use Basic or High.
 3. Sub-zero stores it as a candidate, and the UI shows the card "Apply new UI". The same list in a terminal:
 
 ```sh
