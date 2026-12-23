@@ -38,7 +38,7 @@ pub(crate) fn defs() -> Vec<ToolDef> {
                 "max_seconds": {"type": "number", "description": "Audio or video: keep this much from the start."}
             }), &["input", "output"])),
         def("remove_background",
-            "Cut the subject of an image out onto a transparent background (Apple Vision on this Mac) and show the PNG in the chat. Use it instead of regenerating an image to get transparency. Works best on a plain flat light background; for a sheet, use region or subjects=each.",
+            "Cut the subject of an image out onto a transparent background (Apple Vision, so only where Malachite runs on a Mac) and show the PNG in the chat. Use it instead of regenerating an image to get transparency. Works best on a plain flat light background; for a sheet, use region or subjects=each.",
             obj(json!({
                 "input": {"type": "string", "description": "The image in your workspace."},
                 "output": {"type": "string", "description": "Where the PNG goes, e.g. art/fox.png. May be the input when it is a PNG."},

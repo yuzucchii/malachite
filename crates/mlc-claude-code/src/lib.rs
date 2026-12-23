@@ -15,6 +15,7 @@
 
 pub mod backend;
 pub mod bridge;
+mod lines;
 pub mod mcp;
 pub mod oneshot;
 pub mod sandbox;

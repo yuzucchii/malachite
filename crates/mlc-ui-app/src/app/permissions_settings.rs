@@ -1,4 +1,4 @@
-//! Settings → *Permissions* (cmd-8): the commands agents never run, what they are told instead, commands approved
+//! Settings → *Permissions* (cmd-6): the commands agents never run, what they are told instead, commands approved
 //! ahead of time, the read-only rules of `policy.toml` and the approval timeout (docs/specs/autonomy.md §4.4, §5).
 //!
 //! * **Blocked commands**: one row per default group, then the owner's own blocks. A critical row (deleting, killing,
@@ -28,13 +28,13 @@ use mlc_protocol::locks::{self, ApprovalEntry, Block, LockRow, PolicyView};
 use mlc_protocol::tuning::settings::{APPROVALS_TIMEOUT, APPROVALS_TIMEOUT_COMMAND, APPROVALS_TIMEOUT_PLAN, APPROVALS_TIMEOUT_QUESTION};
 use mlc_protocol::tuning::{MIN_TIMEOUT_MINUTES, SUGGESTED_TIMEOUT_MINUTES, TimeoutSetting};
 use mlc_protocol::{CategoryId, PermissionScope, Request, Response};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, InputEvent, ScrollExt as _, Switch, TabItem, Tabs, TabsVariant, TextInput, icons as ic};
+use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, InputEvent, Switch, TabItem, Tabs, TabsVariant, TextInput, icons as ic};
 use mlc_ui_state::{AppStore, StoreEvent, is_unsupported};
 use mlc_ui_theme::ActiveTheme as _;
 use serde_json::Value;
 
 use super::super::MalachiteRoot;
-use super::{PAGE_VERTICAL, ROW_INSET, SECTION_GAP, Settings, glyph, line, page_heading, stack, table};
+use super::{ROW_INSET, SECTION_GAP, Settings, glyph, line, page_heading, page_scroll, stack, table};
 
 /// The suggested timeout as the box shows it.
 fn suggested() -> String { TimeoutSetting::Minutes(SUGGESTED_TIMEOUT_MINUTES).describe() }
@@ -131,14 +131,8 @@ impl MalachiteRoot {
     }
 
     pub(super) fn permissions_view(&self, d: &Settings, inset: f32, cx: &Context<Self>) -> AnyElement {
-        stack()
+        page_scroll("permissions-body", inset, cx)
             .debug_selector(|| "settings-page:permissions".into())
-            .flex_1()
-            .min_h_0()
-            .scroll_y("permissions-body")
-            .px(px(inset))
-            .py(px(PAGE_VERTICAL))
-            .gap(px(SECTION_GAP))
             .child(page_heading("Permissions", "What agents may never run, what they do instead, and what you approve ahead of time.", cx))
             .children(d.permissions.as_ref().map(|p| p.page.clone()))
             .into_any_element()

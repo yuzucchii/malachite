@@ -76,14 +76,14 @@ fn the_toggle_opens_a_terminal_then_goes_back_without_closing_it(cx: &mut TestAp
     assert!(terminals(&root, cx).is_empty(), "no terminal in the default layout");
     let before = cx.update(|_, cx| root.read(cx).dock().read(cx).active_pane());
 
-    cx.simulate_keystrokes("cmd-shift-t");
+    cx.simulate_keystrokes("secondary-shift-t");
     cx.run_until_parked();
     assert_eq!(terminals(&root, cx).len(), 1);
     assert!(terminal_focused(&root, cx), "the new terminal has focus");
     assert!(cx.update(|_, cx| root.read(cx).is_terminal_open()));
 
     // From inside the terminal the toggle goes back to the pane it came from; nothing closes.
-    cx.simulate_keystrokes("cmd-shift-t");
+    cx.simulate_keystrokes("secondary-shift-t");
     cx.run_until_parked();
     assert_eq!(terminals(&root, cx).len(), 1);
     assert!(!terminal_focused(&root, cx));
@@ -106,7 +106,7 @@ fn the_toggle_opens_a_terminal_then_goes_back_without_closing_it(cx: &mut TestAp
 fn several_terminals_can_be_open(cx: &mut TestAppContext) {
     let (root, cx) = open_root(cx);
     cx.update(|window, cx| root.update(cx, |r, cx| r.show_terminal(window, cx)));
-    cx.simulate_keystrokes("cmd-alt-t");
+    cx.simulate_keystrokes("secondary-alt-t");
     cx.run_until_parked();
     cx.update(|window, cx| root.update(cx, |r, cx| r.new_terminal(window, cx)));
     cx.run_until_parked();

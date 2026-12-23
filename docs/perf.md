@@ -1,9 +1,9 @@
 # Performance: what was measured
 
-**What this is:** numbers for the daemon at rest, the socket, the app's store and the chat, and what they led to. **Not measured:** a release
-build, frames on a real window, the dock and the terminal.
+**What this is:** numbers for the daemon at rest, the socket, the app's store and the chat, and what they led to. **Not measured:** frames
+on a real window, the dock and the terminal. The release build is in §6.
 
-The numbers of our own code are from **dev** builds on a busy machine, so they are too high; compare them with each other. The chat's numbers
+The other numbers of our own code are from **dev** builds on a busy machine, so they are too high; compare them with each other. The chat's numbers
 come back with:
 
 ```sh
@@ -93,9 +93,32 @@ looked at), not when the time does.
 
 The model picker draws only the rows in view (`uniform_list`).
 
+Code blocks (`cargo test -p mlc-ui-kit --test perf -- --nocapture`, dev build in Docker, a frame with four blocks of 200 lines):
+
+| Block | One element per line | One text per column (`nowrap`) |
+|---|---|---|
+| Numbered and highlighted | 5.53 ms | 1.89 ms |
+| Diff | 4.49 ms | 1.85 ms |
+| Highlighted, no numbers | 1.91 ms | 1.66 ms (the highlighting is remembered) |
+
+Blocks that wrap still have one element per line.
+
 ## 5. What could still be faster
 
 * A streamed piece still builds the list of all rows again (cheap at 2000 messages, it grows with the room).
 * Every connection's task copies every event, also those it is not subscribed to (`Core::bus` is a `broadcast::Sender<Event>`; an `Arc<Event>` would
   avoid it).
 * The update service resolves its settings from the store on every 5 s tick.
+
+## 6. The release build on Windows (2026-12-23)
+
+The app on the computer, `mlcd` in its container with 11 projects and 11 agents online, nothing to do.
+
+| What | Value |
+|---|---|
+| The window is there | 270 to 320 ms after the start |
+| CPU time of the start | 345 to 420 ms |
+| The app at rest | 0.3 % of a core, about 80 MB private, 37 threads |
+| `mlcd` answers | 0.5 s after the start; it reads the projects for about half a minute after that, at half a core |
+| `mlcd` at rest | below 1 % of a core (0.1 % when nothing changes), 250 MB |
+| Size | app 40 MB, `mlcd` 56 MB |

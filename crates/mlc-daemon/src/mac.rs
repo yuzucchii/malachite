@@ -47,6 +47,7 @@ fn kept<T: Copy>(slot: &Mutex<Option<(Instant, Option<T>)>>, read: impl FnOnce()
 }
 
 /// A number of the kernel (4 or 8 bytes wide).
+#[cfg(target_os = "macos")]
 fn sysctl(name: &std::ffi::CStr) -> Option<u64> {
     let mut buf = [0u8; 8];
     let mut len = buf.len();
@@ -55,6 +56,21 @@ fn sysctl(name: &std::ffi::CStr) -> Option<u64> {
     match (rc, len) {
         (0, 4) => Some(u32::from_ne_bytes(buf[..4].try_into().ok()?).into()),
         (0, 8) => Some(u64::from_ne_bytes(buf)),
+        _ => None,
+    }
+}
+
+/// The same numbers from `/proc/meminfo`.
+#[cfg(not(target_os = "macos"))]
+fn sysctl(name: &std::ffi::CStr) -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |key: &str| info.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+    let (total, free) = (kb("MemTotal:")?, kb("MemAvailable:")?);
+    let level = free * 100 / total.max(1);
+    match name.to_str().ok()? {
+        "hw.memsize" => Some(total * 1024),
+        "kern.memorystatus_level" => Some(level),
+        "kern.memorystatus_vm_pressure_level" => Some(if level < 5 { 2 } else { 1 }),
         _ => None,
     }
 }

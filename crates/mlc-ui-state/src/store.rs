@@ -219,7 +219,8 @@ impl AppStore {
         // Start as `Connecting`: the first item of the event channel is the
         // current connection state, and the transition into `Connected` is what
         // triggers the initial fetch.
-        let state = StoreState::default();
+        let mut state = StoreState::default();
+        state.hide_mock = source.name() == "daemon";
         let interest = Rc::new(InterestTable { counts: RefCell::default(), released });
         AppStore { source, state, outbox: Default::default(), caps: Default::default(), interest, _events: events, _releases: releases }
     }

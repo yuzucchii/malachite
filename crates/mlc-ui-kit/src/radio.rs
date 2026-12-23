@@ -54,7 +54,7 @@ impl RenderOnce for Radio {
         let c = &t.colors;
         let selected = self.selected;
         let on_select = self.on_select.filter(|_| !self.disabled);
-        let (hover, accent, ring_off, text, muted) = (c.hover, c.accent, c.text_muted, c.text, c.text_muted);
+        let (hover, accent, focus, ring_off, text, muted) = (c.hover, c.accent, c.focus, c.text_muted, c.text, c.text_muted);
         div()
             .id(self.id)
             .role(gpui::Role::RadioButton)
@@ -75,7 +75,7 @@ impl RenderOnce for Radio {
                     .px(px(6.))
                     .py(px(3.))
                     .cursor_pointer()
-                    .focus_visible(|s| s.shadow(focus_ring(accent)))
+                    .focus_visible(|s| s.shadow(focus_ring(focus)))
                     .hover(move |s| s.bg(hover))
             })
             .child(

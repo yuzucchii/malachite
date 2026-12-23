@@ -382,7 +382,7 @@ fn keyboard_and_menus(cx: &mut TestAppContext) {
     }
     assert!(explorer.read_with(cx, |e, _| e.preview.is_none()));
     // Cmd-F opens the search; Escape closes it.
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     assert!(explorer.read_with(cx, |e, _| e.searching));
     cx.simulate_keystrokes("p r i s m a");
     assert!(paths(&explorer, cx).iter().all(|p| p.contains("prisma")));

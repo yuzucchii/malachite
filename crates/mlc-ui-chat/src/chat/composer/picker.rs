@@ -1157,7 +1157,7 @@ impl ChatWidget {
                 .w(px(36.))
                 .h(px(36.))
                 .aria_selected(favorites_only)
-                .when(favorites_only, |d| d.bg(c.accent_subtle).text_color(c.accent))
+                .when(favorites_only, |d| d.bg(c.accent_subtle).text_color(c.text))
                 .child(icon(ic::STAR).text_size(px(19.)))
                 .tooltip(Tooltip::text("Favorites · click again for all models"))
                 .on_click(choose_group(Group::Favorites)),
@@ -1260,7 +1260,7 @@ impl ChatWidget {
                     .gap(px(6.))
                     .px(px(4.))
                     .border_b_1()
-                    .border_color(if self.compose.search.read(cx).is_focused(w) { c.accent.opacity(0.65) } else { c.border })
+                    .border_color(if self.compose.search.read(cx).is_focused(w) { c.focus.opacity(0.65) } else { c.border })
                     .child(icon(ic::SEARCH).text_color(c.text_faint))
                     .child(space().child(self.compose.search.clone()))
                     .child(
@@ -1324,7 +1324,7 @@ impl ChatWidget {
         let t = cx.theme();
         let c = &t.colors;
         let chip_h = t.metrics.text_xs + px(10.);
-        let (ring, focus) = (c.border_strong, c.accent);
+        let (ring, focus) = (c.border_strong, c.focus);
         let chips = CapFilter::ALL.into_iter().zip(listing.filter_counts).map(|(f, count)| {
             let on = p.filters.contains(&f);
             let chip = match f.capability().map(|cap| cap_glyph(cap.slug())) {

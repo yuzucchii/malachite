@@ -400,8 +400,8 @@ impl RenderOnce for Modal {
                             .min_h_0()
                             .min_w_0()
                             .gap(if compact { px(12.) } else { t.metrics.gap_lg })
-                            .px(pad)
-                            .py(if !has_header || compact { px(12.) } else { px(20.) })
+                            // A header-less dialog lays out its own margins (its separators reach the edges).
+                            .when(has_header, |d| d.px(pad).py(if compact { px(12.) } else { px(20.) }))
                             .scroll_axes("modal-body", false, has_header)
                             .track_scroll(&body_scroll)
                             .when(!has_header, |d| d.overflow_hidden())
@@ -648,7 +648,7 @@ impl RenderOnce for Menu {
                     .when(!disabled, |d| {
                         d.focusable()
                             .tab_stop(true)
-                            .focus_visible(|s| s.shadow(focus_ring(c.accent)))
+                            .focus_visible(|s| s.shadow(focus_ring(c.focus)))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
                             .on_click(move |ev, window, cx| {

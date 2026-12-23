@@ -90,7 +90,7 @@ impl DaemonsWidget {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(glyph(icons::GEAR, px(16.)).text_color(if d.enabled { c.text_muted } else { c.text_faint }))
+                    .child(glyph(icons::DAEMON, px(16.)).text_color(if d.enabled { c.text_muted } else { c.text_faint }))
                     .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).truncate().child(name.clone()))
                     .child(
                         Switch::new(SharedString::from(format!("sz-daemon-enable-{name}")), d.enabled)
@@ -226,7 +226,7 @@ impl Render for DaemonsWidget {
                         .items_center()
                         .gap(px(8.))
                         .py(px(24.))
-                        .child(glyph(icons::GEAR, px(20.)).text_color(c.text_muted))
+                        .child(glyph(icons::DAEMON, px(20.)).text_color(c.text_muted))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("No daemons"))
                         .child(
                             div()
@@ -251,6 +251,6 @@ impl Render for DaemonsWidget {
 impl Widget for DaemonsWidget {
     fn kind(&self) -> SharedString { "daemons".into() }
     fn title(&self, _cx: &App) -> SharedString { "Daemons".into() }
-    fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::GEAR.into()) }
+    fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::DAEMON.into()) }
     fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> { Some(self.focus.clone()) }
 }

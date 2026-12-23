@@ -5,6 +5,7 @@ use crate::env::{AgentCtx, AgentEnv};
 use crate::external::ExternalState;
 use crate::tools::PermissionUi;
 use crate::writer::{CancelToken, MessageWriter};
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use mlc_llm::Backend;
 use mlc_protocol::mention::{handle, Delivery, MentionRole, MentionedBy};
@@ -14,6 +15,7 @@ use mlc_protocol::{
 };
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -234,8 +236,28 @@ pub fn spawn_agent_with(mut info: AgentInfo, backend: Backend, env: Arc<dyn Agen
     };
     let runner = Runner { core: Core { env: env.clone(), shared: shared.clone(), opts }, kind };
     env.emit(Event::AgentUpserted(info.clone()));
-    tokio::spawn(actor_main(runner, rx, done_tx));
+    let (after, env) = (shared.clone(), env);
+    tokio::spawn(async move {
+        if AssertUnwindSafe(actor_main(runner, rx, done_tx)).catch_unwind().await.is_err() {
+            died(&after, &*env);
+        }
+    });
     AgentHandle { id: info.id, tx, shared, done: done_rx }
+}
+
+/// The agent's task panicked (a bug of Malachite). Without this its state would read "thinking" for good, with nobody
+/// at work. The streaming message was ended by its writer; turning the agent on again starts it anew.
+fn died(shared: &Shared, env: &dyn AgentEnv) {
+    let id = shared.info.lock().id;
+    tracing::error!("agent {id}: its task panicked; the agent is off");
+    shared.pending.store(0, Ordering::SeqCst);
+    shared.resident.store(false, Ordering::Relaxed);
+    *shared.cancel.lock() = None;
+    *shared.current.lock() = None;
+    *shared.finish.lock() = None;
+    *shared.task.lock() = None;
+    *shared.input.lock() = None;
+    set_state(shared, env, AgentState::Failed { error: "Malachite had an internal error in this agent's turn (details in mlcd.log).".into() });
 }
 
 pub(crate) struct UserInput {

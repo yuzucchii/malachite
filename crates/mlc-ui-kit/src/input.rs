@@ -1398,7 +1398,7 @@ impl Render for TextInput {
         } else {
             TEXT_INPUT_CONTEXT
         };
-        let border = if focused { colors.accent } else { colors.border_strong };
+        let border = if focused { colors.focus } else { colors.border_strong };
         let (pad_x, pad_y) = if self.field_label.is_some() {
             (px(11.), px(9.))
         } else {

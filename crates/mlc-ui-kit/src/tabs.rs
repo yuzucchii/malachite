@@ -178,7 +178,7 @@ impl RenderOnce for Tabs {
                 .aria_selected(active)
                 .aria_position_in_set(ix + 1)
                 .track_focus(&handles[ix])
-                .focus_visible(|s| s.shadow(focus_ring(c.accent)))
+                .focus_visible(|s| s.shadow(focus_ring(c.focus)))
                 .on_key_down(move |ev, w, cx| {
                     if ev.keystroke.modifiers.modified() || !focus[ix].is_focused(w) {
                         return;
@@ -198,12 +198,12 @@ impl RenderOnce for Tabs {
                 .items_center()
                 .justify_center()
                 .gap(t.metrics.gap_sm)
-                .px(if compact { px(4.) } else { px(8.) })
+                .px(if compact { px(6.) } else { px(12.) })
                 .cursor_pointer()
                 .whitespace_nowrap()
                 .text_size(if compact { t.metrics.text_xs } else { t.metrics.text_sm })
                 .line_height(px(20.))
-                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                 .text_color(if active { c.text } else { c.text_muted })
                 .tooltip(Tooltip::text(item.label.clone()))
                 .when(!active, |d| d.hover(move |s| s.bg(hover_bg).text_color(hover_text)))
@@ -212,12 +212,12 @@ impl RenderOnce for Tabs {
                 TabsVariant::Underline => {
                     tab.h_full()
                         .border_b_2()
-                        .border_color(if active { c.accent } else { gpui::transparent_black() })
+                        .border_color(if active { c.text } else { gpui::transparent_black() })
                 }
                 TabsVariant::Pill => tab
                     .h(px(28.))
                     .rounded(t.metrics.radius)
-                    .when(active, |d| d.bg(c.accent_subtle)),
+                    .when(active, |d| d.bg(c.selected)),
                 TabsVariant::Segmented => tab
                     .h(px(32.))
                     .rounded(t.metrics.radius_sm)
@@ -232,7 +232,7 @@ impl RenderOnce for Tabs {
                         .font_family(mlc_ui_theme::icons::FONT)
                         .font_weight(FontWeight::NORMAL)
                         .text_size(px(16.))
-                        .when(active, |d| d.text_color(c.accent))
+                        .when(active, |d| d.text_color(c.text))
                         .child(i),
                 )
             })

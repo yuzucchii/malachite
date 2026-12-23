@@ -662,7 +662,9 @@ impl Render for PostDialog {
 fn provider_options(cx: &App) -> Vec<SelectOption> {
     let store = AppStore::global(cx);
     let s = store.read(cx);
-    provider_choices(&s.providers.list, PROVIDERS)
+    let mock = s.source_name() == "mock";
+    let builtin: Vec<_> = PROVIDERS.iter().copied().filter(|(v, _)| mock || *v != "custom:mock").collect();
+    provider_choices(&s.providers.list, &builtin)
         .into_iter()
         .map(|c| {
             let sign_in = c.value.parse::<ProviderId>().ok().and_then(|p| s.auth_for(&p)).map(|a| match &a.state {
@@ -821,7 +823,7 @@ impl ModelFields {
             .unwrap_or_default();
         let note = provider.as_ref().and_then(|p| {
             let account = s.auth_for(p).and_then(|a| match &a.state {
-                AuthState::SignedOut => Some("Sign in from Settings → Providers & subscriptions.".to_owned()),
+                AuthState::SignedOut => Some("Sign in from Settings → Providers.".to_owned()),
                 AuthState::External { .. } if s.source_name() == "mock" => Some("This preview uses a simulated account.".to_owned()),
                 AuthState::External { detail } => Some(detail.clone()),
                 AuthState::Error { message } => Some(message.clone()),

@@ -46,37 +46,49 @@ pub fn login_path() -> Option<String> {
             return None;
         }
         let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
-        const MARK: &str = "__MLC_PATH__";
-        let mut child = std::process::Command::new(&shell)
-            .args(["-lic", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut out = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = std::io::Read::read_to_string(&mut out, &mut buf);
-            buf
-        });
-        let deadline = Instant::now() + Duration::from_secs(6);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        }
-        let text = reader.join().ok()?;
-        let mine = text.split(MARK).nth(1)?;
-        Some(merge_paths(mine, &std::env::var("PATH").unwrap_or_default()))
+        let mine = path_of_shell(&shell, Duration::from_secs(6))?;
+        Some(merge_paths(&mine, &std::env::var("PATH").unwrap_or_default()))
     })
     .clone()
+}
+
+/// `$PATH` as `shell -lic` sees it; `None` when it says nothing within `limit`. The shell runs in its own process group,
+/// which is killed at the end: a program the owner's startup file leaves in the background holds the pipe open and
+/// would otherwise be waited for without end.
+fn path_of_shell(shell: &str, limit: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    const MARK: &str = "__MLC_PATH__";
+    const MAX: u64 = 1024 * 1024;
+    let mut child = std::process::Command::new(shell)
+        .args(["-lic", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let _guard = GroupGuard(child.id() as i32);
+    let out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut out = out.take(MAX);
+        while let Ok(n @ 1..) = out.read(&mut chunk) {
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf);
+            let mut parts = text.split(MARK).skip(1);
+            if let (Some(path), Some(_)) = (parts.next(), parts.next()) {
+                let _ = tx.send(path.to_string());
+                return;
+            }
+        }
+    });
+    let path = rx.recv_timeout(limit).ok();
+    kill_group(child.id() as i32);
+    let _ = child.wait();
+    path
 }
 
 /// `first` then the entries of `then` it does not have; absolute directories only, no duplicates.
@@ -550,16 +562,7 @@ fn add_forms(p: &Path, out: &mut Vec<PathBuf>) {
 /// Environment variables that look like credentials are not passed to commands.
 pub fn is_secret_env(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
-    n.ends_with("_API_KEY")
-        || n.ends_with("_TOKEN")
-        || n.ends_with("_SECRET")
-        || n.ends_with("_SECRET_KEY")
-        || n.ends_with("_ACCESS_KEY")
-        || n.ends_with("_PASSWORD")
-        || n.ends_with("_ACCESS_KEY_ID")
-        || n == "AWS_SESSION_TOKEN"
-        || n == "SSH_AUTH_SOCK"
-        || n.starts_with("MLC_SOCKET")
+    mlc_protocol::keys::is_credential_env(&n) || n == "SSH_AUTH_SOCK" || n.starts_with("MLC_SOCKET")
 }
 
 /// Keeps the last `max` bytes written to it.
@@ -619,6 +622,23 @@ fn kill_group(pgid: i32) {
         unsafe {
             libc::killpg(pgid, libc::SIGKILL);
         }
+    }
+}
+
+/// Kills the group of a command whose future is dropped before its end (the agent was cancelled or stopped):
+/// `kill_on_drop` reaches the shell only, not what it started.
+struct GroupGuard(i32);
+
+impl GroupGuard {
+    /// The command ended by itself: what it left running on purpose is not this guard's business.
+    fn disarm(mut self) {
+        self.0 = 0;
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        kill_group(self.0);
     }
 }
 
@@ -693,6 +713,7 @@ pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<Exe
     tracing::debug!(command = %req.command, cwd = %cwd.display(), sandboxed = req.sandboxed, network = req.allow_network, "exec");
     let mut child = cmd.spawn()?;
     let pgid = child.id().map(|p| p as i32).unwrap_or(0);
+    let guard = GroupGuard(pgid);
     // The env tag of platform binaries (sandbox-exec, bash) is invisible to
     // other processes on macOS: report the child explicitly.
     if pgid > 0 {
@@ -709,10 +730,7 @@ pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<Exe
 
     let (status, timed_out) = match tokio::time::timeout(req.timeout, child.wait()).await {
         Ok(Ok(st)) => (Some(st), false),
-        Ok(Err(e)) => {
-            kill_group(pgid);
-            return Err(ExecError::Spawn(e));
-        }
+        Ok(Err(e)) => return Err(ExecError::Spawn(e)), // the guard kills the group
         Err(_) => {
             kill_group(pgid);
             (child.wait().await.ok(), true)
@@ -743,6 +761,7 @@ pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<Exe
     let (stdout_tail, stderr_tail) = tokio::join!(collect(out_task, req.max_output), collect(err_task, req.max_output));
     let (stdout, t1) = stdout_tail.finish();
     let (stderr, t2) = stderr_tail.finish();
+    guard.disarm();
 
     let exit_code = match status {
         Some(st) => st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)),
@@ -810,10 +829,68 @@ mod tests {
         assert_eq!(merge_paths("/a:/b:.:bin:/c", "/b:/d:/a"), "/a:/b:/c:/d");
     }
 
+    /// Is any process of this group left? A killed one that nobody waited for yet does not count.
+    fn group_lives(pgid: i32) -> bool {
+        let out = std::process::Command::new("ps").args(["-eo", "pgid=,stat="]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().any(|l| {
+            let mut w = l.split_whitespace();
+            w.next() == Some(&pgid.to_string()) && w.next().is_some_and(|s| !s.starts_with('Z'))
+        })
+    }
+
+    fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// An agent stopped in the middle of a command: what the shell started goes too, not only the shell.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_command_takes_its_whole_group_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = ExecRequest::new("echo $$ > pid; sleep 300 & sleep 300; true", dir.path());
+        req.sandboxed = false;
+        req.env.push(("PATH".into(), std::env::var("PATH").unwrap()));
+        let run = tokio::spawn(exec(req));
+        let file = dir.path().join("pid");
+        let mut pgid = 0;
+        wait_until("the command started", || {
+            pgid = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            pgid > 0
+        });
+        assert!(group_lives(pgid));
+        run.abort();
+        let _ = run.await;
+        wait_until("the group is gone", || !group_lives(pgid));
+    }
+
+    #[test]
+    fn a_login_shell_with_a_program_in_the_background_still_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.display().to_string()
+        };
+        let started = Instant::now();
+        let talks = script("talks", "sleep 300 & echo hello; PATH=/one:/two; eval \"$2\"");
+        assert_eq!(path_of_shell(&talks, Duration::from_secs(20)).as_deref(), Some("/one:/two"));
+        let mute = script("mute", "echo $$ > \"$0.pid\"; sleep 300 & sleep 300");
+        assert_eq!(path_of_shell(&mute, Duration::from_secs(1)), None);
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+        let pgid: i32 = std::fs::read_to_string(format!("{mute}.pid")).unwrap().trim().parse().unwrap();
+        wait_until("nothing of the shell is left", || !group_lives(pgid));
+    }
+
     #[test]
     fn secret_env_names() {
         assert!(is_secret_env("OPENAI_API_KEY"));
         assert!(is_secret_env("GITHUB_TOKEN"));
+        assert!(is_secret_env("TOKEN") && is_secret_env("SSH_AUTH_SOCK") && is_secret_env("MLC_SOCKET"));
         assert!(!is_secret_env("PATH"));
         assert!(!is_secret_env("CARGO_HOME"));
     }

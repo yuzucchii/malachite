@@ -193,10 +193,17 @@ impl ManageAction {
     }
 }
 
+/// Whether `error` only says that there was no connection to mlcd (`mlc_client::ClientError` and `daemon.rs`).
+fn is_connection_error(error: &str) -> bool {
+    ["connection closed", "connection lost", "connection to mlcd lost", "not connected to mlcd", "cannot connect to mlcd"].iter().any(|m| error.contains(m))
+}
+
 /// Plain view-model state. All mutation goes through methods so the reducer
 /// logic is testable without gpui.
 #[derive(Clone, Debug, Default)]
 pub struct StoreState {
+    /// Leave out mlcd's echo provider (`custom:mock`): it is for tests, and nobody can work with it.
+    pub(crate) hide_mock: bool,
     pub connection: ConnectionState,
     /// Sorted by (position, created).
     pub categories: Vec<Category>,
@@ -322,6 +329,10 @@ impl StoreState {
             // The daemon may have been upgraded meanwhile: ask again.
             self.unsupported.clear();
             self.connection_epoch = self.connection_epoch.wrapping_add(1);
+            // What failed because the connection was down is over: the bar must not stay red beside a green dot.
+            if self.last_error.as_deref().is_some_and(is_connection_error) {
+                self.last_error = None;
+            }
         }
         became
     }
@@ -459,14 +470,19 @@ impl StoreState {
         self.touch_meta();
     }
 
-    pub fn set_auth(&mut self, auth: Vec<AuthStatus>) {
+    /// Whether `provider` is the echo provider and is left out.
+    pub(crate) fn hides(&self, provider: &ProviderId) -> bool { self.hide_mock && matches!(provider, ProviderId::Custom(name) if name == "mock") }
+
+    pub fn set_auth(&mut self, mut auth: Vec<AuthStatus>) {
+        auth.retain(|a| !self.hides(&a.provider));
         if self.auth != auth {
             self.auth = auth;
             self.touch_meta();
         }
     }
 
-    pub fn set_models(&mut self, models: Vec<ModelInfo>) {
+    pub fn set_models(&mut self, mut models: Vec<ModelInfo>) {
+        models.retain(|m| !self.hides(&m.provider));
         if self.models != models {
             self.models = models;
             self.touch_meta();
@@ -1193,6 +1209,7 @@ impl StoreState {
                 }
             }
             Event::IndexUpdated { category, stats } => self.set_index_stats(*category, stats.clone()),
+            Event::AuthChanged(s) if self.hides(&s.provider) => {}
             Event::AuthChanged(s) => {
                 match self.auth.iter_mut().find(|a| a.provider == s.provider) {
                     Some(a) => *a = s.clone(),

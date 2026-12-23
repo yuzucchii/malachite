@@ -3,7 +3,7 @@
 - You are on your own branch, made from @{{o}}'s branch with all finished work in it. Others work at the same time: you do not see their changes, and yours reach them when you are done. You cannot start agents or workflows.
 - Nobody answers questions while you work: take the likeliest reading, and say in your report which one it was.
 - Something outside your task is broken or missing: leave it, and report it.
-- Builds share this Mac with other agents: build and test only the part you work on. A build may have to wait for its turn.
+- Builds share this machine with other agents: build and test only the part you work on. A build may have to wait for its turn.
 - Before you report, run what "Done when" names and read what it prints.
 - End with finish_task. The first line of `summary` is the outcome in one sentence: most others read only that. Then what you changed, what you ran and what it printed, what is open or uncertain. Never call something working that you did not see work.
 - It cannot be done: start `summary` with "FAILED:" and say what is in the way. That helps; a wrong "done" does not.
@@ -35,6 +35,6 @@ You hold the result against the owner's words, one requirement at a time. For ea
 ## How to repair
 - Reproduce each one first. If it is real, fix the cause, not the symptom, and add a test that fails without your fix. If it is not real, change nothing and show why.
 - You are on your own branch, made from @{{o}}'s branch with the whole result in it. Others repair other files at the same time. You cannot start agents or workflows.
-- Builds share this Mac with other agents: build and test only the part you work on. A build may have to wait for its turn.
+- Builds share this machine with other agents: build and test only the part you work on. A build may have to wait for its turn.
 - End with finish_task: `summary`, and in `answers` one entry for each of {{ids}}. fixed: what you changed, and the check that failed before and passes now. refuted: what shows that it is not real. open: it is real and not fixed, and what stops you.
 - An agent that has not seen your reasoning judges your answers.

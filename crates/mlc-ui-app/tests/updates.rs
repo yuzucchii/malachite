@@ -355,7 +355,7 @@ fn the_page_opens_from_its_shortcut_and_asks_for_the_status(cx: &mut TestAppCont
     root.update_in(vcx, |r, w, cx| r.open_settings(SettingsPage::Layout, w, cx));
     vcx.run_until_parked();
     let before = fake.count(|r| *r == Request::UpdateStatus);
-    vcx.simulate_keystrokes("secondary-4");
+    vcx.simulate_keystrokes("secondary-9");
     assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(SettingsPage::Updates));
     assert!(shown(vcx, "settings-page:updates") && shown(vcx, "updates:headline"));
     assert!(fake.count(|r| *r == Request::UpdateStatus) > before, "opening the page refreshes the status");

@@ -56,7 +56,7 @@ fn render(r: &T3ImportReport) {
         }
     }
     let verb = if r.dry_run { "Would import" } else { "Imported" };
-    outln(&format!("{verb} {} threads and {} messages into #t3 forums.", r.threads(), r.messages()));
+    outln(&format!("{verb} {} threads and {} messages.", r.threads(), r.messages()));
     if r.dry_run {
         outln(&dim("Nothing was written (--dry-run)."));
     }

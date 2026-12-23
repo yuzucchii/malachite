@@ -4,7 +4,8 @@
 //! reads it (never writes it) and copies the history into Malachite:
 //! * a T3 project goes to the project whose root is the same directory (after `path_map`), or, with
 //!   `create_projects`, to a new project for that directory when it exists;
-//! * each project gets one forum, `#t3`, and each T3 thread becomes a post of it;
+//! * each T3 thread becomes a post of the project's forum `#t3`, or of `#t3-subagents` when another thread started it;
+//!   the project's main conversation goes into its empty `#general` instead;
 //! * the agent's side of a thread is written by one offline agent per project, `@t3`, that never runs by itself.
 //!
 //! Imported rows have ids derived from the T3 ids, so running the import again skips what is already there.

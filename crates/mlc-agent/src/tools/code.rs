@@ -127,6 +127,8 @@ pub(super) async fn run_code(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, 
     if let Some(code) = code {
         save(env, ctx, &script, code, ui).await?;
     }
+    // Else Python leaves a `__pycache__` in the project for every module it reads.
+    let command = if l.name == "python" { format!("PYTHONDONTWRITEBYTECODE=1 {command}") } else { command };
     let mut run = execute(env, ctx, command, cwd, timeout_of(input)).await?;
     run.output.output.push_str(&format!("\n[script: {script}]"));
     Ok(run)

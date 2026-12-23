@@ -48,7 +48,7 @@ pub(in crate::app) fn percent(used: u64, total: u64) -> u64 {
 
 /// `(tree size including root, direct children of root)` from `(pid, parent)`
 /// edges. Cycles and unrelated processes are ignored.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(any(test, target_os = "macos", windows))]
 fn counts(root: u32, edges: &[(u32, u32)]) -> (usize, usize) {
     let mut seen = std::collections::HashSet::from([root]);
     let mut queue = vec![root];
@@ -200,7 +200,104 @@ mod os {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod os {
+    use super::{Sample, counts};
+    use std::ffi::c_void;
+    use std::mem;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::{Component, Path};
+
+    /// `PROCESS_MEMORY_COUNTERS_EX2`.
+    #[repr(C)]
+    struct MemoryCounters {
+        cb: u32,
+        page_faults: u32,
+        /// Peak working set, working set, four pool quotas, page file and its peak, private usage.
+        other: [usize; 9],
+        private_working_set: usize,
+        shared_commit: u64,
+    }
+
+    /// `PROCESSENTRY32W`.
+    #[repr(C)]
+    struct ProcessEntry {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        heap: usize,
+        module: u32,
+        threads: u32,
+        parent: u32,
+        priority: i32,
+        flags: u32,
+        exe: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut MemoryCounters, size: u32) -> i32;
+        fn GetDiskFreeSpaceExW(dir: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    /// What Task Manager shows as "Memory": the private working set.
+    fn memory() -> Option<u64> {
+        // SAFETY: plain old data; zeroed is a valid value.
+        let mut m: MemoryCounters = unsafe { mem::zeroed() };
+        m.cb = mem::size_of::<MemoryCounters>() as u32;
+        // SAFETY: `m` is writable and `cb` is its size; the pseudo handle needs no closing.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) } != 0;
+        (ok && m.private_working_set > 0).then_some(m.private_working_set as u64)
+    }
+
+    /// The drive the app runs from: mlcd keeps its data in Docker, so there is no local data dir to measure.
+    fn volume() -> Option<(String, u64, u64)> {
+        let exe = std::env::current_exe().ok()?;
+        let Some(Component::Prefix(drive)) = exe.components().next() else { return None };
+        let name = drive.as_os_str().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let root: Vec<u16> = Path::new(&format!("{name}\\")).as_os_str().encode_wide().chain([0]).collect();
+        let (mut available, mut total) = (0, 0);
+        // SAFETY: `root` ends in NUL and outlives the call; the two numbers are writable, a null pointer skips the third.
+        let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut available, &mut total, std::ptr::null_mut()) } != 0;
+        (ok && total > 0).then(|| (name, total.saturating_sub(available), total))
+    }
+
+    fn tree() -> Option<(usize, usize)> {
+        const SNAP_PROCESS: u32 = 2;
+        // SAFETY: a snapshot of all processes; checked below and closed at the end.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(SNAP_PROCESS, 0) };
+        if snapshot.is_null() || snapshot as isize == -1 {
+            return None;
+        }
+        // SAFETY: plain old data; zeroed is a valid value.
+        let mut entry: ProcessEntry = unsafe { mem::zeroed() };
+        entry.size = mem::size_of::<ProcessEntry>() as u32;
+        let mut edges = Vec::new();
+        // SAFETY: the handle is open and `entry` is writable with its size set.
+        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+        while more {
+            edges.push((entry.pid, entry.parent));
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: opened above, closed once.
+        unsafe { CloseHandle(snapshot) };
+        Some(counts(std::process::id(), &edges))
+    }
+
+    impl Sample {
+        pub(in crate::app) fn read() -> Self {
+            Sample { memory: memory(), volume: volume(), processes: tree(), time: crate::app::accounts::local_minutes() }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 impl Sample {
     pub(in crate::app) fn read() -> Self {
         Self::default()

@@ -5,10 +5,11 @@ use std::panic::Location;
 
 use gpui::{
     A11ySubtreeBuilder, AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
-    InteractiveElement, Interactivity, LayoutId, Overflow, ParentElement, Pixels, ScrollHandle, StatefulInteractiveElement, Stateful,
+    Hitbox, Hsla, InteractiveElement, Interactivity, LayoutId, Overflow, ParentElement, Pixels, ScrollHandle, StatefulInteractiveElement, Stateful,
     StyleRefinement, Styled, Window,
 };
 
+use super::bar::{Bar, Scroller, ThumbDrag};
 use super::guard::{GuardCore, ScrollProbe};
 
 /// A scroll container that is arbitrated: one wheel or trackpad event moves it **or** the container behind it,
@@ -32,9 +33,14 @@ pub struct ScrollArea {
     /// See [`ScrollArea::wheel_pans`].
     any_axis: bool,
     core: Option<GuardCore>,
+    /// See [`ScrollArea::scrollbar`].
+    bar_color: Option<Hsla>,
+    /// Made while the area is laid out, with the hitbox of its rail once that is placed.
+    bar: Option<(Bar, Option<Hitbox>)>,
 }
 
 struct AutoHandle(ScrollHandle);
+struct AutoDrag(ThumbDrag);
 
 impl ScrollArea {
     fn div(&self) -> &Stateful<Div> {
@@ -66,6 +72,13 @@ impl ScrollArea {
     /// container cannot move for an event, the event passes on.
     pub fn wheel_pans(mut self) -> Self {
         self.any_axis = true;
+        self
+    }
+
+    /// Paint a scrollbar over the right edge while the content does not fit: it is seen without scrolling, and its thumb
+    /// can be dragged. Leave [`RAIL`](crate::RAIL) pixels of padding at the right, or it covers content.
+    pub fn scrollbar(mut self, color: impl Into<Hsla>) -> Self {
+        self.bar_color = Some(color.into());
         self
     }
 }
@@ -146,6 +159,13 @@ impl Element for ScrollArea {
                 identity = core.identity(id, window);
                 self.core = Some(core);
             }
+            self.bar = self.bar_color.zip(id).map(|(color, id)| {
+                let drag = window.with_element_state(id, |state: Option<AutoDrag>, _| {
+                    let state = state.unwrap_or_else(|| AutoDrag(ThumbDrag::default()));
+                    (state.0.clone(), state)
+                });
+                (Bar { scroller: Scroller::Area(handle), color, drag }, None)
+            });
         }
         let (layout_id, state) = self.div_mut().request_layout(id, inspector_id, window, cx);
         (layout_id, (state, identity))
@@ -160,7 +180,11 @@ impl Element for ScrollArea {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.div_mut().prepaint(id, inspector_id, bounds, &mut state.0, window, cx)
+        let hitbox = self.div_mut().prepaint(id, inspector_id, bounds, &mut state.0, window, cx);
+        if let Some((bar, rail)) = &mut self.bar {
+            *rail = bar.prepaint(None, window);
+        }
+        hitbox
     }
 
     fn paint(
@@ -179,6 +203,9 @@ impl Element for ScrollArea {
             core.paint(state.1.clone(), hitbox, window);
         }
         self.div_mut().paint(id, inspector_id, bounds, &mut state.0, prepaint, window, cx);
+        if let Some((bar, Some(rail))) = &self.bar {
+            bar.paint(rail, window);
+        }
     }
 }
 
@@ -242,6 +269,6 @@ impl ScrollExt for Div {
         }
         // Input along the other axis does not move it: the guard sees to that. Not `restrict_scroll_to_axis`, which lets the
         // first event of a gesture choose the axis: a slow scroll that starts with a pixel to the side would not move it.
-        ScrollArea { div: Some(div), handle: None, scrolls: x || y, any_axis: false, core: None }
+        ScrollArea { div: Some(div), handle: None, scrolls: x || y, any_axis: false, core: None, bar_color: None, bar: None }
     }
 }

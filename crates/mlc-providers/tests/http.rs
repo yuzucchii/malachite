@@ -164,6 +164,22 @@ async fn openai_http_errors_and_signed_out() {
     assert!(!chat.models().await.unwrap().is_empty());
 }
 
+/// An endless error page is cut, and the token a server repeats in it never reaches the room.
+#[tokio::test]
+async fn an_error_body_is_cut_and_shows_no_token() {
+    let (url, _) = serve(Arc::new(|_: &Req, _| (400, "text/plain", format!("bad key secret-token-1 {}", "x".repeat(3_000_000))))).await;
+    let auth = AuthManager::with_options(vec![ProviderAuthConfig::openai(), ProviderAuthConfig::xai()], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
+    auth.store_tokens(&ProviderId::OpenAi, TokenSet { access_token: "secret-token-1".into(), ..Default::default() }).unwrap();
+    auth.set_api_key(&ProviderId::Xai, "secret-token-1").unwrap();
+    let openai = OpenAiChat::new(auth.clone()).with_base_url(format!("{url}/codex")).stream(req("gpt-5.5")).await.err();
+    let xai = OpenAiCompatChat::new(ProviderId::Xai, format!("{url}/v1"), auth).stream(req("grok-4.7")).await.err();
+    for e in [openai, xai] {
+        let e = e.expect("refused").to_string();
+        assert!(e.contains("bad key ***") && !e.contains("secret-token"), "{}", &e[..e.len().min(200)]);
+        assert!(e.len() < 100_000, "{} bytes", e.len());
+    }
+}
+
 #[tokio::test]
 async fn compat_stream_and_models() {
     let (url, seen) = serve(Arc::new(|r: &Req, _| match r.path.as_str() {

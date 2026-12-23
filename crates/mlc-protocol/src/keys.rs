@@ -22,6 +22,19 @@ pub fn valid_key_id(s: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
+/// Does an environment variable of this name usually hold a credential? The one rule for what the commands and programs
+/// agents start do not inherit; each caller adds its own exceptions (Claude Code keeps `ANTHROPIC_…`).
+pub fn is_credential_env(name: &str) -> bool {
+    const WHOLE: [&str; 9] =
+        ["TOKEN", "API_KEY", "APIKEY", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "PGPASSWORD", "MYSQL_PWD"];
+    const ENDS: [&str; 15] = [
+        "_TOKEN", "_AUTHTOKEN", "__AUTH", "_API_KEY", "_APIKEY", "_SECRET", "_SECRET_KEY", "_ACCESS_KEY", "_ACCESS_KEY_ID",
+        "_PRIVATE_KEY", "_PASSWORD", "_PASSWD", "_PASSPHRASE", "_CREDENTIALS", "_PAT",
+    ];
+    let n = name.to_ascii_uppercase();
+    WHOLE.contains(&n.as_str()) || ENDS.iter().any(|e| n.ends_with(e))
+}
+
 /// A slot name derived from a label ("Work account" -> "work-account"); `None` when nothing usable is left.
 pub fn key_id_from_label(label: &str) -> Option<KeyId> {
     let mut out = String::new();
@@ -304,6 +317,19 @@ pub struct CatalogStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variables_that_hold_credentials_are_known_by_name() {
+        for n in [
+            "OPENAI_API_KEY", "GITHUB_TOKEN", "TOKEN", "api_key", "PASSWORD", "PGPASSWORD", "GITLAB_PAT", "DB_PASSWD", "DEPLOY_PRIVATE_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS", "SIGNING_PASSPHRASE", "npm_config__authToken", "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN",
+        ] {
+            assert!(is_credential_env(n), "{n}");
+        }
+        for n in ["PATH", "HOME", "CARGO_HOME", "LANG", "TOKENIZERS_PARALLELISM", "XPAT", "GIT_AUTHOR_NAME", "MLC_HOME"] {
+            assert!(!is_credential_env(n), "{n}");
+        }
+    }
 
     #[test]
     fn a_hint_never_shows_more_than_the_last_four_and_nothing_of_a_short_key() {

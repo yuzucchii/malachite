@@ -26,9 +26,9 @@ const MODELS_TTL: Duration = Duration::from_secs(300);
 /// Window assumed when neither the provider nor the catalog knows it.
 const DEFAULT_CONTEXT: u32 = 128_000;
 /// An error body is read up to this many bytes (it is shown, truncated, to the user).
-const ERROR_BODY_CAP: usize = 64 * 1024;
+pub(crate) const ERROR_BODY_CAP: usize = 64 * 1024;
 /// A model list is read up to this many bytes.
-const MODELS_BODY_CAP: usize = 8 * 1024 * 1024;
+pub(crate) const MODELS_BODY_CAP: usize = 8 * 1024 * 1024;
 /// More models than this in one answer are ignored.
 const MAX_MODELS: usize = 2000;
 
@@ -44,6 +44,7 @@ impl HostedChat {
     pub fn new(entry: &'static ProviderEntry, auth: AuthManager) -> Self {
         // A key must not follow a redirect to another host: the catalog's base URL is the only place it goes.
         let http = reqwest::Client::builder()
+            .read_timeout(crate::SILENCE_LIMIT)
             .connect_timeout(Duration::from_secs(20))
             .user_agent(concat!("malachite/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
@@ -166,7 +167,7 @@ pub(crate) fn scrub(text: &str, secret: &str) -> String {
     text.replace(secret, "***")
 }
 
-async fn read_capped(resp: reqwest::Response, cap: usize, secret: &str) -> LlmResult<String> {
+pub(crate) async fn read_capped(resp: reqwest::Response, cap: usize, secret: &str) -> LlmResult<String> {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {

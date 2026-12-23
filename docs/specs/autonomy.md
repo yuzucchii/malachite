@@ -330,7 +330,7 @@ unblocked = ["defaults", "osascript"]   # only non-critical defaults may appear 
 | rm, unlink, rmdir, shred, srm, `find -delete` | yes | Use `delete_file`: it removes the file and can be undone. |
 | kill, killall, pkill, xkill | yes | You can't signal processes. Stop a program you left running with `stop_process`. A command you start with bash ends when it finishes or times out: give it `timeout_secs`, and run servers in the same command that uses them. Stop a helper agent with `fire_child`, a workflow with `cancel_workflow`. |
 | sudo, su, doas | yes | Nothing runs as admin here. Ask the owner with `ask_user`, giving the exact command and why; keep working meanwhile. |
-| shutdown, reboot, halt, poweroff | yes | Never needed. If you think the Mac needs a restart, tell the owner. |
+| shutdown, reboot, halt, poweroff | yes | Never needed. If you think the computer needs a restart, tell the owner. |
 | dd, fdisk, diskutil, mkfs*, newfs*, mount, umount | yes (mount/umount: no) | Disk tools are off limits. Use normal file tools inside your workspace; ask the owner for disk work. |
 | launchctl, crontab | yes | To run something on a timetable, ask @chordinator for a schedule in plain English ("every weekday at 9:30"). Background services: ask the owner. |
 | csrutil, nvram, spctl, tccutil, security, pfctl | yes | Mac security settings and the keychain are off limits. For an API key, ask the owner to add it in Settings → Keys. |

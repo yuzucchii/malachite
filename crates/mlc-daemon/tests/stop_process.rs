@@ -1,5 +1,7 @@
 //! `stop_process` with a real in-process sub-zero: an agent ends the server it left running, and nothing else.
 
+#![cfg(target_os = "macos")]
+
 mod schedules_common;
 
 use mlc_client::Client;

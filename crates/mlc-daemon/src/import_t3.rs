@@ -3,8 +3,9 @@
 //! * The T3 database is opened read only and never written.
 //! * A T3 project goes to the project whose root is the same directory (after the path maps). With
 //!   `create_projects`, a project is created for a root that exists here and has none yet; otherwise it is skipped.
-//! * Each project gets one forum, `#t3`; each T3 thread that was not deleted becomes a post of it (tags: `t3`, the
-//!   T3 provider, the model, `archived`, `subagent`).
+//! * Each T3 thread that was not deleted becomes a post (tags: `t3`, the T3 provider, the model, `archived`,
+//!   `subagent`): of the forum `#t3`, or of `#t3-subagents` when another thread started it. The project's main
+//!   conversation ([`main_thread`]) goes into `#general` instead while that channel is empty.
 //! * The agent's side is written by one offline agent per project, `@t3` (provider `custom:mock`, state `Stopped`):
 //!   it is never brought online by a restart, owns no branch that exists, and its room is the forum itself, so a post
 //!   in an imported thread does not reach it.
@@ -28,6 +29,10 @@ use std::sync::Arc;
 
 /// The forum every project gets for its imported threads.
 pub(crate) const FORUM: &str = "t3";
+/// The forum of the threads that other threads started.
+pub(crate) const SUB_FORUM: &str = "t3-subagents";
+/// How many times longer than the next one a conversation must be to count as the project's main one.
+const MAIN_RATIO: u32 = 5;
 /// The name of the offline agent that signs the imported answers.
 pub(crate) const AGENT: &str = "t3";
 /// Tool output kept per call.
@@ -58,6 +63,10 @@ struct Thread {
     tags: Vec<String>,
     created_ms: Millis,
     updated_ms: Millis,
+    /// Started by another thread.
+    subagent: bool,
+    /// Turn items, to compare lengths.
+    items: u32,
 }
 
 pub(crate) async fn run(core: &Arc<Core>, o: Opts) -> RpcResult<T3ImportReport> {
@@ -133,8 +142,9 @@ fn read_projects(source: &Path) -> rusqlite::Result<Vec<Project>> {
         .query_map([], |r| Ok((r.get::<_, String>(0)?, Project { title: r.get(1)?, root: r.get(2)?, threads: Vec::new() })))?
         .collect::<rusqlite::Result<_>>()?;
     let mut st = db.prepare(
-        "SELECT thread_id, project_id, title, default_provider, created_at, updated_at, archived_at, payload_json
-         FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL ORDER BY created_at",
+        "SELECT thread_id, project_id, title, default_provider, created_at, updated_at, archived_at, payload_json,
+                (SELECT COUNT(*) FROM orchestration_v2_projection_turn_items i WHERE i.thread_id = t.thread_id)
+         FROM orchestration_v2_projection_threads t WHERE deleted_at IS NULL ORDER BY created_at",
     )?;
     let rows = st.query_map([], |r| {
         Ok((
@@ -146,10 +156,11 @@ fn read_projects(source: &Path) -> rusqlite::Result<Vec<Project>> {
             r.get::<_, String>(5)?,
             r.get::<_, Option<String>>(6)?,
             r.get::<_, Option<String>>(7)?,
+            r.get::<_, u32>(8)?,
         ))
     })?;
     for row in rows {
-        let (id, project, title, provider, created, updated, archived, payload) = row?;
+        let (id, project, title, provider, created, updated, archived, payload, items) = row?;
         let Some((_, p)) = projects.iter_mut().find(|(pid, _)| *pid == project) else { continue };
         let payload: Value = payload.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
         let mut tags = vec!["t3".to_string()];
@@ -162,7 +173,8 @@ fn read_projects(source: &Path) -> rusqlite::Result<Vec<Project>> {
         if archived.is_some() {
             tags.push("archived".into());
         }
-        if id.starts_with("thread:delegated-task") {
+        let subagent = is_subagent(&id, &payload);
+        if subagent {
             tags.push("subagent".into());
         }
         let created_ms = parse_ms(&created).unwrap_or(0);
@@ -173,9 +185,29 @@ fn read_projects(source: &Path) -> rusqlite::Result<Vec<Project>> {
             tags,
             created_ms,
             updated_ms: parse_ms(&updated).unwrap_or(created_ms).max(created_ms),
+            subagent,
+            items,
         });
     }
     Ok(projects.into_iter().map(|(_, p)| p).collect())
+}
+
+/// Started by another thread: T3 records the parent in the lineage, whatever the shape of the id (delegated tasks and
+/// the provider's own sub-agents are named differently).
+fn is_subagent(id: &str, payload: &Value) -> bool {
+    payload.pointer("/lineage/parentThreadId").and_then(Value::as_str).is_some_and(|p| !p.is_empty()) || id.starts_with("thread:delegated-task")
+}
+
+/// The project's main conversation: the only one a person started, or the one [`MAIN_RATIO`] times longer than the
+/// next. `None` when no conversation stands out.
+fn main_thread(threads: &[Thread]) -> Option<&Thread> {
+    let mut own: Vec<&Thread> = threads.iter().filter(|t| !t.subagent).collect();
+    own.sort_by_key(|t| std::cmp::Reverse(t.items));
+    match own.as_slice() {
+        [] => None,
+        [only] => Some(only),
+        [first, second, ..] => (first.items >= second.items.saturating_mul(MAIN_RATIO)).then_some(first),
+    }
 }
 
 /// `claudePersonal` → `claude`, `acpRegistry_opencode_acp` → `opencode`.
@@ -232,11 +264,18 @@ fn import_project(core: &Core, source: &Path, category: Option<CategoryId>, thre
     let db = open(source).map_err(|e| RpcError::internal(format!("{}: {e}", source.display())))?;
     let target = match category {
         Some(c) if !dry_run => {
-            let forum = ensure_forum(core, c)?;
+            let forum = ensure_forum(core, c, FORUM, "Conversations imported from T3 Code")?;
             Some((c, forum, ensure_agent(core, c, forum)?))
         }
         _ => None,
     };
+    let sub_forum = match target {
+        Some((c, ..)) if threads.iter().any(|t| t.subagent) => {
+            Some(ensure_forum(core, c, SUB_FORUM, "Sub-agent conversations imported from T3 Code")?)
+        }
+        _ => None,
+    };
+    let main = main_thread(threads).map(|t| t.id.as_str());
     let (mut imported, mut already, mut messages) = (0, 0, 0);
     for t in threads {
         let id = ThreadId(det("thread", &t.id, t.created_ms));
@@ -247,11 +286,26 @@ fn import_project(core: &Core, source: &Path, category: Option<CategoryId>, thre
         let items = read_items(&db, &t.id).map_err(|e| RpcError::internal(format!("thread {}: {e}", t.id)))?;
         let extra = read_user_messages(&db, &t.id).map_err(|e| RpcError::internal(format!("thread {}: {e}", t.id)))?;
         let (cat, forum, agent) = target.unwrap_or((CategoryId::nil(), ChannelId::nil(), AgentId::nil()));
-        let room = Room::thread(forum, id);
-        let msgs = convert(cat, room, agent, t.created_ms, &items, &extra);
+        let forum = sub_forum.filter(|_| t.subagent).unwrap_or(forum);
+        let mut msgs = convert(cat, Room::thread(forum, id), agent, t.created_ms, &items, &extra);
+        let is_main = main == Some(t.id.as_str());
+        // The main conversation has no post to find: its first message tells whether an earlier run wrote it.
+        if is_main
+            && category.is_some()
+            && let Some(first) = msgs.first()
+            && core.store.get_message(first.id)?.is_some()
+        {
+            already += 1;
+            continue;
+        }
         imported += 1;
         messages += msgs.len() as u32;
         if target.is_none() {
+            continue;
+        }
+        if is_main && let Some(general) = empty_general(core, cat)? {
+            msgs.iter_mut().for_each(|m| m.room = general);
+            core.store.insert_messages(&msgs)?;
             continue;
         }
         let updated_ms = msgs.last().map_or(t.updated_ms, |m| m.created_ms.max(t.updated_ms));
@@ -263,14 +317,21 @@ fn import_project(core: &Core, source: &Path, category: Option<CategoryId>, thre
     Ok((imported, already, messages))
 }
 
-fn ensure_forum(core: &Core, category: CategoryId) -> RpcResult<ChannelId> {
-    if let Some(ch) = core.store.list_channels(category)?.into_iter().find(|c| c.name.eq_ignore_ascii_case(FORUM)) {
+/// The project's `#general` when nothing was written in it yet: imported history must come before anything newer.
+fn empty_general(core: &Core, category: CategoryId) -> RpcResult<Option<Room>> {
+    let general = core.store.list_channels(category)?.into_iter().find(|c| c.kind == ChannelKind::Text && c.name.eq_ignore_ascii_case("general"));
+    let Some(room) = general.map(|c| Room::channel(c.id)) else { return Ok(None) };
+    Ok(core.store.history(room, None, 1)?.is_empty().then_some(room))
+}
+
+fn ensure_forum(core: &Core, category: CategoryId, name: &str, topic: &str) -> RpcResult<ChannelId> {
+    if let Some(ch) = core.store.list_channels(category)?.into_iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
         if ch.kind != ChannelKind::Forum {
-            return Err(RpcError::bad_request(format!("#{FORUM} exists and is not a forum; rename it to import")));
+            return Err(RpcError::bad_request(format!("#{name} exists and is not a forum; rename it to import")));
         }
         return Ok(ch.id);
     }
-    Ok(ops::create_channel(core, category, FORUM, ChannelKind::Forum, Some("Conversations imported from T3 Code".into()))?.id)
+    Ok(ops::create_channel(core, category, name, ChannelKind::Forum, Some(topic.into()))?.id)
 }
 
 /// The offline agent that signs the imported answers: reused when the forum already has one.
@@ -328,6 +389,7 @@ fn convert(category: CategoryId, room: Room, agent: AgentId, start_ms: Millis, i
         created_ms: at,
         parts,
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     let flush = |pending: &mut Option<(String, Millis, Vec<Part>)>, out: &mut Vec<Message>| {
         if let Some((key, at, parts)) = pending.take().filter(|(_, _, p)| !p.is_empty()) {
@@ -567,6 +629,29 @@ mod tests {
         assert_ne!(det("thread", "a", 5), det("thread", "b", 5));
         assert!(det("message", "z", 1) < det("message", "a", 2));
         assert_eq!(det("thread", "a", 1_797_483_445_650).timestamp_ms(), 1_797_483_445_650);
+    }
+
+    fn thread(id: &str, subagent: bool, items: u32) -> Thread {
+        Thread { id: id.into(), title: id.into(), tags: vec![], created_ms: 0, updated_ms: 0, subagent, items }
+    }
+
+    #[test]
+    fn the_lineage_tells_a_subagent_whatever_its_id() {
+        let child = json!({ "lineage": { "parentThreadId": "import:claude:x", "relationshipToParent": "subagent" } });
+        assert!(is_subagent("thread:provider:1", &child));
+        assert!(is_subagent("thread:delegated-task:1", &Value::Null));
+        assert!(!is_subagent("import:claude:x", &json!({ "lineage": { "parentThreadId": null } })));
+        assert!(!is_subagent("import:claude:x", &Value::Null));
+    }
+
+    #[test]
+    fn the_main_thread_is_the_only_one_or_stands_out() {
+        let main = |t: &[Thread]| main_thread(t).map(|t| t.id.clone());
+        assert_eq!(main(&[]), None);
+        assert_eq!(main(&[thread("s", true, 900)]), None, "a sub-agent is never the main one");
+        assert_eq!(main(&[thread("a", false, 3), thread("s", true, 900)]), Some("a".into()));
+        assert_eq!(main(&[thread("a", false, 284), thread("b", false, 15464)]), Some("b".into()));
+        assert_eq!(main(&[thread("a", false, 811), thread("b", false, 1201)]), None);
     }
 
     fn item(id: &str, kind: &str, at: Millis, p: Value) -> Item { Item { id: id.into(), kind: kind.into(), status: "completed".into(), at: Some(at), p } }

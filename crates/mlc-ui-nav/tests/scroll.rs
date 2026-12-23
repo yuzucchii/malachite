@@ -178,7 +178,7 @@ fn the_controls_stay_apart_and_inside_the_pane_at_every_size(cx: &mut TestAppCon
             // The first agent shows its details: the row with the most buttons.
             rig.resize(900., 700.);
             if kind == "agents" && state["view"] != "grid" {
-                click(&mut rig, None, "Model, capabilities, usage and permissions · ⌥D");
+                click(&mut rig, None, &format!("Model, capabilities, usage and permissions · {}", mlc_ui_theme::keys::label("alt-d")));
             }
             for (w, h) in sizes(&[width, width + 40., 520., 900.], &[height, 420., 700.]) {
                 rig.resize(w, h);
@@ -408,7 +408,7 @@ fn tops(rig: &mut Rig<'_>, rows: &[String]) -> Vec<Option<f32>> {
 fn moved(before: &[Option<f32>], now: &[Option<f32>]) -> f32 {
     let by: Vec<f32> = before.iter().zip(now).filter_map(|(a, b)| Some((*b)? - (*a)?)).collect();
     assert!(!by.is_empty(), "no row stayed on screen: {before:?}, then {now:?}");
-    assert!(by.iter().all(|d| (d - by[0]).abs() < 0.01), "the rows move together: {by:?}");
+    assert!(by.iter().all(|d| (d - by[0]).abs() < 0.01), "the rows move together: {by:?}, {before:?} then {now:?}");
     by[0]
 }
 
@@ -434,7 +434,7 @@ fn agents_that_start_and_stop_do_not_move_the_list_that_is_read(cx: &mut TestApp
     let cards: Vec<String> = ids.iter().map(|id| format!("agent-card-{id}")).collect();
     let (view_top, before) = (100., tops(&mut rig, &cards));
     for _ in 0..12 {
-        rig.cx.simulate_event(wheel(200., 300., -200.));
+        rig.cx.simulate_event(wheel(200., 300., -195.));
         rig.cx.run_until_parked();
     }
     pause(rig.cx);

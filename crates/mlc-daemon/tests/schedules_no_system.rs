@@ -2,6 +2,8 @@
 //! but the default one, or `MLC_SYSTEM_CATEGORY=0`, as here): its output goes
 //! to `#schedules` of the oldest project, created on first use.
 
+#![cfg(target_os = "macos")]
+
 mod schedules_common;
 
 use mlc_protocol::schedule::*;

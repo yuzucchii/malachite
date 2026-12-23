@@ -1051,7 +1051,7 @@ impl Explorer {
                     }),
                 )
                 .item_with(
-                    Some(ic::PROJECT_OPTIONS.into()),
+                    Some(ic::FILE.into()),
                     if self.show_hidden { "Hide dotfiles" } else { "Show dotfiles" },
                     None,
                     cx.listener(|this, _, _, cx| {
@@ -1129,7 +1129,7 @@ impl Explorer {
                     .border_r_1()
                     .border_color(c.border_strong)
                     .text_size(t.metrics.text_xs)
-                    .text_color(if marked { c.accent } else { c.text_muted })
+                    .text_color(if marked { c.text } else { c.text_muted })
                     .child((ix + 1).to_string()),
             )
             .child(div().flex_none().pl(px(10.)).pr(px(12.)).whitespace_nowrap().text_color(c.code_text).child(text));

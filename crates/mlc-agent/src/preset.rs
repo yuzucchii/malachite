@@ -11,7 +11,7 @@
 //! * Moderate: terse and imperative, numbered rules a small model can follow without reasoning about them.
 //! * High: Moderate plus the harness guide for building widgets and the GUI, as one stable (cacheable) block.
 //! * Every preset, chat loop and Claude Code: one line on what the model can and cannot do (see images, read PDFs,
-//!   search the web, …) next to the workspace facts, from [`PromptOptions::capabilities`] (docs/specs/capabilities.md
+//!   search the web, …) under "This agent", from [`PromptOptions::capabilities`] (docs/specs/capabilities.md
 //!   §4). A model that cannot call tools gets no tool list.
 //!
 //! Every preset carries the orchestration guidance (clear purpose, phases, targeted tasks for spawned agents), sized
@@ -19,7 +19,10 @@
 //!
 //! The words live in `prompts/{method,basic,moderate}.md` (`include_str!`), split into `@@name` segments; this module
 //! fills the few per-agent values in and joins the segments. Providers cache the prefix of a request, so the result
-//! is a pure function of its inputs: no clock, no randomness, no map iteration.
+//! is a pure function of its inputs: no clock, no randomness, no map iteration. What differs from agent to agent (name,
+//! branch, mode, workspace, what the model can do) comes at the end, under "This agent": all agents of a preset share
+//! the prefix before it, so the tenth agent of a swarm does not pay for the text again, and a changed mode costs its own
+//! line only.
 
 use crate::env::AgentCtx;
 use crate::prompt::{is_system_workspace, PromptOptions, MERGE_GUIDELINE, SYSTEM_CATEGORY_PROMPT};
@@ -58,20 +61,21 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     let note = workspace_note(&workdir, opts.project_root.as_deref(), external, caps);
     // A model that cannot call tools is offered none (`guard::tools_for`): no list of them either.
     let tools = !caps.is_some_and(|c| c.no_tools());
+    let environment = render(segment(METHOD, "environment"), &[("p", p)]);
     let vars: [(&str, &str); 8] = [
         ("name", &ctx.name),
-        ("workdir", &workdir),
         ("branch", &ctx.branch),
         ("mode", mode),
         ("p", p),
         ("merge_guideline", MERGE_GUIDELINE),
         ("tools_extra", &extra),
         ("workspace_note", &note),
+        ("environment", &environment),
     ];
     let pick = |name: &str| render(segment(file, name), &vars);
     let sfx = if external { "_external" } else { "" };
 
-    let mut parts = vec![pick(&format!("identity{sfx}"))];
+    let mut parts = vec![pick("identity")];
     parts.push(segment(METHOD, "core").to_string());
     parts.push(render(segment(METHOD, &format!("method{sfx}")), &vars));
     if preset != GuardrailPreset::Basic {
@@ -101,6 +105,7 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     if preset == GuardrailPreset::High {
         parts.push(guide_block());
     }
+    parts.push(pick(&format!("agent{sfx}")));
     // Last, so that everything before it is the prompt without Pragma and stays cached when it is turned on or off.
     if let Some(turn) = &opts.pragma {
         parts.push(pragma_block(turn, external));
@@ -152,9 +157,9 @@ fn tools_extra(preset: GuardrailPreset, external: bool, opts: &PromptOptions) ->
     s
 }
 
-/// Where the agent is, where the project is, how the shell behaves, and what the model can do: the things agents were
-/// seen hunting for (their own workspace, `node`, a place to `git clone` into, a browser) or guessing at (whether
-/// they can see an image).
+/// Where the agent is, where the project is and what the model can do: the things agents were seen hunting for (their own
+/// workspace, a browser) or guessing at (whether they can see an image). How the shell behaves is the same for everyone
+/// (`@@environment` of `prompts/method.md`).
 ///
 /// The capability line (docs/specs/capabilities.md §4) comes from `caps`; `None` says nothing. The Browser line is
 /// about the harness's own `bash` (mlc-policy `browsers.rs`), so Claude Code agents, whose Bash runs elsewhere, do
@@ -162,12 +167,9 @@ fn tools_extra(preset: GuardrailPreset, external: bool, opts: &PromptOptions) ->
 /// there, the capability line leaves the browser to it.
 fn workspace_note(workdir: &str, root: Option<&str>, external: bool, caps: Option<&ResolvedCapabilities>) -> String {
     let mut s = match root {
-        Some(root) => format!("- Your workspace `{workdir}` is a private copy of the owner's project (`{root}`): a path under `{root}/` is the same relative path here. Use relative paths; do not look for the project elsewhere on the disk.\n"),
-        None => format!("- Your workspace is `{workdir}`; your shell starts there.\n"),
+        Some(root) => format!("- Your workspace `{workdir}` is a private copy of the owner's project (`{root}`): a path under `{root}/` is the same relative path here. Use relative paths; do not look for the project elsewhere on the disk."),
+        None => format!("- Your workspace is `{workdir}`; your shell starts there and relative paths resolve there."),
     };
-    s.push_str("- Shell: `bash -lc` with the owner's login PATH (`node`, `bun`, `cargo` are found; if not, `command -v <name>` once, never search `~/.nvm`; `source ~/.zshrc` does nothing). Writes go in the workspace only; the network works. `git clone https://host/o/r [dir]` must be alone on its line (no `&&`, pipes, `2>&1`).\n- A model run (an LLM, image or audio model, a script that needs an API key) is not yours to do: never call model APIs or read keys from the shell; spawn an agent on that model with the complete prompt.");
-    let p = if external { MCP_PREFIX } else { "" };
-    s.push_str(&format!("\n- Images: spawn ONE image agent, then send every further request to it with `{p}ask_child` (references in `files` each time, the name in `save_as`). Ask it for a plain flat light background (not green) and cut that out with `{p}remove_background`; never regenerate an image to get transparency."));
     let browser = !external && caps.is_none_or(sandbox_browser);
     if let Some(caps) = caps {
         let line = crate::capabilities::prompt_line(caps, external, browser);
@@ -271,8 +273,11 @@ mod tests {
         }
     }
 
-    /// The part of a prompt a token budget applies to: everything before the tool list.
-    fn without_tools(p: &str) -> &str { p.split("\n## Tools\n").next().unwrap_or(p).split("\n## Malachite tools").next().unwrap_or(p) }
+    /// The part of a prompt a token budget applies to: everything but the tool list.
+    fn without_tools(p: &str) -> String {
+        let (before, rest) = p.split_once("\n## Tools\n").or_else(|| p.split_once("\n## Malachite tools")).unwrap_or((p, ""));
+        format!("{before}{}", rest.find("\n## This agent").map_or("", |i| &rest[i..]))
+    }
 
     #[test]
     fn every_preset_renders_with_the_facts_the_harness_needs() {
@@ -336,7 +341,7 @@ mod tests {
         c
     }
 
-    /// Prompt tokens before the tool list, the per-step cost a provider caches. The method made them larger on
+    /// Prompt tokens without the tool list, the per-step cost a provider caches. The method made them larger on
     /// purpose (the owner wants the sharpest agents a model allows); these ceilings (DECISIONS 236) keep them from
     /// creeping. They hold with the longest capability line any model can get, and with any line at all.
     #[test]
@@ -349,12 +354,12 @@ mod tests {
         for (preset, ceiling) in [(GuardrailPreset::Basic, 2590), (GuardrailPreset::Moderate, 2890)] {
             for external in [false, true] {
                 let build = |opts: &PromptOptions| if external { external_prompt(preset, &c, opts) } else { system_prompt(preset, &c, opts) };
-                let unknown = estimate_tokens(without_tools(&build(&opts)));
+                let unknown = estimate_tokens(&without_tools(&build(&opts)));
                 assert!(unknown + any_line <= ceiling, "{preset:?} (external: {external}) is {unknown} tokens without a capability line");
                 let (mut most, mut worst) = (0, String::new());
                 for set in &sets {
                     let p = build(&PromptOptions { capabilities: Some(set.clone()), ..opts.clone() });
-                    let tokens = estimate_tokens(without_tools(&p));
+                    let tokens = estimate_tokens(&without_tools(&p));
                     if tokens > most {
                         most = tokens;
                         worst = p;
@@ -367,7 +372,7 @@ mod tests {
 
     fn line_of(p: &str) -> Vec<&str> { p.lines().filter(|l| l.starts_with("- Can: ") || l.starts_with("- Cannot: ") || l.starts_with("- You have no tools")).collect() }
 
-    /// docs/specs/capabilities.md §4: one line, in the harness facts next to the workspace, in every preset and both
+    /// docs/specs/capabilities.md §4: one line, next to the workspace, in every preset and both
     /// loops; nothing when nothing is known.
     #[test]
     fn the_capability_line_sits_with_the_workspace_facts_once() {
@@ -388,9 +393,9 @@ mod tests {
                 ["- Can: read PDFs (read_file); search the web (web_search, Brave Search); read pages (web_fetch). Cannot: see images, hear audio, make images. Never describe an image nobody looked at."],
                 "{preset:?}"
             );
-            let (facts, line, browser) = (chat.find("## The harness").unwrap(), chat.find("- Can: ").unwrap(), chat.find("- Browser: ").unwrap());
+            let (facts, line, browser) = (chat.rfind("- Your workspace is").unwrap(), chat.find("- Can: ").unwrap(), chat.find("- Browser: ").unwrap());
             assert!(facts < line && line < browser, "{preset:?}: after the workspace facts, before the Browser line");
-            assert!(chat.find("## Spawning agents").is_some_and(|o| browser < o), "{preset:?}");
+            assert!(chat.find("## This agent").is_some_and(|a| a < facts), "{preset:?}");
             assert!(!chat.contains("You cannot see images"), "{preset:?}: the line says it now");
             assert!(!system_prompt(preset, &c, &PromptOptions::default()).contains("- Can: "), "{preset:?}: unknown says nothing");
         }
@@ -451,6 +456,26 @@ mod tests {
         }
     }
 
+    /// What a provider caches for one agent serves the next: up to "This agent" the prompt says nothing about who asks.
+    #[test]
+    fn agents_of_a_preset_share_the_prefix() {
+        let (a, mut b) = (ctx(Path::new("/w/one")), ctx(Path::new("/w/two")));
+        b.name = "other".into();
+        b.branch = "agent/other".into();
+        b.mode = PermissionMode::ReadOnly;
+        let known = PromptOptions { capabilities: Some(crate::capabilities::fixtures::caps(&[])), project_root: Some("/p".into()), ..Default::default() };
+        for preset in ALL {
+            for external in [false, true] {
+                let build = |c: &AgentCtx, o: &PromptOptions| if external { external_prompt(preset, c, o) } else { system_prompt(preset, c, o) };
+                let (x, y) = (build(&a, &PromptOptions::default()), build(&b, &known));
+                let (shared, own) = x.split_once("\n## This agent\n").unwrap();
+                assert_eq!(Some(shared), y.split_once("\n## This agent\n").map(|(s, _)| s), "{preset:?} {external}");
+                assert!(own.starts_with("You are ui-bot, on VCS branch `agent/ui-bot`.") && own.contains("/w/one"), "{own}");
+                assert!(estimate_tokens(own) < 300 && estimate_tokens(shared) > 1_500, "{preset:?} {external}: {} and {}", estimate_tokens(shared), estimate_tokens(own));
+            }
+        }
+    }
+
     /// Pragma adds one block at the very end and changes nothing before it (the cached prefix).
     #[test]
     fn pragma_is_one_block_after_an_unchanged_prompt() {
@@ -495,8 +520,8 @@ mod tests {
         }
         // Moderate adds the rules the guard enforces.
         let m = system_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default());
-        assert!(m.contains("1. Read a file before you edit it") && m.contains("at most 32 steps"));
-        assert!(!system_prompt(GuardrailPreset::Basic, &c, &PromptOptions::default()).contains("at most 32 steps"), "Basic has no step cap");
+        assert!(m.contains("1. Read a file before you edit it") && m.contains("After 32 steps"));
+        assert!(!system_prompt(GuardrailPreset::Basic, &c, &PromptOptions::default()).contains("After 32 steps"), "Basic has another limit");
     }
 
     /// `cargo test -p mlc-agent preset::tests::print_prompts -- --ignored --nocapture` shows what each preset sends.
@@ -523,7 +548,7 @@ mod tests {
         for preset in [GuardrailPreset::Basic, GuardrailPreset::Moderate] {
             for external in [false, true] {
                 let p = if external { external_prompt(preset, &c, &opts) } else { system_prompt(preset, &c, &opts) };
-                println!("===== {preset:?} external={external}: {} tokens before the tools\n{p}\n", estimate_tokens(without_tools(&p)));
+                println!("===== {preset:?} external={external}: {} tokens without the tools\n{p}\n", estimate_tokens(&without_tools(&p)));
             }
         }
     }
@@ -543,7 +568,7 @@ mod tests {
             assert!(!high.contains(GUIDE_HEADER));
         } else {
             assert!(high.contains(GUIDE_HEADER) && high.contains(guide.trim()), "the guide is one block after its heading");
-            assert!(high.ends_with(guide.trim()));
+            assert!(high.find(guide.trim()) < high.find("## This agent"), "the guide is in the part all agents share");
         }
         assert!(!moderate.contains(GUIDE_HEADER));
     }
@@ -602,8 +627,9 @@ mod tests {
     #[test]
     fn segments_are_found_and_missing_ones_are_empty() {
         for (file, names) in [
-            (BASIC, &["identity", "identity_external", "facts", "orchestration", "merges", "tools", "tools_external"][..]),
-            (MODERATE, &["identity", "identity_external", "rules", "rules_external", "facts", "orchestration", "merges", "tools", "tools_external"][..]),
+            (METHOD, &["core", "method", "method_external", "environment"][..]),
+            (BASIC, &["identity", "facts", "orchestration", "merges", "tools", "tools_external", "agent", "agent_external"][..]),
+            (MODERATE, &["identity", "agent", "agent_external", "rules", "rules_external", "facts", "orchestration", "merges", "tools", "tools_external"][..]),
         ] {
             for n in names {
                 assert!(!segment(file, n).is_empty(), "segment {n} missing");

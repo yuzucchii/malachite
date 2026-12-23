@@ -4,6 +4,7 @@
 //! one connection, events fanned out through a broadcast channel.
 
 use mlc_protocol::subzero::*;
+#[cfg(unix)]
 use mlc_protocol::wire;
 use mlc_protocol::RpcError;
 use parking_lot::Mutex;
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -81,6 +83,12 @@ impl SzClient {
         Self::connect(&mlc_protocol::paths::subzero_socket(), client_name).await
     }
 
+    #[cfg(windows)]
+    pub async fn connect(path: &Path, _client_name: &str) -> Result<SzClient> {
+        Err(ClientError::Connect { path: path.to_path_buf(), source: std::io::Error::new(std::io::ErrorKind::Unsupported, "no sub-zero on Windows") })
+    }
+
+    #[cfg(unix)]
     pub async fn connect(path: &Path, client_name: &str) -> Result<SzClient> {
         let stream = UnixStream::connect(path)
             .await
@@ -88,6 +96,7 @@ impl SzClient {
         Self::from_stream(stream, client_name).await
     }
 
+    #[cfg(unix)]
     pub async fn from_stream(stream: UnixStream, client_name: &str) -> Result<SzClient> {
         let (mut rd, mut wr) = stream.into_split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<SzClientFrame>();

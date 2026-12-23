@@ -337,11 +337,7 @@ impl Render for UsagePage {
         let cx: &Context<Self> = cx;
         let t = cx.theme();
         let c = &t.colors;
-        // As the dialog lays its pages out (`settings_view`).
-        let width = (window.viewport_size().width - px(64.)).min(px(DIALOG_MAX_WIDTH));
-        let zoom = (f32::from(t.metrics.text_base) - 14.).max(0.);
-        let compact = width < px(1020. + zoom * 40.);
-        let inset = if compact { 18. } else { PAGE_INSET };
+        let Frame { compact, inset, .. } = Frame::of(window.viewport_size(), f32::from(t.metrics.text_base) - 14.);
         let s = self.store.read(cx).state();
         let now = now_ms();
 
@@ -396,12 +392,13 @@ impl Render for UsagePage {
             .debug_selector(|| "settings-page:usage".into())
             .flex_1()
             .min_h_0()
-            .child(stack().flex_none().px(px(inset)).pt(px(8.)).pb(px(16.)).child(heading))
+            .child(stack().flex_none().px(px(inset)).pt(px(PAGE_VERTICAL)).pb(px(16.)).child(heading))
             .child(
                 stack()
                     .flex_1()
                     .min_h_0()
                     .scroll_y("usage-content")
+                    .scrollbar(cx.theme().colors.scrollbar)
                     .px(px(inset))
                     .pb(px(PAGE_VERTICAL))
                     .gap(px(SECTION_GAP))
@@ -1047,7 +1044,7 @@ fn swarms(s: &StoreState) -> Vec<(AgentId, usize)> {
 fn segment(id: &'static str, label: &'static str, selected: bool, t: &Theme) -> Stateful<Div> {
     let c = &t.colors;
     let hover = if selected { c.selected } else { c.hover };
-    let (ink, accent, focus_bg) = (c.text, c.accent, c.selected);
+    let (ink, accent, focus_bg) = (c.text, c.focus, c.selected);
     line()
         .id(id)
         .role(Role::Button)
@@ -1057,15 +1054,15 @@ fn segment(id: &'static str, label: &'static str, selected: bool, t: &Theme) -> 
         .tab_stop(true)
         .cursor_pointer()
         .flex_none()
-        .h(t.metrics.row_height.max(px(32.)))
-        .px(px(10.))
-        .rounded(px(6.))
+        .h(t.metrics.control_height() + px(2.))
+        .px(px(12.))
+        .rounded(t.metrics.radius_sm)
         .border_1()
         .border_color(transparent_black())
         .whitespace_nowrap()
         .text_color(if selected { c.text } else { c.text_muted })
         .font_weight(FontWeight::MEDIUM)
-        .when(selected, |d| d.bg(c.accent_subtle).border_color(c.border_strong).text_color(c.accent).font_weight(FontWeight::SEMIBOLD))
+        .when(selected, |d| d.bg(c.selected))
         .hover(move |s| s.bg(hover).text_color(ink))
         .focus_visible(move |s| s.bg(focus_bg).border_color(accent).text_color(ink))
         .child(label)
@@ -1238,7 +1235,7 @@ impl Lane {
             label = format!("{label} · {env}");
         }
         let label = format!("{label} · {}", self.detail);
-        let (accent, border) = (c.accent, c.border_strong);
+        let (accent, border) = (c.focus, c.border_strong);
         let fill = tint.opacity(0.30);
         let track = line()
             .absolute()
@@ -1325,6 +1322,7 @@ impl MalachiteRoot {
             .flex_1()
             .min_h_0()
             .scroll_y("usage-content")
+                    .scrollbar(cx.theme().colors.scrollbar)
             .px(px(inset))
             .pb(px(PAGE_VERTICAL))
             .gap(px(SECTION_GAP));
@@ -1480,7 +1478,7 @@ impl MalachiteRoot {
             }
             heading = heading.child(modes);
         }
-        let header = stack().flex_none().px(px(inset)).pt(px(8.)).pb(px(16.)).child(heading);
+        let header = stack().flex_none().px(px(inset)).pt(px(PAGE_VERTICAL)).pb(px(16.)).child(heading);
         stack()
             .flex_1()
             .min_h_0()

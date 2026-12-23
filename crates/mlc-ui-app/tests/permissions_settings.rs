@@ -1,4 +1,4 @@
-//! Settings → Permissions on the real `init` + `MalachiteRoot` (headless, the mock as the daemon): cmd-8 opens it,
+//! Settings → Permissions on the real `init` + `MalachiteRoot` (headless, the mock as the daemon): cmd-6 opens it,
 //! a critical row shows a lock and its switch can't turn it off, a non-critical default can be unblocked, an
 //! "Instead" text round-trips through `SetBlocks` and can be reset, a block can be added and removed, a command can be
 //! approved ahead of time and revoked, and the approval timeout box suggests 30 minutes. "The daemon" is the mock
@@ -77,8 +77,8 @@ fn open<'a>(cx: &'a mut TestAppContext, daemon: &Arc<Daemon>) -> (Entity<Malachi
     vcx.run_until_parked();
     root.update_in(vcx, |r, w, cx| r.open_settings(SettingsPage::Usage, w, cx));
     vcx.run_until_parked();
-    // cmd-8 is the Permissions page.
-    vcx.simulate_keystrokes("cmd-8");
+    // cmd-6 is the Permissions page.
+    vcx.simulate_keystrokes("secondary-6");
     wait(vcx, "permissions:row:rm");
     (root, vcx)
 }
@@ -140,7 +140,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 /// Replace the text of the input under `selector` and press Enter.
 fn type_into(cx: &mut VisualTestContext, selector: &'static str, text: &str) {
     click(cx, selector);
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     cx.simulate_input(text);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();

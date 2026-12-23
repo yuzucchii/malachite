@@ -112,6 +112,7 @@ impl GeminiChat {
     pub fn new(entry: &'static ProviderEntry, auth: AuthManager) -> Self {
         // A key must not follow a redirect to another host: the catalog's base URL is the only place it goes.
         let http = reqwest::Client::builder()
+            .read_timeout(crate::SILENCE_LIMIT)
             .connect_timeout(Duration::from_secs(20))
             .user_agent(concat!("malachite/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())

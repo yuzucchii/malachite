@@ -173,6 +173,7 @@ pub mod caps {
             STORAGE_V1 => "disk space and cleaning",
             BUILDS_V1 => "compressing builds nobody uses",
             SETTING_CHANGED_V1 => "seeing a setting change that was made elsewhere",
+            IMPORT_T3 => "importing conversations from T3 Code",
             _ => return None,
         })
     }

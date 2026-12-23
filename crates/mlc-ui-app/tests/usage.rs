@@ -110,7 +110,7 @@ fn reveal(cx: &mut VisualTestContext, selector: &str) {
         let page = cx.debug_bounds("settings-page:usage").expect("the Usage page");
         let b = cx.debug_bounds(selector).unwrap_or_else(|| panic!("`{selector}` not rendered"));
         // Below the page's heading, above its footer.
-        let dy = if b.top() < page.top() + px(80.) {
+        let dy = if b.top() < page.top() + px(130.) {
             200.
         } else if b.bottom() > page.bottom() - px(48.) {
             -200.
@@ -394,6 +394,7 @@ fn usage_the_page_fits_wide_and_narrow_windows(cx: &mut TestAppContext) {
             }
         }
         // The buttons stay inside their row.
+        reveal(vcx, &format!("settings:cap:agent:{bolt}"));
         let row = vcx.debug_bounds(Box::leak(format!("settings:cap:agent:{bolt}").into_boxed_str())).expect("Bolt's row");
         for button in [format!("settings:cap-edit:agent:{bolt}"), format!("settings:cap-clear:agent:{bolt}")] {
             let b = vcx.debug_bounds(Box::leak(button.clone().into_boxed_str())).expect("button");

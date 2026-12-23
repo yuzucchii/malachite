@@ -316,6 +316,20 @@ fn text(name: &str, folders: &[&Seen]) -> String {
     t
 }
 
+/// Now, by the clock that stamps files: where a run starts. On Linux that clock goes in steps of up to 10 ms, so a file made
+/// right after `now_ms()` can be older than it.
+pub fn file_now_ms() -> Millis {
+    #[cfg(target_os = "linux")]
+    {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `t` is there for as long as the call takes.
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut t) } == 0 {
+            return ms(t.tv_sec, t.tv_nsec);
+        }
+    }
+    mlc_protocol::now_ms()
+}
+
 fn ms(s: i64, ns: i64) -> Millis { Millis::try_from(s.saturating_mul(1000) + ns / 1_000_000).unwrap_or(0) }
 
 fn born(md: &std::fs::Metadata) -> Millis {
@@ -422,15 +436,15 @@ mod tests {
 
         /// `by` writes these files into `out` of the agent's copy.
         fn run(&mut self, agent: &str, by: By, files: &[&str]) {
-            std::thread::sleep(Duration::from_millis(3));
-            let from_ms = mlc_protocol::now_ms();
+            std::thread::sleep(Duration::from_millis(12));
+            let from_ms = file_now_ms();
             for f in files {
                 let p = self.root(agent).join("out").join(f);
                 std::fs::create_dir_all(p.parent().unwrap()).unwrap();
                 std::fs::write(p, "made").unwrap();
             }
             self.runs.push(Run { by, from_ms, to_ms: Some(mlc_protocol::now_ms()) });
-            std::thread::sleep(Duration::from_millis(3));
+            std::thread::sleep(Duration::from_millis(12));
         }
 
         fn kc(&mut self, agent: &str, files: &[&str]) { self.run(agent, By::Command("kc build".into()), files) }
@@ -468,6 +482,20 @@ mod tests {
         r.learner = Learner::open(&r.dir);
         assert!(r.learner.sure_of("learned-kc", "p1", "out", "ada"));
         assert!(!r.look("ada"));
+    }
+
+    #[test]
+    fn a_file_is_never_older_than_the_run_that_made_it() {
+        let t = tempfile::tempdir().unwrap();
+        for i in 0..300 {
+            let from = file_now_ms();
+            let f = t.path().join(i.to_string());
+            std::fs::write(&f, "x").unwrap();
+            let md = std::fs::metadata(&f).unwrap();
+            let made = ms(md.ctime(), md.ctime_nsec());
+            assert!(from <= made && made <= mlc_protocol::now_ms(), "{from} {made}");
+            std::thread::sleep(Duration::from_micros(300));
+        }
     }
 
     #[test]

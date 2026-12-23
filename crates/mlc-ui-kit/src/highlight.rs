@@ -227,6 +227,33 @@ pub fn highlight(code: &str, language: &str) -> Vec<SyntaxSpan> {
     }
 }
 
+thread_local! {
+    /// What [`highlighted`] answered last, by a hash of the text and its language.
+    static LAST: std::cell::RefCell<std::collections::HashMap<(u64, usize), std::sync::Arc<[SyntaxSpan]>>> = Default::default();
+}
+
+/// How many texts [`highlighted`] remembers.
+const REMEMBERED: usize = 64;
+
+/// [`highlight`] for a text that is drawn again on every frame: scanned once, then remembered.
+pub(crate) fn highlighted(code: &str, language: &str) -> std::sync::Arc<[SyntaxSpan]> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hash = std::hash::DefaultHasher::new();
+    (code, language).hash(&mut hash);
+    let key = (hash.finish(), code.len());
+    LAST.with_borrow_mut(|last| {
+        if let Some(spans) = last.get(&key) {
+            return spans.clone();
+        }
+        if last.len() >= REMEMBERED {
+            last.clear();
+        }
+        let spans: std::sync::Arc<[SyntaxSpan]> = highlight(code, language).into();
+        last.insert(key, spans.clone());
+        spans
+    })
+}
+
 /// The language a fence label names, for [`highlight`]: `diff:path` → `diff`,
 /// `src/main.rs` → `rs`, `Cargo.toml` → `toml`, `.bashrc` → `bash`,
 /// `rust,ignore` → `rust`, `rust` → `rust` (labels without a path or an

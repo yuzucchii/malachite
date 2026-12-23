@@ -207,8 +207,8 @@ fn dormant_tabs_show_registry_icons(cx: &mut TestAppContext) {
     let (_root, _store, _src, cx) = setup(cx);
     cx.update(|_, cx| {
         let reg = cx.global::<WidgetRegistry>();
-        assert_eq!(reg.icon("processes").as_deref(), Some(icons::PROCESS_TREE));
-        assert_eq!(reg.icon("daemons").as_deref(), Some(icons::GEAR));
+        assert_eq!(reg.icon("processes").as_deref(), Some(icons::PROCESSES));
+        assert_eq!(reg.icon("daemons").as_deref(), Some(icons::DAEMON));
         assert_eq!(reg.traits("processes"), processes_traits());
         assert_eq!(reg.traits("daemons"), daemons_traits());
         for kind in WIDGET_KINDS {
@@ -229,15 +229,15 @@ fn dormant_tabs_show_registry_icons(cx: &mut TestAppContext) {
         let tabs = dock.tabs();
         let hidden = tabs.iter().find(|t| t.kind_str() == "processes").expect("processes tab");
         assert!(!hidden.is_live());
-        assert_eq!(hidden.icon(cx).as_deref(), Some(icons::PROCESS_TREE));
+        assert_eq!(hidden.icon(cx).as_deref(), Some(icons::PROCESSES));
         assert_eq!(hidden.title(cx).as_ref(), "Processes");
         let shown = tabs.iter().find(|t| t.kind_str() == "daemons").expect("daemons tab");
         assert!(shown.is_live());
-        assert_eq!(shown.icon(cx).as_deref(), Some(icons::GEAR));
+        assert_eq!(shown.icon(cx).as_deref(), Some(icons::DAEMON));
     });
     // The live widget agrees with the registry, so a tab keeps its glyph across discard/rebuild.
     let built = cx.update(|window, cx| WidgetRegistry::build("processes", Value::Null, window, cx));
-    assert_eq!(cx.update(|_, cx| built.icon(cx)).as_deref(), Some(icons::PROCESS_TREE));
+    assert_eq!(cx.update(|_, cx| built.icon(cx)).as_deref(), Some(icons::PROCESSES));
 }
 
 #[gpui::test]

@@ -193,7 +193,7 @@ impl DiffWidget {
                 w.focus(&this.search.focus_handle(cx), cx);
                 cx.notify();
             }))
-            .child(glyph(if history { icons::COMMIT } else { icons::CARET_DOWN }, if selected { c.accent } else { c.text_muted }))
+            .child(glyph(if history { icons::COMMIT } else { icons::CARET_DOWN }, if selected { c.text } else { c.text_muted }))
             .child(
                 column()
                     .flex_1()

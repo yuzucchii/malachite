@@ -141,6 +141,23 @@ impl Entry {
     fn is_destructive(&self) -> bool {
         self.0 == ic::TRASH
     }
+    /// Its section in the menu of a project, channel, post or agent: go somewhere, make something, copy, change, end.
+    fn section(&self) -> u8 {
+        use DialogRequest as D;
+        match &self.3 {
+            _ if self.is_destructive() => 4,
+            Command::Dialog(D::StopAgent(_) | D::FireAgent(_) | D::ClearRoom(_)) => 4,
+            Command::Dialog(D::Rename(_) | D::EditAgent(_) | D::ChannelIcon(_)) | Command::PinProject(_) | Command::Rehire(_) => 3,
+            Command::Copy(_) | Command::Replicate { .. } | Command::CloneProject { .. } => 2,
+            Command::Dialog(_) => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// Whether the menu of `target` is ordered by [`Entry::section`]: these have the most commands.
+fn has_sections(target: &Surface) -> bool {
+    matches!(target, Surface::Project(_) | Surface::Room(_) | Surface::Forum(_) | Surface::Agent(_))
 }
 
 /// The open context menu.
@@ -381,8 +398,8 @@ impl MalachiteRoot {
                 if let Some(r) = s.selected_room {
                     rows.push(Entry::new(ic::SPLIT_H, "Open chat beside", Pinned(r)));
                 }
-                rows.push(Entry::new(ic::PROCESS_TREE, "Processes", Show("processes")));
-                rows.push(Entry::new(ic::GEAR, "Daemons", Show("daemons")));
+                rows.push(Entry::new(ic::PROCESSES, "Processes", Show("processes")));
+                rows.push(Entry::new(ic::DAEMON, "Daemons", Show("daemons")));
                 if mlc_ui_kdl::KdlLibrary::try_global(cx).is_some() {
                     rows.push(Entry::new(ic::FOLDER_OPEN, "Open widget folder", WidgetFolder));
                 }
@@ -463,6 +480,9 @@ impl MalachiteRoot {
         }
         if matches!(target, Surface::Workspace) {
             rows.push(Entry::new(ic::GEAR, "Settings…", Settings).key("secondary-,"));
+        }
+        if has_sections(target) {
+            rows.sort_by_key(Entry::section);
         }
         (title, rows)
     }
@@ -607,34 +627,39 @@ impl MalachiteRoot {
         cx.notify();
     }
 
-    pub(super) fn menu_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn menu_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.popup.as_ref()?;
+        let sectioned = has_sections(&m.target);
         let t = cx.theme();
         let metrics = t.metrics.clone();
         let c = t.colors.clone();
+        let row_height = metrics.row_height - px(6.);
+        let starts_section = |ix: usize| {
+            let entry = &m.rows[ix];
+            ix > 0
+                && if sectioned {
+                    entry.section() != m.rows[ix - 1].section()
+                } else {
+                    (entry.is_destructive() && !m.rows[ix - 1].is_destructive())
+                        || (matches!(entry.3, Command::Dialog(DialogRequest::SpawnAgent { forum: None, .. })) && !matches!(m.target, Surface::Create))
+                        || matches!(entry.3, Command::Select(_))
+                }
+        };
+        // What the window has room for, less the title, the padding and the margin to its edges.
+        let room = (window.viewport_size().height - px(60.)).max(row_height * 3.);
+        let sections = (0..m.rows.len()).filter(|&ix| starts_section(ix)).count();
+        let scrolls = row_height * m.rows.len() as f32 + px(9. * sections as f32) > room;
         let rows = m.rows.iter().enumerate().map(|(ix, entry)| {
-            let Entry(icon, label, key, command) = entry;
+            let Entry(icon, label, key, _) = entry;
             let danger = entry.is_destructive();
-            let section = ix > 0
-                && (matches!(command, Command::PinProject(_))
-                    || (danger && !m.rows[ix - 1].is_destructive())
-                    || (matches!(command, Command::Dialog(DialogRequest::SpawnAgent { forum: None, .. })) && !matches!(m.target, Surface::Create))
-                    || matches!(command, Command::Select(_)));
+            let section = starts_section(ix);
             div()
                 .id(("quick-row", ix))
                 .flex_none()
                 .role(gpui::Role::MenuItem)
                 .aria_label(SharedString::from(*label))
-                .h(metrics.row_height)
-                .when(section, |d| d.mt(px(5.)).border_t_1().border_color(c.border))
-                .flex()
-                .items_center()
-                .px(px(9.))
-                .gap(px(10.))
-                .rounded(px(6.))
+                .when(section, |d| d.mt(px(4.)).pt(px(4.)).border_t_1().border_color(c.border))
                 .cursor_pointer()
-                .when(ix == m.cursor, |d| d.bg(c.selected))
-                .when(danger, |d| d.text_color(c.danger))
                 .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
                     if let Some(menu) = &mut this.popup
                         && menu.cursor != ix
@@ -648,15 +673,29 @@ impl MalachiteRoot {
                     this.execute(ix, w, cx)
                 }))
                 .child(
+                    // The separator above a section is the row's own, so the highlight is a box inside it.
                     div()
-                        .w(px(20.))
-                        .text_center()
-                        .text_size(metrics.text_base + px(3.))
-                        .text_color(if danger { c.danger } else { c.text_muted })
-                        .child(*icon),
+                        .h(row_height)
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .when(ix == m.cursor, |d| d.bg(if danger { c.danger.opacity(0.12) } else { c.selected }))
+                        .when(danger, |d| d.text_color(c.danger))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(18.))
+                                .text_center()
+                                .font_family(mlc_ui_theme::icons::FONT)
+                                .text_size(metrics.text_base + px(1.))
+                                .text_color(if danger { c.danger } else { c.text_faint })
+                                .child(*icon),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(*label))
+                        .child(div().flex_none().text_size(metrics.text_xs).text_color(c.text_faint.opacity(0.75)).child(key.clone())),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(*label))
-                .child(div().text_size(metrics.text_xs).text_color(c.text_faint).child(key.clone()))
         });
         let menu = div()
             .id("quick-menu")
@@ -672,16 +711,24 @@ impl MalachiteRoot {
             .flex()
             .flex_col()
             .p(px(5.))
-            .w(px(276.) + px(18. * self.appearance.zoom.max(0) as f32))
-            .rounded(metrics.radius_lg)
+            .w(px(248.) + px(18. * self.appearance.zoom.max(0) as f32))
+            .rounded(metrics.radius)
             .border_1()
             .border_color(c.border_strong)
-            .bg(c.surface)
+            .bg(c.surface.alpha(1.))
             .shadow_lg()
             .text_size(metrics.text_sm)
             .text_color(c.text)
-            .child(div().px(px(9.)).py(px(6.)).text_size(metrics.text_xs).text_color(c.text_faint).truncate().child(m.title.clone()))
-            .child(div().max_h(px(450.)).scroll_y("quick-rows").track_scroll(&m.scroll).children(rows));
+            .child(div().flex_none().px(px(8.)).pt(px(3.)).pb(px(5.)).text_size(metrics.text_xs).text_color(c.text_faint).truncate().child(m.title.clone()))
+            .child(
+                div()
+                    .max_h(room)
+                    .when(scrolls, |d| d.pr(px(mlc_ui_kit::scroll::RAIL)))
+                    .scroll_y("quick-rows")
+                    .scrollbar(c.scrollbar)
+                    .track_scroll(&m.scroll)
+                    .children(rows),
+            );
         Some(
             div()
                 .absolute()

@@ -148,7 +148,7 @@ impl StoragePage {
             .text_size(t.metrics.text_sm)
             .text_color(c.text_muted)
             .hover(move |s| s.bg(c.hover).text_color(c.text))
-            .focus_visible(move |s| s.border_color(c.accent).text_color(c.text))
+            .focus_visible(move |s| s.border_color(c.focus).text_color(c.text))
             .child(glyph(ic::CHEVRON_LEFT).text_size(px(14.)))
             .child("Storage")
             .on_click(cx.listener(|p, _, w, cx| {
@@ -166,7 +166,7 @@ impl StoragePage {
         stack()
             .size_full()
             .debug_selector(|| "storage:list".into())
-            .child(self.scroller("storage-list", &self.list_scroll, inset).h_auto().flex_1().min_h_0().child(body))
+            .child(self.scroller("storage-list", &self.list_scroll, inset, cx).h_auto().flex_1().min_h_0().child(body))
             .children(footer.map(|f| {
                 line()
                     .flex_none()
@@ -214,7 +214,7 @@ impl StoragePage {
             Some(_) if name_project => format!("In {}, {}", h.project, files(h.files)),
             _ => files(h.files),
         };
-        let (hover, accent) = (c.hover, c.accent);
+        let (hover, accent) = (c.hover, c.focus);
         let head = line()
             .id(("storage-share", i))
             .role(Role::Button)

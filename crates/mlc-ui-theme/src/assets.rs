@@ -37,14 +37,14 @@ pub const LICENSES: [(&str, &str); 3] = [
 /// 512×512 RGBA app icon (PNG), e.g. for a runtime Dock icon. Also served as `brand/icon-512.png`.
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/brand/icon-512.png");
 
-/// Mint mark (the titlebar brand). Single-color, so `svg().text_color(..)` recolors it.
-pub const MARK_SVG: &[u8] = include_bytes!("../assets/brand/mark-mint.svg");
+/// Blue mark (the titlebar brand). Single-color, so `svg().text_color(..)` recolors it.
+pub const MARK_SVG: &[u8] = include_bytes!("../assets/brand/mark-blue.svg");
 
 /// Paths served by [`Assets`]. `mark.svg` is the path the titlebar uses.
 const FILES: [(&str, &[u8]); 9] = [
     ("mark.svg", MARK_SVG),
     ("brand/mark.svg", MARK_SVG),
-    ("brand/mark-mint.svg", MARK_SVG),
+    ("brand/mark-blue.svg", MARK_SVG),
     ("brand/mark-white.svg", include_bytes!("../assets/brand/mark-white.svg")),
     ("brand/mark-black.svg", include_bytes!("../assets/brand/mark-black.svg")),
     ("brand/logo-dark.svg", include_bytes!("../assets/brand/logo-dark.svg")),
@@ -70,7 +70,7 @@ pub fn load_fonts(cx: &mut App) {
     }
 }
 
-/// Brand assets for `svg().path(..)` / `img(..)`: `mark.svg`, `brand/mark-{mint,white,black}.svg`,
+/// Brand assets for `svg().path(..)` / `img(..)`: `mark.svg`, `brand/mark-{blue,white,black}.svg`,
 /// `brand/logo-{dark,light,negative}.svg`, `brand/icon-512.png`.
 pub struct Assets;
 

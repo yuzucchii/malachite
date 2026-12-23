@@ -151,7 +151,7 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let c = &t.colors;
-        let (accent, hover) = (c.accent, c.hover);
+        let (accent, hover) = (c.focus, c.hover);
         let Spec { id, label, selector } = spec;
         div()
             .id(id)
@@ -191,7 +191,7 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let c = &t.colors;
-        let (accent, hover, text) = (c.accent, c.hover, c.text);
+        let (accent, hover, text) = (c.focus, c.hover, c.text);
         let Spec { id, label, selector } = spec;
         div()
             .id(id)
@@ -284,7 +284,7 @@ impl Dock {
     pub(super) fn render_header_editor(&self, pane: PaneId, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = self.header_editor.as_ref().filter(|e| e.pane == pane) else { return gpui::Empty.into_any_element() };
         let c = &t.colors;
-        let (hover, accent) = (c.hover, c.accent);
+        let (hover, accent) = (c.hover, c.focus);
         let prefs = self.header.clone();
         let viewport = window.viewport_size();
         let rows: Vec<AnyElement> = prefs.buttons.iter().map(|(button, visible)| self.editor_row(*button, *visible, &prefs, t, cx)).collect();

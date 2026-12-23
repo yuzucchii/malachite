@@ -15,7 +15,7 @@
 //! * `settings` (+ `usage`) — the settings dialog (Usage, Providers &
 //!   subscriptions, Layout & appearance); `accounts` — the model-account book.
 //! * `explorer` (kind `files`) — project files over `ListFiles` / `ReadFile`.
-//! * `terminal` (+ `session`, `shell`, `runner`, `state`, `toolbar`; kind `terminal`) — the terminal
+//! * `terminal` (+ `session`, `shell`, `live`, `pty`, `screen`, `palette`, `wire`, `state`, `toolbar`; kind `terminal`) — the terminal
 //!   widget, several instances: the simulated shell on the mock, real line-mode commands on the daemon.
 //! * `status` (+ `system`) — the status bar and its telemetry entities.
 //! * `compat_banner` — the row under the titlebar that says when mlcd and this app do not fit (and its button);
@@ -43,6 +43,7 @@ mod settings;
 mod skills;
 mod status;
 mod terminal;
+pub(crate) use terminal::bind_keys as terminal_keys;
 mod titlebar;
 mod tools;
 mod updates;
@@ -130,7 +131,7 @@ const APP_KINDS: [AppKind; 5] = [
     ("files", (260., 260.), false, "explorer project folders tree", mlc_ui_kit::icons::FOLDER_OPEN),
     ("orchestration", (340., 320.), false, "delegate team route parallel agents", mlc_ui_kit::icons::PROCESS_TREE),
     ("approvals", (302., 276.), true, "permissions inbox requests", mlc_ui_kit::icons::SHIELD),
-    ("outbox", (302., 276.), true, "delivery queue outbox", mlc_ui_kit::icons::PROCESS_TREE),
+    ("outbox", (302., 276.), true, "delivery queue outbox", mlc_ui_kit::icons::OUTBOX),
     (skills::KIND, (300., 280.), false, "skills shelf skill.md agent plugins commands load", skills::ICON),
 ];
 
@@ -687,7 +688,7 @@ impl Render for MalachiteRoot {
         let status_bar = self.render_status_bar(window, cx);
         let banner = self.render_compat_banner(cx);
         let settings = self.settings_view(window, cx);
-        let menu = self.menu_view(cx);
+        let menu = self.menu_view(window, cx);
         let clone = self.clone_dialog.as_ref().map(|(d, _)| d.clone());
         let t = cx.theme();
         let caption = t.metrics.caption_height();

@@ -287,6 +287,14 @@ async fn start_mlcd(sz: &SzClient) -> Result<(), String> {
 
 async fn connect(shared: &Shared, last_start: &mut Option<Instant>) -> Result<Client, String> {
     let opts = &shared.opts;
+    #[cfg(windows)]
+    {
+        let _ = last_start;
+        return Client::connect_as(&opts.socket, &opts.client_name, Some(mlc_protocol::build::current("malachite-ui")))
+            .await
+            .map_err(|e| format!("{e} (is mlcd's container running? `docker compose up -d` in script/build)"));
+    }
+    #[allow(unreachable_code)]
     // Checked on every attempt; the sub-zero connection is released right after.
     let sz = require_subzero(opts).await.map_err(|e| refusal(&e))?;
     match Client::connect_as(&opts.socket, &opts.client_name, Some(mlc_protocol::build::current("malachite-ui"))).await {

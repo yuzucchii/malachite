@@ -1,4 +1,4 @@
-//! Settings > Layout & appearance > Corners: how rounded corners are drawn (G2 smooth by default,
+//! Settings > Appearance > Corners: how rounded corners are drawn (G2 smooth by default,
 //! G1 round, or square with barely rounded corners). Persisted under `ui.corners`; the choice is
 //! a process-wide theme preference (`mlc_ui_theme::set_corner_style`), so it survives zoom,
 //! contrast and light/dark rebuilds of the theme.
@@ -25,9 +25,9 @@ pub fn style_from_value(value: &Value) -> Option<CornerStyle> {
 
 fn blurb(style: CornerStyle) -> &'static str {
     match style {
-        CornerStyle::Smooth => "Continuous curve that eases into the edge",
-        CornerStyle::Round => "Plain circular arcs",
-        CornerStyle::Square => "Square, with barely rounded corners",
+        CornerStyle::Smooth => "Continuous curve that eases into the edge.",
+        CornerStyle::Round => "Plain circular arcs.",
+        CornerStyle::Square => "Square, with barely rounded corners.",
     }
 }
 
@@ -43,8 +43,8 @@ pub(super) fn row(cx: &Context<MalachiteRoot>) -> Div {
             .style(style)
             .radius(px(10.))
             .fill(if selected { c.accent_subtle } else { c.hover })
-            .stroke(if selected { c.accent } else { c.border_strong });
-        let (hover, accent) = (c.hover, c.accent);
+            .stroke(if selected { c.focus } else { c.border_strong });
+        let (hover, accent) = (c.hover, c.focus);
         line()
             .id(("corner-style", i))
             .role(Role::RadioButton)

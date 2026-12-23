@@ -151,7 +151,7 @@ impl DiffWidget {
         };
         let folded = self.folded.contains(&ix);
         let hover = c.hover;
-        let focus = c.accent;
+        let focus = c.focus;
         let copy = path.to_owned();
         let patch = self.patch_of(ix);
         row()

@@ -511,7 +511,7 @@ mod tests {
         assert_eq!(ok.request.extra_write_paths, vec![out.clone()]);
         let shelf_parent = f.shelf.parent().unwrap().to_string_lossy().into_owned();
         for bad in [
-            "relative/dir", "/", "/usr/local", "/etc", "/System", "/Library/LaunchDaemons", &h, "/Users", &format!("{h}/.ssh"), &format!("{h}/.aws/x"), &format!("{h}/.zshrc"), &format!("{h}/Library/LaunchAgents"),
+            "relative/dir", "/", "/usr/local", "/etc", "/System", "/Library/LaunchDaemons", &h, Path::new(&h).parent().unwrap().to_str().unwrap(), &format!("{h}/.ssh"), &format!("{h}/.aws/x"), &format!("{h}/.zshrc"), &format!("{h}/Library/LaunchAgents"),
             &format!("{}/../x", out.display()), f.shelf.to_str().unwrap(), f.skill.to_str().unwrap(), &format!("{}/agent1", f.shelf.display()), &shelf_parent,
         ] {
             assert!(plan(&f, "scripts/ok.sh", &[], &g(bad), false).is_err(), "grant {bad:?} must be refused");

@@ -109,7 +109,7 @@ impl AgentsWidget {
     fn swarm_card(&self, ix: usize, swarm: &SwarmRow, focused: bool, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let t = cx.theme();
         let c = &t.colors;
-        let (hover, accent) = (c.hover, c.accent);
+        let (hover, accent) = (c.hover, c.focus);
         let id = swarm.id.clone();
         line()
             .id(SharedString::from(format!("agents-swarm-{id}")))
@@ -181,12 +181,11 @@ impl AgentsWidget {
             .w_full()
             .flex_none()
             .rounded(cx.theme().metrics.radius)
-            .px(px(8.))
-            .py(px(10.))
-            .gap(px(10.))
+            .p(px(12.))
+            .gap(px(12.))
             .border_1()
             .border_color(if focused && ix == self.cursor {
-                c.accent
+                c.border_strong
             } else if tile.is_some() {
                 c.border
             } else {
@@ -283,15 +282,15 @@ impl AgentsWidget {
                         ),
                 )
             })
-            .when(!compact, |d| d.child(self.badges(row, a, expanded, cx)))
+            .children(self.badges(row, a, expanded, cx).filter(|_| !compact))
             .children(pending)
             .when(expanded, |d| d.child(self.inspector(a, cx)));
         Some(card)
     }
 
     /// Folding control for parents, then what the agent was told to be: who spawned it, its guardrail preset,
-    /// fast mode and thinking. Renders nothing for an agent with none of these.
-    fn badges(&self, row: &PanelRow, a: &AgentInfo, expanded: bool, cx: &Context<Self>) -> AnyElement {
+    /// fast mode and thinking. `None` for an agent with none of these.
+    fn badges(&self, row: &PanelRow, a: &AgentInfo, expanded: bool, cx: &Context<Self>) -> Option<AnyElement> {
         let t = cx.theme();
         let c = &t.colors;
         let state = self.store.read(cx);
@@ -382,9 +381,9 @@ impl AgentsWidget {
             })
         });
         if fold.is_none() && preset.is_none() && fast.is_none() && think.is_none() && parent.is_none() && skills.is_none() {
-            return div().into_any_element();
+            return None;
         }
-        line()
+        let badges = line()
             .flex_wrap()
             .gap(px(6.))
             .ml(px(46.))
@@ -393,8 +392,8 @@ impl AgentsWidget {
             .children(preset)
             .children(fast)
             .children(think)
-            .children(skills)
-            .into_any_element()
+            .children(skills);
+        Some(badges.into_any_element())
     }
 
     /// Keeps the keyboard cursor on the row that was folded.
@@ -408,7 +407,6 @@ impl AgentsWidget {
         let t = cx.theme();
         let c = &t.colors;
         let state = self.store.read(cx);
-        let selected = state.selected_room == Some(a.room);
         let room = a.room;
         let title = state.room_title(room);
         let context = if self.last_project.is_none() {
@@ -422,7 +420,7 @@ impl AgentsWidget {
         };
         let model = model_label(state, a).to_owned();
         let store = self.store.clone();
-        let accent = c.accent;
+        let accent = c.focus;
         // A fired agent is dimmed and says why instead of where it sits.
         let fired = super::review::fired_note(a);
         let subtitle = fired.clone().unwrap_or_else(|| context.clone());
@@ -454,7 +452,7 @@ impl AgentsWidget {
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(t.metrics.text_base)
-                            .text_color(if selected { c.accent } else { c.text })
+                            .text_color(c.text)
                             .child(a.spec.name.clone()),
                     )
                     .child(

@@ -31,6 +31,7 @@ use mlc_ui_kit::layout::{column, responsive};
 use mlc_ui_kit::scroll::AtStart;
 use mlc_ui_kit::{
     Button, Chip, DotStatus, EffortFire, InputEvent, Label, ListScrollExt as _, MarkdownDoc, ScrollExt, StatusDot, TextArea, TextInput, Tooltip, icons,
+    jump_button, jump_row,
 };
 use mlc_ui_state::{AppStore, LoadState, RoomInterest, StoreState};
 use mlc_ui_theme::{ActiveTheme, keys};
@@ -865,45 +866,12 @@ impl ChatWidget {
 
     /// The "Jump to latest" pill over the bottom of the transcript.
     fn render_jump_to_latest(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme();
-        let c = &t.colors;
-        let hover = c.hover;
-        div()
-            .absolute()
-            .bottom(px(8.))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .id("scroll-end")
-                    .debug_selector(|| JUMP_SELECTOR.into())
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(28.))
-                    .px(px(12.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(c.border_strong)
-                    .bg(c.elevated)
-                    .shadow_sm()
-                    .cursor_pointer()
-                    // A press on it is not one on the text behind it.
-                    .block_mouse_except_scroll()
-                    .hover(move |d| d.bg(hover))
-                    .text_size(t.metrics.text_xs)
-                    .text_color(c.text)
-                    .tooltip(Tooltip::text("Go to the latest message"))
-                    .child(div().font_family(icons::FONT).text_size(px(13.)).child(icons::CHEVRON_DOWN))
-                    .child("Jump to latest")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.list.set_follow_mode(FollowMode::Tail);
-                        this.following_tail = true;
-                        cx.notify();
-                    })),
-            )
+        jump_row()
+            .child(jump_button("scroll-end", "Go to the latest message", cx).debug_selector(|| JUMP_SELECTOR.into()).on_click(cx.listener(|this, _, _, cx| {
+                this.list.set_follow_mode(FollowMode::Tail);
+                this.following_tail = true;
+                cx.notify();
+            })))
             .into_any_element()
     }
 }
@@ -994,7 +962,7 @@ impl ChatWidget {
         let text = t.colors.text;
         let column_width = t.metrics.prose_measure();
         let pane_radius = t.metrics.radius_lg;
-        let gutter = px(if self.compact_header { 16. } else { 28. });
+        let gutter = px(if self.compact_header { 16. } else { 32. });
         let agent = self.agent(cx);
         let busy = self.is_busy(cx);
         let transcript = self.room.is_some() && self.tab == ChatTab::Chat;

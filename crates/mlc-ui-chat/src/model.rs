@@ -543,6 +543,11 @@ pub fn clock_time(ms: Millis) -> String {
             return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
         }
     }
+    #[cfg(not(unix))]
+    let secs = {
+        use mlc_protocol::when::jiff::{Timestamp, tz::TimeZone};
+        Timestamp::from_second(secs).map_or(secs, |at| secs + i64::from(TimeZone::system().to_offset(at).seconds()))
+    };
     utc_clock_time(secs)
 }
 

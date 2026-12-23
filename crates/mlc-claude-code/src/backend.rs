@@ -22,6 +22,7 @@ use mlc_protocol::subzero::{tag_env_here, LifetimeKind, ProcOwner};
 use mlc_protocol::reasoning::{FastCaps, FastKind, ModelCaps, ReasoningCaps};
 use mlc_protocol::tuning::Speed;
 use mlc_protocol::usage::UsageMeter;
+use crate::lines::{next_line, Line, MAX_STDERR_LINE, MAX_STDOUT_LINE};
 use mlc_protocol::{AgentId, ModelInfo, ProviderId};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -30,7 +31,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::Notify;
 
@@ -895,8 +896,8 @@ impl Shared {
             let sh = Arc::downgrade(this);
             let resume = resume.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut stderr = BufReader::new(stderr);
+                while let Ok(Some(Line { text: line, .. })) = next_line(&mut stderr, MAX_STDERR_LINE).await {
                     let Some(sh) = sh.upgrade() else { continue };
                     // A failed resume says "No conversation found with session ID: <id>": the tail is logged and
                     // shown, so the id is taken out first.
@@ -918,10 +919,14 @@ impl Shared {
         let grace = this.interrupt_grace;
         tokio::spawn(async move {
             let mut mapper = StreamMapper::new();
-            let mut lines = BufReader::new(stdout).lines();
+            let mut stdout = BufReader::new(stdout);
             loop {
-                let line = match lines.next_line().await {
-                    Ok(Some(l)) => l,
+                let line = match next_line(&mut stdout, MAX_STDOUT_LINE).await {
+                    Ok(Some(l)) if l.cut => {
+                        tracing::warn!(target: "mlc_claude_code", "a line of claude over {} MiB was skipped", MAX_STDOUT_LINE >> 20);
+                        continue;
+                    }
+                    Ok(Some(l)) => l.text,
                     Ok(None) => break,
                     Err(e) => {
                         tracing::warn!(target: "mlc_claude_code", "claude stdout read failed: {e}");

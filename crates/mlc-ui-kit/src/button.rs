@@ -36,18 +36,18 @@ pub enum ButtonSize {
 impl ButtonSize {
     fn height(self) -> Pixels {
         match self {
-            ButtonSize::Xs => px(24.),
-            ButtonSize::Sm => px(28.),
-            ButtonSize::Md => px(32.),
+            ButtonSize::Xs => px(26.),
+            ButtonSize::Sm => px(30.),
+            ButtonSize::Md => px(34.),
             ButtonSize::Lg => px(40.),
         }
     }
     fn pad_x(self) -> Pixels {
         match self {
-            ButtonSize::Xs => px(4.),
-            ButtonSize::Sm => px(8.),
-            ButtonSize::Md => px(12.),
-            ButtonSize::Lg => px(16.),
+            ButtonSize::Xs => px(6.),
+            ButtonSize::Sm => px(10.),
+            ButtonSize::Md => px(14.),
+            ButtonSize::Lg => px(18.),
         }
     }
 }
@@ -113,22 +113,22 @@ pub(crate) fn variant_colors(variant: ButtonVariant, selected: bool, cx: &App) -
             border: None,
         },
         ButtonVariant::Subtle => VariantColors {
-            bg: if selected { c.accent_subtle } else { c.elevated },
+            bg: if selected { c.selected } else { c.elevated },
             hover: if selected { c.selected } else { c.hover },
             text: c.text,
-            border: Some(if selected { c.accent } else { c.border }),
+            border: Some(if selected { c.border_strong } else { c.border }),
         },
         ButtonVariant::Outline => VariantColors {
-            bg: if selected { c.accent_subtle } else { transparent },
+            bg: if selected { c.selected } else { transparent },
             hover: if selected { c.selected } else { c.hover },
             text: c.text,
-            border: Some(if selected { c.accent } else { c.border_strong }),
+            border: Some(c.border_strong),
         },
         ButtonVariant::Ghost => VariantColors {
-            bg: if selected { c.accent_subtle } else { transparent },
+            bg: if selected { c.selected } else { transparent },
             hover: if selected { c.selected } else { c.hover },
             text: if selected { c.text } else { c.text_muted },
-            border: selected.then_some(c.accent),
+            border: None,
         },
     }
 }
@@ -223,7 +223,7 @@ impl RenderOnce for Button {
         let m = &theme.metrics;
         let vc = variant_colors(self.variant, self.selected.unwrap_or(false), cx);
         let filled = matches!(self.variant, ButtonVariant::Primary | ButtonVariant::Danger);
-        let focus = if filled { vc.text } else { cx.theme().colors.accent };
+        let focus = if filled { vc.text } else { cx.theme().colors.focus };
         let text_size = match self.size {
             ButtonSize::Xs => m.text_xs,
             ButtonSize::Sm => m.text_sm,
@@ -354,7 +354,7 @@ impl RenderOnce for IconButton {
         let m = &cx.theme().metrics;
         let vc = variant_colors(self.variant, self.selected.unwrap_or(false), cx);
         let filled = matches!(self.variant, ButtonVariant::Primary | ButtonVariant::Danger);
-        let focus = if filled { vc.text } else { cx.theme().colors.accent };
+        let focus = if filled { vc.text } else { cx.theme().colors.focus };
         let side = self.size.height();
         let disabled = self.disabled;
         let hover = vc.hover;
@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn control_sizes_match_the_grid_and_form_inputs() {
         let sizes = [ButtonSize::Xs, ButtonSize::Sm, ButtonSize::Md, ButtonSize::Lg];
-        assert_eq!(sizes.map(ButtonSize::height), [px(24.), px(28.), px(32.), px(40.)]);
+        assert_eq!(sizes.map(ButtonSize::height), [px(26.), px(30.), px(34.), px(40.)]);
         let line = (mlc_ui_theme::Metrics::default().text_base * 1.45).round();
         assert_eq!(ButtonSize::Lg.height(), line + px(20.));
     }

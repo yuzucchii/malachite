@@ -63,7 +63,7 @@ std::fs::write("out/light.txt", format!("{} {}", img.size().width.0, img.size().
 Give the widget the root the app gives it (`ui_font()`, a fixed-size parent); add `mlc_ui_nav::overlay(cx)` to see dialogs (`open_dialog(..)`). Render dark and light, the minimum pane size, zoom 4, and the empty, long-name and error states.
 
 ### Level 3: read the pixels
-Save this as `look.py` next to the output (stdlib only) and run `python3 -I look.py png|ascii out/light ...`:
+Run this with `run_code` (Python, stdlib only) and `args` such as `png out/light` or `ascii out/light 120`; run it again with the saved `file` and other `args`:
 ```python
 import struct, sys, zlib
 cmd, name = sys.argv[1], sys.argv[2]

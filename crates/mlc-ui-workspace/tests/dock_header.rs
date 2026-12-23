@@ -80,6 +80,15 @@ fn prefs(f: &mut Fixture) -> PaneHeaderPrefs {
     f.read(|d, _| d.header_prefs().clone())
 }
 
+/// Every button in the header, the arrows too (they are off until someone turns them on).
+fn every_button() -> PaneHeaderPrefs {
+    let mut prefs = PaneHeaderPrefs::default();
+    for button in HeaderButton::ALL {
+        prefs.set_visible(button, true);
+    }
+    prefs
+}
+
 fn set_prefs(f: &mut Fixture, prefs: PaneHeaderPrefs) {
     f.update(|d, _, cx| d.set_header_prefs(prefs, cx));
 }
@@ -143,9 +152,11 @@ fn register_tooled(f: &mut Fixture, tools: f32) {
 // ── what a header shows ────────────────────────────────────────────────────────────────────────
 
 #[gpui::test]
-fn the_default_header_has_every_button_in_todays_order_plus_fullscreen(cx: &mut gpui::TestAppContext) {
+fn a_header_with_every_button_has_them_in_order(cx: &mut gpui::TestAppContext) {
     let mut f = setup(cx, &kinds(), one_pane(&["a"]), 1000., 600.);
     let p = pane(&mut f, 0);
+    assert!(!drawn(&mut f, arrow(p, "left")) && drawn(&mut f, format!("dock-grip:{p}")), "no arrows until they are turned on");
+    set_prefs(&mut f, every_button());
     let bar = bounds(&mut f, format!("dock-bar:{p}")).expect("the header is drawn");
     assert!((f32::from(bar.size.height) - 50.).abs() < 0.5, "the header is 50 px high: {bar:?}");
     let order = [
@@ -226,7 +237,7 @@ fn customized_headers_follow_the_preferences_in_order_and_visibility(cx: &mut gp
     assert!(saved.to_string().contains("\"counted\"") && !saved.to_string().contains("fullscreen"), "{saved}");
     // Back to the defaults.
     set_prefs(&mut f, PaneHeaderPrefs::default());
-    assert!(drawn(&mut f, format!("dock-grip:{p}")) && drawn(&mut f, arrow(p, "left")));
+    assert!(drawn(&mut f, format!("dock-grip:{p}")) && !drawn(&mut f, arrow(p, "left")));
     assert!(x(&mut f, format!("dock-fullscreen:{p}")) < x(&mut f, format!("dock-close:{p}")));
 }
 
@@ -371,6 +382,7 @@ fn a_view_that_is_opened_or_focused_beside_a_fullscreen_one_is_seen(cx: &mut gpu
 #[gpui::test]
 fn an_arrow_that_has_no_room_is_dimmed(cx: &mut gpui::TestAppContext) {
     let mut f = side_by_side(cx, 1000., 600.);
+    set_prefs(&mut f, every_button());
     let a = f.pane_ids()[0];
     let state = |f: &mut Fixture, name: &str| {
         let on = drawn(f, format!("dock-arrow-glyph:{}:{name}:on", a.0));
@@ -485,10 +497,10 @@ fn the_editor_changes_every_header_at_once_and_announces_each_change(cx: &mut gp
         }
     }
     assert_eq!(f.read(|d, _| d.header_prefs().visible_right()[0]), HeaderButton::Close);
-    assert!(x(&mut f, format!("dock-close:{a}")) < x(&mut f, arrow(a, "left")), "close leads the right-hand group");
-    assert!(x(&mut f, format!("dock-close:{b}")) < x(&mut f, arrow(b, "left")), "in every pane");
+    assert!(x(&mut f, format!("dock-close:{a}")) > x(&mut f, format!("dock-grip:{a}")), "close leads the right-hand group, after the grip");
+    assert!(drawn(&mut f, format!("dock-close:{b}")), "in every pane");
     click(&mut f, "dock-editor:down:close");
-    assert_ne!(f.read(|d, _| d.header_prefs().visible_right()[0]), HeaderButton::Close);
+    assert!(f.read(|d, _| d.header_prefs().can_move_up(HeaderButton::Close)), "one place down, past a hidden arrow");
 
     // The double-click switch, then reset.
     click(&mut f, "dock-editor:double-click");
@@ -651,6 +663,7 @@ fn wide_widget_tools_give_way_before_the_title_and_the_close_button(cx: &mut gpu
     for tools in [60., 180., 420.] {
         let mut f = setup(cx, &kinds(), LayoutSnapshot::default(), 900., 500.);
         register_tooled(&mut f, tools);
+        set_prefs(&mut f, every_button());
         f.update(|d, w, cx| {
             d.open_kind("tooled", serde_json::Value::Null, None, w, cx);
         });
@@ -725,6 +738,7 @@ fn text_zoom_does_not_change_what_fits(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn arrows_leave_the_header_while_a_drag_is_out_and_come_back(cx: &mut gpui::TestAppContext) {
     let mut f = setup(cx, &kinds(), one_pane(&["a"]), 1000., 600.);
+    set_prefs(&mut f, every_button());
     let p = pane(&mut f, 0);
     assert!(drawn(&mut f, arrow(p, "left")));
     let at = centre(&mut f, format!("dock-header:{p}"));

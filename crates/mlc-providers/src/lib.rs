@@ -34,9 +34,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub(crate) fn http_client() -> reqwest::Client {
+/// Longest silence of a provider before the request is given up on: from sending it to the first header, and between two
+/// reads. Without it a server that accepts and never answers holds the turn for good. Twice the limit of a running
+/// stream ([`sse::STREAM_IDLE_TIMEOUT`]), as an answer that is no stream (an image) is silent until it is whole.
+pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(600);
+
+pub(crate) fn http_client() -> reqwest::Client { http_client_with(SILENCE_LIMIT) }
+
+pub(crate) fn http_client_with(silence: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
+        .read_timeout(silence)
         .user_agent(concat!("malachite/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_default()
@@ -94,4 +102,24 @@ pub fn registry_with_custom(auth: &AuthManager, custom: &[CustomProviderConfig])
     let mut v = registry(auth);
     v.extend(custom.iter().map(|c| custom_backend(auth, c)));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_accepts_and_never_answers_is_given_up_on() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let sock = l.accept().await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(sock);
+        });
+        let ask = http_client_with(Duration::from_millis(200)).post(&url).body("{}").send();
+        let e = tokio::time::timeout(Duration::from_secs(20), ask).await.expect("given up on").unwrap_err();
+        assert!(e.is_timeout(), "{e:?}");
+        held.abort();
+    }
 }

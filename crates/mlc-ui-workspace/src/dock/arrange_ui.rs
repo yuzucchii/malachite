@@ -237,7 +237,7 @@ impl Dock {
         let (i, (_, icon, name)) =
             ARROWS.into_iter().enumerate().find(|(_, (dir, _, _))| *dir == d).expect("every direction has an arrow");
         let c = &t.colors;
-        let (hover, accent, text) = (c.hover, c.accent, c.text);
+        let (hover, accent, text) = (c.hover, c.focus, c.text);
         let enabled = self.can_pull(pane, d, cx);
         let join = if self.layout.neighbor(pane, d).is_some() { " (hold Shift to join the neighbour)" } else { "" };
         let step = self.layout.pane(pane).is_some_and(|p| p.items.len() > 1) || self.layout.pull_plan(pane, d).is_some();
@@ -286,9 +286,9 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let c = &t.colors;
-        let (hover_bg, accent, selected) = (c.accent_subtle, c.accent, c.selected);
+        let (hover_bg, accent, selected) = (c.accent_subtle, c.focus, c.selected);
         let line =
-            div().bg(gpui::transparent_black()).when(horizontal, |d| d.w(px(1.)).h_full()).when(!horizontal, |d| d.h(px(1.)).w_full());
+            div().bg(c.border).when(horizontal, |d| d.w(px(1.)).h_full()).when(!horizontal, |d| d.h(px(1.)).w_full());
         let hit = div()
             .id(("divider-hit", (split.0 << 8) | handle as u64))
             .debug_selector(move || format!("dock-divider:{}:{}", split.0, handle))

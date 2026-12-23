@@ -293,8 +293,7 @@ fn withheld(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     ENV_DENY.contains(&n.as_str())
         || n.contains("API_KEY")
-        || n.ends_with("_TOKEN")
-        || n.ends_with("_SECRET")
+        || mlc_protocol::keys::is_credential_env(&n)
         || n.starts_with("GOOGLE_")
         || n.starts_with("MLC_")
         || n.starts_with("PYTHON")
@@ -529,8 +528,12 @@ impl Shared {
         let stderr_task = stderr.map(|stderr| {
             let sh = Arc::downgrade(this);
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                // A line longer than the tail comes in pieces (the limit is above the reader's 8 KiB buffer, so every
+                // read takes something).
+                let mut stderr = BufReader::new(stderr);
+                let mut buf = Vec::new();
+                while let Ok(LineRead::Line | LineRead::TooLong) = read_line_limited(&mut stderr, &mut buf, STDERR_TAIL_BYTES).await {
+                    let line = String::from_utf8_lossy(&buf).into_owned();
                     let Some(sh) = sh.upgrade() else { continue };
                     tracing::debug!(target: "mlc_adk", agent = %sh.cfg.agent_id, "adk stderr: {line}");
                     let mut t = sh.stderr_tail.lock().unwrap();

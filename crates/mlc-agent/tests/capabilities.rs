@@ -201,9 +201,9 @@ async fn the_line_is_said_once_with_the_workspace_facts_and_the_prompt_is_byte_s
         "{system}"
     );
     assert_eq!(system.matches("- Can: ").count(), 1);
-    let (facts, line, browser, spawning) =
-        (system.find("## The harness").unwrap(), system.find("- Can: ").unwrap(), system.find("- Browser: ").unwrap(), system.find("## Spawning agents").unwrap());
-    assert!(facts < line && line < browser && browser < spawning, "with the workspace facts, the Browser line after it");
+    let (shared, own, line, browser) =
+        (system.find("## Spawning agents").unwrap(), system.find("## This agent").unwrap(), system.find("- Can: ").unwrap(), system.find("- Browser: ").unwrap());
+    assert!(shared < own && own < line && line < browser, "with the workspace facts, the Browser line after it");
     assert!(!system.contains("use a browser"), "the Browser line says it, once");
     // The same bytes on the next turn and from a fresh agent with the same inputs: the provider's prefix cache hits.
     assert_eq!(reqs[1].system, *system);

@@ -265,7 +265,7 @@ impl ChannelIconDialog {
         let c = &theme.colors;
         let selected = self.icon.as_deref() == name;
         let label = name.map_or_else(|| "Default (#)".to_owned(), humanize);
-        let (hover, focus) = (c.hover, c.accent);
+        let (hover, focus) = (c.hover, c.focus);
         self.cell(theme, selected)
             .id(("nav-channel-icon", ix))
             .track_focus(&self.icon_focus[ix])
@@ -301,7 +301,7 @@ impl ChannelIconDialog {
         let c = &theme.colors;
         let selected = self.color.as_deref() == name;
         let label = name.map_or_else(|| "Default".to_owned(), humanize);
-        let (hover, focus) = (c.hover, c.accent);
+        let (hover, focus) = (c.hover, c.focus);
         let inner = match color {
             Some(color) => div().size(px(18.)).rounded_full().bg(color).into_any_element(),
             // "No color": the default tone, so a slashed circle rather than a swatch.

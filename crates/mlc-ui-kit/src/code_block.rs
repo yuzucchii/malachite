@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{AnyElement, App, ElementId, FontWeight, Hsla, Pixels, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ElementId, FontWeight, HighlightStyle, Hsla, Pixels, SharedString, Window, div, prelude::*, px};
 use mlc_ui_theme::ActiveTheme;
 
 use crate::{
@@ -123,6 +123,7 @@ pub struct CodeBlock {
     copy: bool,
     diff: bool,
     line_numbers: bool,
+    first_line: usize,
     wrap: bool,
     max_height: Option<Pixels>,
     text_color: Option<Hsla>,
@@ -151,6 +152,7 @@ impl CodeBlock {
             copy: true,
             diff: false,
             line_numbers: false,
+            first_line: 1,
             wrap: true,
             max_height: None,
             text_color: None,
@@ -204,7 +206,7 @@ impl CodeBlock {
         self.header = header;
         self
     }
-    /// A labeled section of an existing code surface, with one separator.
+    /// A compact panel inside another surface (a tool call in the chat): small text, a low header and no border.
     pub fn embedded(mut self) -> Self {
         self.embedded = true;
         self
@@ -220,6 +222,11 @@ impl CodeBlock {
     }
     pub fn line_numbers(mut self, on: bool) -> Self {
         self.line_numbers = on;
+        self
+    }
+    /// The number of the first line in line-number mode (an excerpt of a file). Default 1.
+    pub fn first_line(mut self, number: usize) -> Self {
+        self.first_line = number;
         self
     }
     /// Disable soft wrapping (horizontal scroll instead).
@@ -266,7 +273,7 @@ impl RenderOnce for CodeBlock {
         } else {
             match &self.syntax {
                 Syntax::None => None,
-                Syntax::Lang(l) => Some(highlight::highlight(&code, l).into()),
+                Syntax::Lang(l) => Some(highlight::highlighted(&code, l)),
                 Syntax::Spans(s) if !self.code.contains('\t') => Some(s.clone()),
                 Syntax::Spans(_) => None,
             }
@@ -281,10 +288,12 @@ impl RenderOnce for CodeBlock {
         };
         let mut added = 0usize;
         let mut removed = 0usize;
+        // A whole number of pixels, as text draws its lines: the grounds of a diff's lines lie under them.
+        let line_height = (if self.embedded { t.metrics.text_xs + px(6.) } else { t.metrics.text_sm + px(8.) }).round();
 
         let body = if self.diff || self.line_numbers {
             let number_width = if self.line_numbers {
-                let digits = self.code.lines().count().max(1).ilog10() + 1;
+                let digits = (self.first_line + self.code.lines().count()).saturating_sub(1).max(1).ilog10() + 1;
                 (t.metrics.text_xs * (digits.max(2) as f32 * 0.64)).round() + px(16.)
             } else {
                 px(0.)
@@ -317,6 +326,86 @@ impl RenderOnce for CodeBlock {
                     .map(|((_, hl), line)| Row { bg: None, fg: code_text, marker: "", line: line.to_owned(), hl })
                     .collect()
             };
+            // Lines that do not wrap are all one line high: a column is one text, not one element per line.
+            if !self.wrap {
+                let mut numbers = String::new();
+                let mut markers = String::new();
+                let mut drawn = String::with_capacity(code.len());
+                let mut source = String::with_capacity(code.len());
+                let mut styles: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+                let mut marks: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+                let mut grounds: Vec<(Range<usize>, Hsla)> = Vec::new();
+                for (ix, Row { bg, fg, marker, line, hl }) in rows.iter().enumerate() {
+                    if ix > 0 {
+                        [&mut numbers, &mut markers, &mut drawn, &mut source].into_iter().for_each(|s| s.push('\n'));
+                    }
+                    if self.line_numbers {
+                        numbers.push_str(&(ix + self.first_line).to_string());
+                    }
+                    let (at, mark) = (drawn.len(), markers.len());
+                    markers.push_str(marker);
+                    drawn.push_str(&line.replace('\t', "    "));
+                    source.push_str(line);
+                    if mark < markers.len() {
+                        marks.push((mark..markers.len(), (*fg).into()));
+                    }
+                    let plain = t.appearance == mlc_ui_theme::Appearance::Light && !marker.is_empty();
+                    if *fg != code_text && !plain && at < drawn.len() {
+                        styles.push((at..drawn.len(), (*fg).into()));
+                    }
+                    styles.extend(hl.iter().map(|(r, tok)| (at + r.start..at + r.end, highlight::token_style(*tok, t))));
+                    if let Some(bg) = bg {
+                        match grounds.last_mut() {
+                            Some((lines, color)) if lines.end == ix && color == bg => lines.end = ix + 1,
+                            _ => grounds.push((ix..ix + 1, *bg)),
+                        }
+                    }
+                }
+                let text = SelectText::new(Piece::code(drawn).source(source).gap("\n\n").block(block)).styled(|text| match styles.is_empty() {
+                    true => text,
+                    false => text.with_highlights(styles),
+                });
+                div()
+                    .relative()
+                    .flex()
+                    .py(px(8.))
+                    .whitespace_nowrap()
+                    .children(grounds.into_iter().map(|(lines, bg)| {
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(px(8.) + line_height * lines.start as f32)
+                            .h(line_height * lines.len() as f32)
+                            .bg(bg)
+                    }))
+                    .when(self.line_numbers, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .w(number_width)
+                                .pr(px(8.))
+                                .border_r_1()
+                                .border_color(c.border)
+                                .text_right()
+                                .text_size(t.metrics.text_xs)
+                                .text_color(c.text_faint.opacity(0.6))
+                                .child(numbers),
+                        )
+                    })
+                    .when(self.diff, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .w(t.metrics.text_sm + px(9.))
+                                .text_center()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(gpui::StyledText::new(markers).with_highlights(marks)),
+                        )
+                    })
+                    .child(div().flex_none().pr(px(12.)).when(!self.diff, |d| d.pl(px(10.))).text_color(code_text).child(text))
+                    .into_any_element()
+            } else {
             let lines = rows.into_iter().enumerate().map(|(ix, Row { bg, fg, marker, line, hl })| {
                 let drawn = if line.is_empty() { " ".to_owned() } else { line.replace('\t', "    ") };
                 let piece = Piece::code(drawn).source(line).gap(if ix == 0 { "\n\n" } else { "\n" });
@@ -334,10 +423,10 @@ impl RenderOnce for CodeBlock {
                                 .w(number_width)
                                 .pr(px(8.))
                                 .border_r_1()
-                                .border_color(c.border_strong)
+                                .border_color(c.border)
                                 .text_size(t.metrics.text_xs)
-                                .text_color(c.text_muted)
-                                .child((ix + 1).to_string()),
+                                .text_color(c.text_faint.opacity(0.6))
+                                .child((ix + self.first_line).to_string()),
                         )
                     })
                     .when(self.diff, |d| {
@@ -367,10 +456,11 @@ impl RenderOnce for CodeBlock {
                     )
             });
             div().flex().flex_col().py(px(8.)).children(lines).into_any_element()
+            }
         } else {
             div()
                 .px(px(12.))
-                .when(self.embedded && show_header, |d| d.pb(px(12.)))
+                .when(self.embedded && show_header, |d| d.pb(px(8.)))
                 .when(!self.embedded || !show_header, |d| d.py(px(8.)))
                 .text_color(code_text)
                 .when(!self.wrap, |d| d.whitespace_nowrap())
@@ -404,23 +494,23 @@ impl RenderOnce for CodeBlock {
             .flex_col()
             .w_full()
             .min_w_0()
-            .when(self.embedded, |d| d.border_t_1().border_color(c.border))
+            .when(self.embedded, |d| d.rounded(t.metrics.radius_sm).bg(c.code_bg))
             .when(!self.embedded, |d| d.rounded(t.metrics.radius).border_1().border_color(c.border).bg(c.code_bg))
             .overflow_hidden()
             .font_family(t.fonts.mono.clone())
             .font_weight(FontWeight::NORMAL)
-            .text_size(t.metrics.text_sm)
-            .line_height(t.metrics.text_sm + px(8.))
+            .text_size(if self.embedded { t.metrics.text_xs } else { t.metrics.text_sm })
+            .line_height(line_height)
             .when(show_header, |d| {
                 d.child(solid(
                     div()
                         .flex()
                         .items_center()
                         .flex_none()
-                        .h(px(36.))
+                        .h(px(if self.embedded { 28. } else { 36. }))
                         .when(!self.embedded, |d| d.bg(c.surface).border_b_1().border_color(c.border))
                         .pl(px(12.))
-                        .pr(px(6.))
+                        .pr(px(if self.embedded { 2. } else { 6. }))
                         .text_size(t.metrics.text_xs)
                         .font_family(t.fonts.ui.clone())
                         .gap(px(8.))
@@ -443,7 +533,7 @@ impl RenderOnce for CodeBlock {
                                 .flex()
                                 .items_center()
                                 .gap(px(7.))
-                                .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(c.text).child(filename))
+                                .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(if self.embedded { c.text_faint } else { c.text }).child(filename))
                                 .when_some(dir, |d, dir| d.child(div().flex_1().min_w_0().truncate().text_color(c.text_muted).child(dir))),
                         )
                         .when(self.diff, |d| {
@@ -476,6 +566,7 @@ impl RenderOnce for CodeBlock {
                     .when_some(self.max_height, |d, h| d.max_h(h))
                     .debug_selector(|| CODE_VIEWPORT_SELECTOR.into())
                     .scroll_axes(scroll_id, !self.wrap, self.max_height.is_some())
+                    .when(self.max_height.is_some(), |d| d.scrollbar(c.scrollbar))
                     .child(
                         div()
                             .when(!self.wrap, |d| d.flex_none().min_w(gpui::relative(1.)))

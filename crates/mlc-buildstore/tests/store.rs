@@ -57,7 +57,8 @@ fn look(root: &Path) -> BTreeMap<PathBuf, String> {
             let name = first.entry(md.ino()).or_insert(rel.clone()).clone();
             format!("file {} {} names, the first {name:?}, {}", md.len(), md.nlink(), blake3::hash(&std::fs::read(p).unwrap_or_default()))
         };
-        let born = md.created().ok();
+        // Linux has no way to set when a file was made.
+        let born = md.created().ok().filter(|_| cfg!(target_os = "macos"));
         let acl = if cfg!(target_os = "macos") { acl(p) } else { String::new() };
         let attrs = if cfg!(target_os = "macos") { xattr(p, &["-s", "-l"]).lines().filter(|l| !l.contains("com.apple.provenance")).collect::<Vec<_>>().join("\n") } else { String::new() };
         // A link of its own has no permissions worth the name.

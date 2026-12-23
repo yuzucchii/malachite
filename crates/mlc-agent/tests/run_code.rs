@@ -15,7 +15,7 @@ async fn the_command_is_written_out_and_the_scratchpad_ignores_itself() {
     let out = invoke_tool(h.env.as_ref(), &ctx(&h), "run_code", input).await;
     assert!(!out.is_error, "{out:?}");
     let command = h.env.exec_log.lock().last().unwrap().clone();
-    let script = command.strip_prefix("python3 ").unwrap().strip_suffix(" 'a b' 3").unwrap().to_string();
+    let script = command.strip_prefix("PYTHONDONTWRITEBYTECODE=1 python3 ").unwrap().strip_suffix(" 'a b' 3").unwrap().to_string();
     assert_eq!(h.env.file(&script).as_deref(), Some("print(1)\n"));
     assert!(h.env.file(".scratch/code/.gitignore").unwrap().contains("\n*\n"));
     assert!(out.output.ends_with(&format!("[script: {script}]")), "{out:?}");

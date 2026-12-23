@@ -113,7 +113,7 @@ impl RenderOnce for MediaCard {
                 .h(px(ph.min(52.)))
                 .rounded(t.metrics.radius_sm)
                 .bg(c.accent_subtle)
-                .child(div().font_family(mlc_ui_theme::icons::FONT).text_size(t.metrics.text_xl).text_color(c.accent).child(self.glyph))
+                .child(div().font_family(mlc_ui_theme::icons::FONT).text_size(t.metrics.text_xl).text_color(c.text).child(self.glyph))
                 .child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(self.tag))
                 .into_any_element(),
         };

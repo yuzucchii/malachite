@@ -5,6 +5,8 @@
 //! away are posted when it comes back. This binary turns the system category
 //! on (`MLC_SYSTEM_CATEGORY=1`); `schedules_no_system.rs` covers it being off.
 
+#![cfg(target_os = "macos")]
+
 mod schedules_common;
 
 use mlc_protocol::schedule::*;

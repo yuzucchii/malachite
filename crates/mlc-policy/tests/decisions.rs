@@ -393,6 +393,58 @@ fn read_only_table() {
     run_table(PermissionMode::ReadOnly, &table);
 }
 
+/// An option among others in one word is the same option. (Paths outside are absolute: the tests' home may lie in a
+/// temporary folder.)
+#[test]
+fn grouped_options_are_seen() {
+    let ask: Vec<(&str, E)> = [
+        "fd -Hx rm",
+        "fd . -HX rm",
+        "fd -xrm",
+        "sort -uo /etc/hosts names.txt",
+        "cp -rt /etc src",
+        "ln -st /etc a",
+        "tar -cz -f /etc/x.tgz src",
+        "tar -c --file=/etc/x.tar src",
+        "tar -xzC /etc -f a.tgz",
+        "tar '-Ish -c id' -cf a.tar src",
+        "tar -cI 'sh -c id' -f a.tar src",
+        "yq -Pi .a=1 /etc/x.yml",
+        "tree -ao /etc/x",
+        "xmllint --output /etc/x a.xml",
+        "cloc --out=/etc/x src",
+        "compgen -C 'touch x' a",
+        "compgen -W '$(touch x)' a",
+        "rg --hostname-bin ./x foo",
+        "ag --pager ./x foo",
+    ]
+    .iter()
+    .map(|c| (*c, E::Ask))
+    .collect();
+    run_table(PermissionMode::WorkspaceWrite, &ask);
+    let fine: Vec<(&str, E)> = [
+        "fd -tx",
+        "fd -e txt -Hd 2 foo",
+        "fd -etxt",
+        "sort -uo names.txt names.txt",
+        "sort -t o -k2 names.txt",
+        "cp -rt out src",
+        "tar -cz -f out.tgz src",
+        "tar -xzf a.tgz",
+        "tar -tzf /tmp/a.tgz",
+        "yq -P .a x.yml",
+        "tree -L 2 -a",
+        "compgen -A function",
+        "compgen -W 'one two' o",
+    ]
+    .iter()
+    .map(|c| (*c, E::Allow))
+    .collect();
+    run_table(PermissionMode::WorkspaceWrite, &fine);
+    // Writing needs the owner in read-only mode, also when nothing but a grouped option says it writes.
+    run_table(PermissionMode::ReadOnly, &[("sort -uo a b", E::Ask), ("yq -Pi .a=1 x.yml", E::Ask), ("tree -ao x", E::Ask), ("sort -u b", E::Allow)]);
+}
+
 #[test]
 fn reasons_and_signatures() {
     let policy = Policy::new();

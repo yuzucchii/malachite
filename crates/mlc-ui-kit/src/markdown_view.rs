@@ -121,12 +121,12 @@ impl RenderOnce for Markdown {
             .id(self.id)
             .flex()
             .flex_col()
-            .gap((base * 0.85).round())
+            .gap(base.round())
             .w_full()
             .min_w_0()
             .text_size(base)
             .font_family(theme.fonts.ui.clone())
-            .line_height((base * 1.6).round())
+            .line_height((base * 1.65).round())
             .text_color(theme.colors.text)
             .children(self.doc.blocks.iter().map(|b| render_block(b, &ctx)));
         auto_area(select, ground(body))
@@ -139,14 +139,14 @@ fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
     match block {
         Block::Heading { level, text } => {
             let size = match level {
-                1 => (ctx.base * 1.6).round(),
-                2 => (ctx.base * 1.35).round(),
-                3 => (ctx.base * 1.15).round(),
+                1 => (ctx.base * 1.4).round(),
+                2 => (ctx.base * 1.2).round(),
+                3 => (ctx.base * 1.07).round(),
                 _ => ctx.base,
             };
             div()
                 .min_w_0()
-                .pt(if *level <= 2 { px(5.) } else { px(2.) })
+                .pt(if *level <= 2 { px(12.) } else { px(6.) })
                 .text_size(size)
                 .line_height((size * 1.35).round())
                 .font_weight(FontWeight::SEMIBOLD)
@@ -182,16 +182,15 @@ fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
             .flex()
             .flex_col()
             .min_w_0()
-            .gap(px(8.))
-            .px(px(12.))
-            .py(px(6.))
-            .bg(c.surface)
+            .gap(px(10.))
+            .pl(px(16.))
+            .py(px(2.))
             .border_l_2()
-            .border_color(c.accent)
+            .border_color(c.border_strong)
             .text_color(c.text_muted)
             .children(blocks.iter().map(|b| render_block(b, ctx)))
             .into_any_element(),
-        Block::Rule => div().py(px(4.)).child(Divider::horizontal()).into_any_element(),
+        Block::Rule => div().py(px(8.)).child(Divider::horizontal()).into_any_element(),
         Block::Table { header, rows } => render_table(header, rows, ctx),
     }
 }
@@ -237,7 +236,7 @@ fn render_list(ordered: Option<u64>, items: &[ListItem], ctx: &Ctx) -> AnyElemen
         };
         div()
             .flex()
-            .gap(px(6.))
+            .gap(px(10.))
             .w_full()
             .min_w_0()
             .child(
@@ -252,7 +251,7 @@ fn render_list(ordered: Option<u64>, items: &[ListItem], ctx: &Ctx) -> AnyElemen
                     .when(ordered.is_some() && item.checked.is_none(), |d| {
                         d.font_family(ctx.theme.fonts.mono.clone())
                     })
-                    .text_color(if item.checked == Some(true) { c.success } else { c.text_muted })
+                    .text_color(if item.checked == Some(true) { c.success } else { c.text_faint })
                     .child(marker),
             )
             .child(
@@ -261,14 +260,14 @@ fn render_list(ordered: Option<u64>, items: &[ListItem], ctx: &Ctx) -> AnyElemen
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(px(8.))
                     .children(blocks),
             )
     });
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(8.))
         .min_w_0()
         .children(rows)
         .into_any_element()
@@ -281,7 +280,7 @@ fn render_table(header: &[RichText], rows: &[Vec<RichText>], ctx: &Ctx) -> AnyEl
         div()
             .flex()
             .w_full()
-            .when(head, |d| d.bg(c.surface).font_weight(FontWeight::SEMIBOLD))
+            .when(head, |d| d.text_color(c.text_muted).font_weight(FontWeight::MEDIUM))
             .when(separator, |d| d.border_t_1().border_color(c.border))
             .children((0..ncols).map(|i| {
                 let cell = cells.get(i);
@@ -294,9 +293,8 @@ fn render_table(header: &[RichText], rows: &[Vec<RichText>], ctx: &Ctx) -> AnyEl
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .when(i > 0, |d| d.border_l_1().border_color(c.border))
+                        .px(px(14.))
+                        .py(px(9.))
                         .children(cell.map(|rt| render_rich(rt, ctx))),
                 )
             }))
@@ -316,7 +314,7 @@ fn render_table(header: &[RichText], rows: &[Vec<RichText>], ctx: &Ctx) -> AnyEl
         .scroll_x(id)
         .debug_selector(|| MARKDOWN_TABLE_SELECTOR.into())
         .text_size(ctx.theme.metrics.text_sm)
-        .line_height(ctx.theme.metrics.text_sm + px(7.))
+        .line_height(ctx.theme.metrics.text_sm + px(8.))
         .child(
             div()
                 .flex_none()
@@ -372,7 +370,7 @@ fn render_rich(rt: &RichText, ctx: &Ctx) -> AnyElement {
             hl.color = Some(c.accent_hover);
             hl.underline = Some(UnderlineStyle {
                 thickness: px(1.),
-                color: Some(c.accent.opacity(0.6)),
+                color: Some(c.accent.opacity(0.35)),
                 wavy: false,
             });
         }

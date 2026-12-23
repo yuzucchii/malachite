@@ -76,8 +76,7 @@ fn main() -> anyhow::Result<()> {
     cfg.allow_network = !args.no_network;
 
     std::fs::create_dir_all(&cfg.data_dir)?;
-    let log_path = cfg.data_dir.join("mlcd.log");
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+    let file = mlc_daemon::logfile::LogFile::open(&cfg.data_dir.join("mlcd.log"))?;
     let filter = match &args.log {
         Some(f) => EnvFilter::new(f),
         None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -87,6 +86,7 @@ fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
         .init();
+    mlc_daemon::logfile::log_panics();
     mlc_daemon::open_files::raise();
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

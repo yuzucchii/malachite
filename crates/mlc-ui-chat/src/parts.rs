@@ -68,29 +68,25 @@ pub fn header(
         Author::System => (Some(icons::INFO), c.text_faint),
         Author::Agent(_) => (None, color_for(name)),
     };
-    let mut avatar = Avatar::new(SharedString::from(name.to_string())).size(px(30.)).color(color);
+    let mut avatar = Avatar::new(SharedString::from(name.to_string())).size(px(24.)).color(color);
     if let Some(g) = glyph {
         avatar = avatar.glyph(g);
     }
     div()
         .flex()
+        .group(HEADER_GROUP)
         .items_center()
-        .gap(px(8.))
+        .gap(px(10.))
         .w_full()
         .min_w_0()
-        .pt(px(22.))
-        .pb(px(8.))
+        .pt(px(32.))
+        .pb(px(6.))
         .child(div().flex_none().child(avatar))
         .child(
             Label::new(name.to_string())
                 .truncate()
                 .size(t.metrics.prose_size())
-                .bold()
-                .color(if author == Author::Human {
-                    LabelColor::Default
-                } else {
-                    LabelColor::Custom(color)
-                }),
+                .bold(),
         )
         .when_some(model_name, |d, name| {
             d.child(
@@ -99,7 +95,7 @@ pub fn header(
                     .max_w(gpui::relative(0.42))
                     .truncate()
                     .text_size(t.metrics.text_xs)
-                    .text_color(c.text_muted)
+                    .text_color(c.text_faint)
                     .child(name),
             )
         })
@@ -111,7 +107,8 @@ pub fn header(
                 .child(if continued { format!("{} · continued", model::clock_time(created_ms)) } else { model::clock_time(created_ms) }),
         )
         .child(div().flex_1().min_w_0())
-        .children(actions)
+        // Out of the way until the pointer is on the line; opacity keeps them reachable with the keyboard.
+        .children(actions.map(|actions| div().flex_none().opacity(0.).group_hover(HEADER_GROUP, |s| s.opacity(1.)).child(actions)))
         .into_any_element()
 }
 
@@ -152,12 +149,11 @@ pub fn prompt(
         .child(
             div()
                 .min_w_0()
-                .max_w(gpui::relative(0.84))
-                .px(px(16.))
+                .max_w(gpui::relative(0.8))
+                .px(px(18.))
                 .py(px(12.))
                 .bg(t.colors.surface)
                 .rounded(t.metrics.radius_lg)
-                .rounded_br(t.metrics.radius_sm)
                 .text_color(t.colors.text)
                 .child(Markdown::from_doc(id, doc).text_size(t.metrics.prose_size())),
         )
@@ -171,7 +167,7 @@ pub fn text(id: ElementId, doc: Arc<MarkdownDoc>, copy: Option<(ElementId, Share
     let row = content_row(
         div()
             .min_w_0()
-            .py(px(3.))
+            .py(px(4.))
             .text_color(t.colors.text)
             .child(Markdown::from_doc(id.clone(), doc).text_size(t.metrics.prose_size())),
     );
@@ -240,9 +236,10 @@ pub fn reasoning(id: ElementId, body: &str, streaming: bool, open: bool, on_togg
             .on_toggle(move |v, w, cx| on_toggle(v, w, cx))
             .child(
                 div()
-                    .mt(px(4.))
-                    .pl(px(12.))
-                    .border_l_2()
+                    .mt(px(6.))
+                    .ml(px(6.))
+                    .pl(px(16.))
+                    .border_l_1()
                     .border_color(c.border_strong)
                     .text_size(t.metrics.text_sm)
                     .text_color(c.text_muted)
@@ -310,17 +307,33 @@ pub fn tool_icon(name: &str) -> &'static str {
     }
 }
 
+/// Whether a tool works on one file, which its row then names first and the folder after it.
+fn is_file_tool(name: &str) -> bool {
+    matches!(model::own_tool(name), "read_file" | "Read" | "edit_file" | "Edit" | "MultiEdit" | "write_file" | "Write" | "NotebookEdit")
+}
+
+/// `src/a/b.rs` → (`b.rs`, `src/a`).
+fn split_path(path: &str) -> (&str, Option<&str>) {
+    match path.rsplit_once(['/', '\\']) {
+        Some((dir, file)) if !file.is_empty() && !dir.is_empty() => (file, Some(dir)),
+        _ => (path, None),
+    }
+}
+
 fn tool_heading(name: &str, summary: String, cx: &App) -> gpui::Div {
     let t = cx.theme();
+    let (main, folder) = if is_file_tool(name) { split_path(&summary) } else { (summary.as_str(), None) };
+    let (main, folder) = (main.to_owned(), folder.map(str::to_owned));
+    let in_folder = folder.is_some();
     div()
         .flex()
         .items_center()
         .gap(px(8.))
         .min_w_0()
-        .child(glyph(tool_icon(name)).text_color(t.colors.text_muted))
+        .child(glyph(tool_icon(name)).text_size(px(14.)).text_color(t.colors.text_faint))
         .child(
             div()
-                .min_w_0()
+                .flex_none()
                 .max_w(gpui::relative(0.45))
                 .truncate()
                 .text_size(t.metrics.text_sm)
@@ -332,11 +345,22 @@ fn tool_heading(name: &str, summary: String, cx: &App) -> gpui::Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
+                .flex()
+                .items_center()
+                .gap(px(8.))
                 .font_family(t.fonts.mono.clone())
-                .text_size(t.metrics.text_sm)
-                .text_color(t.colors.text_muted)
-                .child(summary),
+                .text_size(t.metrics.text_xs)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .when(in_folder, |d| d.flex_none().max_w(gpui::relative(0.7)))
+                        .text_color(t.colors.text_muted)
+                        .child(main),
+                )
+                .when_some(folder, |d, folder| {
+                    d.child(div().flex_1().min_w_0().truncate().text_color(t.colors.text_faint.opacity(0.65)).child(folder))
+                }),
         )
 }
 
@@ -355,18 +379,176 @@ fn tool_frame(content: Collapsible, error: bool, first: bool, last: bool, cx: &A
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
-                .bg(if error { c.diff_removed_bg } else { c.code_bg })
+                .bg(if error { c.surface.blend(c.danger.opacity(0.07)) } else { c.surface })
+                .border_color(c.border)
+                .border_x_1()
+                .border_t_1()
                 .when(first, |d| d.rounded_t(t.metrics.radius))
-                .when(!first, |d| d.border_t_1().border_color(c.border))
-                .when(last, |d| d.rounded_b(t.metrics.radius))
+                .when(last, |d| d.border_b_1().rounded_b(t.metrics.radius))
                 .child(content.embedded()),
         )
         .into_any_element()
 }
 
-fn tool_output(id: ElementId, output: &str, error: bool, cx: &App) -> CodeBlock {
+/// Hover group of a message's header line.
+const HEADER_GROUP: &str = "chat-message-header";
+
+/// The panels of an opened call: inset, one under the other.
+fn panels(children: impl IntoIterator<Item = AnyElement>) -> gpui::Div {
+    div().flex().flex_col().min_w_0().gap(px(8.)).px(px(12.)).pt(px(4.)).pb(px(12.)).children(children)
+}
+
+/// Every line of a numbered block is laid out on its own, on every frame: longer files stay one plain text.
+const NUMBERED_LINES: usize = 200;
+const NUMBERED_BYTES: usize = 24 * 1024;
+
+/// What a file reader printed (`  12→code` or `  12<tab>code`), as its first line's number and the code alone. `None`
+/// when a line has no number or the numbers do not follow each other.
+fn numbered(output: &str) -> Option<(usize, String)> {
+    if output.len() > NUMBERED_BYTES || output.lines().nth(NUMBERED_LINES).is_some() {
+        return None;
+    }
+    let mut first = None;
+    let mut code = String::with_capacity(output.len());
+    for (ix, line) in output.lines().enumerate() {
+        let (number, text) = line.split_once(['→', '\t'])?;
+        let number: usize = number.trim_start().parse().ok()?;
+        if number != *first.get_or_insert(number) + ix {
+            return None;
+        }
+        if ix > 0 {
+            code.push('\n');
+        }
+        code.push_str(text);
+    }
+    Some((first?, code))
+}
+
+/// The lines an edit takes out and puts in, as a diff; the lines both share at its start and end are its context.
+fn edit_diff(old: &str, new: &str) -> String {
+    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let shared = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(new.len()) - shared;
+    let tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    let context = |l: &&str| format!(" {l}");
+    let mut lines: Vec<String> = old[..shared].iter().map(context).collect();
+    lines.extend(old[shared..old.len() - tail].iter().map(|l| format!("-{l}")));
+    lines.extend(new[shared..new.len() - tail].iter().map(|l| format!("+{l}")));
+    lines.extend(old[old.len() - tail..].iter().map(context));
+    lines.join("\n")
+}
+
+/// The edits of a call, as one diff. `None` when it is no edit, or a very long one.
+fn changes(input: &serde_json::Value) -> Option<String> {
+    let one = |v: &serde_json::Value| Some(edit_diff(v.get("old_string")?.as_str()?, v.get("new_string")?.as_str()?));
+    let diff = match input.get("edits").and_then(|v| v.as_array()) {
+        Some(edits) if !edits.is_empty() => {
+            let all: Option<Vec<String>> = edits.iter().map(one).collect();
+            all?.into_iter().enumerate().map(|(i, d)| format!("@@ {} @@\n{d}", i + 1)).collect::<Vec<_>>().join("\n")
+        }
+        _ => one(input)?,
+    };
+    (diff.lines().nth(300).is_none()).then_some(diff)
+}
+
+/// A call's short settings besides the one its row shows already. `None` when a value is too long or nested for a line.
+fn facts(summary: &str, input: &serde_json::Value) -> Option<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (key, value) in input.as_object()? {
+        let text = match value {
+            serde_json::Value::Null => continue,
+            serde_json::Value::String(s) if s.len() <= 120 && !s.contains('\n') => s.clone(),
+            serde_json::Value::Number(_) | serde_json::Value::Bool(_) => value.to_string(),
+            _ => return None,
+        };
+        if text != summary {
+            out.push((key.replace('_', " "), text));
+        }
+    }
+    Some(out)
+}
+
+fn facts_line(facts: Vec<(String, String)>, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let c = &t.colors;
+    div()
+        .flex()
+        .flex_wrap()
+        .min_w_0()
+        .gap_x(px(16.))
+        .gap_y(px(2.))
+        .px(px(12.))
+        .py(px(2.))
+        .text_size(t.metrics.text_xs)
+        .children(facts.into_iter().enumerate().map(|(ix, (key, value))| {
+            div()
+                .flex()
+                .min_w_0()
+                .gap(px(6.))
+                .child(div().flex_none().text_color(c.text_faint.opacity(0.75)).child(key))
+                .child(
+                    div()
+                        .min_w_0()
+                        .font_family(t.fonts.mono.clone())
+                        .text_color(c.text_muted)
+                        .child(select::words(("fact", ix), value)),
+                )
+        }))
+        .into_any_element()
+}
+
+/// The panels of a call's input: the command as shell, an edit as a diff, a written file as code, short settings as one
+/// line (nothing when the row shows them all already), anything else as [`tool_input`] has it.
+fn input_panels(id: &ElementId, name: &str, summary: &str, input: &serde_json::Value, answered: bool, cx: &App) -> Vec<AnyElement> {
+    let block = |text: String| CodeBlock::new(ElementId::NamedChild(Arc::new(id.clone()), "in".into()), text).embedded().max_height(px(220.));
+    let text = |keys: &[&str]| keys.iter().find_map(|k| input.get(k)?.as_str()).map(str::to_owned);
+    let path = text(&["file_path", "path", "notebook_path"]).unwrap_or_default();
+    let own = model::own_tool(name);
+    if matches!(own, "bash" | "Bash" | "shell" | "exec_command")
+        && let Some(command) = text(&["command", "cmd"])
+    {
+        let rest: serde_json::Map<_, _> =
+            input.as_object().into_iter().flatten().filter(|(k, _)| *k != "command" && *k != "cmd").map(|(k, v)| (k.clone(), v.clone())).collect();
+        let facts = facts(summary, &serde_json::Value::Object(rest)).filter(|f| !f.is_empty());
+        let command = block(command).lang("Command").syntax("bash").into_any_element();
+        return facts.map(|f| facts_line(f, cx)).into_iter().chain([command]).collect();
+    }
+    if matches!(own, "edit_file" | "Edit" | "MultiEdit")
+        && let Some(diff) = changes(input)
+    {
+        let all = input.get("replace_all").and_then(|v| v.as_bool()) == Some(true);
+        let note = all.then(|| facts_line(vec![("replace all".into(), "true".into())], cx));
+        return note.into_iter().chain([block(diff).lang("Changes").diff(true).nowrap().max_height(px(320.)).into_any_element()]).collect();
+    }
+    if matches!(own, "write_file" | "Write")
+        && let Some(content) = text(&["content"])
+    {
+        let language = if content.len() <= NUMBERED_BYTES { mlc_ui_kit::fence_language(&path).to_owned() } else { String::new() };
+        return vec![block(content).lang("Content").syntax(language).max_height(px(320.)).into_any_element()];
+    }
+    if model::program_of(name, input).is_none()
+        && let Some(facts) = facts(summary, input)
+        && (answered || !facts.is_empty())
+    {
+        return if facts.is_empty() { Vec::new() } else { vec![facts_line(facts, cx)] };
+    }
+    let (lang, code) = tool_input(name, input);
+    let language = if lang == "Input" { "json".to_owned() } else { lang.clone() };
+    let language = if code.len() <= NUMBERED_BYTES { language } else { String::new() };
+    vec![block(code).lang(lang).syntax(language).into_any_element()]
+}
+
+/// `file`: the file whose text the output is, with line numbers.
+fn tool_output(id: ElementId, output: &str, error: bool, file: Option<&str>, cx: &App) -> CodeBlock {
+    let id = ElementId::NamedChild(Arc::new(id), "out".into());
+    if let Some(file) = file.filter(|_| !error)
+        && let Some((first, code)) = numbered(output)
+    {
+        let language = mlc_ui_kit::fence_language(file).to_owned();
+        return CodeBlock::new(id, code).embedded().lang("Output").syntax(language).line_numbers(true).nowrap().first_line(first).max_height(px(320.));
+    }
     let text = if output.is_empty() { "(empty output)" } else { output };
-    let block = CodeBlock::new(ElementId::NamedChild(Arc::new(id), "out".into()), text.to_string())
+    let block = CodeBlock::new(id, text.to_string())
         .embedded()
         .lang(if error { "Error" } else { "Output" })
         .max_height(px(320.));
@@ -387,29 +569,26 @@ pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElem
                 .color(c.accent)
                 .into_any_element(),
         ),
-        (false, Some((_, false))) => ("completed", glyph(icons::CHECK).text_color(c.success).into_any_element()),
-        (false, Some((_, true))) => ("failed", glyph(icons::ERROR).text_color(c.danger).into_any_element()),
+        (false, Some((_, false))) => ("completed", glyph(icons::CHECK).text_size(px(13.)).text_color(c.success.opacity(0.7)).into_any_element()),
+        (false, Some((_, true))) => ("failed", glyph(icons::ERROR).text_size(px(14.)).text_color(c.danger).into_any_element()),
         (false, None) if v.settling => ("done", div().into_any_element()),
         (false, None) => ("no result", Label::faint("No result").small().into_any_element()),
     };
     let description = format!("{} · {summary} · {state}", tool_label(v.name));
-    let heading = tool_heading(v.name, summary, cx);
+    let heading = tool_heading(v.name, summary.clone(), cx);
     let mut disclosure = Collapsible::new(v.id.clone(), heading)
         .accessible_name(description)
         .open(v.open)
         .on_toggle(move |o, w, cx| on_toggle(o, w, cx))
         .header_end(status);
     if v.open {
-        let (lang, input) = tool_input(v.name, v.input);
-        disclosure = disclosure.child(
-            CodeBlock::new(ElementId::NamedChild(Arc::new(v.id.clone()), "in".into()), input)
-                .embedded()
-                .lang(lang)
-                .max_height(px(220.)),
-        );
+        let mut body = input_panels(&v.id, v.name, &summary, v.input, v.result.is_some(), cx);
         if let Some((output, error)) = v.result {
-            disclosure = disclosure.child(tool_output(v.id, output, error, cx));
+            let reads = matches!(model::own_tool(v.name), "read_file" | "Read");
+            let file = ["file_path", "path"].iter().find_map(|k| v.input.get(k)?.as_str()).filter(|_| reads);
+            body.push(tool_output(v.id, output, error, file, cx).into_any_element());
         }
+        disclosure = disclosure.child(panels(body));
     }
     tool_frame(disclosure, matches!(v.result, Some((_, true))), v.first, v.last, cx)
 }
@@ -435,7 +614,7 @@ pub fn orphan_result(id: ElementId, output: &str, is_error: bool, open: bool, on
         .accessible_name(label)
         .open(open)
         .on_toggle(move |o, w, cx| on_toggle(o, w, cx))
-        .when(open, |d| d.child(tool_output(id, output, is_error, cx)));
+        .when(open, |d| d.child(panels([tool_output(id, output, is_error, None, cx).into_any_element()])));
     tool_frame(disclosure, is_error, true, true, cx)
 }
 
@@ -480,7 +659,7 @@ fn summary_notice(id: ElementId, turns: Option<u32>, tokens: u32, cx: &App) -> A
         .gap(px(6.))
         .min_w_0()
         .text_size(t.metrics.text_xs)
-        .child(glyph(icons::COMPACT).text_size(px(15.)).text_color(c.accent))
+        .child(glyph(icons::COMPACT).text_size(px(15.)).text_color(c.text_faint))
         .child(div().flex_1().min_w_0().truncate().text_color(c.text_muted).child(line.clone()));
     content_row(
         Collapsible::new(id, head)
@@ -534,10 +713,12 @@ pub fn commit(id: ElementId, changeset: ChangesetId, summary: &str, files_change
             .items_center()
             .gap(px(8.))
             .min_w_0()
-            .px(px(10.))
-            .py(px(6.))
+            .px(px(12.))
+            .py(px(8.))
             .rounded(t.metrics.radius)
-            .bg(c.accent_subtle)
+            .border_1()
+            .border_color(c.border)
+            .bg(c.surface)
             .text_size(t.metrics.text_sm)
             .id(id)
             .role(gpui::Role::Button)
@@ -546,16 +727,16 @@ pub fn commit(id: ElementId, changeset: ChangesetId, summary: &str, files_change
             .tab_stop(true)
             .cursor_pointer()
             .focus_visible({
-                let accent = c.accent;
-                move |d| d.border_1().border_color(accent)
+                let focus = c.focus;
+                move |d| d.border_color(focus)
             })
             .hover({
-                let bg = c.accent.opacity(0.19);
+                let bg = c.elevated;
                 move |d| d.bg(bg)
             })
             .tooltip(Tooltip::text(format!("Copy commit ID · {} · {summary}", changeset.short())))
             .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(changeset.to_hex())))
-            .child(glyph(icons::COMMIT).text_color(c.accent))
+            .child(glyph(icons::COMMIT).text_color(c.success))
             .when(!compact, |d| {
                 d.child(div().min_w_0().truncate().text_color(c.text_muted).child("Committed"))
             })
@@ -563,7 +744,8 @@ pub fn commit(id: ElementId, changeset: ChangesetId, summary: &str, files_change
                 div()
                     .flex_none()
                     .font_family(t.fonts.mono.clone())
-                    .text_color(c.accent)
+                    .text_size(t.metrics.text_xs)
+                    .text_color(c.text_faint)
                     .child(if compact {
                         changeset.short().chars().take(7).collect::<String>()
                     } else {
@@ -592,19 +774,13 @@ pub fn commit(id: ElementId, changeset: ChangesetId, summary: &str, files_change
 
 pub fn usage(input: u64, output: u64, cached: u64, cx: &App) -> AnyElement {
     let t = cx.theme();
-    let metric = |icon: &'static str, count: u64, label: &'static str| {
+    let metric = |count: u64, label: &'static str| {
         div()
             .flex()
             .flex_none()
             .gap(px(4.))
             .items_center()
-            .child(glyph(icon).text_size(px(13.)))
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.colors.text_muted)
-                    .child(model::compact_count(count)),
-            )
+            .child(model::compact_count(count))
             .child(label)
     };
     content_row(
@@ -615,9 +791,9 @@ pub fn usage(input: u64, output: u64, cached: u64, cx: &App) -> AnyElement {
             .gap(px(12.))
             .text_size(t.metrics.text_xs)
             .text_color(t.colors.text_faint)
-            .child(metric(icons::UP, input, "in"))
-            .child(metric(icons::DOWN, output, "out"))
-            .when(cached > 0, |d| d.child(metric(icons::CONTEXT, cached, "cached"))),
+            .child(metric(input, "in"))
+            .child(metric(output, "out"))
+            .when(cached > 0, |d| d.child(metric(cached, "cached"))),
     )
     .into_any_element()
 }
@@ -866,7 +1042,7 @@ pub fn permission_card(
             .rounded(t.metrics.radius_lg)
             .border_1()
             .border_color(if pending && actionable {
-                accent.opacity(0.48)
+                accent.opacity(0.35)
             } else {
                 c.border
             })
@@ -877,8 +1053,8 @@ pub fn permission_card(
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .gap(px(8.))
-                    .p(px(12.))
+                    .gap(px(12.))
+                    .p(px(18.))
                     .child(
                         div()
                             .flex()
@@ -928,9 +1104,8 @@ pub fn permission_card(
             .child(
                 div()
                     .min_w_0()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .bg(c.code_bg)
+                    .px(px(18.))
+                    .py(px(12.))
                     .border_t_1()
                     .border_color(c.border)
                     .child(footer),
@@ -1273,6 +1448,38 @@ mod summary_tests {
         assert_eq!(tool_input("merge_branch", &input), ("Files".to_string(), "a.rs\nb.rs\nc.rs (removed)".to_string()));
         assert_eq!(model::tool_input_summary("mcp__malachite__merge_branch", &input), "agent/ann into main");
         assert_eq!(tool_input("merge_branch", &serde_json::json!({"branch": "@ann"})).0, "Input");
+    }
+
+    #[test]
+    fn a_read_file_loses_its_printed_line_numbers() {
+        assert_eq!(numbered("    12→fn a() {\n    13→}\n"), Some((12, "fn a() {\n}".into())));
+        assert_eq!(numbered("     1\ta\tb\n     2\t"), Some((1, "a\tb\n".into())));
+        assert_eq!(numbered("     1\ta\n     3\tb"), None, "a gap");
+        assert_eq!(numbered("plain text"), None);
+        assert_eq!(numbered(""), None);
+        let long: String = (1..=NUMBERED_LINES + 1).map(|i| format!("{i}\tx\n")).collect();
+        assert_eq!(numbered(&long), None, "too long to lay out line by line");
+    }
+
+    #[test]
+    fn an_edit_is_shown_as_a_diff() {
+        assert_eq!(edit_diff("a\nb\nc", "a\nx\ny\nc"), " a\n-b\n+x\n+y\n c");
+        assert_eq!(edit_diff("a", "a\na"), " a\n+a", "a repeated line is not shared twice");
+        assert_eq!(edit_diff("", "new"), "+new");
+        let many = serde_json::json!({"edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": ""}]});
+        assert_eq!(changes(&many).as_deref(), Some("@@ 1 @@\n-a\n+b\n@@ 2 @@\n-c"));
+        assert_eq!(changes(&serde_json::json!({"path": "a.rs"})), None);
+    }
+
+    #[test]
+    fn short_settings_are_named_and_the_one_in_the_row_is_not_repeated() {
+        let input = serde_json::json!({"pattern": "fn main", "output_mode": "content", "-n": true, "glob": null});
+        let mut shown = facts("fn main", &input).unwrap();
+        shown.sort();
+        assert_eq!(shown, [("-n".to_string(), "true".to_string()), ("output mode".into(), "content".into())]);
+        assert_eq!(facts("", &serde_json::json!({"files": ["a"]})), None);
+        assert_eq!(split_path("src/a/b.rs"), ("b.rs", Some("src/a")));
+        assert_eq!(split_path("b.rs"), ("b.rs", None));
     }
 
     #[test]

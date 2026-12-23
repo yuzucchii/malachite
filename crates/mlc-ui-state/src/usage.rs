@@ -745,8 +745,13 @@ fn local_offset_secs(at: Millis) -> Option<i64> {
     ok.then_some(tm.tm_gmtoff)
 }
 
+/// The local zone's offset at `at` (summer time included).
 #[cfg(not(all(unix, target_pointer_width = "64")))]
-fn local_offset_secs(_at: Millis) -> Option<i64> { None }
+fn local_offset_secs(at: Millis) -> Option<i64> {
+    use mlc_protocol::when::jiff::{Timestamp, tz::TimeZone};
+    let at = Timestamp::from_second(unix_secs(at)).ok()?;
+    Some(i64::from(TimeZone::system().to_offset(at).seconds()))
+}
 
 // ───────────────────────────────── actions ─────────────────────────────────
 

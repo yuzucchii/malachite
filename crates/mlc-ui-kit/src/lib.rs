@@ -45,10 +45,12 @@ pub mod corner;
 pub mod display;
 mod effort_fire;
 pub mod effort_slider; pub use effort_slider::{EffortFire, EffortSlider, EffortStop};
+pub mod dropdown;
 pub mod form;
 pub mod fuzzy;
 pub mod highlight;
 pub mod input;
+mod jump; pub use jump::{jump_button, jump_row};
 pub mod items;
 pub mod layout;
 pub mod markdown;
@@ -86,6 +88,7 @@ pub use display::{
     Avatar, Badge, BusyLine, Chip, Divider, DotStatus, HighlightedLabel, Kbd, Label, LabelColor, SectionHeader, Spinner, StatusDot,
     BUSY_VERBS, busy_verb, elapsed_text, highlight_ranges, initials, tokens_text,
 };
+pub use dropdown::{DropdownPlace, OPTION_HEIGHT, dropdown, select_button, select_height, select_option, select_panel};
 pub use form::{Checkbox, Field, ListRow, Select, SelectEvent, SelectOption, Switch};
 pub use fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_filter_strs, fuzzy_match};
 pub use highlight::{SyntaxSpan, SyntaxToken, fence_language, highlight};

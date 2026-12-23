@@ -1355,7 +1355,7 @@ mod tests {
             assert_eq!(p.save_state(cx).get("shelf"), None, "the default is not written");
             let shelf = p.shelf.read(cx);
             assert_eq!(shelf.skills.len(), 3, "one book per skill");
-            let want = f32::from(outer.size.width) - 32.;
+            let want = f32::from(outer.size.width) - 36.;
             assert!((shelf.width - want).abs() < 2., "the case is as wide as the panel's content: {} vs {want}", shelf.width);
             assert!(shelf.height > 150. && shelf.height < f32::from(outer.size.height), "and fits the height: {}", shelf.height);
             assert_eq!(shelf.skills.iter().filter(|v| v.sorts_last()).count(), 1, "the blocked one is shelved last");

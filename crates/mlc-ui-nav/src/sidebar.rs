@@ -51,7 +51,7 @@ fn action(
 ) -> gpui::Stateful<gpui::Div> {
     let label: SharedString = label.into();
     let c = &cx.theme().colors;
-    let (hover, text, focus) = (c.hover, c.text, c.accent);
+    let (hover, text, focus) = (c.hover, c.text, c.focus);
     let size = if matches!(icon, icons::CHEVRON_DOWN | icons::CHEVRON_RIGHT) {
         14.
     } else {
@@ -84,7 +84,7 @@ struct OpenMenu {
 
 pub use mlc_ui_kit::ListScrollbar as ProjectScrollbar;
 const GUTTER: f32 = mlc_ui_kit::panel::INSET;
-const ACTION_SIZE: f32 = 24.;
+const ACTION_SIZE: f32 = 26.;
 const CHANNEL_INSET: f32 = 24.;
 const THREAD_INSET: f32 = 44.;
 
@@ -108,7 +108,7 @@ fn tree_item(
 ) -> gpui::Stateful<gpui::Div> {
     let t = cx.theme();
     let c = &t.colors;
-    let (focus, hover, text) = (c.accent, c.hover, c.text);
+    let (focus, hover, text) = (c.focus, c.hover, c.text);
     let (selected, attention, unread) = status;
     let mut accessible = title.clone();
     if selected {
@@ -162,22 +162,26 @@ fn tree_item(
             d.child(
                 div()
                     .absolute()
-                    .top_0()
-                    .bottom_0()
+                    // Over the gap between rows, so the branch is one line.
+                    .top(px(-2.))
+                    .bottom(px(-2.))
                     .left(px(CHANNEL_INSET + 8.))
                     .w(px(1.))
                     .bg(c.border_strong),
             )
         })
-        .child(glyph(icon, 16.).text_color(if attention {
-            c.warning
-        } else if let Some(color) = icon_color {
-            color
-        } else if selected {
-            c.accent
-        } else {
-            c.text_faint
-        }))
+        // A post has no icon of its own: the branch line already says what it hangs from.
+        .when(!icon.is_empty(), |d| {
+            d.child(glyph(icon, 16.).text_color(if attention {
+                c.warning
+            } else if let Some(color) = icon_color {
+                color
+            } else if selected {
+                c.text
+            } else {
+                c.text_faint
+            }))
+        })
         .child(name)
 }
 
@@ -697,7 +701,7 @@ impl SidebarWidget {
                     "Project actions, sorting and filters",
                     cx,
                 )
-                .when(active, |d| d.text_color(t.colors.accent).bg(t.colors.accent_subtle))
+                .when(active, |d| d.text_color(t.colors.text).bg(t.colors.accent_subtle))
                 .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
                     this.menu = Some(OpenMenu {
                         category: None,
@@ -928,7 +932,7 @@ impl SidebarWidget {
             } => {
                 let selected = self.store.read(cx).selected_category == Some(id);
                 let pinned = self.is_pinned(id);
-                let (hover, text, focus) = (t.colors.hover, t.colors.text, t.colors.accent);
+                let (hover, text, focus) = (t.colors.hover, t.colors.text, t.colors.focus);
                 let count = if live_agents == 1 {
                     "1 active agent".to_owned()
                 } else {
@@ -974,7 +978,7 @@ impl SidebarWidget {
                     )
                     .child(if pinned {
                         action(SharedString::from(format!("nav-unpin-{id}")), icons::PIN, "Unpin project", cx)
-                            .text_color(focus)
+                            .text_color(t.colors.text_muted)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle_pin(id, cx);
@@ -983,7 +987,7 @@ impl SidebarWidget {
                     } else {
                         glyph(if collapsed { icons::FOLDER } else { icons::FOLDER_OPEN }, 17.)
                             .size(px(ACTION_SIZE))
-                            .text_color(if selected { focus } else { t.colors.text_muted })
+                            .text_color(if selected { text } else { t.colors.text_muted })
                             .into_any_element()
                     })
                     .child(
@@ -1160,7 +1164,7 @@ impl SidebarWidget {
             } => tree_item(
                 key.clone().into(),
                 title,
-                icons::POST,
+                if flags.attention { icons::WARNING } else { "" },
                 None,
                 true,
                 (flags.selected && active_forum.is_none(), flags.attention, flags.unread),

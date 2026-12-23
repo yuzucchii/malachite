@@ -154,6 +154,21 @@ pub fn init(cx: &mut App) {
         // On macOS ctrl-w is not a close shortcut (cmd-w above is). Bound last so labels
         // (the highest-precedence binding) show it.
         cx.bind_keys([KeyBinding::new("ctrl-w", CloseActiveTab, ctx)]);
+        // The others too: `cmd-` above is the Windows / Super key there, which the system keeps for itself.
+        cx.bind_keys([
+            KeyBinding::new("ctrl-\\", SplitRight, ctx),
+            KeyBinding::new("ctrl-shift-\\", SplitDown, ctx),
+            KeyBinding::new("ctrl-alt-w", ClosePane, ctx),
+            KeyBinding::new("ctrl-alt-left", FocusPaneLeft, ctx),
+            KeyBinding::new("ctrl-alt-right", FocusPaneRight, ctx),
+            KeyBinding::new("ctrl-alt-up", FocusPaneUp, ctx),
+            KeyBinding::new("ctrl-alt-down", FocusPaneDown, ctx),
+            KeyBinding::new("ctrl-alt-shift-left", MoveTabLeft, ctx),
+            KeyBinding::new("ctrl-alt-shift-right", MoveTabRight, ctx),
+            KeyBinding::new("ctrl-alt-shift-up", MoveTabUp, ctx),
+            KeyBinding::new("ctrl-alt-shift-down", MoveTabDown, ctx),
+            KeyBinding::new("ctrl-alt-m", ToggleMaximizePane, ctx),
+        ]);
     }
 }
 

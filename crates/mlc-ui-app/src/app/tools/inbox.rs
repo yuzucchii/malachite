@@ -33,7 +33,7 @@ use super::{column, panel, row};
 
 /// Register the `approvals` and `outbox` widget kinds.
 pub(super) fn register(registry: &mut WidgetRegistry) {
-    for (kind, title, glyph) in [("approvals", "Approvals", icons::SHIELD), ("outbox", "Delivery queue", icons::PROCESS_TREE)] {
+    for (kind, title, glyph) in [("approvals", "Approvals", icons::SHIELD), ("outbox", "Delivery queue", icons::OUTBOX)] {
         registry.register(kind, title, move |_, _, cx| AnyWidget::new(cx.new(|cx| Inbox::new(kind, title, glyph, cx))));
     }
 }
@@ -569,7 +569,7 @@ mod tests {
     use std::rc::Rc;
 
     fn open<'a>(kind: &'static str, cx: &'a mut TestAppContext) -> (Entity<Inbox>, &'a mut VisualTestContext) {
-        let (glyph, title) = if kind == "outbox" { (icons::PROCESS_TREE, "Delivery queue") } else { (icons::SHIELD, "Approvals") };
+        let (glyph, title) = if kind == "outbox" { (icons::OUTBOX, "Delivery queue") } else { (icons::SHIELD, "Approvals") };
         let (inbox, vcx) = cx.add_window_view(|_, cx| Inbox::new(kind, title, glyph, cx));
         vcx.run_until_parked();
         (inbox, vcx)

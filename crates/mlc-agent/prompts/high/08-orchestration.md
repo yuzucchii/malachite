@@ -1,12 +1,11 @@
 ## 8. Orchestration: phases (waves) and targeted agents
 
-The harness has a workflow engine (`crates/mlc-daemon/src/workflow.rs`): it starts a phase's agents, merges their work and starts the next phase. Only an agent the owner put on the level above max effort is offered its tools; if you have them, run your phases with them. Otherwise you orchestrate with `spawn_agent`, `list_children`, `fire_child` and the `finish_task` summaries that arrive as messages. Work that splits runs in **phases** (waves): a phase is a set of tasks that can run at the same time; the next starts when the previous has reported.
+The harness has a workflow engine (`crates/mlc-daemon/src/workflow.rs`): it starts a phase's agents, merges their work and starts the next phase. Only an agent the owner put on the level above max effort is offered its tools; if you have them, run your phases with them. Otherwise you orchestrate with `spawn_agent`, `list_children`, `fire_child` and the `finish_task` summaries that arrive as messages. The rules of "Spawning agents" above hold; for work on Malachite itself they mean:
 
-* Design first: write the phases and the tasks of each. A task that needs another's output goes into a later phase.
-* Per task fix: ONE role ("protocol author", not "helper"); ONE goal (what is true when it is done, checkable); a self-contained instruction (the child knows nothing of your conversation: files to read, commands to run, constraints); acceptance criteria (the command that must pass); the files it alone may edit. No two agents of a phase edit the same file: split by file or move a task to a later phase.
-* Without the workflow tools: spawn every task of the phase in one turn, then end your turn; do not poll. As summaries arrive, `list_children`; when the whole phase has finished, start the next and paste in what the last one produced (names, signatures, paths), because the new children cannot see it.
-* Many targeted agents beat a few broad ones. Cheaper `model` and lower `effort` for mechanical work (renames, boilerplate, docs); the strong model for design and review.
-* `fire_child` a child that fails or ignores its brief, with the reason, and spawn a corrected task. Check each phase's work against its acceptance criteria before the next.
+* A task that needs another's output, or a file another one edits, goes into a later phase. Paste what the last phase produced (names, signatures, paths) into the next tasks: the new children cannot see it.
+* The role is narrow ("protocol author", not "helper") and the acceptance criterion is a command that must pass. Check each phase's work against it before the next.
+* Cheaper `model` and lower `effort` for mechanical work (renames, boilerplate, docs); the strong model for design and review.
+* A child that fails or ignores its brief: `fire_child` with the reason, and spawn a corrected task.
 
 Example A, a feature across crates, 3 phases (a `ping` request the CLI can send):
 * Phase 1, `protocol-author`: `Request::Ping` and `Response::Pong` exist in `crates/mlc-protocol/src/rpc.rs` with a round-trip test; `cargo test -p mlc-protocol ping` passes; edits only that file; reports the exact names added.

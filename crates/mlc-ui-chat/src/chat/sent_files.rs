@@ -38,7 +38,7 @@ pub(super) fn line(id: gpui::ElementId, sent: &SentFiles, cx: &App) -> AnyElemen
                 move |d| d.text_color(text)
             })
             .focus_visible({
-                let accent = c.accent;
+                let accent = c.focus;
                 move |d| d.border_color(accent)
             })
             .tooltip(Tooltip::text(tip))

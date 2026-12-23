@@ -31,8 +31,8 @@ use super::pragma_settings::sentence;
 use super::{MalachiteRoot, PAGE_INSET, PAGE_VERTICAL, ROW_INSET, SECTION_GAP, Settings, cell, glyph, line, notice, page_heading, stack, table};
 use lists::{Cleaning, Shares, Whose};
 
-/// The page gets no wider: a size stays near its name.
-const MAX_WIDTH: f32 = 860.;
+/// As wide as the other pages at the dialog's largest (`DIALOG_MAX_WIDTH` without its sidebar and insets).
+const MAX_WIDTH: f32 = 856.;
 const BAR_HEIGHT: f32 = 40.;
 /// Recommendations before "Show all".
 const ADVICE: usize = 3;
@@ -196,7 +196,7 @@ impl StoragePage {
                 let auto = self.auto(cx);
                 self.set_auto(AutoClean { on: true, ..auto }, cx);
             }
-            AdviceAction::Look { path, .. } => cx.open_with_system(path),
+            AdviceAction::Look { path, .. } => cx.open_with_system(&crate::app::terminal::local_path(path)),
         }
     }
 
@@ -213,7 +213,7 @@ impl StoragePage {
     // ── drawing ──
 
     fn page(&mut self, area: f32, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let inset = if area < MAX_WIDTH + 2. * PAGE_INSET { 18. } else { PAGE_INSET };
+        let inset = if area < 780. { 18. } else { PAGE_INSET };
         let width = (area - 2. * inset).clamp(1., MAX_WIDTH);
         if self.open.is_some() {
             return self.list_view(width, inset, cx);
@@ -235,14 +235,14 @@ impl StoragePage {
             .w_full()
             .max_w(px(MAX_WIDTH))
             .gap(px(SECTION_GAP))
-            .child(page_heading("Storage", "What Malachite uses on this Mac, and what can go.", cx))
+            .child(page_heading("Storage", "What Malachite uses on this computer, and what can go.", cx))
             .children(self.note.clone().map(|n| self.note_line(n, cx)))
             .children(page);
-        self.scroller("storage-body", &self.scroll, inset).track_focus(&self.home).child(body).into_any_element()
+        self.scroller("storage-body", &self.scroll, inset, cx).track_focus(&self.home).child(body).into_any_element()
     }
 
-    fn scroller(&self, id: &'static str, handle: &ScrollHandle, inset: f32) -> mlc_ui_kit::ScrollArea {
-        stack().size_full().items_center().scroll_y(id).track_scroll(handle).px(px(inset)).py(px(PAGE_VERTICAL))
+    fn scroller(&self, id: &'static str, handle: &ScrollHandle, inset: f32, cx: &App) -> mlc_ui_kit::ScrollArea {
+        stack().size_full().items_center().scroll_y(id).scrollbar(cx.theme().colors.scrollbar).track_scroll(handle).px(px(inset)).py(px(PAGE_VERTICAL))
     }
 
     fn note_line(&self, text: SharedString, cx: &App) -> Div {
@@ -282,7 +282,7 @@ impl StoragePage {
             st.kinds.iter().map(|k| part(k.kind.label().into(), k.bytes, kind_color(k.kind, t))).collect()
         };
         let own: u64 = out.iter().map(|p| p.value).sum();
-        out.push(part("Everything else on this Mac".into(), st.disk.as_ref().map_or(0, |d| d.used().saturating_sub(own)), others_color(t)));
+        out.push(part("Everything else on this computer".into(), st.disk.as_ref().map_or(0, |d| d.used().saturating_sub(own)), others_color(t)));
         out.retain(|p| p.value > 0);
         out
     }
@@ -477,7 +477,7 @@ impl StoragePage {
                 .track_focus(&focus)
                 .cursor_pointer()
                 .hover(move |s| s.bg(c.hover).text_color(c.text))
-                .focus_visible(move |s| s.border_color(c.accent).text_color(c.text))
+                .focus_visible(move |s| s.border_color(c.focus).text_color(c.text))
                 .tooltip(Tooltip::text(format!("What {name} holds")))
                 .on_click(cx.listener(move |p, _, w, cx| {
                     cx.stop_propagation();

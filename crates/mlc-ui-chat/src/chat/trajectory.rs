@@ -133,7 +133,7 @@ impl ChatWidget {
     fn activity_controls(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let c = &t.colors;
-        let (hover, accent) = (c.hover, c.accent);
+        let (hover, accent) = (c.hover, c.focus);
         let mut line = row().flex_none().w_full().gap(px(6.)).py(px(12.));
         for (n, filter, count) in self.activity.filters() {
             let active = self.activity.filter == filter;
@@ -291,7 +291,7 @@ impl ChatWidget {
             });
         let t = cx.theme();
         let c = &t.colors;
-        let (hover, accent) = (c.hover, c.accent);
+        let (hover, accent) = (c.hover, c.focus);
         let time = model::clock_time(entry.created_ms);
         if let Line::Heading {
             key, count, attention, ..
