@@ -385,7 +385,7 @@ key-carrying request follows a redirect.
     `WorkspaceWrite`/`FullAuto`. In `ReadOnly`, only read-only commands are allowed. Destructive git
     (`push --force`, `reset --hard`, `clean -f`), writes outside workdir, and unknown binaries → Ask.
     In `FullAuto`, Ask becomes Allow, except a *strict* one; Deny stays Deny.
-  * **An uncertain place is no question, an uncertain program is** (DECISIONS 418). While the sandbox encloses the
+  * **An uncertain place is no question, an uncertain program is** (DECISIONS 402). While the sandbox encloses the
     commands (`Policy::set_enclosed`, set by the daemon from `DaemonConfig::enclosed`), a `cd` or path that cannot be
     resolved, a link to another working copy of the project and a dev tool run in one pass in `WorkspaceWrite` and
     `FullAuto`: Seatbelt bounds writes by the real path (`tests/places.rs` runs them). Still asked: a certain place
@@ -578,7 +578,7 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
     characters; files the request has no bytes left for go to the helper. Old media becomes a note
     (`history_note`) and is never re-sent; within a turn older media makes room for newer (`make_room`); compaction counts media by its `tokens`.
   * `tools/process.rs`: `stop_process` ends (or lists) programs the agent left running, through sub-zero
-    (`mlc-daemon/src/processes.rs`; DECISIONS 422). `kill` stays locked and its refusal names this tool.
+    (`mlc-daemon/src/processes.rs`; DECISIONS 406). `kill` stays locked and its refusal names this tool.
   * `limits.rs` (docs/specs/usage.md §4): meters (`ChatEvent::Meter`) go to `AgentEnv::record_meter`. A rate limit
     with a hint over 120 s, or any refusal after this turn's windows said `rejected`, ends the turn Complete with
     a notice ("Paused: Claude's 5-hour limit. Resumes at 2:00 pm.") and calls `AgentEnv::limit_reached`; no retries

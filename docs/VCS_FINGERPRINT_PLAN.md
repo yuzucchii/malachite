@@ -368,7 +368,7 @@ Where this differs from the sketch above, the code wins. Decisions made without 
 - a pending merge keeps the branch merged in (`from`; `None` for a commit that raced its own branch, and for
   records written before F2);
 - records of older versions may carry a question about a file (`question`). It stays readable; nothing asks one any more
-  (DECISIONS 413);
+  (DECISIONS 432);
 - `clear_merge_decision(id, path)` takes a decision back, so the file waits again. This is "picks can be undone".
   Versions written by the old decision become unreferenced;
 - `merge_file_contents(id, path, Side(..) | Decided)` reads one version on request;
@@ -404,7 +404,7 @@ with `landed: Some(changeset)`, also announced as `Committed`, or abandoned or r
 uncommitted edits again, and which files will wait again on its next commit. Human-facing errors
 say "a merge `id` waiting for decisions" and never use storage words.
 
-**Who merges (DECISIONS 413–415):**
+**Who merges (DECISIONS 432–434):**
 - an agent merges with one tool. `merge_branch {branch}` brings any branch of the project into its own branch and working
   copy, in every permission mode and without a question; its uncommitted edits are committed first. What cannot be combined
   waits as a merge into the agent's branch, which it settles itself;
@@ -436,7 +436,7 @@ incoming / both / own text; or `pick` for the whole file: target / incoming / an
 the file from the agent's working copy; plus `why`) and `finish_merge`. `merge` can be left out while one merge waits. The
 guideline is `prompt::MERGE_GUIDELINE`, in every agent prompt (harness and external).
 
-**CLI: `mlc merge`** (`mlc-cli/src/merge/`; DECISIONS 417) is the tool a person merges with:
+**CLI: `mlc merge`** (`mlc-cli/src/merge/`; DECISIONS 436) is the tool a person merges with:
 - without a name it lists the branches with work `main` (or `--into`) does not have (agent, age, files, clean, N conflicts, or that its agent settles it)
   and the merges that wait. With a branch, an `@agent` or the id of a waiting merge it merges: clean is done, with the files
   and the undo command; else it exits with 2 and the merge waits. A merge that was left to an agent is found by its branch
@@ -469,7 +469,7 @@ decision back), `mlc vcs show <project> <file> [version]` (default: the chosen o
 since. The merge is found from `--merge` (an id prefix), else as the one waiting on the file,
 else as the only one waiting. `mlc vcs merge` names the files, points to `mlc merge`, and exits 2.
 
-**UI:** the app does not merge (DECISIONS 408). `StoreState.merges` (per category) follows the three events and is
+**UI:** the app does not merge (DECISIONS 421). `StoreState.merges` (per category) follows the three events and is
 refetched with everything else; `merges_for_room(room)` gives the merges involving the branch of the room's agent, and
 such a room asks for no attention. While one waits and its agent is idle, the chat shows one quiet line above the
 composer: what waits, and the command to copy, `mlc merge <branch>` (`mlc-ui-chat/src/merge.rs`). The changes view shows the

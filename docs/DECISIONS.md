@@ -78,7 +78,7 @@ The owner was away while these were made. Each entry gives the decision and the 
 26. **CLI follow and REPL modes end after 10 minutes of silence** (`--for` overrides). The owner asked for
     "predictable, simple".
 27. **Each task gets its own cargo target dir**, deleted when the task finishes (`finish_task`) or the agent goes
-    offline (since 428: packed, not deleted). sccache is used if installed
+    offline (since 416: packed, not deleted). sccache is used if installed
     (it isn't yet: `brew install sccache` is recommended).
 28. **`delegate` tool:** sub-tasks go to whichever subscription CLIs are installed (claude now), never for code search.
 29. **VCS GC** (`docs/VCS_GC_PLAN.md`): 30 days + last 50 entries per branch, chat is not a root, cruft TTL 24 h with
@@ -242,7 +242,7 @@ The owner was away while these were made. Each entry gives the decision and the 
     agent is told.
 70. **Who merges:** agents involved in a merge propose and ask; they finish only merges into their own branch. A
     person finishes merges into other branches and can change any pick. An agent's why is required (one line,
-    300 chars); a person's may be empty. (Who merges: replaced by 413 and 414.)
+    300 chars); a person's may be empty. (Who merges: replaced by 432 and 433.)
 71. **Contents only on request.** `ShowVersion` (`mlc vcs show`, "Show code") is the only request returning file
     contents for a merge (UTF-8 up to 1 MiB; binary → none).
 72. **The shared cache is not fsynced;** an entry this process didn't write is re-hashed on first use. Re-linked
@@ -1511,7 +1511,7 @@ first design. Numbers 200 and up are reserved for the providers work.
 279. **Only a person's direct `Merge` makes the working copy follow at once.** A merge finished through `FinishMerge`
      still follows at the agent's next VCS step and sends no notice. An idle agent told of a merge takes a turn on it
      (there is no way to deliver without waking), as with the abandoned-commit notice.
-     (414: an agent's own merges move its working copy at once.)
+     (433: an agent's own merges move its working copy at once.)
 280. **Verdicts are sent with `QueueMode::ByAgent` to the owner `media_owner` picks**, so they start with "@agent".
      The owner is the agent of the room the image was relayed into, else the image child's parent, else the room's
      agent. Images people post (reference sheets) appear in the feed too.
@@ -1828,81 +1828,6 @@ Taken while the parts were put together:
      identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
-418. **An uncertain place is no question, an uncertain program is** (2026-12-22, ruling of the owner's coordinator for
-     full-auto and workspace-write). The sandbox bounds writes by the real path, so a `cd` or path the policy cannot
-     resolve, a link to a working copy of the same project and running in one pass while it encloses the command;
-     without a sandbox and in read-only mode they are judged as before. Programs whose name is certain and only the
-     folder unknown (`"$M/bin/python"`, `"$(command -v node)"`) are judged by the name, and so are the locks, in any
-     letter case. Code that is unknown (`python3 -c "$X"`) is an uncertain program. Files that Claude Code's sandbox has
-     to leave readable (`~/.zshrc`, `~/.claude*`, the keychains) stay a question in an uncertain place. Replaying the
-     6,983 commands with 419 and 420: 219 questions became 105 (of the 366 once asked, 104 became 37), none is new, and
-     read-only mode asks as often as before (3,994).
-419. **Here-docs are read by the shell's rule, before the grammar** (2026-12-22). tree-sitter-bash ended the body of
-     `<<'E'` at any line that begins with `E`, so in a Python script with `EPS = 1` the next `dd = 2` was the disk tool
-     and refused. `mlc-policy/src/heredoc.rs` cuts the bodies out first; what a shell reads is still judged as commands,
-     by what bash or zsh would run. The grammar also joined lines (`ls`, then `\rm x`; `a | b | c`, then `rm x 2>f`) and
-     did not see the program on the second one: they are parted now.
-420. **Converting files of the workspace is no question** (2026-12-22). `python convert.py` ran and `sips`, `ffmpeg`,
-     `djpeg`, `cwebp` and `afconvert` doing the same in the same sandbox asked (40 commands in four days). They are dev
-     tools now and what they write is checked as what `cp` writes is. A question in workspace-write as before: ImageMagick
-     (its files can be programs), `sips --js`, camera, microphone and speakers, a network address, `-f tee` and a format
-     that is unknown. Read-only mode knows none of them, as before. The denied forms stay denied.
-421. **A turn is as long as its work** (2026-12-22). Chat agents stopped after 64 steps in the middle of their work and
-     waited to be told to go on. 64 (Moderate 32) is now where a turn makes way for a message that waits; with none it
-     goes on to 512 (256), under the same spending limits, loop guards and compaction. And they may look at any number
-     of pictures in it: older ones make room, instead of the ninth going to a helper that was busy 118 times.
-422. **An agent stops what it started** (2026-12-22). `kill` stays locked: it reaches every process of the owner. But a
-     preview server left running stayed for hours and agents asked the owner to end it. `stop_process` lists and ends
-     the agent's own programs through sub-zero, which knows whose a process is; never the loop the agent runs in, never
-     another agent's. The refusal of `kill` names it.
-
-### Agents merge themselves (2026-12-22; the owner's rulings, how they were built)
-
-413. **Agents settle merges themselves.** `ask_about_conflict` is gone; a question in an old record stays readable. Until
-     now an agent had no way to bring in another branch: `mlc vcs merge` in `bash` stopped at an approval and could not
-     reach the daemon from the sandbox. `merge_branch` does it, in every mode, because only the agent's own branch and
-     copy change. Files are settled conflict by conflict, so nobody writes a whole file again to combine two lines.
-414. **Conflicts of a landing are settled on the agent's branch, never on `main`.** `main` is brought in first, and it only
-     moves to a state that stood in a working copy: after files to decide, or files combined line by line, the tool stops
-     once for the agent's check. Read-only agents and agents of a workflow do not land. A landing card that nobody
-     answers is not a yes.
-415. **`mlc vcs undo --change <id>` instead of a `backout` command.** The line in the room names the landing, so the command
-     is right also after others landed. It is always a new change that reverses the old one: a branch that stepped back got
-     the work again with the agent's next landing. The agent whose work it was is told. When later work changed the same
-     lines it says which files, and moves nothing.
-416. **A merge a person starts wakes no agent.** `SettleMerge` leaves it to one: the merge is turned round into that agent's
-     branch with the person's decisions kept, and the agent may land that merge once without a card. The order names the
-     merge, and ends when its work is on the target, whoever put it there, or when it is given up or taken back. A merge in
-     which the person has chosen something is theirs: the agent's landing is refused until it is over, and its other merges
-     leave it alone.
-417. **`mlc merge` keeps every choice in mlcd at once.** Half a file is a draft in the merge record, not a file of the tool's,
-     so quitting, a closed window or a moved target lose nothing, and nothing has to be saved or locked. It is given to an
-     agent only as a whole decision. `--current` and `f` take the whole file; `c` at a conflict takes its lines, and what the
-     other side changed elsewhere in the file stays, as with git. Edited text with markers left is never guessed at. Text
-     that cannot reach mlcd stays in a file whose name is printed. A merge with choices in it is not made again when the
-     branch gets more: that comes with the next merge, and is said.
-403. **A request that was reported as not done is not done later, and a paused one keeps those behind it** (2026-12-22).
-     A request to an image agent that is given up (turned off, let go, stopped, its pause cancelled, its message deleted,
-     its conversation cleared) is taken back from the hold and from what the agent was asked, also when it was half done:
-     nothing is drawn and paid for after its parent was told, and its words and files do not go along with the next one.
-     The agent asks before each turn (`request_withdrawn`), so it does not matter whether it runs. What others asked stays. Whether
-     an agent was turned off is decided once whoever stopped it is done, so a changed setting gives nothing up. A request
-     that a hold refused waits behind the one the hold stopped and is done at the resume; after Cancel neither is.
-     Requests cut together are done one after the other, each with a message of its own, so that a second one sees what
-     became of the first, whoever asked gets only what was made for it, and a failure of one takes no other with it.
-404. **A message brings a failed agent back** (2026-12-22, owner's ruling). An agent in error refused everything but
-     `/agent on`, so messages to it were lost. Now a message from a person, or from an agent that may write to it, is
-     delivered whatever runs the agent, and its next turn is the retry; without an actor (mlcd restarted) one is started.
-     If that fails the room says why and the message is kept. Mentions, routing, hand-offs, plans, schedules and watches
-     share the rule (`Core::can_take`). An agent that is off stays off.
-405. **Agents send each other files with `send_files`** (2026-12-22, owner's ruling: "like airdropping things to
-     themselves"). Any file or folder, to any agent of the project, copied into the receiver's inbox without a commit or
-     a merge. A folder is not refused for one bad entry: links to the outside and credentials are left out and named. The
-     chat line shows the files in Finder and never opens one, because an agent chose them. A model that cannot open
-     paths gets the files with the message.
-406. **An image agent with an open request keeps its place** (2026-12-22). The online cap turned off a child that waited
-     for a usage limit, and its request was reported as not done. It now counts as busy. If every place is taken by such
-     agents, turning on one more is refused, as with busy ones: the cap is never exceeded.
 398. **The limit of agents at once holds for whatever wakes them** (2026-12-22, the owner's ruling). After a pause, a usage
      limit, an outage or a restart of mlcd, whoever was stopped in the middle of its work waits for a place
      (`TaskStatus::queued`, "Waiting" in the card) with its conversation kept, and `workflow/run.rs::start` alone gives
@@ -1920,76 +1845,167 @@ Taken while the parts were put together:
      workflow has a note.
 401. **An agent that comes online gets everything it is owed as one input** (2026-12-22). Answers and notices went in one by
      one: its turn began on the first and knew nothing of the rest, which came in later turns.
-423. **Disk space is counted by what becomes free** (2026-12-22). `du` said 48.7 GB for the owner's data folder, but working
+402. **An uncertain place is no question, an uncertain program is** (2026-12-22, ruling of the owner's coordinator for
+     full-auto and workspace-write). The sandbox bounds writes by the real path, so a `cd` or path the policy cannot
+     resolve, a link to a working copy of the same project and running in one pass while it encloses the command;
+     without a sandbox and in read-only mode they are judged as before. Programs whose name is certain and only the
+     folder unknown (`"$M/bin/python"`, `"$(command -v node)"`) are judged by the name, and so are the locks, in any
+     letter case. Code that is unknown (`python3 -c "$X"`) is an uncertain program. Files that Claude Code's sandbox has
+     to leave readable (`~/.zshrc`, `~/.claude*`, the keychains) stay a question in an uncertain place. Replaying the
+     6,983 commands with 403 and 404: 219 questions became 105 (of the 366 once asked, 104 became 37), none is new, and
+     read-only mode asks as often as before (3,994).
+403. **Here-docs are read by the shell's rule, before the grammar** (2026-12-22). tree-sitter-bash ended the body of
+     `<<'E'` at any line that begins with `E`, so in a Python script with `EPS = 1` the next `dd = 2` was the disk tool
+     and refused. `mlc-policy/src/heredoc.rs` cuts the bodies out first; what a shell reads is still judged as commands,
+     by what bash or zsh would run. The grammar also joined lines (`ls`, then `\rm x`; `a | b | c`, then `rm x 2>f`) and
+     did not see the program on the second one: they are parted now.
+404. **Converting files of the workspace is no question** (2026-12-22). `python convert.py` ran and `sips`, `ffmpeg`,
+     `djpeg`, `cwebp` and `afconvert` doing the same in the same sandbox asked (40 commands in four days). They are dev
+     tools now and what they write is checked as what `cp` writes is. A question in workspace-write as before: ImageMagick
+     (its files can be programs), `sips --js`, camera, microphone and speakers, a network address, `-f tee` and a format
+     that is unknown. Read-only mode knows none of them, as before. The denied forms stay denied.
+405. **A turn is as long as its work** (2026-12-22). Chat agents stopped after 64 steps in the middle of their work and
+     waited to be told to go on. 64 (Moderate 32) is now where a turn makes way for a message that waits; with none it
+     goes on to 512 (256), under the same spending limits, loop guards and compaction. And they may look at any number
+     of pictures in it: older ones make room, instead of the ninth going to a helper that was busy 118 times.
+406. **An agent stops what it started** (2026-12-22). `kill` stays locked: it reaches every process of the owner. But a
+     preview server left running stayed for hours and agents asked the owner to end it. `stop_process` lists and ends
+     the agent's own programs through sub-zero, which knows whose a process is; never the loop the agent runs in, never
+     another agent's. The refusal of `kill` names it.
+407. **A request that was reported as not done is not done later, and a paused one keeps those behind it** (2026-12-22).
+     A request to an image agent that is given up (turned off, let go, stopped, its pause cancelled, its message deleted,
+     its conversation cleared) is taken back from the hold and from what the agent was asked, also when it was half done:
+     nothing is drawn and paid for after its parent was told, and its words and files do not go along with the next one.
+     The agent asks before each turn (`request_withdrawn`), so it does not matter whether it runs. What others asked stays. Whether
+     an agent was turned off is decided once whoever stopped it is done, so a changed setting gives nothing up. A request
+     that a hold refused waits behind the one the hold stopped and is done at the resume; after Cancel neither is.
+     Requests cut together are done one after the other, each with a message of its own, so that a second one sees what
+     became of the first, whoever asked gets only what was made for it, and a failure of one takes no other with it.
+408. **A message brings a failed agent back** (2026-12-22, owner's ruling). An agent in error refused everything but
+     `/agent on`, so messages to it were lost. Now a message from a person, or from an agent that may write to it, is
+     delivered whatever runs the agent, and its next turn is the retry; without an actor (mlcd restarted) one is started.
+     If that fails the room says why and the message is kept. Mentions, routing, hand-offs, plans, schedules and watches
+     share the rule (`Core::can_take`). An agent that is off stays off.
+409. **Agents send each other files with `send_files`** (2026-12-22, owner's ruling: "like airdropping things to
+     themselves"). Any file or folder, to any agent of the project, copied into the receiver's inbox without a commit or
+     a merge. A folder is not refused for one bad entry: links to the outside and credentials are left out and named. The
+     chat line shows the files in Finder and never opens one, because an agent chose them. A model that cannot open
+     paths gets the files with the message.
+410. **An image agent with an open request keeps its place** (2026-12-22). The online cap turned off a child that waited
+     for a usage limit, and its request was reported as not done. It now counts as busy. If every place is taken by such
+     agents, turning on one more is refused, as with busy ones: the cap is never exceeded.
+411. **Disk space is counted by what becomes free** (2026-12-22). `du` said 48.7 GB for the owner's data folder, but working
      copies share their blocks since December 17: really about 36.5 GB, and stopped agents' copies next to nothing. So
      every number answers "how much is free when this is gone": each block once, at the smallest place that holds
      everybody who shares it. What a file outside shares is not counted and said separately. A Time Machine snapshot on
      the disk holds blocks like a file outside does; that was not tried (this Mac has none).
-424. **What changed is asked of macOS (FSEvents)**, whose record also covers the time mlcd did not run. An own watcher would
+412. **What changed is asked of macOS (FSEvents)**, whose record also covers the time mlcd did not run. An own watcher would
      have to run all the time for a page that is opened rarely. The index is on disk between looks, not in memory.
      With 400,000 files (debug build): first look 28 to 49 s, later ones under a second; meanwhile reading a room takes as
      long as before, 1 in 100 commits up to 0.15 s.
-425. **Only folders that can surely be made again are cleaned.** `dist`, `out`, `build` without the tool's project file, a
+413. **Only folders that can surely be made again are cleaned.** `dist`, `out`, `build` without the tool's project file, a
      Python environment nobody wrote a list for and `.scratch` count as what they are, are named, and stay: about 26 GB of
      the owner's folder are scratch images that exist nowhere else. A person decides about those (Show in Finder).
      The name alone is not enough: a folder in which the project ignores not everything stays too, also `target` in a
      project without a `.gitignore`, because a file nobody committed or ignored is somebody's work. Of the tools' own
      folders only the caches go; programs installed with `cargo install` or `go install`, and browsers, stay.
-426. **No sharing of `node_modules` and Python environments by Malachite.** pnpm and uv already clone from their caches;
+414. **No sharing of `node_modules` and Python environments by Malachite.** pnpm and uv already clone from their caches;
      npm and pip write into what they installed, and a folder taken from another agent would carry its state. What goes
      further is a shared cache per tool, not a shared result.
-427. **A cleaning is one list and one yes**, good once and for an hour; agents may look but not clean (CLI and policy).
+415. **A cleaning is one list and one yes**, good once and for an hour; agents may look but not clean (CLI and policy).
      Something locked in the Finder stays, and the folder around it whole.
      sub-zero alone keeps removing its old builds of the app, so they are not on the list.
      The Storage page follows Apple's: the bar shows the whole disk to scale, so Malachite's parts are thin when the disk is
      large (never under 3 px). Projects beyond the seventh share one grey, and no color is used twice.
-428. **Builds are packed by a store of our own, not by APFS** (2026-12-22, the owner's rulings 16 and 17). Measured on this
+416. **Builds are packed by a store of our own, not by APFS** (2026-12-22, the owner's rulings 16 and 17). Measured on this
      Mac: APFS compression makes a release build 2.7 times smaller and shares nothing; pieces cut by content, kept once and
      compressed with zstd make it 6 times smaller, and a second agent's build of the same project adds a twelfth of its
      size, the same Node packages nothing. So the store does all of it (`mlc-buildstore`, `docs/specs/build-store.md`).
      Compression above level 10 wins nothing. A finished task no longer deletes the agent's target dir (27); agents of a
      workflow still lose theirs, because nobody builds there again.
-429. **What deletes a build is only the owner's choice** (2026-12-22). By default builds are packed after an hour and none is
+417. **What deletes a build is only the owner's choice** (2026-12-22). By default builds are packed after an hour and none is
      deleted. "Smallest", an age and a limit delete, never a build in use, never a finished result, never a folder the
      version history has files in. Estimates are called that and may be too high, not too good; what was saved is measured.
      Agents cannot change these settings (`mlc` and the policy refuse).
-430. **Languages are data, and nothing is deleted that nobody said how to make again** (2026-12-22, the owner's ruling 18). 55
+418. **Languages are data, and nothing is deleted that nobody said how to make again** (2026-12-22, the owner's ruling 18). 55
      files, each with the pages it is from; eleven were tried with the real tools here, the others say "documentation". A folder is
      deleted only when its preset says how it comes back and what that needs is beside it: a Python environment without a list of
      packages, CMake's options without a preset file and Terraform's chosen workspace would be lost. `dist`, `build` and `out` of a
      Node project are finished results and are left alone, though most of them could be built again.
-431. **What makes a build is learned from the time of its files, not from its name** (2026-12-22, ruling 19). Every file has to
+419. **What makes a build is learned from the time of its files, not from its name** (2026-12-22, ruling 19). Every file has to
      have changed while a command ran that does not only fetch or copy. Written again by the same command: packed. Came back
      after it was gone, or in another agent's fresh copy: may be deleted, if the owner chose that. Agents may add presets, but
      not what deletes builds or changes the commands of other agents.
-432. **A pack goes only when it is damaged, and a command does not run without the build it needs** (2026-12-22). A restore that
+420. **A pack goes only when it is damaged, and a command does not run without the build it needs** (2026-12-22). A restore that
      fails for any other reason (no room, a file that cannot be read) stops the command with that reason: run without the
      build, it would make another in its place and the pack would be dropped for it. A packed folder is judged by the same
      rules as one that is there, so packing never makes something deletable. An `ls` restores what it would show; before, it
      hid the folder, and an agent would have installed the packages again. Nobody but the owner says anything of a folder that
      a preset knows already.
-408. **The app does not merge** (2026-12-22, the owner: agents settle merges, the app does not offer them). No merge cards,
+421. **The app does not merge** (2026-12-22, the owner: agents settle merges, the app does not offer them). No merge cards,
      choosers, buttons, badges or "needs you" entries. A merge that waits is one quiet line with the command to copy
      (`mlc merge <branch>`), in its room and on the branch in the changes view, whose diff stays read only. What an agent
      lands is one line in the chat.
-409. **A list keeps the row that is read, and an open choice stays open** (2026-12-22). Lists compare their rows by a key and
+422. **A list keeps the row that is read, and an open choice stays open** (2026-12-22). Lists compare their rows by a key and
      hold the row at the top of the view (`mlc_ui_scroll::Edits`); only a list at its very top shows what is new. New
      options no longer close an open `Select`: the cursor and the selection follow their values.
-410. **Fullscreen ends when another view is opened or focused** (2026-12-22). The alternative, opening it in the fullscreen
+423. **Fullscreen ends when another view is opened or focused** (2026-12-22). The alternative, opening it in the fullscreen
      pane, would change the layout the person comes back to. A view that opens as a tab of that pane anyway stays
      fullscreen. "Close view" closes an open header editor and nothing behind it.
-411. **Text that is cut waits for a place that reads the same in two blocks** (2026-12-22). A sentence that would become a
+424. **Text that is cut waits for a place that reads the same in two blocks** (2026-12-22). A sentence that would become a
      heading, a quote or a list at the start of a block stays above, and so do words in brackets and quotation marks of any
      kind. In doubt (an apostrophe after an s, a number whose first digit is all there is) it stays above too. The price is
      that a cut sometimes comes a sentence or a list item later. The chat's own parser is the judge
      (`mlc-ui-chat/tests/settle.rs`).
-412. **Only what is meant is stored** (2026-12-22): of the effort slider the level the keys rest on, of the Pragma budget not
+425. **Only what is meant is stored** (2026-12-22): of the effort slider the level the keys rest on, of the Pragma budget not
      what deleting passes. A new model never carries an answer about Pragma: mlcd decides it and tells the room.
-441. **What a selection copies** (2026-12-22, ruling 25). What is read, not what is drawn around it: blank lines between
+426. **What a selection copies** (2026-12-22, ruling 25). What is read, not what is drawn around it: blank lines between
      paragraphs and messages, line breaks between list items and code lines, tabs between table cells, list markers, code
      with its own tabs. Not copied: line numbers, the `+`/`-` of a diff (its copy button gives the patch), names, times,
      headings of tool calls, link addresses. Text cut with an ellipsis cannot be selected.
-442. **cmd-C belongs to where the owner was last** (2026-12-22). A click on text does not take the focus from the message
+427. **cmd-C belongs to where the owner was last** (2026-12-22). A click on text does not take the focus from the message
      box, so the focus cannot say which text cmd-C means. A press on text gives cmd-C and cmd-A to it; typing or moving
      in an input takes them back and puts the selection away. "Select all" is the code block, else the message, the file
      of a diff, or the previewed file. A right click on a word selects it, as on the Mac.
+428. **One place says which folders are builds** (2026-12-22, ruling of the owner's coordinator). The Storage page had a list
+     of names, the build store has presets, and they disagreed: the page promised what the store would never delete. Now the
+     presets decide for the page, a cleaning and the store, and a changed preset is asked about everything again. A cleaning
+     deletes a build only as the store does, with the checks of both; where they differed the stricter one holds. So
+     finished programs in a `target` stay in a cleaning too, their space is not promised, and the files of a stopped agent
+     that has some are not put away. A `node_modules` without its `package.json` counts as what its files are.
+429. **A changed setting is told, without its value** (2026-12-22). The app read the settings when it connected, so Pragma was
+     still offered after spawning was switched off in the terminal. `Event::SettingChanged` names the key, only to clients
+     that know the event; whoever shows it asks for it. A value could be private, and two that cross would show the older.
+430. **What the system says to an agent waits until it can be heard** (2026-12-22). Four places put such words into the agent's
+     mailbox themselves: an agent that was off never heard that the owner took its work back, and one whose workflow was
+     paused began a turn on a merge into its branch, beyond the limit. All go through `plans::tell_agent` now, which keeps
+     them.
+431. **A landing says that the owner's folder is as it was** (2026-12-22, ruling of the owner's coordinator). `main` in Malachite
+     is not the project folder. Bringing it there stays a step of the owner (`mlc vcs export`); the line in the room, what
+     the agent is told and its prompt say so, so that nobody reports "it is in your project".
+
+### Agents merge themselves (2026-12-22; the owner's rulings, how they were built)
+
+432. **Agents settle merges themselves.** `ask_about_conflict` is gone; a question in an old record stays readable. Until
+     now an agent had no way to bring in another branch: `mlc vcs merge` in `bash` stopped at an approval and could not
+     reach the daemon from the sandbox. `merge_branch` does it, in every mode, because only the agent's own branch and
+     copy change. Files are settled conflict by conflict, so nobody writes a whole file again to combine two lines.
+433. **Conflicts of a landing are settled on the agent's branch, never on `main`.** `main` is brought in first, and it only
+     moves to a state that stood in a working copy: after files to decide, or files combined line by line, the tool stops
+     once for the agent's check. Read-only agents and agents of a workflow do not land. A landing card that nobody
+     answers is not a yes.
+434. **`mlc vcs undo --change <id>` instead of a `backout` command.** The line in the room names the landing, so the command
+     is right also after others landed. It is always a new change that reverses the old one: a branch that stepped back got
+     the work again with the agent's next landing. The agent whose work it was is told. When later work changed the same
+     lines it says which files, and moves nothing.
+435. **A merge a person starts wakes no agent.** `SettleMerge` leaves it to one: the merge is turned round into that agent's
+     branch with the person's decisions kept, and the agent may land that merge once without a card. The order names the
+     merge, and ends when its work is on the target, whoever put it there, or when it is given up or taken back. A merge in
+     which the person has chosen something is theirs: the agent's landing is refused until it is over, and its other merges
+     leave it alone.
+436. **`mlc merge` keeps every choice in mlcd at once.** Half a file is a draft in the merge record, not a file of the tool's,
+     so quitting, a closed window or a moved target lose nothing, and nothing has to be saved or locked. It is given to an
+     agent only as a whole decision. `--current` and `f` take the whole file; `c` at a conflict takes its lines, and what the
+     other side changed elsewhere in the file stays, as with git. Edited text with markers left is never guessed at. Text
+     that cannot reach mlcd stays in a file whose name is printed. A merge with choices in it is not made again when the
+     branch gets more: that comes with the next merge, and is said.

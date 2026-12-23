@@ -317,7 +317,7 @@ As built:
 * `read_file` gains `question` (what to look for in an image or audio file) and `pages` (a PDF page range). It
   refuses a file over 200 MB by its size, before reading it. Claude Code is offered `read_file` over MCP too: it reads
   attachments, audio and office files its own Read cannot; its MCP description says so.
-* A turn may look at any number of files (`perceive::make_room`, DECISIONS 421): when the files a step opened do not
+* A turn may look at any number of files (`perceive::make_room`, DECISIONS 405): when the files a step opened do not
   fit into the next request, older ones become notes that say how to look again, those of tools first and what a person
   attached last, down to half the limits at once (each change costs the provider's prompt cache). What does not fit
   into one step is not shown and is read in the next one; the helper is not asked for it.

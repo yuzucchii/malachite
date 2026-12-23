@@ -1,4 +1,4 @@
-//! `stop_process` (DECISIONS 422): an agent lists and stops what it started itself. sub-zero knows whose each process
+//! `stop_process` (DECISIONS 406): an agent lists and stops what it started itself. sub-zero knows whose each process
 //! is (by its tag and its ancestry) and does the stopping, so nothing here sends a signal and no pid of another agent
 //! or of the owner can be reached.
 

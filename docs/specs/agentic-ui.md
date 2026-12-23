@@ -16,7 +16,7 @@ and the VCS work (`docs/ROADMAP.md`).
     stopped, and the next mention resumes it with `--resume`. The agent stays *online*; only its process is
     released.
 - **"Errors → error state"** maps to `AgentState::Failed`. `/agent on` retries, and so does the next message to the
-  agent, from a person or from an agent that may write to it (owner's ruling, DECISIONS 404): its next turn is the
+  agent, from a person or from an agent that may write to it (owner's ruling, DECISIONS 408): its next turn is the
   retry. When mlcd was restarted since and no actor runs, one is started for the message; if that fails, a notice in
   the room says why and the message is kept until the agent is back. Whoever was let go takes nothing.
 - **Part 2 (Chordinator):**
@@ -159,7 +159,7 @@ the system category is off).
   highlighted at parse time (`code_blocks_are_highlighted_once_when_parsed`).
 - Attachment-only messages get "Copy message" (copies the names; `attachment_only_messages_copy_their_names`).
 
-## Files between agents (DECISIONS 405; capability `files.send.v1`)
+## Files between agents (DECISIONS 409; capability `files.send.v1`)
 
 Tool `send_files {to, paths, text}` (`mlc_protocol::SendFilesInput`; the tool in `mlc-agent/src/tools/send_files.rs`,
 the work in `mlc-daemon/src/send_files.rs`), for chat agents and Claude Code: files or whole folders for any agent of

@@ -414,6 +414,25 @@ world_test!(a_worker_that_errors_is_brought_back_once_and_finishes, |a| match (a
     assert_eq!(w.files(&w.boss.branch).await, set(&["good", "bad"]));
 });
 
+// The owner's message brings a failed agent back, and so does its workflow: it comes back once, hears him, and its task
+// stays its own.
+world_test!(a_worker_in_error_that_the_owner_writes_to_is_still_the_workflows, |a| match (a.who.as_str(), a.nth) {
+    ("boss", _) => boss(a),
+    ("bad", 1) => Play::Fail("the key was refused"),
+    ("bad", _) if a.said.contains("The key is right now.") => finish(if a.said.contains("Task from @boss") { "Wrote out/bad.md, as he said." } else { "FAILED: I do not know my task." }),
+    ("bad", 0) => works(a),
+    ("bad", _) => Play::Say("I look at it again."),
+    _ => works(a),
+}, |w| {
+    w.start(phases(&[&["good", "bad"]])).await;
+    w.until("it is in error", async |w| w.worker("bad").await.is_some_and(|a| matches!(a.state, AgentState::Failed { .. }))).await;
+    w.say(w.worker("bad").await.unwrap().room, "The key is right now. Go on.").await;
+    let r = w.ends(WorkflowState::Done).await;
+    assert!(r.contains("Wrote out/bad.md, as he said."), "{r}");
+    assert_eq!((w.workers().await.len(), w.flow().await.task("bad").unwrap().tried.len()), (2, 0), "{}", w.dump().await);
+    assert_eq!(w.files(&w.boss.branch).await, set(&["good", "bad"]));
+});
+
 // While mlcd is about to bring an agent back after an error, the owner wants another one for its task. That bringing back
 // fails then is about the old one: the new one starts, and nobody is asked again.
 world_test!(a_retry_while_a_crashed_agent_is_brought_back_is_not_lost, |a| match a.who.as_str() {

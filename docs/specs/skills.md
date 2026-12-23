@@ -791,7 +791,7 @@ one line per package. `mlc-agent/src/env.rs` and `mlc-protocol` are the architec
 **L2**: `classify.rs` has the private `classify(&SimpleCommand,&[String]) -> Class`, `pub fn is_hard_locked(name)` (line
 21), `is_secret_path` / `secret_dirs`, and `parse_full` (`Parsed.commands`: `name()`, `args()`, `opaque`). `Class` is
 `pub(crate)`: expose findings, not `Class`. `git clone` is `Class::Dev`. `magick` and `convert` Ask, `sips` and
-`ffmpeg` are dev tools (DECISIONS 420): the media planner never goes through `check_command`.
+`ffmpeg` are dev tools (DECISIONS 404): the media planner never goes through `check_command`.
 
 **D1a**
 * `core.rs:413 request_permission`, `427 resolve_permission`, `503 expire_permission`, `534 PendingGuard`: the gate (7.2).

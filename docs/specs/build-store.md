@@ -2,7 +2,7 @@
 
 Status: built (crate `mlc-buildstore`, `mlcd`, `mlc storage builds`, "Builds of agents" in Settings → Storage).
 What it is for: what agents build takes little space and is still there when they need it, and the owner chooses how much
-space against how much speed (DECISIONS 428 to 432).
+space against how much speed (DECISIONS 416 to 420).
 
 A build folder nobody uses is **packed**: cut into pieces, each distinct piece kept once for all agents and projects, and
 compressed. It is **unpacked** before the next command of its agent that needs it, so exactly that the build tool finds
