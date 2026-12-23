@@ -51,10 +51,13 @@ opens the same file, ignores the table and shows each turn where it began.
 
 A text cut in mid-sentence finishes the sentence above. `settle(text, offset)` finds the first place at or after the cut
 where another block can begin: a sentence of plain prose, a paragraph, a list item, or what follows a table, quote or
-code fence. It never divides a word, link, emphasis, code, table, quote, HTML or words in quotation marks; in doubt it
-waits for the next paragraph. Nor does it divide before a character that would be a mark at the start of a block (`# > - 1`
-…): that sentence stays above too. A break depends only on the text up to the first character after it, so once found it
-never moves. `mlc-ui-chat/tests/settle.rs` cuts thousands of texts and compares what the chat's own parser draws.
+code fence. It never divides a word, link, emphasis, code, table, quote, HTML, brackets or words in quotation marks
+(double, single, `„…”`, `«…»`, `「…」` …). In doubt it waits for the next paragraph: an apostrophe that may or may not end a
+quotation in single marks (`'the dogs' bowl'`) does not end it. Nor does it divide before a character that would be a
+mark at the start of a block (`# > - 1` …): that sentence stays above too. So does the first item of a numbered list right
+under a line of text, without a blank line: the `1` may as well begin `10.` or `1986.`. A list that is not numbered as the
+renderer counts (1. 1. 1.) stays whole. A break depends only on the text up to the first character after it, so once found
+it never moves. `mlc-ui-chat/tests/settle.rs` cuts thousands of texts and compares what the chat's own parser draws.
 
 ## 5. History
 

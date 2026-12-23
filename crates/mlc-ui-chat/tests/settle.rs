@@ -53,6 +53,8 @@ const LINES: &[&str] = &[
     "1. first. More",
     "2. second. More",
     "3. third. More",
+    "10. is a number. Good.",
+    "1986. was a year. Good.",
     "# Heading. Yes",
     "#hash. Tag",
     "| a. B | b |\n|---|---|\n| 1. X | 2 |",
@@ -79,6 +81,11 @@ fn text(rng: &mut Rng) -> String {
     let mut t = String::new();
     for _ in 0..1 + rng.below(7) {
         let line = LINES[rng.below(LINES.len())];
+        // A list that counts to ten and then writes 1 or 1986: its first digit is the right one, and settle believes it.
+        let number = |l: &str| l.starts_with(|c: char| c.is_ascii_digit());
+        if number(line) && t.lines().any(|l| number(l.trim_start())) && (line.starts_with("1986") || t.contains("10. ") || t.contains("1986. ")) {
+            continue;
+        }
         // Not told from the text before them until it is too late, and nothing is lost: a table right under a paragraph,
         // and a list that begins with 2 right under a table.
         let unclear = line.contains("|---") || line.starts_with(['2', '3']) && t.contains('|');
@@ -164,6 +171,11 @@ fn a_text_that_was_cut_reads_the_same() {
         }
         let Some(at) = settle(&t, reached).filter(|at| *at < t.len()) else { continue };
         cut += 1;
+        // The place is known as soon as the first character after it is there, not before, and it stays.
+        let first = t[at..].find(|c: char| !c.is_whitespace()).map_or(t.len(), |i| at + i);
+        let next = t[first..].chars().next().map_or(first, |c| first + c.len_utf8());
+        assert_eq!(settle(&t[..first], reached), None, "{t:?} at {at}, too early");
+        assert_eq!(settle(&t[..next], reached), Some(at), "{t:?}");
         let whole = drawn(&t);
         if both(&t[..at], &t[at..], true) != whole && both(&t[..at], &t[at..], false) != whole {
             wrong.push((t.len(), t, at));

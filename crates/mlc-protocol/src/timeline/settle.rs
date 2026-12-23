@@ -59,8 +59,8 @@ enum Block {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Marker {
     Bullet(u8),
-    /// The number the renderer gives the next item.
-    Number { next: u64 },
+    /// The number the renderer gives the next item. `None`: the writer numbers otherwise (1. 1. 1.).
+    Number { next: Option<u64> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,8 +97,8 @@ struct Inline {
     strike: bool,
     square: u32,
     round: u32,
-    /// The mark that ends the quotation in progress.
-    said: Option<char>,
+    /// The marks that can end the quotation in progress.
+    said: Option<&'static str>,
     /// It is drawn as one: a table (or what may be the header of one), or it begins with a tag.
     whole: bool,
     /// The last word ended a sentence (closing quotes, brackets and emphasis may follow).
@@ -123,23 +123,43 @@ fn begins(c: char) -> bool { !c.is_lowercase() }
 /// quote, a list, a rule, a fence, a table, a link's address) or HTML.
 fn marks_a_block(c: char) -> bool { matches!(c, '#' | '>' | '-' | '+' | '*' | '_' | '`' | '~' | '|' | '<' | '[') || c.is_ascii_digit() }
 
-/// The mark that ends a quotation which `c` begins after `prev`.
-fn quotation(c: char, prev: Option<char>) -> Option<char> {
+/// The marks that can end a quotation which `c` begins after `prev`.
+fn quotation(c: char, prev: Option<char>) -> Option<&'static str> {
     let opens = prev.is_none_or(|p| p.is_whitespace() || matches!(p, '(' | '[' | '*' | '_' | '~' | '/' | '-' | '–' | '—'));
     match c {
-        '"' | '”' | '»' if !opens => None,
-        '"' | '”' => Some(c),
-        '“' => Some('”'),
-        '„' => Some('“'),
-        '«' => Some('»'),
-        '»' => Some('«'),
-        '「' => Some('」'),
-        '『' => Some('』'),
+        '"' | '”' | '»' | '\'' | '’' | '›' if !opens => None,
+        '"' => Some("\""),
+        '”' => Some("”"),
+        '“' => Some("”"),
+        '„' => Some("“”"),
+        '«' => Some("»"),
+        '»' => Some("«"),
+        '\'' => Some("'"),
+        '’' => Some("’"),
+        '‘' => Some("’"),
+        '‚' => Some("‘’"),
+        '‹' => Some("›"),
+        '›' => Some("‹"),
+        '「' => Some("」"),
+        '『' => Some("』"),
         _ => None,
     }
 }
 
-fn closes(c: char) -> bool { matches!(c, ')' | ']' | '"' | '\'' | '”' | '’' | '»' | '」' | '』' | '）' | '】' | '》') }
+/// Whether `c` between `prev` and `next` ends the quotation that one of `marks` ends. An apostrophe does not: not the one
+/// in "isn't", and the one in "the dogs' bowl" may be either, so the quotation goes on until a mark that is sure.
+fn ends_quotation(marks: &str, c: char, prev: Option<char>, next: Option<char>) -> bool {
+    if !marks.contains(c) || !matches!(c, '\'' | '’') {
+        return marks.contains(c);
+    }
+    let in_word = prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric);
+    let plural = matches!(prev, Some('s' | 'S')) && next.is_none_or(char::is_whitespace);
+    !in_word && !plural && prev.is_some_and(|p| !p.is_whitespace())
+}
+
+fn closes(c: char) -> bool {
+    matches!(c, ')' | ']' | '"' | '\'' | '”' | '’' | '»' | '›' | '」' | '』' | '）' | '］' | '】' | '》' | '〉' | '〕')
+}
 
 /// Whether the full stop after `word` abbreviates it rather than ending a sentence.
 fn abbreviates(word: &str) -> bool {
@@ -162,7 +182,7 @@ fn list_marker(line: &str) -> Option<(Marker, usize)> {
             if digits > 9 || !matches!(b.get(digits), Some(b'.' | b')')) {
                 return None;
             }
-            (Marker::Number { next: line[..digits].parse::<u64>().ok()? + 1 }, digits + 1)
+            (Marker::Number { next: Some(line[..digits].parse::<u64>().ok()? + 1) }, digits + 1)
         }
         _ => return None,
     };
@@ -304,10 +324,10 @@ impl Scan<'_> {
                 Block::Between | Block::Indented => indent < 4,
                 Block::Html(_) | Block::Quote { open: true } => false,
                 Block::Quote { open: false } => indent < 4 && first != '>',
-                // What cannot begin a block inside a paragraph is text there and must stay text: a number other than 1,
-                // a link's address, a tag.
+                // What cannot begin a block inside a paragraph is text there and must stay text: a number other than 1 (the
+                // first digit does not tell which it will be), a link's address, a tag.
                 Block::Paragraph(i) => {
-                    (i.ended || i.colon) && i.balanced() && indent <= 3 && begins(first) && !matches!(first, '=' | '|' | '[' | '<' | '0' | '2'..='9')
+                    (i.ended || i.colon) && i.balanced() && indent <= 3 && begins(first) && !matches!(first, '=' | '|' | '[' | '<' | '0'..='9')
                 }
                 Block::List { .. } if inside_item => false,
                 Block::List { marker, .. } => {
@@ -315,7 +335,7 @@ impl Scan<'_> {
                         && match marker {
                             Marker::Bullet(b) => blank || first == char::from(b),
                             // A list numbered 1. 1. 1. is counted by the renderer: it stays whole.
-                            Marker::Number { next } if first.is_ascii_digit() => next.to_string().starts_with(first),
+                            Marker::Number { next } if first.is_ascii_digit() => next.is_some_and(|n| n.to_string().starts_with(first)),
                             Marker::Number { .. } => blank,
                         }
                 }
@@ -370,10 +390,12 @@ impl Scan<'_> {
             }
             if let Some((marker, width)) = list_marker(line) {
                 // Only "1." interrupts a paragraph.
-                let interrupts = matches!(marker, Marker::Bullet(_) | Marker::Number { next: 2 });
+                let interrupts = matches!(marker, Marker::Bullet(_) | Marker::Number { next: Some(2) });
                 if !in_paragraph || interrupts {
                     let marker = match (block, marker) {
-                        (Block::List { marker: Marker::Number { next }, .. }, Marker::Number { .. }) => Marker::Number { next: next + 1 },
+                        (Block::List { marker: Marker::Number { next }, .. }, Marker::Number { next: written }) => {
+                            Marker::Number { next: written.filter(|n| next == Some(n - 1)) }
+                        }
                         _ => marker,
                     };
                     let (mut at, mut inner, mut width) = (indent, line, width);
@@ -495,18 +517,19 @@ impl Scan<'_> {
                 '。' | '！' | '？' => (s.ended, s.ended_wide, s.colon) = (true, true, false),
                 ':' | '：' => (s.ended, s.ended_wide, s.colon) = (false, false, true),
                 _ => {
+                    let said = s.said.is_some_and(|marks| ends_quotation(marks, c, prev, chars.peek().map(|(_, c)| *c)));
                     match c {
                         '[' => s.square += 1,
                         ']' => s.square = s.square.saturating_sub(1),
-                        '(' => s.round += 1,
-                        ')' => s.round = s.round.saturating_sub(1),
+                        '(' | '（' | '［' | '【' | '《' | '〈' | '〔' => s.round += 1,
+                        ')' | '）' | '］' | '】' | '》' | '〉' | '〕' => s.round = s.round.saturating_sub(1),
                         '|' => s.whole = true,
-                        _ if s.said == Some(c) => s.said = None,
+                        _ if said => s.said = None,
                         _ if s.said.is_none() => s.said = quotation(c, prev),
                         _ => {}
                     }
                     // A quote opens a sentence as often as it closes one: only one right after the end closes it.
-                    if !closes(c) || spaced {
+                    if !(closes(c) || said) || spaced {
                         (s.ended, s.ended_wide, s.colon) = (false, false, false);
                     }
                 }
@@ -641,6 +664,50 @@ mod tests {
         check("He sa^id “It is. Broken” to us. We agreed.", "We agreed.");
         check("Er sa^gte „Es ist. Kaputt“ dazu. Gut.", "Gut.");
         check("「は^い。そうです。」次に進みます。", "次に進みます。");
+        check("Jes^t „Tak. Nie. Może” i idzie. Dobrze.", "Dobrze.");
+        check("Er sa^gte „Es ist.“ Gut.", "Gut.");
+    }
+
+    #[test]
+    fn a_quotation_in_single_marks_is_not_cut_in_two() {
+        check("He sa^id 'it is. Broken. Now' to us. We agreed.", "We agreed.");
+        check("He sa^id ‘it is. Broken. Now’ to us. We agreed.", "We agreed.");
+        check("He sa^id 'it is.' We agreed.", "We agreed.");
+        check("Er sa^gte ‚Es ist. Kaputt‘ dazu. Gut.", "Gut.");
+        check("Il di^t ‹C'est. Fini› et part. Bon.", "Bon.");
+        // An apostrophe in a word ends no quotation, and outside of one it begins none.
+        check("He sa^id 'it isn't. Broken' to us. We agreed.", "We agreed.");
+        check("He sa^id ‘it isn’t. Broken’ to us. We agreed.", "We agreed.");
+        check("It isn't do^ne. The dogs' bowl isn’t. We agreed.", "The dogs' bowl isn’t. We agreed.");
+        // The plural's apostrophe may be the end of a quotation or not: the next mark tells.
+        check("He sa^id 'the dogs' bowl. Is empty' to us. We agreed.", "We agreed.");
+        check("Sa^y 'yes' or 'no'. We agreed.", "We agreed.");
+        check("Sa^y 'yes'. We agreed.", "We agreed.");
+        check("Sa^y 'yes' to it. We agreed.\n\nAfter.", "After.");
+    }
+
+    #[test]
+    fn full_width_brackets_are_not_cut_in_two() {
+        check("（は^い。そうです。）次に進みます。", "次に進みます。");
+        check("【は^い。そうです】。次に進みます。", "次に進みます。");
+        check("《は^い。そうです》と言う。次に進みます。", "次に進みます。");
+    }
+
+    /// Only its first character is known when the place must be decided on: `1` may become `1.`, `10.` or `1986.`.
+    #[test]
+    fn a_line_with_a_number_goes_on_with_its_paragraph() {
+        check("It ends he^re.\n10. is a number. Good.", "Good.");
+        check("It ends he^re.\n1986. was a year. Good.", "Good.");
+        check("Step^s:\n1. one\n2. two", "2. two");
+        check("Step^s:\n\n1. one\n2. two", "1. one\n2. two");
+    }
+
+    #[test]
+    fn a_long_list_that_the_renderer_counts_stays_whole() {
+        let ones = "1. on^e\n".to_string() + &"1. more\n".repeat(11);
+        check(&format!("{ones}\nAfter."), "After.");
+        let counted: String = (9..=12).map(|n| format!("{n}. it^em\n").replace('^', if n == 9 { "^" } else { "" })).collect();
+        check(&counted, "10. item\n11. item\n12. item\n");
     }
 
     #[test]
