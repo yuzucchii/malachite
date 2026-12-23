@@ -72,7 +72,7 @@ pub(super) fn apply(a: Appearance, window: &mut Window, cx: &mut App) {
     cx.set_global(ReduceEffects(a.opaque()));
     window.set_background_appearance(if a.opaque() { WindowBackgroundAppearance::Opaque } else { WindowBackgroundAppearance::Blurred });
     #[cfg(target_os = "macos")]
-    window.set_traffic_light_position(super::titlebar::traffic_light_position(cx.theme().metrics.caption_height()));
+    window.set_traffic_light_position(super::titlebar::traffic_light_position(mlc_ui_theme::ActiveTheme::theme(cx).metrics.caption_height()));
     cx.refresh_windows();
 }
 
