@@ -1,15 +1,24 @@
 # iOS Simulator widget, its services and its agent tools
 
-Status: design (no code yet). **Normative once Phase 0 lands**: where code and this text disagree, the text is the intent
-and the code is fixed (or the text is changed deliberately, with the reason). Read the whole document before touching
-code; `CLAUDE.md` and `docs/ARCHITECTURE.md` still apply. The shape follows `docs/specs/providers.md` (sections, a
-work-package table with owned files, rules for agents).
+**Built:** only the numbers to draw every device. `crates/mlc-sim/data/devices.json` holds 90 iPhone, iPad and iPod types,
+`script/gen-devices.py` makes the file, `crates/mlc-sim/data/README.md` explains it. No program reads it yet.
 
-Every claim about this machine or about a tool comes from a command run while writing this document (section 2 lists
-them); what could not be checked is listed in 2.6 and again in section 8. Claims about the current code carry a path
-and, when useful, a line.
+**Planned, no code yet:** everything else in this document. There is no widget `simulator`, no `sim_*` tool, no `mlc sim`, no
+daemon service. `crates/mlc-sim` is a folder with data, not a crate, and `mlc-ui-sim` does not exist. Names of files,
+types, requests and settings below are proposals until they exist.
 
-## 0. What this is
+This is the design to build from. What the dock gives a widget today is in `docs/specs/widgets.md`. Facts about tools of this Mac
+were checked by running them (section 2, 2026-12-18; the versions and the device list again on 2026-12-23). What needs a
+booted device was never tried (2.8 and section 8).
+
+What can be done today without Malachite's help: an agent may run `xcodebuild` and `xcrun simctl` in its shell.
+
+```sh
+python3 script/gen-devices.py --check        # up to date: 90 devices
+xcrun simctl list devices booted
+```
+
+## 0. The goal
 
 A **Simulator widget** (dock kind `simulator`) that shows a live iOS, iPadOS or iPhone Duo simulator inside Malachite,
 drawn inside the full device shape (bezel, rounded corners, camera island, side buttons). The person taps, drags,
@@ -21,8 +30,7 @@ decides who may touch them, and a GPUI crate `mlc-ui-sim` for the widget.
 
 ## 1. Requirements restated
 
-The owner's words (dictated, December 2026) as statements a test or a person can check. Ids are used by the work
-packages (section 7).
+Statements a test or a person can check. The ids are used by the work packages (section 7).
 
 | id | statement | how it is checked |
 |---|---|---|
@@ -32,7 +40,7 @@ packages (section 7).
 | R4 | The same device is driven by agents through tools (`sim_*`), for Claude Code agents over MCP and for chat-loop agents, with the same arguments and results. | tool schema tests; daemon e2e with a fake companion |
 | R5 | The person sees what the agent does: a tap ripple at the point, the element it targeted outlined and named, typed text announced, and a banner "@name is controlling the simulator" for as long as the agent holds the device. | widget tests on `SimActivity` events; offscreen render |
 | R6 | A human touch or key press takes over at once; the agent's call in flight stops with a clear message and the agent can ask what the person did. Two agents never interleave their gestures. | control unit tests (section 3.7) |
-| R7 | Every device Xcode offers is drawn in its full shape: bezel, corner radius, camera cut-out, buttons, for iPhone, iPad, iPhone Duo, older devices and the ones Xcode adds next year. | catalog test over all device types of the machine (section 6.6) |
+| R7 | Every device Xcode offers is drawn in its full shape: bezel, corner radius, camera cut-out, buttons, for iPhone, iPad, iPhone Duo (Xcode has no artwork for it: drawn from numbers), older devices and the ones Xcode adds next year. | catalog test over all device types of the machine (section 6.6) |
 | R8 | A device picker lists the devices that exist, with state; boot and shut down; create one from any supported device type; rotate; light and dark appearance; hinge for the Duo. | picker tests with the fake; live proof |
 | R9 | It works for iPhone, iPad, iPhone Duo and the rest of the 90 phone and tablet types in this Xcode (45 iPhones, 1 iPod touch, 44 iPads). | catalog test |
 | R10 | Every missing piece (no Xcode, no runtime, no device booted, no companion) is an empty state with one clear action. Nothing crashes, nothing hangs. | state tests with fakes |
@@ -83,7 +91,7 @@ deleted; the only process started was one `idb_companion` for a shut-down simula
   application/grpc' -H 'te: trailers' --data-binary <5 zero bytes> http://localhost/idb.CompanionService/describe`
   answered `HTTP/2 200`, `grpc-status: 0`, 172 bytes that decode (by hand) to: udid, name "iPhone 17", state
   "Shutdown", target type "simulator", "iOS 27.2", screen 1206 x 2622 px, density 3.0, 402 x 874 points. These bytes are
-  the unit-test fixture for the describe decoder (package P0b). The first run ended through `--idle-shutdown-time 25`
+  meant as the unit-test fixture for the describe decoder (package P0b); they are not in the repository, so capture them again. The first run ended through `--idle-shutdown-time 25`
   ("No activity for 25s; signalling idle", socket removed); the second I stopped by its pid. No companion is left
   running (`pgrep -fl idb_companion`: none).
 * **What it means.** The companion binary is all Malachite needs. The Python `idb` client is needed only by the
@@ -165,7 +173,7 @@ Parity table (script to Malachite):
 | `app_state_capture`, `test_recorder`, `visual_diff` | `sim_screenshot`; the rest later |
 | `appearance`, `location` | `sim_set` |
 | `duo` (private Objective-C helper) | `sim_set` hinge and orientation through the companion's own `set_hinge_angle` and `set_orientation` RPCs: no private-API helper |
-| `status_bar`, `push_notification`, `privacy_manager`, `clipboard`, `media`, `container`, `model_inspector`, `localization_audit` | not in v1 (agents may call `xcrun simctl ...` through their shell; `xcrun` is classed as a dev tool by `crates/mlc-policy/src/classify.rs:272`) |
+| `status_bar`, `push_notification`, `privacy_manager`, `clipboard`, `media`, `container`, `model_inspector`, `localization_audit` | not in v1 (agents may call `xcrun simctl ...` through their shell; `xcrun` is classed as a dev tool by `crates/mlc-policy/src/classify.rs`) |
 | `build_and_test` | agents run `xcodebuild` in their shell (3.8), then `sim_install` and `sim_launch` |
 
 ### 2.5 Device chrome and masks (where the full device shape comes from)
@@ -195,11 +203,13 @@ Parity table (script to Malachite):
   the one named by iPhone 17 Pro's profile is byte-identical to the one inside its simdevicetype (`cmp`).
 * All 90 iPhone, iPad and iPod types name one of 20 chromes (`phone` .. `phone13`, `phone15`, `tablet` ..
   `tablet6`; `phone14` is used only by the Duo's inner display). 67 of 90 have a framebuffer mask (the 23 without are
-  the home-button devices); 36 have a sensor bar image.
+  the home-button devices); 36 have a sensor bar image. **On every Dynamic Island device that image is an empty page**: iOS
+  draws the island itself. The size and place of the island in `devices.json` are estimates.
 * **The iPhone Duo has two displays** (`capabilities.plist`): `primary` "LCD" 1398 x 2034 px at 3x (466 x 678 pt),
   chrome `phone15`, mask corners 8 (upper and lower left) and 59 (right); and `primary-1` "LCD-1" 2007 x 2853 px at
   3x (669 x 951 pt), chrome `phone14`, corner radius 55, `nativeOrientation 270`. It is also the only device on the
-  second runtime.
+  second runtime. Its two chromes are a flat orange placeholder with the word "unreleased", not artwork; only their sizes
+  can be used.
 * Rendering: `sips -s format png "<file>.pdf" --out x.png` renders a chrome PDF at its point size in 0.13 s
   (PhoneComposite 436 x 908 px; the 17 Pro mask 1206 x 2622 px with an alpha channel; a corner slice 110 x 110 px).
   Looking at the result (read as a picture): the composite is the bezel with the whole interior **opaque black**, so the
@@ -231,16 +241,16 @@ Parity table (script to Malachite):
 * `Cargo.lock` of this worktree already has `h2`, `hyper`, `hyper-util 0.1.22`, `tower 0.5.3`, `tokio-util 0.7.20`,
   `zune-jpeg 0.5.17`, `objc2-core-video 0.3.2`, `objc2-core-graphics 0.3.2`, `objc2-core-foundation 0.3.2`; it has
   **no** `tonic`, `tonic-prost`, `prost`, `objc2-video-toolbox`, `objc2-core-media`, `plist`. Compile time of these was
-  not measured (no cargo in this phase).
-* GPUI: `gpui::surface(CFRetained<CVPixelBuffer>)` exists (`gpui/crates/gpui/src/elements/surface.rs:35`) and draws a
+  not measured.
+* GPUI: `gpui::surface(CFRetained<CVPixelBuffer>)` exists (`gpui/crates/gpui/src/elements/surface.rs`) and draws a
   Metal texture straight from the buffer; the Metal renderer accepts only
-  `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` (`gpui/crates/gpui_renderer_metal/src/metal_renderer.rs:1212`).
+  `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` (`gpui/crates/gpui_renderer_metal/src/metal_renderer.rs`).
   `Window::observe_window_visibility` reports `Visible`/`Hidden` from `NSWindow.occlusionState` on macOS
-  (`gpui/crates/gpui/src/window.rs:2719`, `platform.rs:66`). Pinch events exist (`interactive.rs:699`).
+  (`gpui/crates/gpui/src/window.rs`). Pinch events exist (`interactive.rs`).
   Image decoding for `img` goes through `ImageDecoder` and `RenderImage` (used by
-  `crates/mlc-ui-chat/src/chat/attachments.rs:141`).
+  `crates/mlc-ui-chat/src/chat/attachments.rs`).
 
-### 2.8 Not verified (needs a booted device, which this phase may not create)
+### 2.8 Not verified (needs a booted device)
 
 Live video (frame format in practice, latency, first-frame time), HID (taps, the drag-as-repeated-DOWN behaviour, whether
 the `hid` stream applies events as they arrive or after it closes), `accessibility_info` output, `simctl io
@@ -322,7 +332,7 @@ Layering (CLAUDE.md): `mlc-sim` depends only on `mlc-protocol` and is wired only
 depends on it: everything the UI needs crosses the wire, including the device geometry and the chrome art paths).
 `mlc-ui-sim` depends on `theme`, `kit`, `workspace`, `state`, `protocol`, `client` (never `nav`, `chat`, `mlc-sim`).
 `mlc-agent` reaches the world only through `AgentEnv` (a new defaulted method, like `web_search` at
-`crates/mlc-agent/src/env.rs:374`, daemon side `crates/mlc-daemon/src/env.rs:341`).
+`crates/mlc-agent/src/env.rs`, daemon side `crates/mlc-daemon/src/env.rs`).
 
 ### 3.3 The whole picture
 
@@ -455,8 +465,8 @@ All human input goes `widget -> Request::SimInput -> control -> companion hid`.
   right), not a bitmap trick; the widget draws the frame rotated when the **frame size flips**, not when it asked.
   Coordinate mapping in landscape is the part the integrator checks with four corners and the center against
   `sim_describe` frames (7.4).
-* **Hinge (Duo).** `set_hinge_angle` (0 to 180). Closed shows the cover display and `phone15` art, open the inner
-  display and `phone14` art (2.5).
+* **Hinge (Duo).** `set_hinge_angle` (0 to 180). Closed shows the cover display, open the inner one, both with
+  the drawn frame (Xcode has no artwork for the Duo, 2.5).
 
 ### 3.6 Accessibility elements: for agents, and as an overlay for people
 
@@ -508,9 +518,9 @@ State per device: `holder: None | Person | Agent(AgentId)`, `since`, `lease_unti
 
 * Agents build with `xcodebuild` in their shell, in the agent's working copy: `xcodebuild -project/-workspace ...
   -scheme S -destination 'id=<udid>' -derivedDataPath "$CARGO_TARGET_DIR/xcode" -quiet build`. `CARGO_TARGET_DIR`
-  is the per-agent target directory the daemon already sets (`docs/ARCHITECTURE.md`, Resource discipline), released
-  when the task finishes; `Library/Developer/Xcode/DerivedData` is in the sandbox's writable cache list
-  (`crates/mlc-policy/src/sandbox.rs:237`). `sim_status` prints the exact destination string and an example command so
+  is the agent's build folder that the daemon already sets; it stays after the task and is packed when nobody uses it
+  (`docs/specs/build-store.md`). `Library/Developer/Xcode/DerivedData` is in the sandbox's writable cache list
+  (`crates/mlc-policy/src/sandbox.rs`). `sim_status` prints the exact destination string and an example command so
   models do not have to guess. The skill's `build_and_test.py` can be used by agents that have the skill (its build
   path needs only `xcodebuild` and `xcresulttool`, not idb); this design does not depend on it.
 * `sim_install { app_path }` takes the built `.app` (a directory), checks that the canonical path is inside the
@@ -564,7 +574,7 @@ State per device: `holder: None | Person | Agent(AgentId)`, `since`, `lease_unti
   (so the file is the plain rectangle; `--mask=alpha` for the person's copy with rounded corners) to a temp file in
   the data directory, scale it with the companion's own `screenshot` RPC when the companion is up
   (`fit.max_width`, no CPU work in the daemon), and move it to `paths::target_dir(cat, agent)/sim-shots/<udid8>-<ms>.png`
-  for an agent (released with the target dir when the task finishes), or to a place the person picks for the widget.
+  for an agent, or to a place the person picks for the widget.
   Files are bounded (at most 20 per agent, oldest removed).
 * **Record** (widget only, v1): `simctl io <udid> recordVideo --codec=h264 --force <file>` as a supervised child (tag,
   process group, `report_spawn`), stopped with SIGINT (documented in `simctl io help`), saved to
@@ -586,8 +596,8 @@ State per device: `holder: None | Person | Agent(AgentId)`, `since`, `lease_unti
 New module `crates/mlc-protocol/src/sim.rs`, re-exported from `lib.rs`; new `Request`, `Response` and `Event` variants
 in `rpc.rs` (additive: older daemons answer "unsupported request", which the UI store already treats as "feature not
 available", `docs/ARCHITECTURE.md` mlc-ui-state, ManageAction probe; a probe `SimDevices` on connect turns the whole
-widget into "Update Malachite" the same way). `Event::category()` (`rpc.rs:525`) returns `None` for every sim event
-(global). Names respect the porcelain rule (`crates/mlc-cli/tests/porcelain_terms.rs:20` bans the words
+widget into "Update Malachite" the same way). `Event::category()` (`crates/mlc-protocol/src/rpc.rs`) returns `None` for every sim event
+(global). Names respect the porcelain rule (`crates/mlc-cli/tests/porcelain_terms.rs` bans words such as
 `epoch segment pack repack cruft unreachable mark sweep ref refs gc garbage object blob tree`, and request or command
 names shaped like `gc fsck prune repack compact vacuum collect`): that is why the accessibility "tree" is called
 `elements` everywhere in names, help text and schemas, and why nothing is called `compact`.
@@ -688,8 +698,7 @@ New paths in `crates/mlc-protocol/src/paths.rs`: `sim_dir()` (`<data>/sim`), `si
 
 ### 4.2 Agent tools
 
-Fifteen tools: the fourteen of the brief plus `sim_set` (rotation, dark mode, text size, hinge and location are what
-agents need to test a layout and none of the fourteen can express them). Argument conventions shared by all:
+Fifteen tools. Argument conventions shared by all:
 `device` is optional (default: the one booted device; if several, the one the agent used last; if still ambiguous the
 error lists them) and accepts a name, a unique name prefix or a UDID prefix (at least 4 characters). Results are short
 plain text, one fact per line, never JSON dumps. Errors are results with `is_error` and an instruction ("... Run sim_boot
@@ -719,13 +728,13 @@ first."). Output of every tool is capped at 4000 characters (far below `MAX_TOOL
 * **Claude Code over MCP.** The MCP server (`crates/mlc-claude-code/src/mcp.rs`) is generic: `list_tools` asks the daemon
   (`Request::ListTools { agent }`) and `invoke_tool` sends `Request::InvokeTool { agent, name, input }`. So the tools
   appear as `mcp__malachite__sim_tap` and so on as soon as the daemon offers them. Needed: the names in
-  `EXTERNAL_TOOLS` (`crates/mlc-agent/src/tools.rs:32`) and `ALL_TOOLS` (`:14`), and an offer rule like
-  `web_offered` (`:257`): **sim tools are listed only when `AgentEnv::sim_tools()` says the toolchain exists** (macOS and
+  `EXTERNAL_TOOLS` and `ALL_TOOLS` (`crates/mlc-agent/src/tools.rs`), and an offer rule like
+  `web_offered` (same file): **sim tools are listed only when `AgentEnv::sim_tools()` says the toolchain exists** (macOS and
   Xcode found), so agents on a machine without Xcode never see them. `mcp__malachite__*` is allowed by
-  `crates/mlc-daemon/src/authorize.rs:121`; the `ask` setting (3.7) is enforced inside the tool, not by the Claude Code
+  `crates/mlc-daemon/src/authorize.rs`; the `ask` setting (3.7) is enforced inside the tool, not by the Claude Code
   permission prompt, so it works the same for both kinds of agent.
 * **Chat-loop agents.** `crates/mlc-agent/src/tools/sim.rs` adds the definitions (`defs()`), the argument checks and the
-  call `env.sim(ctx, call)`; `run_tool` (`tools.rs:321`) dispatches by name like `web::run`.
+  call `env.sim(ctx, call)`; `run_tool` (`tools.rs`) dispatches by name like `web::run`.
 * **One implementation.** The tool code only parses and validates JSON into a `SimCall`; the daemon's `calls.rs` does
   everything else. `SimCall` is also what `mlc sim` sends, so the tools and the CLI cannot drift.
 * **Prompt.** `crates/mlc-agent/prompts/sim.md` (about 25 lines: look with `sim_describe`, act by element, screenshot
@@ -738,7 +747,7 @@ first."). Output of every tool is capped at 4000 characters (far below `MAX_TOOL
   `sim_status`, `sim_describe`, `sim_tap`, `sim_swipe`, `sim_type`, `sim_button` (9 of 15; no screenshot, no logs, no
   list, no set, no open_url: models that break things when free should not have the wide surface, and most cannot
   read images). The subset is a constant `SIM_TOOLS_MODERATE` next to `CORE_TOOLS` in
-  `crates/mlc-agent/src/guard.rs:19` and a clause in `tools_for` (`:123`), because `tools_for` drops any name in
+  `crates/mlc-agent/src/guard.rs` and a clause in `tools_for` (same file), because `tools_for` drops any name in
   `ALL_TOOLS` that no list keeps. For Claude Code agents the same subset becomes `--disallowedTools` entries
   (`mcp__malachite__sim_*`) when the preset is Moderate (providers.md 7.2). `@chordinator` gets none of them
   (`COORDINATOR_OFFERED`, `crates/mlc-agent/src/tools/coordinator.rs`). Moderate also forces `describe_after: true` on tap,
@@ -752,17 +761,18 @@ first."). Output of every tool is capped at 4000 characters (far below `MAX_TOOL
   opt-in, saved to a file and downscaled (default 0.35 scale and JPEG: roughly the skill's "quarter" preset, which it
   measures at about 800 tokens); the tool text steers models to `sim_describe` first. No tool returns base64.
   Duplicate log lines are collapsed.
-* **Images over the contract**: `ToolOutput` (`crates/mlc-protocol/src/model.rs:565`) is text only. Returning an image
+* **Images over the contract**: `ToolOutput` (`crates/mlc-protocol/src/model.rs`) is text only. Returning an image
   block over MCP would need an additive `images` field plus provider support in each backend; **not in v1** (section 8,
-  decision 6). Claude Code agents read the saved file with their own image-capable Read tool.
+  decision 6). An agent that wants to see the picture reads the saved file: Claude Code with its own `Read`, a chat agent
+  with `read_file`, which hands a picture to a model that can see (`docs/specs/capabilities.md` §5).
 
 ## 5. The widget
 
 ### 5.1 Layout
 
-Kind `simulator`, title "Simulator", icon: a Phosphor device glyph (`icons::DEVICE_MOBILE`, added by U6 if the font map
-lacks it; the code point is looked up in the vendored Phosphor data, not guessed). `KindTraits`
-(`crates/mlc-ui-workspace/src/widget.rs:176`): `min_size (300, 460)`, not frameless, not a tool, `keywords "ios iphone
+Kind `simulator`, title "Simulator", icon: a Phosphor device glyph (`icons::DEVICE_MOBILE`; `crates/mlc-ui-theme/src/icons.rs`
+has none yet; the code point is looked up in the Phosphor font, not guessed). `KindTraits`
+(`crates/mlc-ui-workspace/src/widget.rs`): `min_size (300, 460)`, not frameless, not a tool, `keywords "ios iphone
 ipad xcode simulator device xcodebuild"`. Saved state: `{"device": "<udid>"|null (follow the active device), "overlay":
 bool, "fit": "fit"|"actual"}`; everything else is rebuilt.
 
@@ -786,7 +796,11 @@ bool, "fit": "fit"|"actual"}`; everything else is rebuilt.
   the protruding buttons (the chrome's `padding` and `devicePadding`). `fit` = scale to the pane; `actual` = 1 device
   point per logical pixel when it fits (double-click on the bezel toggles). The pane's background is the theme's, no
   frosted blur.
-* The toolbar lives in the tab strip through `Widget::toolbar()` (`widget.rs:45`): a single compact row of icon
+* The dock cannot lock a pane to an aspect ratio and knows no preferred size, only a minimum: the widget fits the device into
+  whatever rectangle it gets. It must not be `keep_alive`: "hidden means free" (3.4) needs the dock to drop it.
+* In a narrow header the dock drops the arrows first and the widget's whole toolbar second (`widgets.md` §3.4.1.1), so the
+  device picker and the power button must also be reachable in the widget itself.
+* The toolbar lives in the header through `Widget::toolbar()`: a single compact row of icon
   buttons with tooltips and live key labels. When the pane is narrow, the trailing buttons fold into a "..." menu
   in this order of disappearance: record, elements overlay, appearance, camera, volume, side, home, rotate. Device
   picker, boot/shutdown stay visible down to the minimum width.
@@ -865,8 +879,7 @@ Errors never show a stack or a path unless the person opens "Copy details".
 
 ### 5.6 Performance targets
 
-These are targets, not measurements (nothing could be run): the integrator measures them and the numbers go in the
-final report. Daemon-side stamps: `pts_us` on each media unit (arrival at the daemon) and the widget's present time
+These are targets, not measurements. Daemon-side stamps: `pts_us` on each media unit (arrival at the daemon) and the widget's present time
 give "relay plus decode plus paint"; input-to-pixels is measured by timing `SimInput Up` to the first frame after it
 with the fake scene and on the real device.
 
@@ -894,7 +907,7 @@ fake companion's scene (package F1), so the UI and the daemon share one picture.
 
 ### 6.1 The two sources, and the order
 
-1. **Apple's chrome from the person's own Xcode** (best): bezel art, side buttons, mask, camera bar. Found at
+1. **Apple's chrome from the person's own Xcode** (looks best; a second step, 6.3): bezel art, side buttons, mask, camera bar. Found at
    `/Library/Developer/DeviceKit/Chrome/<chrome id suffix>.devicechrome` (`com.apple.dt.devicekit.chrome.phone11` ->
    `phone11.devicechrome`) and `/Library/Developer/DeviceKit/FramebufferMasks/<uuid>.pdf` (2.5). The importer looks
    there first. If a chrome or mask is missing, damaged or fails validation, that device falls back to 2.
@@ -947,53 +960,29 @@ Geometry derived by the importer (documented because three packages depend on it
   **frame**, clipped by the **framebuffer mask** (alpha 0 in the rounded corners, 255 elsewhere); the **sensor bar**
   (the camera island or notch artwork, a PDF named by `sensorBarImage`, centered at the top of the screen, drawn over
   the frame); buttons with `onTop:true`.
-* The Duo: the cover display uses `phone15` art with its mask; the inner display (open) uses `phone14` art (2.5);
-  which one is shown follows the display that the stream reports active.
+* The Duo: Xcode has only a placeholder for both displays, so the importer must refuse `phone14` and `phone15` and the drawn
+  frame is used. Which display is shown follows the one the stream reports active.
 
-### 6.3 `crates/mlc-sim/data/devices.json` (schema; produced by `script/gen-devices.py`)
+### 6.3 `crates/mlc-sim/data/devices.json`
 
-At the time of writing neither the script nor the file exists (another agent writes them; the Rust loader is package
-D2). If the file exists when you read this, its schema wins where it differs and this section is updated to match
-(by whoever notices, in the same commit). The schema needed:
+This file exists. `crates/mlc-sim/data/README.md` describes every field and how each number was measured; it is the authority.
+In short, per device: `id`, `name`, `family` (`iphone` or `ipad`), `model_identifier`, `min_runtime`, `screen` (points, pixels, scale,
+ppi, mm), `corner_radii_pt`, `cutout` (`none`, `notch` or `island`), `chrome_id`, `bezel`, `device` (size of the body),
+`device_corner_radius_pt`, `frame_rim_pt`, `colors`, `home_button`, `buttons` (side, kind, offset, length, how far they stand out),
+`native_rotation_deg`, and for the Duo `foldable` and `inner_displays`. `confidence` says for each group whether it was
+measured, derived or estimated. Units are points, origin top left, portrait.
 
-```json
-{
-  "schema": 1,
-  "generated": "2026-12-18",
-  "xcode": "27.3 (27C47)",
-  "devices": [
-    { "id": "iPhone-17-Pro",                              // last component of com.apple.CoreSimulator.SimDeviceType.
-      "name": "iPhone 17 Pro", "model": "iPhone18,1", "family": "phone",      // phone | tablet | foldable | other
-      "min_runtime": "26.0",
-      "screen": { "width_px": 1206, "height_px": 2622, "scale": 3.0, "width_pt": 402, "height_pt": 874,
-                  "corner_radius_pt": 62, "corner_radii_pt": [62, 62, 62, 62] },       // upper-left, upper-right, lower-right, lower-left
-      "chrome": "phone11", "mask": "4E5532ED-1470-47D1-BDF4-7AA90C26957A", "sensor_bar": "sensor_bar_class_04",
-      "frame": {                                           // numbers for the procedural frame AND validation of the importer
-        "bezel_pt": [17, 17, 17, 17],                      // left, top, right, bottom around the screen
-        "outer_radius_pt": 80,                             // chrome paths.simpleOutsideBorder cornerRadius
-        "padding_pt": [0, 9, 0, 9],                        // top, left, bottom, right (devicePadding)
-        "cutout": { "kind": "island", "w_pt": 126, "h_pt": 37, "y_pt": 11 },  // none | notch | island | pill | punch | home_button
-        "buttons": [ { "name": "action", "edge": "left", "offset_pt": 160, "length_pt": 34, "usage": [11, 45], "idb": null },
-                     { "name": "volume-up", "edge": "left", "offset_pt": 221, "length_pt": 64, "usage": [12, 233], "idb": "volume_up" },
-                     { "name": "volume-down", "edge": "left", "offset_pt": 300, "length_pt": 64, "usage": [12, 234], "idb": "volume_down" },
-                     { "name": "power", "edge": "right", "offset_pt": 262, "length_pt": 101, "usage": [12, 48], "idb": "lock" } ],
-        "finish": "graphite"                               // graphite | silver | gold | blue ... only for the procedural colour
-      },
-      "orientations": ["portrait", "landscape_left", "landscape_right"],            // iPad also "portrait_upside_down"
-      "displays": [ { "name": "primary", "width_px": 1206, "height_px": 2622, "scale": 3.0, "chrome": "phone11", "mask": "4E55..." } ]
-    }
-  ],
-  "chromes": { "phone11": { "composite": [436, 908], "sizing": [18, 18, 18, 18], "has_composite": true } }
-}
+```sh
+python3 script/gen-devices.py --only "iPhone 17 Pro"        # print matching entries, write nothing
 ```
 
-Facts in it (insets, offsets, radii, usages) are numbers read from Xcode's own plists on this machine; **no artwork is in
-the file**. Whether even these numbers may be committed is decision 2 in section 8 (recommended: yes). Rules the
-generator and the loader follow: every device type of the 90 iPhone, iPad and iPod rows is present; `chrome` is one of
-the 20 ids; unknown fields are ignored; a field the generator could not read is omitted, never guessed (the loader
-fills it from the live plists or the family default); the Duo has two entries in `displays`. `cutout` is hand-set
-from the sensor bar class (the PDFs are small vector shapes: the generator may measure their bounding box with
-`sips -g`); iPhone 17 Pro's numbers above are examples of the shape of the data, not measurements.
+What the design below needs and the file does not have: the HID usage codes of the buttons, the name of the framebuffer mask
+and of the sensor bar image, and the list of allowed orientations. The loader adds them, or the generator is extended (fields
+are only added, never changed). There is no family `foldable`: use the field `foldable`.
+
+**Two ways to draw a frame.** The README expects a frame drawn from these numbers and says the widget never reads Xcode.
+Sections 6.1 and 6.2 want Apple's artwork from the person's own Xcode first. Build the drawn frame first (6.5): its data
+exists, it works for every device, and the Duo has nothing else. The importer (6.2) is a possible second step (section 8.3, 2).
 
 ### 6.4 `FrameArt` (what the importer answers, what the widget consumes)
 
@@ -1043,12 +1032,12 @@ test runs on any machine against the committed table, and (ignored, macOS with X
 ## 7. Work packages for the build phase
 
 Every package has **one role** and owns the files listed; nothing else may be edited (rule 1 of section 9). Files never
-overlap. Frozen once Phase 0 is done: `crates/mlc-protocol` (the lead changes it, additively, on a request), every
+overlap. Frozen once Phase 0 is done: `crates/mlc-protocol` (one person changes it, only by adding), every
 `Cargo.toml`, `Cargo.lock`, the trait files of Phase 0, this document.
 
-### 7.1 Phase 0 (done first, by the lead; contracts and stubs)
+### 7.1 Phase 0 (first: contracts and stubs)
 
-Done by the lead because every package builds against it. Each file is created with compiling stubs
+One person does this, because every package builds against it. Each file is created with compiling stubs
 (stubs return `Err("not implemented yet")` or empty values; no `todo!()`), so packages start in parallel.
 
 | id | what |
@@ -1063,7 +1052,7 @@ from F1). F1 is the only package that other packages' tests wait for; everything
 
 | id | role | owns | sim? |
 |---|---|---|---|
-| D1 | device table generator (assigned to another agent; listed so the schema (6.3) has an owner) | `script/gen-devices.py`, `crates/mlc-sim/data/devices.json` | no sim (reads local plists) |
+| D1 | device table generator: **done** (6.3) | `script/gen-devices.py`, `crates/mlc-sim/data/devices.json` | no sim (reads local plists) |
 | D2 | catalog loader and live derivation | `crates/mlc-sim/src/catalog.rs` | no sim; ignored live test over the machine's types |
 | H1 | `simctl` wrapper and companion process supervision | `crates/mlc-sim/src/simctl.rs`, `crates/mlc-sim/src/companion.rs` | parsing: no sim; boot/launch/io: live |
 | C1 | companion control client (everything but video) | `crates/mlc-sim/src/idb/client.rs` | fake + live |
@@ -1095,9 +1084,7 @@ design decodes as "unsupported" (not a crash) on a build without it; `porcelain_
 and `describe_fixture` pass; no `.pdf` or chrome PNG anywhere in the tree; the vendored proto keeps its copyright
 header and `LICENSE-idb` is the MIT text.
 
-**D1**: the file validates against 6.3; 90 phone and tablet types present; the Duo has 2 displays; every `chrome` value
-is one of the 20 ids found on the machine; running the script twice gives identical output; the script reads only
-`simctl`, the simdevicetype plists and `chrome.json` files (never writes outside the repository).
+**D1** (done): 90 phone and tablet types; the Duo has 2 displays; `--check` says whether the file fits this machine's Xcode.
 
 **D2**: loads the committed table; unknown fields ignored; a type missing from the table is derived from fixture plists
 (synthetic ones in the test) with a family default; lookup by device type id, name and model identifier; the
@@ -1278,8 +1265,9 @@ Proved without a simulator (every package above has these in its criteria): all 
 mapping, the control state machine, the daemon service and the tools against the fake, the widget against the mock
 and the fake, the chrome importer on synthetic bundles and (importer only) on the real chrome directories.
 
-Needs one (Z1, in this order; each step is a command whose output goes into the final report; the devices touched are
-only ones the integrator creates and deletes; everything under a temp `MLC_HOME` with `MLC_SUBZERO=inproc`):
+Needs one (Z1, in this order; each step is a command whose output is kept; the devices touched are
+only ones the integrator creates and deletes; everything under a temp `MLC_HOME`. `mlc` refuses to run without a real sub-zero, also with
+`MLC_SUBZERO=inproc`, so start a private `subzero run` and `mlcd` in that folder first):
 
 1. `mlc sim list --json`: the 12 existing simulators appear, all Shutdown; toolchain says Xcode 27.3, companion present.
 2. `mlc sim boot "iPhone 17 Pro" --create`: creates `Malachite iPhone 17 Pro` (the device type exists, the device does
@@ -1327,16 +1315,15 @@ Live tests live in `crates/mlc-daemon/tests/sim_live.rs` (owned by Z1), are `#[i
    would jump instead of following the finger), and the design falls back to short HID streams of 4 to 6 events per
    16 ms.
 4. **Landscape coordinate mapping**: whether HID points follow the interface orientation or the device's native one.
-   The mapping is isolated in one function with table tests; the integrator's four-corner test (7.4, step 6) decides.
+   The mapping is isolated in one function with table tests; the four-corner test (7.4, step 6) decides.
 5. **Accessibility reads**: idb#964 (only the app node on some iOS 26+ screens), alerts and system UI; `AXBRIDGE`
    side effect (automation mode left on). The element format is taken from the skill's code, not from a captured sample.
 6. **Tablet bezel geometry** (`outer = screen + sizing` when there is no composite) is unchecked until the integrator
-   renders it. **Whether the Duo chrome art is complete**: `phone15`'s slice PDFs reported odd sizes (118 x 64 for
-   most) in `sips`; the importer's validation may reject it and the procedural frame would be used for the Duo.
+   renders it.
 7. **Boot time** and **cold-start cost** of a companion; the "booting" panel makes no promise.
 8. **Quitting DeviceHub** reportedly shuts down the simulator it hosts (skill's note). If the person boots a device in
    DeviceHub and in Malachite at once, both show it; a device we booted headless should be independent. Unchecked.
-9. **tonic and prost compile time and binary size**: not measured (no cargo allowed in this phase); the feature set is
+9. **tonic and prost compile time and binary size**: not measured; the feature set is
    the smallest that gives a client (`channel`), and `mlc-sim` is only compiled into `mlcd`, not the UI.
 10. **Sandbox**: whether `xcrun simctl` works inside an agent's Seatbelt profile was not tested; the design does not
     depend on it (agents use the tools).
@@ -1355,8 +1342,9 @@ Live tests live in `crates/mlc-daemon/tests/sim_live.rs` (owned by Z1), are `#[i
 
 1. **Install the companion for people who lack it?** Default: no, show the `brew install facebook/fb/idb-companion` line;
    Malachite does not run Homebrew. (It is already installed on this machine.)
-2. **Commit the numeric device geometry** (`devices.json`: insets, button offsets, radii, HID usages read from Xcode's
-   plists; no pictures)? Default: yes. If no, the procedural frame uses hand-set numbers per family and looks plainer.
+2. **Draw all frames from `devices.json`, or import Apple's artwork at run time?** The numbers are in the repository. Drawn
+   frames work for every device and need no Xcode files; imported ones look more like the real thing. Default: drawn first,
+   importer later or never.
 3. **Agent control default**: `on` (agents may drive; the banner and Take over are always there), with `ask` available.
 4. **Idle shutdown**: devices Malachite booted are shut down after 30 minutes of no use. Default 30; 0 never.
 5. **JPEG first, H.264 second** (the order of the build); both ship; `auto` prefers H.264.
@@ -1364,20 +1352,19 @@ Live tests live in `crates/mlc-daemon/tests/sim_live.rs` (owned by Z1), are `#[i
    are files. Say yes if you want models to see pictures inline later.
 7. **Xcode MCP**: detection only in v1; no connection (it makes Xcode alert you, and its tool names were not
    verified). Later: let the person connect it per project.
-8. **Fifteenth tool** `sim_set` beyond the fourteen of the brief (rotation, dark mode, hinge, location).
+8. **`sim_set`** (rotation, dark mode, text size, hinge, location) as one tool for agents.
 9. **Erase and delete** devices: person-only, with a confirmation; never an agent tool.
 10. **Record video** in the widget (person only) in v1, saved to `~/Movies/Malachite/`; agents cannot record.
 11. **Install and use the ios-simulator-skill itself?** Not needed: this design covers its useful scripts natively and
     does not need Python. If you also want agents to be able to use the skill (it works for `simctl`-only parts today),
     install `idb-cli` too; those scripts would then drive the device without the banner and without taking turns.
 
-## 9. Rules for agents
+## 9. Rules for the agents that build it
 
 1. Edit only the files your package owns. Everything else is read-only: put the exact diff and the reason into
-   `contract_requests` and design around it. The lead alone edits `crates/mlc-protocol`, every `Cargo.toml` and
+   the report and design around it. One agent alone edits `crates/mlc-protocol`, every `Cargo.toml` and
    `Cargo.lock`.
-2. No state-changing git commands. `cargo check|test|clippy -p <crate>` only; never `--workspace`, never `cargo clean`.
-   Use the `CARGO_TARGET_DIR` your brief gives you. The machine has little free disk: do not create large files.
+2. `cargo check|test|clippy -p <crate>` only; never `--workspace`, never `cargo clean`.
 3. Tests use a temp `MLC_HOME`; never touch the real data directory, real sockets or running processes; never read the
    user's shell files; never print a key.
 4. **Simulators**: unit and fake tests never start a real simulator or companion. Live tests are `#[ignore]` and need
@@ -1399,5 +1386,4 @@ Live tests live in `crates/mlc-daemon/tests/sim_live.rs` (owned by Z1), are `#[i
 11. Keep `cargo clippy -p <your crates> --all-targets` free of warnings.
 12. GPUI: do not guess APIs; read `gpui/crates/gpui/examples/` and `gpui/docs/`. Widgets communicate only through
     `mlc-ui-state`'s `AppStore`. No GPUI call blocks the foreground thread; decoding and socket reads are off-thread.
-13. Final message: the JSON report required by the schema; say what is real and what is not, what you ran, and what
-    needs the integrator's live proof.
+13. The report says what is real and what is not, what you ran, and what still needs the live proof of 7.4.
