@@ -158,7 +158,7 @@ memchr = "2"
 # vcs
 imara-diff = "0.1"
 diffy = "0.4"
-gix = { version = "0.73", default-features = false, features = ["max-performance-safe", "index", "worktree-mutation", "revision"] }
+gix = { version = "0.90", default-features = false, features = ["sha1", "max-performance"] }
 
 # cli / misc
 clap = { version = "4", features = ["derive", "env"] }

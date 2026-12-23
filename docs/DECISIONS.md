@@ -2139,3 +2139,8 @@ Taken while the parts were put together:
      behind, so what a command made was often taken for the owner's, and the build was kept.
 479. **`run_code` tells Python to write no `__pycache__`**, which showed up as a change of the project.
 480. **Tests that need the shells, the sandbox or the `sed` of macOS say so** and check the rest on Linux.
+
+### Dependencies (2026-12-23)
+
+481. **gix 0.90, with only what the export to git uses.** All 11 open Dependabot alerts were in gix 0.73. mlc-vcs writes objects and one ref into a
+     repository the owner chose, so checkout, the index and revisions are off; submodules and network transports were never used.
