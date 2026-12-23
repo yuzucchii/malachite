@@ -20,10 +20,11 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(60);
 
 struct Fixture {
-    dir: tempfile::TempDir,
     d: DaemonHandle,
     c: Client,
     cat: CategoryId,
+    /// Last, so that it goes last: the daemon writes until it is gone.
+    dir: tempfile::TempDir,
 }
 
 struct Out {
@@ -75,7 +76,7 @@ impl Fixture {
         let d = Daemon::start(cfg).await.expect("daemon starts");
         let c = Client::connect(d.socket_path(), "merge-test").await.unwrap();
         let cat = category(&c, "my game", root).await;
-        Fixture { dir, d, c, cat }
+        Fixture { d, c, cat, dir }
     }
 
     async fn call(&self, req: Request) -> Response { self.c.call(req).await.unwrap_or_else(|e| panic!("{e}")) }

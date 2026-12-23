@@ -547,6 +547,12 @@ pub(super) mod tests {
         s.go(Stop { file: 0, conflict: 1 });
         assert_eq!(s.key(Key::Char('u')), Act::Save(0));
         assert_eq!(s.files[0].choice(), ConflictChoice::Draft { picks: vec![Some(PartPick::Ours), None] });
+        // A decision only mlcd knew is gone when the file was left: taken back, the file is open.
+        s.go(Stop { file: 1, conflict: 0 });
+        s.files[1].whole = Some(Whole::Earlier);
+        s.key(Key::Char('a'));
+        s.key(Key::Char('u'));
+        assert_eq!((s.files[1].choice(), s.is_open(s.at)), (ConflictChoice::Undecided, true));
         s.agent = None;
         assert_eq!(s.key(Key::Char('a')), Act::Nothing);
         assert!(s.note.as_ref().unwrap().contains("No agent works on agent/ann or main"));
