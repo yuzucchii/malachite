@@ -25,6 +25,7 @@ pub mod lifetime;
 pub mod live;
 pub mod mcp;
 pub mod nudge;
+pub mod storage;
 pub mod policy;
 pub mod memory;
 pub mod merges;

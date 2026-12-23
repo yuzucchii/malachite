@@ -230,6 +230,8 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::watch::WatchCmd,
     },
+    /// Disk space: how much Malachite uses and what for, who holds it, and cleaning.
+    Storage(crate::storage::StorageArgs),
     /// Fuzzy symbol search in a project's code index.
     Search {
         project: String,
