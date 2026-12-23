@@ -1,7 +1,7 @@
 name = "gleam"
 title = "Gleam"
 checked = "run"
-checked_with = "gleam 1.19.2, 2026-12-22 (tests/tools.rs)"
+checked_with = "gleam 1.19.2, 2026-12-22" # tests/tools.rs
 sources = ["https://gleam.run/documentation/command-line-reference/"]
 project = ["gleam.toml"]
 

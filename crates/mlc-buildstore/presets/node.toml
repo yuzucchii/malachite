@@ -2,7 +2,7 @@ name = "node"
 title = "JavaScript and TypeScript"
 covers = ["JavaScript", "TypeScript", "npm", "pnpm", "Yarn", "Bun", "Node.js", "Next.js", "Nuxt", "SvelteKit", "Astro", "Angular", "Vite", "Parcel", "Turborepo", "Nx"]
 checked = "run"
-checked_with = "npm 11.20.0, bun 1.4.4; the others from their documentation, 2026-12-22 (tests/tools.rs)"
+checked_with = "npm 11.20.0, bun 1.4.4; the others from their documentation, 2026-12-22" # tests/tools.rs
 sources = [
   "https://docs.npmjs.com/cli/v11/commands/npm-ci",
   "https://docs.npmjs.com/cli/v11/commands/npm-cache",

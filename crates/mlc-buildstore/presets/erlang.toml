@@ -2,7 +2,7 @@ name = "erlang"
 title = "Erlang"
 covers = ["rebar3", "erlang.mk"]
 checked = "run"
-checked_with = "rebar3 3.28.0; erlang.mk from its documentation, 2026-12-22 (tests/tools.rs)"
+checked_with = "rebar3 3.28.0; erlang.mk from its documentation, 2026-12-22" # tests/tools.rs
 sources = [
   "https://www.rebar3.org/docs/workflow/",
   "https://www.rebar3.org/docs/deployment/releases/",

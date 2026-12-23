@@ -1,7 +1,7 @@
 name = "go"
 title = "Go"
 checked = "run"
-checked_with = "go 1.27.4, 2026-12-22 (tests/tools.rs)"
+checked_with = "go 1.27.4, 2026-12-22" # tests/tools.rs
 sources = ["https://pkg.go.dev/cmd/go", "https://go.dev/ref/mod"]
 note = "Go builds into its own cache, not into the project."
 project = ["go.mod"]

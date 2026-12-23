@@ -2,7 +2,7 @@ name = "xcode"
 title = "Xcode"
 covers = ["Objective-C", "Objective-C++", "CocoaPods", "Carthage"]
 checked = "run"
-checked_with = "xcodebuild of Xcode 27.3; CocoaPods and Carthage from their documentation, 2026-12-22 (tests/tools.rs)"
+checked_with = "xcodebuild of Xcode 27.3; CocoaPods and Carthage from their documentation, 2026-12-22" # tests/tools.rs
 sources = [
   "https://keith.github.io/xcode-man-pages/xcodebuild.1.html",
   "https://guides.cocoapods.org/using/using-cocoapods.html",

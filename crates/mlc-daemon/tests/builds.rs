@@ -242,6 +242,14 @@ async fn scenario(dir: &Path) {
     let e = r.ask(BuildsRequest::Estimate).await.estimate.expect("an estimate");
     assert!(e.bytes[0] >= 21_000_000 && e.bytes[3] < 100_000 && e.sampled > 0, "{e:?}");
 
+    // A finished program stays with "Smallest", compressed like any build: that is what its line says.
+    let program = r.target().join("debug/large");
+    std::fs::write(&program, "the same line again\n".repeat(2_000_000)).unwrap();
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let e = r.ask(BuildsRequest::Estimate).await.estimate.expect("an estimate");
+    assert!((1..25_000_000).contains(&e.bytes[3]), "{e:?}");
+    std::fs::remove_file(&program).unwrap();
+
     // ── packed at rest; not before its time ──
     r.set(LEVEL_SETTING, json!("balanced")).await;
     tokio::time::sleep(Duration::from_millis(500)).await;

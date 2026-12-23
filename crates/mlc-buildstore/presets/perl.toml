@@ -2,7 +2,7 @@ name = "perl"
 title = "Perl"
 covers = ["Carton", "cpanm"]
 checked = "run"
-checked_with = "perl 5.34.1 (ExtUtils::MakeMaker); Carton and Dist::Zilla from their documentation, 2026-12-22 (tests/tools.rs)"
+checked_with = "perl 5.34.1 (ExtUtils::MakeMaker); Carton and Dist::Zilla from their documentation, 2026-12-22" # tests/tools.rs
 sources = [
   "https://metacpan.org/pod/ExtUtils::MakeMaker",
   "https://metacpan.org/pod/Carton",

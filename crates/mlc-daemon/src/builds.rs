@@ -781,7 +781,8 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
             if f.own >= WORTH && f.own >= f.all / OWN_SHARE {
                 due.push((used, info.clone(), f, p));
             } else if asked {
-                kept.push(format!("The {} build of {} stays as it is: compressing it would free almost nothing.", f.kind.language, info.spec.name));
+                let why = if f.all < WORTH { "it takes less than 8 MB" } else { "most of it is shared with other files, so little would be freed" };
+                kept.push(format!("The {} build of {} stays as it is: {why}.", f.kind.language, info.spec.name));
             }
         }
     }
@@ -1099,12 +1100,14 @@ async fn estimate(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<()> {
         if own > 0 {
             stays = (stays as f64 * (found.iter().filter(|(again, _)| !again).map(|(_, f)| f.own).sum::<u64>() as f64 / own as f64)) as u64;
         }
-        stays += found.iter().filter(|(again, _)| *again).map(|(_, f)| f.kind.results_in(&f.path).1).sum::<u64>();
+        // Finished results stay too, and are compressed like any build of that size.
+        let rests = |results: u64, to: u64, of: u64| if results < WORTH || of == 0 { results } else { (results as f64 * (to as f64 / of as f64)) as u64 };
+        stays += found.iter().filter(|(again, _)| *again).map(|(_, f)| rests(f.kind.results_in(&f.path).1, sample.small, sample.len)).sum::<u64>();
         for p in s.packs().map_err(internal)? {
             let info = agents.iter().find(|a| a.id.to_string() == p.owner);
             let kind = info.and_then(|i| Some((i, kind_of_packed(&c, &s, i, &p.folder).ok().flatten()?)));
             stays += match kind {
-                Some((i, k)) if deletable(&c, &s, i, &p.folder, &k) => s.results_in_pack(&p.folder, &k).map_err(internal)?,
+                Some((i, k)) if deletable(&c, &s, i, &p.folder, &k) => rests(s.results_in_pack(&p.folder, &k).map_err(internal)?, packed_now, t.freed),
                 _ => (packed_now as f64 * (p.freed as f64 / t.freed.max(1) as f64)) as u64,
             };
         }

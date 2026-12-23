@@ -456,7 +456,7 @@ fn estimate_text(st: &BuildsStatus) -> String {
     format!(
         "{}\n{}\n",
         table(&["level", "all builds would take", ""], &rows),
-        dim(&format!("An estimate from {} of the real files, with every agent at rest. What an agent uses is always there in full.", disk_size(e.sampled)))
+        dim(&format!("{}, with every agent at rest. What an agent uses is always there in full.", if e.sampled == 0 { "An estimate: everything is compressed now".into() } else { format!("An estimate from {} of the real files", disk_size(e.sampled)) }))
     )
 }
 
@@ -536,6 +536,9 @@ mod tests {
         assert!(s.contains("at most 20 GB") && s.contains("a deleted project: small") && s.contains("Balanced"), "{s}");
         let e = estimate_text(&st);
         assert!(e.contains("estimate from 128 MB") && e.contains("smallest") && e.contains("1.30 GB"), "{e}");
+        st.estimate.as_mut().unwrap().sampled = 0;
+        let e = estimate_text(&st);
+        assert!(e.contains("everything is compressed now") && !e.contains("0 bytes"), "{e}");
     }
 
     #[test]
