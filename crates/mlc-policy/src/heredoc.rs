@@ -8,6 +8,9 @@
 //!
 //! Where the shell itself would not see an operator (`$((1<<2))`, `a[1<<2]=x`, quotes, comments) there is none here.
 //! [`split`] returns `None` when it cannot be sure; the caller then says that the command cannot be fully analyzed.
+//!
+//! The other thing the grammar misreads is the descriptor 0 (`bash 0<<'E'`, `0</dev/null cmd`): it takes the `0` for a
+//! word, and that word for the script or the program. Written as another digit it is a descriptor for the grammar too.
 
 use std::ops::Range;
 
@@ -20,8 +23,42 @@ pub(crate) struct Heredoc {
     pub body: Range<usize>,
 }
 
+/// Does `src` hold anything that the grammar would misread and [`split`] corrects?
+pub(crate) fn needs_split(src: &str) -> bool {
+    src.contains("<<") || src.contains("((") || has_odd_descriptor(src.as_bytes())
+}
+
+/// A descriptor that the grammar takes for a word: one that begins with `0`, or with a continued line behind it.
+fn is_odd_descriptor(word: &[u8]) -> bool {
+    !word.is_empty() && (word[0] == b'0' || word.ends_with(b"\\\n")) && digits(word).is_some_and(|d| d > 0)
+}
+
+/// How many digits a word of digits (and continued lines) has.
+fn digits(word: &[u8]) -> Option<usize> {
+    let (mut i, mut n) = (0, 0);
+    while i < word.len() {
+        match word[i] {
+            b'0'..=b'9' => (i, n) = (i + 1, n + 1),
+            b'\\' if word.get(i + 1) == Some(&b'\n') => i += 2,
+            _ => return None,
+        }
+    }
+    Some(n)
+}
+
+pub(crate) fn has_odd_descriptor(b: &[u8]) -> bool {
+    (1..b.len()).filter(|&i| matches!(b[i], b'<' | b'>')).any(|end| {
+        let mut start = end;
+        while start > 0 && (b[start - 1].is_ascii_digit() || b[..start].ends_with(b"\\\n")) {
+            start -= if b[start - 1].is_ascii_digit() { 1 } else { 2 };
+        }
+        let before = start.checked_sub(1).map(|i| b[i]);
+        is_odd_descriptor(&b[start..end]) && before.is_none_or(|c| c.is_ascii_whitespace() || b";&|()<>`".contains(&c))
+    })
+}
+
 /// `src` without its here-docs (same length), the here-docs, and where `((` begins two subshells (the grammar takes
-/// every `((` for arithmetic).
+/// every `((` for arithmetic). A descriptor 0 is another digit in the text, so read it from `src`.
 pub(crate) fn split(src: &str) -> Option<(String, Vec<Heredoc>, Vec<usize>)> {
     let mut l = Lexer { b: src.as_bytes(), ..Lexer::default() };
     l.commands(false)?;
@@ -32,6 +69,9 @@ pub(crate) fn split(src: &str) -> Option<(String, Vec<Heredoc>, Vec<usize>)> {
     for r in l.words {
         text[r.start + 1] = b' ';
         text[r.start + 2..r.end].fill(b'_');
+    }
+    for at in l.zeros {
+        text[at] = b'3';
     }
     Some((String::from_utf8(text).ok()?, l.docs, l.doubled))
 }
@@ -68,6 +108,8 @@ struct Lexer<'s> {
     blank: Vec<Range<usize>>,
     /// The second parenthesis of each `((` that is no arithmetic.
     doubled: Vec<usize>,
+    /// Descriptors that begin with `0`.
+    zeros: Vec<usize>,
     /// Outermost command substitutions, and whether each is written with backticks.
     scripts: Vec<(Range<usize>, bool)>,
     /// How many command substitutions we are in, and how many there were.
@@ -117,6 +159,12 @@ impl Lexer<'_> {
                 command = command && matches!(&self.b[word..self.i], b"then" | b"do" | b"else" | b"elif" | b"if" | b"while" | b"until" | b"!" | b"{" | b"time");
             }
             let start = self.i;
+            if matches!(c, b'<' | b'>') && self.at(start + 1) != Some(b'(') && is_odd_descriptor(&self.b[word..start]) {
+                if self.b[word..start].contains(&b'\\') {
+                    return None;
+                }
+                self.zeros.push(word);
+            }
             match c {
                 b'\\' => {
                     self.i += 2;
@@ -163,9 +211,19 @@ impl Lexer<'_> {
                     }
                     continue;
                 }
+                // `<(…)`, `>(…)`, zsh's `=(…)`, an array: read on its own, as `$(…)` is. No body begins in there or after
+                // it for a here-doc that was opened on the other side.
+                b'<' | b'>' | b'(' if self.at(start + 1) == Some(b'(') && c != b'(' || c == b'(' && word < start => {
+                    self.i += if c == b'(' { 1 } else { 2 };
+                    self.commands(true)?;
+                    if !pending.is_empty() && self.b[start..self.i].contains(&b'\n') {
+                        return None;
+                    }
+                    command = c == b'('; // `f() case …`
+                }
                 b'(' => {
                     self.i += 1;
-                    if self.at(self.i) == Some(b'(') && word == start {
+                    if self.at(self.i) == Some(b'(') {
                         if self.arithmetic(self.i + 1) {
                             word = self.i;
                             command = false;
@@ -391,8 +449,9 @@ impl Lexer<'_> {
                 _ => self.i += 1,
             }
         }
-        // A here-doc in there would have to be read with one level of `\` removed.
-        if self.b[start..self.i].windows(2).any(|w| w == b"<<") {
+        // They would have to be read with one level of `\` removed.
+        let script = &self.b[start..self.i];
+        if script.windows(2).any(|w| w == b"<<") || has_odd_descriptor(script) {
             return None;
         }
         self.script(start..self.i, true);
@@ -425,17 +484,18 @@ impl Lexer<'_> {
         Some(())
     }
 
-    fn mark(&self) -> [usize; 6] {
-        [self.i, self.docs.len(), self.words.len(), self.blank.len(), self.scripts.len(), self.doubled.len()]
+    fn mark(&self) -> [usize; 7] {
+        [self.i, self.docs.len(), self.words.len(), self.blank.len(), self.scripts.len(), self.doubled.len(), self.zeros.len()]
     }
 
-    fn back_to(&mut self, [i, docs, words, blank, scripts, doubled]: [usize; 6]) {
+    fn back_to(&mut self, [i, docs, words, blank, scripts, doubled, zeros]: [usize; 7]) {
         self.i = i;
         self.docs.truncate(docs);
         self.words.truncate(words);
         self.blank.truncate(blank);
         self.scripts.truncate(scripts);
         self.doubled.truncate(doubled);
+        self.zeros.truncate(zeros);
     }
 
     /// Reads `((…))` from behind its second parenthesis. `false` (and nothing read) when the two do not close together:
@@ -483,6 +543,11 @@ mod tests {
             ("a \"$(case x in y) b;; esac; c <<E\n1\nE\n)\"", "a \"$(case x in y) b;; esac; c < _\n)\"", vec!["1\n"]),
             ("a <<E \\\n b\nx\nE\nc", "a < _ \\\n b\nc", vec!["x\n"]),
             ("a <<E \"1\n2\"\nx\nE\nc", "a < _ \"1\n2\"\nc", vec!["x\n"]),
+            // a substitution, an array and a function are read on their own
+            ("a <(b <<E\nx\nE\n) <<F\ny\nF\nc", "a <(b < _\n) < _\nc", vec!["x\n", "y\n"]),
+            ("a <<E <(b) >(c)\nx\nE\nd", "a < _ <(b) >(c)\nd", vec!["x\n"]),
+            ("a=(1 2); f() { b; }; c <<E\nx\nE\nd", "a=(1 2); f() { b; }; c < _\nd", vec!["x\n"]),
+            ("( a <<E )\nx\nE\nb", "( a < _ )\nb", vec!["x\n"]),
         ] {
             assert_eq!(read(src), Some((text.to_string(), bodies)), "{src:?}");
         }
@@ -518,9 +583,34 @@ mod tests {
 
     #[test]
     fn unsure_is_said() {
+        for src in [
+            // both shells end this here-doc at the `)` and run what follows
+            "a <(b <<'E')\nx\nE", "a >(b <<'E')\nx\nE", "a < <(b <<'E')\nx\nE", "a <((b <<'E'))\nx\nE", "x=<(b <<'E')\nx\nE", "a =(b <<'E')\nx\nE", "a=(b <<'E')\nx\nE",
+            "a <(b <<'A') <(c <<'B')\nx\nA\ny\nB", "while a; do b; done < <(c <<'E')\nx\nE", "a <<'E' <(b\nx\nE\n)", "a \"$(b <(c <<'E'))\"\nx\nE",
+            "0\\\n<a b", "`0<a b`",
+        ] {
+            assert_eq!(split(src), None, "{src:?}");
+        }
         for src in ["a <<$E\nx\n$E", "a `b <<E\nx\nE\n`", "a \"$(b <<E\nx\n)\"", "a <<\n", "a <<E $(b\n)\nx\nE", "a 'b <<E"] {
             assert_eq!(split(src), None, "{src:?}");
         }
+    }
+
+    #[test]
+    fn descriptor_zero_is_one() {
+        for (src, text) in [
+            ("a 0<b", "a 3<b"),
+            ("0<b a 0 1<c", "3<b a 0 1<c"),
+            ("a 0<<'E'\nx\nE", "a 3< ___"),
+            ("a;00>b c", "a;30>b c"),
+            ("a \"$(0<b c)\" <(0<b c)", "a \"$(3<b c)\" <(3<b c)"),
+            // these are words
+            ("a x0<b \"0\"<c '0<d' 10<e $0<f 0 <g", "a x0<b \"0\"<c '0<d' 10<e $0<f 0 <g"),
+        ] {
+            assert!(text == src || needs_split(src), "{src:?}");
+            assert_eq!(read(src).unwrap().0, text, "{src:?}");
+        }
+        assert!(!needs_split("a 10<b 2>c x0<d"));
     }
 
     #[test]

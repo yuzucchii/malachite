@@ -43,6 +43,7 @@ fn what_the_prompts_warn_about_really_does_not_pass() {
         "\"$PY\" .scratch/check.py",
         "$(which python3) .scratch/check.py", // unquoted: a folder with a space would make another program of it
         "eval \"$CMD\"",
+        "python3 -c \"print($X)\"",
         "echo 'print(1)' | python3",
     ];
     for mode in MODES {
@@ -50,7 +51,7 @@ fn what_the_prompts_warn_about_really_does_not_pass() {
             assert!(!matches!(decide(mode, c), PolicyDecision::Allow), "{mode:?}: `{c}` passes, so the prompts need not warn about it");
         }
     }
-    for c in ["python3 -c \"print($X)\"", "python3 -c \"import os; os.system('ls')\"", "python3 - <<'E'\nimport subprocess\nE"] {
+    for c in ["python3 -c \"import os; os.system('ls')\"", "python3 - <<'E'\nimport subprocess\nE"] {
         assert!(!matches!(decide(PermissionMode::WorkspaceWrite, c), PolicyDecision::Allow), "`{c}` passes");
     }
 }

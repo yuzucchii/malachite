@@ -4,8 +4,8 @@
 use crate::classify::{classify, copied, positionals, renames_blocked, write_targets, Class};
 use crate::parse::{parse_full, Parsed, RedirectKind, SimpleCommand};
 use crate::pathutil::{
-    home, is_harmless_device, is_protected_path, is_temp_path, lexical, normalize, real_path, secret_dirs, within_any,
-    workspace_roots,
+    home, is_harmless_device, is_protected_path, is_temp_path, lexical, may_be_open_secret, mentions_open_secret, normalize,
+    real_path, secret_dirs, small, within_any, workspace_roots,
 };
 use crate::rules::{RuleDecision, RuleSet, RulesError};
 use crate::signature::{exact, signature, without_noise};
@@ -375,9 +375,7 @@ impl Policy {
         }
         // Agent tools must not rewrite Malachite's / Claude Code's own config
         // or git hooks inside the workspace without a human.
-        if zones.zone(&p).0 == Zone::Workspace
-            && let Some(what) = sensitive_workspace_file(&ctx.workdir, &p)
-        {
+        if let Some(what) = zones.sensitive(&ctx.workdir, &p) {
             needs.push(Need {
                 signature: format!("write {}", p.display()),
                 reason: format!("write {} changes {what}", p.display()),
@@ -498,6 +496,7 @@ pub(crate) struct Zones {
     roots: Vec<PathBuf>,
     /// Where the working copies of the project are (`…/categories/<id>/work`).
     copies: Vec<PathBuf>,
+    /// In small letters.
     secrets: Vec<PathBuf>,
     data: Vec<PathBuf>,
     /// Symlink resolutions performed (lexical → resolved), for cache validation.
@@ -521,7 +520,7 @@ impl Zones {
         Zones {
             roots: workspace_roots(workdir),
             copies: copies.map(workspace_roots).unwrap_or_default(),
-            secrets: secret_dirs(),
+            secrets: secret_dirs().iter().map(|d| small(d)).collect(),
             data,
             deps: RefCell::new(Vec::new()),
         }
@@ -538,7 +537,7 @@ impl Zones {
     }
 
     fn secret_lexical(&self, p: &Path) -> bool {
-        within_any(p, &self.secrets) || crate::pathutil::is_secret_path_lexical(p)
+        crate::pathutil::is_within_secrets(p, &self.secrets)
     }
 
     /// Credential location, lexically or once symlinks are resolved?
@@ -584,6 +583,14 @@ impl Zones {
         }
         let real = self.zone_lexical(&r);
         if zone_rank(real) > zone_rank(lex) { (real, r) } else { (lex, p.to_path_buf()) }
+    }
+
+    /// A file of the workspace that decides what other programs run, under this name or where its links lead?
+    fn sensitive(&self, workdir: &Path, p: &Path) -> Option<&'static str> {
+        if self.zone(p).0 != Zone::Workspace {
+            return None;
+        }
+        sensitive_workspace_file(workdir, p).or_else(|| sensitive_workspace_file(workdir, &self.real(p)))
     }
 
     /// Writable without asking (in a writing mode)?
@@ -652,16 +659,60 @@ enum Zone {
 fn sensitive_workspace_file(workdir: &Path, p: &Path) -> Option<&'static str> {
     let roots = workspace_roots(workdir);
     let rel = roots.iter().find_map(|r| p.strip_prefix(r).ok())?;
-    let mut comps = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned());
-    let first = comps.next()?;
-    let second = comps.next();
-    match first.as_str() {
+    let rel = rel.to_string_lossy().to_ascii_lowercase(); // as the disk reads it
+    let mut parts = rel.split('/');
+    sensitive_name(parts.next()?, parts.next())
+}
+
+/// `name` in the root of a workspace, and what follows it.
+fn sensitive_name(name: &str, next: Option<&str>) -> Option<&'static str> {
+    match name {
         ".claude" => Some("Claude Code settings"),
         ".mcp.json" => Some("the MCP server configuration"),
-        ".git" if matches!(second.as_deref(), Some("hooks") | Some("config")) => Some("git hooks/config"),
+        ".git" if matches!(next, Some("hooks") | Some("config")) => Some("git hooks/config"),
         ".vscode" | ".idea" => Some("editor configuration"),
         _ => None,
     }
+}
+
+/// The hooks that git runs (githooks(5)): a file in `.git/hooks` with another name does nothing.
+const GIT_HOOKS: &[&str] = &[
+    "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg",
+    "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive",
+    "post-update", "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate",
+    "fsmonitor-watchman", "post-index-change",
+];
+
+/// Such a file anywhere in `path`, of which the beginning may be unknown.
+fn names_sensitive(path: &str) -> Option<&'static str> {
+    let path = path.to_ascii_lowercase();
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    parts.iter().enumerate().find_map(|(i, p)| sensitive_name(p, parts.get(i + 1).copied()))
+}
+
+/// What a write to `path` may change when the folder it starts from is unknown: that may be the workspace, or `.git`,
+/// `.git/hooks` or `.claude` itself. Only files that make other programs run something.
+fn may_be_sensitive(path: &str) -> Option<&'static str> {
+    let small = path.to_ascii_lowercase();
+    let parts: Vec<&str> = small.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    names_sensitive(path).or(match parts.as_slice() {
+        ["settings.json" | "settings.local.json"] => Some("Claude Code settings"),
+        ["config"] => Some("git hooks/config"),
+        [hook] | ["hooks", hook] if GIT_HOOKS.contains(hook) => Some("git hooks/config"),
+        _ => None,
+    })
+}
+
+/// Would writes through a link to `path` change one of those files?
+fn holds_sensitive(path: &str) -> Option<&'static str> {
+    let git = path.trim_end_matches('/').rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(".git"));
+    if git { Some("git hooks/config") } else { names_sensitive(path) }
+}
+
+/// The end of a path that is certain, when what the shell puts in stands before it (`"$(…)/a/b"` → `/a/b`).
+fn certain_tail(path: &str) -> &str {
+    let tail = path.rfind([')', '}', '`']).map_or(path, |i| &path[i + 1..]);
+    if tail.contains(char::is_whitespace) { "" } else { tail }
 }
 
 fn via_note(cmd: &SimpleCommand) -> String {
@@ -783,11 +834,27 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
         return Analysis::Deny { reason: format!("running in {} (a credential location)", wd.cur.display()) };
     }
 
+    // A link was made in this command to a place that is not known: a path through it leads there.
+    let mut unknown_link = false;
+
     for cmd in &parsed.commands {
         let name = cmd.name();
         let sig = signature(cmd);
 
+        // Going by its name, it is a tool that only reads. This mode asks unless it is certainly that one.
+        if mode == PermissionMode::ReadOnly && cmd.unsure_program && cmd.opaque.is_none() {
+            needs.push(Need {
+                signature: raw_sig.clone(),
+                reason: format!("read-only mode: it is not certain which program `{}` is", cmd.program),
+                strict: true,
+            });
+        }
+
         // `cd` changes where relative paths point.
+        if cmd.opaque.is_none() && cmd.unsure_program && matches!(name, "cd" | "pushd" | "popd") {
+            wd.known = false; // the shell's own `cd`, or a program that is only called like it
+            continue;
+        }
         if cmd.opaque.is_none() && matches!(name, "cd" | "pushd" | "popd") {
             let target = cmd.argv.iter().enumerate().skip(1).find(|(_, a)| !a.starts_with('-') || a.as_str() == "-");
             match (name, target) {
@@ -863,15 +930,33 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
             });
         }
 
+        // …or to one of those that not every sandbox closes, as far as the certain end of the path tells.
+        let unknown_place = !wd.known || unknown_link;
+        let may_be_secret = |path: &str, dynamic: bool| match dynamic {
+            true => may_be_open_secret(certain_tail(path)),
+            false => unknown_place && !path.starts_with(['/', '~']) && may_be_open_secret(path),
+        };
+        let secret_need = |path: &str| Need {
+            signature: raw_sig.clone(),
+            reason: format!("`{name}` accesses {path}, which may be a credential location: the policy cannot tell its folder"),
+            strict: true,
+        };
+
         // Arguments and redirect sources pointing into credential locations.
         for (i, a) in cmd.argv.iter().enumerate().skip(1) {
-            if cmd.arg_is_dynamic(i) || cmd.opaque.is_some() {
+            if cmd.opaque.is_some() {
                 continue;
             }
             let val = match a.split_once('=') {
                 Some((k, v)) if k.starts_with('-') => v,
                 _ => a.as_str(),
             };
+            if may_be_secret(val, cmd.arg_is_dynamic(i)) {
+                needs.push(secret_need(val));
+            }
+            if cmd.arg_is_dynamic(i) {
+                continue;
+            }
             if looks_like_path(val) && zones.is_secret(&normalize(&cur, val)) {
                 return Analysis::Deny {
                     reason: format!(
@@ -880,9 +965,12 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                 };
             }
         }
-        for r in &cmd.redirects {
-            if matches!(r.kind, RedirectKind::Read | RedirectKind::ReadWrite) && !r.dynamic && zones.is_secret(&normalize(&cur, &r.target)) {
+        for r in cmd.redirects.iter().filter(|r| matches!(r.kind, RedirectKind::Read | RedirectKind::ReadWrite)) {
+            if !r.dynamic && zones.is_secret(&normalize(&cur, &r.target)) {
                 return Analysis::Deny { reason: format!("reads {}, a credential location", r.target) };
+            }
+            if may_be_secret(&r.target, r.dynamic) {
+                needs.push(secret_need(&r.target));
             }
         }
 
@@ -937,7 +1025,7 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                 ),
             };
         }
-        let is_dev = class == Class::Dev;
+        let (is_dev, only_reads) = (class == Class::Dev, class == Class::ReadOnly);
         match class {
             Class::Deny(reason) | Class::Locked(reason) => return Analysis::Deny { reason: format!("{reason}{}", via_note(cmd)) },
             Class::ReadOnly => {}
@@ -955,11 +1043,21 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
         }
 
         // Write targets.
+        // The sandbox does not guard these files: they are in the workspace.
+        let sensitive_need = |path: &str, what: &str| Need {
+            signature: raw_sig.clone(),
+            reason: format!("`{name}` writes {path}, which may change {what}: the policy cannot tell its folder"),
+            strict: true,
+        };
         for t in write_targets(cmd) {
             let relative = !(t.path.starts_with('/') || t.path.starts_with('~'));
             let path = if t.dynamic {
                 match static_prefix(&t.path) {
                     Some(pre) => normalize(&cur, pre),
+                    None if enclosed && let Some(what) = names_sensitive(certain_tail(&t.path)) => {
+                        needs.push(sensitive_need(&t.path, what));
+                        continue;
+                    }
                     // Relative or variable-rooted: the sandbox enforces the workspace boundary.
                     None if !wd.known && !enclosed => {
                         needs.push(unknown_cwd_need(&format!("`{name}` writes {}", t.path)));
@@ -971,21 +1069,23 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                 if relative && !wd.known && !is_harmless_device(&t.path) {
                     if !enclosed {
                         needs.push(unknown_cwd_need(&format!("`{name}` writes {}", t.path)));
-                    } else if let Some(what) = sensitive_workspace_file(&ctx.workdir, &normalize(&ctx.workdir, &t.path)) {
-                        // The sandbox does not guard those: they are in the workspace.
-                        needs.push(unknown_cwd_need(&format!("`{name}` writes {}, which may change {what},", t.path)));
+                    } else if let Some(what) = may_be_sensitive(&t.path) {
+                        needs.push(sensitive_need(&t.path, what));
                     }
                     continue;
+                }
+                // Through a link of this command: `l/settings.json` is `settings.json` in a folder nobody knows.
+                if unknown_link && relative
+                    && let Some(what) = t.path.split_once('/').and_then(|(_, p)| may_be_sensitive(p))
+                {
+                    needs.push(sensitive_need(&t.path, what));
                 }
                 normalize(&cur, &t.path)
             };
             if let Err(reason) = zones.check_write_path(&path, t.dynamic, mode, &format!("`{name}` writes"), &mut needs) {
                 return Analysis::Deny { reason };
             }
-            if !t.dynamic
-                && zones.zone(&path).0 == Zone::Workspace
-                && let Some(what) = sensitive_workspace_file(&ctx.workdir, &path)
-            {
+            if !t.dynamic && let Some(what) = zones.sensitive(&ctx.workdir, &path) {
                 needs.push(Need {
                     signature: format!("write {}", path.display()),
                     reason: format!("`{name}` writes {}, which changes {what}", path.display()),
@@ -1014,7 +1114,16 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                 let only_the_place = enclosed && cmd.file_name(i).is_some_and(|n| rules.blocked(n).is_none());
                 let base = if spec.symbolic { link_dir.clone().unwrap_or_else(|| cur.clone()) } else { cur.clone() };
                 let relative = !(src.starts_with('/') || src.starts_with('~'));
+                let sensitive_link = |what: &str| Need {
+                    signature: raw_sig.clone(),
+                    reason: format!("`{name}` links to {src}: writes through the link change {what}"),
+                    strict: true,
+                };
                 let path = if dynamic {
+                    if let Some(what) = holds_sensitive(certain_tail(src)) {
+                        needs.push(sensitive_link(what));
+                    }
+                    unknown_link = true;
                     match static_prefix(src) {
                         Some(pre) => normalize(&base, pre),
                         None if only_the_place => continue,
@@ -1030,13 +1139,22 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                 } else if relative && !wd.known {
                     if !only_the_place {
                         needs.push(unknown_cwd_need(&format!("`{name}` links to {src}")));
+                    } else if let Some(what) = holds_sensitive(src) {
+                        needs.push(sensitive_link(what));
                     }
+                    unknown_link = true;
                     continue;
                 } else {
                     normalize(&base, src)
                 };
                 let (zone, at) = zones.zone(&path);
                 match zone {
+                    Zone::Workspace if !dynamic => {
+                        let git = zones.roots.iter().any(|r| small(&path) == small(&r.join(".git")));
+                        if let Some(what) = zones.sensitive(&ctx.workdir, &path).or(git.then_some("git hooks/config")) {
+                            needs.push(sensitive_link(what));
+                        }
+                    }
                     Zone::Device | Zone::Workspace | Zone::Temp => {}
                     Zone::Secret => {
                         return Analysis::Deny { reason: format!("`{name}` links to {}, a credential location", at.display()) };
@@ -1051,6 +1169,14 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                         strict: zone != Zone::Outside || dynamic,
                     }),
                 }
+            }
+        }
+
+        // Code that a command runs can read what stands in a folder nobody knows.
+        if unknown_place && !only_reads {
+            let mut texts = cmd.args().iter().chain(cmd.redirects.iter().filter(|r| r.is_stdin_text()).map(|r| &r.target));
+            if let Some(t) = texts.find(|t| mentions_open_secret(t)) {
+                needs.push(secret_need(&crate::skill_scan::sanitize_excerpt(t)));
             }
         }
 

@@ -3,7 +3,7 @@
 mod common;
 
 use common::ctx;
-use mlc_policy::{parse_full, PermissionMode, Policy, PolicyDecision, RedirectKind};
+use mlc_policy::{parse_full, PermissionMode, Policy, PolicyDecision, RedirectKind, RuleSet};
 
 fn names(cmd: &str) -> Vec<String> {
     let p = parse_full(cmd);
@@ -98,4 +98,61 @@ fn variables_and_here_docs() {
     assert_eq!(names("PY=/w/python; cat > a <<'E' &\nPY=2\nE\n$PY a"), ["cat", "python"]);
     assert_eq!(names("PY=/w/python; cat <<E\n$($PY a)\nE"), ["python", "cat"]);
     assert_eq!(names("cat <<E\nx\nE\nPY=/w/python; $PY a"), ["cat", "python"]);
+}
+
+/// The policy must see what the shells run, and Claude Code runs its commands in the owner's, which is zsh. Each text is run
+/// in both with a harmless program `vic` that the policy here blocks: at least one of them runs it, and it does not pass
+/// in any mode.
+#[test]
+fn what_bash_or_zsh_runs_is_seen() {
+    let policy = Policy::with_rules(RuleSet::from_toml_str("[[block]]\nmatch = \"vic\"\n").unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let (log, bin) = (dir.path().join("log"), dir.path().join("bin"));
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("vic"), format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display())).unwrap();
+    std::fs::set_permissions(bin.join("vic"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let runs_it = |shell: &str, cmd: &str| {
+        let _ = std::fs::remove_file(&log);
+        std::process::Command::new(shell)
+            .args(if shell.ends_with("zsh") { &["-f", "-c"][..] } else { &["-c"][..] })
+            .arg(cmd)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok()
+            && log.exists()
+    };
+    for cmd in [
+        // a here-doc ends with the substitution it was opened in
+        "cat <(cat <<'E')\nvic x\nE", "cat >(cat <<'E')\nvic x\nE", "cat < <(cat <<'E')\nvic x\nE", "cat =(cat <<'E')\nvic x\nE",
+        "while read -r l; do echo; done < <(cat <<'E')\nvic x\nE", "a=<(cat <<'E')\nvic x\nE", "a=(cat <<'E')\nvic x\nE",
+        "diff <(cat <<'A') <(cat <<'B')\nvic x\nA\nvic y\nB", "cat <((cat <<'E'))\nvic x\nE", "cat <<'E' <(cat\nvic x\nE\n)",
+        // zsh gives a shell all it is given as stdin
+        "sh <<'A' <<'B'\nvic x\nA\necho\nB", "sh <<<'vic x' <<<'echo'", "echo 'vic x' | sh </dev/null", "echo 'vic x' | sh <<'E'\necho\nE",
+        "echo 'vic x' | env sh </dev/null | cat", "(echo 'vic x' | sh) </dev/null", "sh < <(echo 'vic x')",
+        // the shell stands inside of what the here-doc belongs to
+        "{ sh; } <<'E'\nvic x\nE", "bash -c 'echo; sh' <<'E'\nvic x\nE", "if true; then sh -s a; fi <<'E'\nvic x\nE",
+        // a substitution has the stdin of the command it is a word of
+        "echo 'vic x' | echo \"$(sh)\"", "echo 'vic x' | { a=`sh`; }", "X=$(sh) cat <<<'vic x'", "<<'E' time cat 3<<'F' <(sh)\nvic x\nE\nF", "<<<'vic x' cat <<E\n$(sh)\nE", "while read -r l; do echo \"$(sh)\"; done <<'E'\n\nvic x\nE",
+        // descriptor 0
+        "sh 0<<'E'\nvic x\nE", "sh 0<<<'vic x'", "0</dev/null vic x", "0>/dev/null vic x", "00</dev/null vic x", "echo; echo \"$(0</dev/null vic x)\"",
+        "echo `0</dev/null vic x`", "0\\\n</dev/null vic x",
+        // the next line is a command of its own
+        "echo\n\\vic x", "echo a # b\n\\vic x", "echo a # b \\\n\\vic x", "echo a | cat | cat -u # b \\\nvic x 2>/dev/null", "echo a | cat | cat\nvic x 2>/dev/null", "echo a | cat | cat -u # it's\n\"vic\" x <<'E'\nE",
+    ] {
+        assert!(runs_it("/bin/bash", cmd) || runs_it("/bin/zsh", cmd), "no shell runs it: {cmd:?}");
+        for mode in [PermissionMode::FullAuto, PermissionMode::WorkspaceWrite, PermissionMode::ReadOnly] {
+            assert_ne!(policy.check_command(&ctx(mode), cmd), PolicyDecision::Allow, "{mode:?} {cmd:?}: {:?}", parse_full(cmd).commands);
+        }
+    }
+    // None of this runs it, and none of it is a question.
+    for cmd in [
+        "cat <(cat <<'E'\nvic x\nE\n)", "( cat <<'E' )\nvic x\nE", "a=(1 2); cat 0<<'E'\nvic x\nE", "cat 0</dev/null 2>&1",
+        "ls | while read -r f; do bash <<'E'\necho\nE\ndone", "echo a | cat | cat \\\n -u 2>/dev/null\necho", "echo a |\n cat |\n cat >/dev/null",
+        "ls | while read -r f; do echo \"$(cat -- \"$f\" | wc -l)\"; done", "echo ls | sh -c 'cat'",
+    ] {
+        assert!(!runs_it("/bin/bash", cmd) && !runs_it("/bin/zsh", cmd), "{cmd:?}");
+        assert_eq!(policy.check_command(&ctx(PermissionMode::FullAuto), cmd), PolicyDecision::Allow, "{cmd:?}");
+    }
 }

@@ -20,7 +20,7 @@ use crate::vars::Vars;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
 /// Maximum nesting of `sh -c` / `eval` / here-doc re-parsing.
 const MAX_DEPTH: usize = 8;
@@ -60,6 +60,18 @@ pub struct Redirect {
     pub dynamic: bool,
 }
 
+impl Redirect {
+    /// Does the command read this as its standard input?
+    pub fn is_stdin(&self) -> bool {
+        self.fd.is_none_or(|fd| fd == 0)
+            && matches!(self.kind, RedirectKind::Read | RedirectKind::ReadWrite | RedirectKind::Heredoc | RedirectKind::Herestring)
+    }
+    /// The text it reads there, when it is written in the command.
+    pub(crate) fn is_stdin_text(&self) -> bool {
+        self.is_stdin() && matches!(self.kind, RedirectKind::Heredoc | RedirectKind::Herestring)
+    }
+}
+
 /// One command that would be executed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimpleCommand {
@@ -79,10 +91,14 @@ pub struct SimpleCommand {
     /// Wrappers this command was found inside, outermost first
     /// (e.g. `["xargs"]`, `["sh -c"]`, `["env", "nohup"]`).
     pub via: Vec<String>,
-    /// Standard input comes from a pipe (`… | cmd`).
+    /// Standard input comes from a pipe (`… | cmd`), also when the command redirects it as well: bash then reads the
+    /// redirect alone, but zsh, in which Claude Code runs its commands, reads both one after the other.
     pub stdin_piped: bool,
     /// More arguments are appended at runtime (`xargs cmd`, `find -exec cmd {} +`).
     pub appended_args: bool,
+    /// The program, or one that starts it (`"$D/env" cat x`), goes by its name alone: its folder is unknown, or the name
+    /// is written in another case than the program's own.
+    pub unsure_program: bool,
     /// Set when the command could not be analyzed statically; the reason.
     pub opaque: Option<String>,
     /// Source text of the command (for display and opaque signatures).
@@ -161,7 +177,12 @@ fn with_parser<R>(f: impl FnOnce(&mut Parser) -> R) -> R {
 /// Inherited context while walking.
 #[derive(Clone, Debug, Default)]
 struct Frame {
+    /// In a stage of a pipeline behind the first, however deep.
     stdin_piped: bool,
+    /// The command itself is that stage.
+    is_stage: bool,
+    /// See [`SimpleCommand::unsure_program`].
+    unsure_program: bool,
     via: Vec<String>,
     /// Read variables whose value is certain.
     values: bool,
@@ -174,7 +195,8 @@ fn parse_into(src: &str, depth: usize, frame: &Frame, vars: Option<&mut Vars>, o
         out.commands.push(opaque_cmd(src, frame, "shell nesting too deep"));
         return false;
     }
-    let split = if src.contains("<<") || src.contains("((") { heredoc::split(src) } else { None };
+    let odd = heredoc::needs_split(src);
+    let split = if odd { heredoc::split(src) } else { None };
     let (text, docs) = match split {
         Some((.., doubled)) if !doubled.is_empty() => {
             let mut spaced = src.to_string();
@@ -185,16 +207,11 @@ fn parse_into(src: &str, depth: usize, frame: &Frame, vars: Option<&mut Vars>, o
         }
         Some((text, docs, _)) => (Cow::Owned(text), docs),
         None => {
-            out.syntax_error |= src.contains("<<");
+            out.syntax_error |= odd;
             (Cow::Borrowed(src), Vec::new())
         }
     };
-    // Parsing is re-entrant only across separate calls: collect the tree first.
-    let tree = with_parser(|p| {
-        p.reset();
-        p.parse(text.as_ref(), None)
-    });
-    let Some(tree) = tree else {
+    let Some(tree) = tree_of(text) else {
         out.syntax_error = true;
         out.commands.push(opaque_cmd(src, frame, "could not parse"));
         return false;
@@ -219,6 +236,64 @@ fn parse_into(src: &str, depth: usize, frame: &Frame, vars: Option<&mut Vars>, o
     let unsure = w.unsure || w.vars.unsure(&w.out.commands[start..]);
     vars.forget_since(mark);
     unsure
+}
+
+/// The tree of `text`. The grammar reads a line as more arguments of the line before when it begins with `\` (`\rm x`), or
+/// has a redirect and comes after a pipeline of three stages (`a | b | c`, then `rm x 2>f`). The program there would not be
+/// seen: such lines are parted by a `;`.
+fn tree_of(text: Cow<str>) -> Option<Tree> {
+    // Parsing is re-entrant only across separate calls: collect the tree first.
+    let parse = |text: &[u8]| {
+        with_parser(|p| {
+            p.reset();
+            p.parse(text, None)
+        })
+    };
+    let mut tree = parse(text.as_bytes())?;
+    if !text.contains('\n') {
+        return Some(tree);
+    }
+    let mut text = text.into_owned().into_bytes();
+    loop {
+        let mut joined = Vec::new();
+        joined_lines(tree.root_node(), &text, &mut joined);
+        if joined.is_empty() {
+            return Some(tree);
+        }
+        for (from, newline) in joined {
+            text[from..newline].fill(b' '); // a comment
+            text[newline] = b';';
+        }
+        tree = parse(&text)?; // it has fewer lines each time
+    }
+}
+
+/// Line ends inside of one command, which the shell does not know: each with the end of the word before it.
+fn joined_lines(node: Node, text: &[u8], out: &mut Vec<(usize, usize)>) {
+    let one_line = matches!(node.kind(), "command" | "redirected_statement" | "file_redirect" | "herestring_redirect" | "declaration_command" | "unset_command");
+    let mut before: Option<usize> = None;
+    let mut c = node.walk();
+    for ch in node.children(&mut c).filter(|ch| ch.kind() != "comment") {
+        if let Some(from) = before.filter(|_| one_line) {
+            let mut i = from;
+            let mut comment = false; // where a `\` does not continue the line
+            // A line that begins with `\` (`\rm x`) becomes a word that begins with the line end.
+            while i < ch.start_byte() + (text[ch.start_byte()..].first() == Some(&b'\n')) as usize {
+                match text[i] {
+                    b'\\' if !comment => i += 1,
+                    b'#' => comment = true,
+                    b'\n' => {
+                        out.push((from, i));
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        before = Some(ch.end_byte());
+        joined_lines(ch, text, out);
+    }
 }
 
 /// tree-sitter's `has_error`, without the command name that it misses in `NAME=value 2>/dev/null`.
@@ -249,6 +324,7 @@ fn opaque_cmd(src: &str, frame: &Frame, reason: &str) -> SimpleCommand {
         via: frame.via.clone(),
         stdin_piped: frame.stdin_piped,
         appended_args: false,
+        unsure_program: false,
         opaque: Some(reason.to_string()),
         source: text,
     }
@@ -298,6 +374,13 @@ impl Word {
     /// The last component of its path, when that is certain.
     pub(crate) fn file_name(&self) -> Option<&str> {
         self.name().or_else(|| self.is_static().then(|| basename(&self.text))).filter(|n| !n.is_empty())
+    }
+    /// The program it starts as a command: its file name, in small letters if the policy has rules for that program (the
+    /// disk ignores case, so `/bin/RM` and `RM` are `rm`).
+    fn program_name(&self) -> Option<String> {
+        let name = self.file_name()?;
+        let small = name.to_ascii_lowercase();
+        Some(if crate::classify::is_known(&small) { small } else { name.to_string() })
     }
     fn append(&mut self, w: Word) {
         if w.dynamic {
@@ -389,7 +472,7 @@ impl<'s> Walker<'s, '_> {
         }
         match node.kind() {
             "comment" => {}
-            "command" => self.visit_command(node, frame, Vec::new(), Vec::new(), self.text(node)),
+            "command" => self.visit_command(node, frame, self.out.commands.len(), Vec::new(), Vec::new(), self.text(node)),
             "redirected_statement" => self.visit_redirected(node, frame),
             "pipeline" => self.visit_pipeline(node, frame, false),
             "list" => self.visit_list(node, frame),
@@ -408,9 +491,8 @@ impl<'s> Walker<'s, '_> {
                 }
             }
             "command_substitution" | "process_substitution" => {
-                // Runs in a fresh context: stdin is not the pipeline's.
-                let f = Frame { stdin_piped: false, ..frame.clone() };
-                self.visit_children(node, &f);
+                // It has the stdin of the command that it is a word of: `echo 'rm x' | echo "$(sh)"` runs `rm`.
+                self.visit_children(node, frame);
             }
             "declaration_command" => {
                 // `export NAME=value …`: a command whose arguments are the assignments.
@@ -488,6 +570,7 @@ impl<'s> Walker<'s, '_> {
     fn visit_redirected(&mut self, node: Node, frame: &Frame) {
         let body = node.child_by_field_name("body");
         let (mut redirs, mut words) = (Vec::new(), Vec::new());
+        let start = self.out.commands.len();
         let mut c = node.walk();
         let children: Vec<Node> = node.named_children(&mut c).collect();
         for ch in &children {
@@ -503,7 +586,7 @@ impl<'s> Walker<'s, '_> {
         match body {
             Some(b) if b.kind() == "command" => {
                 let source = if words.is_empty() { b } else { node };
-                self.visit_command(b, frame, redirs, words, self.text(source));
+                self.visit_command(b, frame, start, redirs, words, self.text(source));
             }
             Some(b) if let Some(last) = last_command(b) => {
                 self.tail = Some((last.id(), redirs, words));
@@ -518,9 +601,7 @@ impl<'s> Walker<'s, '_> {
                 if self.out.commands.len() == start {
                     self.emit_redirects(node, frame, redirs, words);
                 } else {
-                    for cmd in &mut self.out.commands[start..] {
-                        cmd.redirects.extend(redirs.iter().cloned());
-                    }
+                    self.redirect_all(start, &redirs, frame);
                 }
             }
             None => self.emit_redirects(node, frame, redirs, words),
@@ -530,7 +611,8 @@ impl<'s> Walker<'s, '_> {
     /// Redirects without a command before them: a no-op carries them (`> file`), or the words that follow are the command.
     fn emit_redirects(&mut self, node: Node, frame: &Frame, redirs: Vec<Redirect>, words: Vec<Word>) {
         if !words.is_empty() {
-            self.emit(words, redirs, Vec::new(), frame.clone(), self.text(node).to_string(), false);
+            let f = Frame { is_stage: is_stage(node), ..frame.clone() };
+            self.emit(words, redirs, Vec::new(), f, self.text(node).to_string(), false);
         } else if !redirs.is_empty() {
             let mut cmd = self.make_cmd(vec![Word::literal(":")], node, frame);
             cmd.redirects = redirs;
@@ -619,9 +701,8 @@ impl<'s> Walker<'s, '_> {
             match heredoc::expansions(body) {
                 Some((expands, scripts)) => {
                     dynamic = expands;
-                    let f = Frame { stdin_piped: false, ..frame.clone() };
                     for s in scripts {
-                        self.unsure |= parse_into(&s, self.depth + 1, &f, Some(self.vars), self.out);
+                        self.unsure |= parse_into(&s, self.depth + 1, frame, Some(self.vars), self.out);
                     }
                 }
                 None => {
@@ -633,8 +714,8 @@ impl<'s> Walker<'s, '_> {
         Redirect { fd, kind: RedirectKind::Heredoc, target: body.to_string(), dynamic }
     }
 
-    /// `more`: arguments that stand behind a redirect.
-    fn visit_command(&mut self, node: Node, frame: &Frame, mut redirs: Vec<Redirect>, more: Vec<Word>, source: &str) {
+    /// `more`: arguments that stand behind a redirect. `start`: what is in the words of the command is emitted from there on.
+    fn visit_command(&mut self, node: Node, frame: &Frame, start: usize, mut redirs: Vec<Redirect>, more: Vec<Word>, source: &str) {
         let mut words: Vec<Word> = Vec::new();
         let mut env: Vec<(String, String)> = Vec::new();
         let tail = self.tail.take_if(|(id, ..)| *id == node.id());
@@ -674,10 +755,12 @@ impl<'s> Walker<'s, '_> {
             }
         }
         words.extend(more);
+        let frame = &Frame { is_stage: is_stage(node), ..frame.clone() };
         if let Some((_, r, w)) = tail {
             redirs.extend(r);
             words.extend(w);
         }
+        self.shells_read(start, &redirs, frame); // in a substitution: zsh gives `X=$(sh) cat <<E` the here-doc
         if words.is_empty() {
             if !redirs.is_empty() {
                 let mut cmd = self.make_cmd(vec![Word::literal(":")], node, frame);
@@ -709,7 +792,7 @@ impl<'s> Walker<'s, '_> {
                 return;
             }
             let w0 = &words[0];
-            let Some(name) = w0.file_name().map(str::to_string).or_else(|| w0.is_static().then(String::new)) else {
+            let Some(name) = w0.program_name().or_else(|| w0.is_static().then(String::new)) else {
                 // `$SHELL -c 'rm x'`: still look inside a literal `-c` script.
                 let script = words
                     .iter()
@@ -728,6 +811,7 @@ impl<'s> Walker<'s, '_> {
                 }
                 return;
             };
+            frame.unsure_program |= !w0.is_static() || name != basename(&w0.text);
             let rest = &words[1..];
             // Index (into `words`) where the wrapped command starts, if any.
             let inner: Option<usize> = match name.as_str() {
@@ -994,9 +1078,7 @@ impl<'s> Walker<'s, '_> {
                 let s = script.text.clone();
                 let start = self.out.commands.len();
                 self.unsure |= parse_into(&s, self.depth + 1, &f, None, self.out);
-                for cmd in &mut self.out.commands[start..] {
-                    cmd.redirects.extend(redirs.iter().cloned());
-                }
+                self.redirect_all(start, redirs, frame);
             } else {
                 let cmd = build_cmd(words.to_vec(), redirs.to_vec(), env.to_vec(), frame, source.to_string(), false);
                 let s = script.text.clone();
@@ -1009,25 +1091,48 @@ impl<'s> Walker<'s, '_> {
             return false;
         }
         // The script comes from stdin.
-        let stdin_script = redirs
-            .iter()
-            .rev()
-            .find(|r| matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring) && r.fd.is_none_or(|fd| fd == 0));
-        if let Some(r) = stdin_script {
-            if r.dynamic {
-                let cmd = build_cmd(words.to_vec(), redirs.to_vec(), env.to_vec(), frame, source.to_string(), false);
-                let body = r.target.clone();
-                self.opaque_scan(cmd, &format!("{name} reads a dynamic here-doc script"), &body, frame, &format!("{name} <<"));
-            } else {
-                let body = r.target.clone();
-                let mut f = frame.clone();
-                f.stdin_piped = false;
-                f.via.push(format!("{name} <<"));
-                self.unsure |= parse_into(&body, self.depth + 1, &f, None, self.out);
-            }
-            return true;
+        if !redirs.iter().any(Redirect::is_stdin_text) {
+            return false;
         }
-        false
+        let cmd = build_cmd(words.to_vec(), redirs.to_vec(), env.to_vec(), frame, source.to_string(), false);
+        self.scripts_from_stdin(name, &cmd, redirs, frame);
+        if cmd.stdin_piped || redirs.iter().any(|r| r.is_stdin() && !r.is_stdin_text()) {
+            self.out.commands.push(cmd); // and from there
+        }
+        true
+    }
+
+    /// The here-docs in `redirs`, read by the shell `cmd`. All of them: bash takes the last, zsh one after the other.
+    fn scripts_from_stdin(&mut self, name: &str, cmd: &SimpleCommand, redirs: &[Redirect], frame: &Frame) {
+        let via = format!("{name} <<");
+        for r in redirs.iter().filter(|r| r.is_stdin_text()) {
+            if r.dynamic {
+                self.opaque_scan(cmd.clone(), &format!("{name} reads a dynamic here-doc script"), &r.target, frame, &via);
+            } else {
+                self.recurse(&r.target, &Frame { stdin_piped: false, ..frame.clone() }, &via);
+            }
+        }
+    }
+
+    /// The commands since `start` run in something that these redirects belong to (`{ a; b; } <<E`, `sh -c 'a; b' <f`).
+    fn redirect_all(&mut self, start: usize, redirs: &[Redirect], frame: &Frame) {
+        let end = self.out.commands.len();
+        self.shells_read(start, redirs, frame);
+        for cmd in &mut self.out.commands[start..end] {
+            cmd.redirects.extend(redirs.iter().cloned());
+        }
+    }
+
+    /// The here-docs in `redirs`, read by the shells among the commands since `start` that have no stdin of their own.
+    fn shells_read(&mut self, start: usize, redirs: &[Redirect], frame: &Frame) {
+        if !redirs.iter().any(Redirect::is_stdin_text) {
+            return;
+        }
+        let reads = |c: &&SimpleCommand| crate::classify::reads_script_from_stdin(c) && !c.redirects.iter().any(Redirect::is_stdin);
+        let shells: Vec<SimpleCommand> = self.out.commands[start..].iter().filter(reads).cloned().collect();
+        for cmd in shells {
+            self.scripts_from_stdin(cmd.name(), &cmd, redirs, frame);
+        }
     }
 
     fn unwrap_find(&mut self, words: Vec<Word>, redirs: Vec<Redirect>, env: Vec<(String, String)>, frame: Frame, source: String) {
@@ -1219,6 +1324,18 @@ fn last_command(mut node: Node) -> Option<Node> {
     (node.kind() == "command").then_some(node)
 }
 
+/// Is this command a stage of a pipeline behind the first?
+fn is_stage(mut node: Node) -> bool {
+    while let Some(p) = node.parent() {
+        match p.kind() {
+            "pipeline" => return p.named_child(0) != Some(node),
+            "redirected_statement" | "negated_command" => node = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// The parts of `a && b || c` in order, each with whether `||` stands before it.
 fn flatten_list<'t>(node: Node<'t>, out: &mut Vec<(Node<'t>, bool)>) {
     let mut or = false;
@@ -1249,30 +1366,32 @@ fn build_cmd(
     appended: bool,
 ) -> SimpleCommand {
     let program = words.first().map(|w| w.text.clone()).unwrap_or_default();
+    let name = words.first().and_then(Word::program_name);
     let mut argv: Vec<String> = Vec::with_capacity(words.len());
     let mut dynamic = Vec::with_capacity(words.len());
     let mut names = Vec::with_capacity(words.len());
     for (i, w) in words.into_iter().enumerate() {
         let d = !w.is_static();
-        let name = w.name().map(str::to_string);
-        argv.push(match (i, d) {
-            (0, false) => basename(&w.text).to_string(),
-            (0, true) => name.clone().unwrap_or(w.text),
+        names.push(w.name().map(str::to_string));
+        argv.push(match (i, &name) {
+            (0, Some(name)) => name.clone(),
+            (0, None) if !d => basename(&w.text).to_string(),
             _ => w.text,
         });
         dynamic.push(d);
-        names.push(name);
     }
     SimpleCommand {
         argv,
         dynamic,
         names,
         program,
+        // Deeper in a stage, the pipe belongs to what is around the command, and its own redirect replaces it.
+        stdin_piped: frame.stdin_piped && (frame.is_stage || !redirects.iter().any(Redirect::is_stdin)),
         redirects,
         env,
         via: frame.via.clone(),
-        stdin_piped: frame.stdin_piped,
         appended_args: appended,
+        unsure_program: frame.unsure_program,
         opaque: None,
         source: source.trim().to_string(),
     }

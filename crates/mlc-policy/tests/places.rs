@@ -145,10 +145,20 @@ fn what_stays_a_question() {
     for cmd in [
         // a program nobody knows
         "\"$PY\" x.py", "$D/python x.py", "bash \"$X\"", "bash -c \"$X\"", "eval \"$X\"",
+        // …or code
+        "python3 -c \"$X\"", "node -e \"$X\"", "perl -e \"$X\"", "python3 -c \"print($X)\"",
+        // …or a script that could be what comes through the pipe
+        "echo ls | bash \"$(echo /dev)/stdin\"", "echo ls | sh \"$D/fd/0\"", ". \"$D/stdin\"", "bash \"$(echo /dev)/stdin\" <<'E'\nls\nE", "cd /dev; echo ls | bash stdin",
         // …or one that may get another name
         "ln -s \"$X\" tool", "ln -s \"$D/$N\" tool", "cd \"$D\"; ln -s rm tool", "cd \"$D\"; cp rm tool",
         // files that other programs act on later: they are in the workspace, where the sandbox allows writes
         "cd \"$D\" && echo x > .git/hooks/pre-commit", "cd \"$D\" && echo x > .mcp.json", "cd \"$D\" && touch .claude/settings.json",
+        "cd \"$D\" && echo x > .GIT/hooks/pre-commit", "echo x > .Claude/settings.json", "echo x > \"$D/.claude/settings.json\"",
+        // …when the unknown folder is the one they are in
+        "cd \"$(echo .claude)\" && echo '{}' > settings.json", "cd \"$(echo .git)\" && echo x > hooks/pre-commit", "cd \"$(echo .git)\" && echo x >> config",
+        "cd \"$(echo .git/hooks)\" && cp a pre-push",
+        // …and through a link
+        "ln -s \"$PWD/.claude\" l; echo a > l/settings.json", "ln -s .claude l", "ln -s \"$PWD/.git\" g", "ln -s .git g", "ln -s \"$(pwd)/x\" l; echo a > l/settings.json",
         // a place that is certain and not ours: another working copy, the harness's data, the system
         "cp a OTHER/a", "echo x > OTHER/a", "cd OTHER/../../vcs && make", "cd /usr/local && make", "ln -s /etc/hosts h",
     ] {
@@ -163,11 +173,72 @@ fn what_stays_a_question() {
     }
 }
 
+/// A link that is there leads to the file it names.
+#[test]
+fn files_other_programs_act_on_are_seen_through_links() {
+    let p = Policy::new();
+    let c = ctx(PermissionMode::FullAuto);
+    std::fs::create_dir_all(c.workdir.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(".claude", c.workdir.join("link-to-claude")).unwrap();
+    assert!(!allowed(&p, c.mode, "echo a > link-to-claude/settings.json"));
+    assert_ne!(p.check_write(&c, Path::new("link-to-claude/settings.json")), PolicyDecision::Allow);
+    // Ordinary work in an unknown folder is no question.
+    for cmd in ["cd \"$D\" && echo x > src/config/mod.rs", "cd \"$D\" && cp a src/hooks/useX.ts && touch hooks/useY.ts", "ln -s \"$M/node_modules\" node_modules; echo x > a/b.json"] {
+        assert!(allowed(&p, c.mode, cmd), "{cmd}: {:?}", p.check_command(&c, cmd));
+    }
+}
+
+/// The sandbox of Claude Code cannot close the files that Claude Code reads itself (`OPEN_TO_CLAUDE`): there the policy
+/// is the only guard, so an uncertain folder is a question for them.
+#[test]
+fn secrets_that_a_sandbox_leaves_open_stay_a_question() {
+    let p = Policy::new();
+    for mode in [PermissionMode::FullAuto, PermissionMode::WorkspaceWrite, PermissionMode::ReadOnly] {
+        for cmd in [
+            "ln -s \"$(echo ~)/.zshrc\" k; cat k",
+            "ln -s \"$(echo ~)/.claude/.credentials.json\" k; cat k",
+            "ln -s \"$(echo /Users)/u\" h; cat h/.zshrc",
+            "cat \"$(echo ~)/.zshrc\"",
+            "cat < \"$(echo ~)/.ZshEnv\"",
+            "cp -R \"$H/Library/Keychains\" k",
+            "cat \"$H/.config/claude/x.json\"",
+            "cd \"$(echo ~)\" && cat .zshrc",
+            "cd \"$(echo ~)\" && python3 -c \"print(open('.zshrc').read())\"",
+            "cd \"$(echo ~)\" && python3 - <<'E'\nprint(open('.claude.json').read())\nE",
+            // the disk ignores case
+            "cat ~/.ZSHRC", "cat ~/.SSH/id_rsa",
+        ] {
+            assert!(!allowed(&p, mode, cmd), "{mode:?} {cmd}");
+        }
+    }
+    for cmd in ["cp \"$D/claude\" x", "cat \"$D/zshrc\" \"$D/a.claude.json\"", "grep -rn .zshrc .", "python3 -c \"print('.zshrc')\""] {
+        assert!(allowed(&p, PermissionMode::FullAuto, cmd), "{cmd}: {:?}", p.check_command(&ctx(PermissionMode::FullAuto), cmd));
+    }
+}
+
+/// Read-only mode is judged as before: a program that only has the name of a tool that reads is a question there.
+#[test]
+fn read_only_mode_wants_to_know_the_program() {
+    let p = Policy::new();
+    for cmd in ["\"$(echo ./evil)/cat\" x", "\"$D/ls\" x", "cd d && P=ls; \"$P\" x", "\"$D/env\" cat x", "\"$B/bash\" -c 'ls'", "\"$(command -v ls)\" x", "CAT x", "ENV cat x"] {
+        assert!(!allowed(&p, PermissionMode::ReadOnly, cmd), "{cmd}");
+        if !cmd.contains("bash") {
+            assert!(allowed(&p, PermissionMode::WorkspaceWrite, cmd), "{cmd}");
+        }
+    }
+    for cmd in ["/bin/ls x", "P=ls; \"$P\" x", "env cat x"] {
+        assert!(allowed(&p, PermissionMode::ReadOnly, cmd), "{cmd}");
+    }
+}
+
 /// The locks look at the name, wherever the program is.
 #[test]
 fn blocked_programs_in_uncertain_places_are_denied() {
     let p = Policy::new();
-    for cmd in ["\"$D/rm\" x", "\"$(dirname /bin/x)/kill\" 1", "cp \"$D/rm\" tool", "ln -s \"$D/bin/sudo\" s", "cd /bin && cp rm /tmp/tool", "cd /bin; ln -s kill /tmp/k", "\"$D/bash\" -c 'rm x'"] {
+    for cmd in ["\"$D/rm\" x", "\"$(dirname /bin/x)/kill\" 1", "cp \"$D/rm\" tool", "ln -s \"$D/bin/sudo\" s", "cd /bin && cp rm /tmp/tool", "cd /bin; ln -s kill /tmp/k", "\"$D/bash\" -c 'rm x'",
+        // The disk ignores case.
+        "/bin/RM x", "RM x", "\"$(dirname /bin/ls)/RM\" x", "ln -s \"$(dirname /bin/ls)/RM\" t; ./t x", "cp /bin/Rm t", "ENV rm x", "echo 'rm x' | SH", "/bin/BASH -c 'rm x'", "FIND . -delete",
+    ] {
         for mode in WRITING {
             let d = p.check_command(&ctx(mode), cmd);
             assert!(matches!(d, PolicyDecision::Deny { .. }), "{mode:?} {cmd}: {d:?}");
@@ -192,14 +263,14 @@ fn a_program_in_an_uncertain_folder_is_that_program() {
     assert!(!allowed(&p, PermissionMode::ReadOnly, "\"$D/python\" x.py"));
 }
 
-/// Reading the size of an image is reading; converting it is not.
+/// Asking for the size of an image changes nothing, wherever it is. Read-only mode knows none of these programs, as before.
 #[test]
 fn asking_an_image_for_its_size() {
     let p = Policy::new();
-    for mode in [PermissionMode::FullAuto, PermissionMode::WorkspaceWrite, PermissionMode::ReadOnly] {
-        assert!(allowed(&p, mode, "sips -g pixelWidth -g pixelHeight a.png \"b c.png\""), "{mode:?}");
+    for mode in WRITING {
+        assert!(allowed(&p, mode, "sips -g pixelWidth -g pixelHeight /Users/Shared/a.png \"b c.png\""), "{mode:?}");
     }
-    for cmd in ["sips -Z 100 a.png", "sips -g pixelWidth -s format jpeg a.png --out b.jpg", "sips -j x.js"] {
+    for cmd in ["sips -g pixelWidth a.png", "ffprobe a.mp4 -report", "afinfo a.wav", "sips -Z 100 a.png", "sips -g pixelWidth -s format jpeg a.png --out b.jpg", "sips -j x.js"] {
         assert!(!allowed(&p, PermissionMode::ReadOnly, cmd), "{cmd}");
     }
 }
@@ -227,7 +298,11 @@ fn converting_files_of_the_workspace_is_no_question() {
         "sips -j x.js",
         "ffmpeg -f avfoundation -i 0 me.mov",
         "ffmpeg -i a.mp4 -f mpegts srtp://example.com:1",
+        "ffmpeg -i a.mp4 -f 'tee' '[f=mpegts]tcp:h:1|b.mp4'",
+        "ffmpeg -f \"$F\" -i 0 a.mov",
         "ffmpeg -i a.mp4 /Users/Shared/b.mp4",
+        "ffmpeg -i a.mp4 file:/Users/Shared/b.mp4",
+        "ffmpeg -i a.mp4 file:.claude/b.mp4",
         "sips -Z 100 /Users/Shared/a.png",
         "cwebp a.png -o /Users/Shared/a.webp",
         "sips -Z 100 .claude/a.png",

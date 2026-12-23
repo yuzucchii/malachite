@@ -27,9 +27,10 @@ pub struct Lock {
 }
 
 impl Lock {
-    /// Does this group cover `program` (a bare name, or a path whose file name is checked)?
+    /// Does this group cover `program` (a bare name, or a path whose file name is checked)? In any case: the disk of a Mac
+    /// ignores it, so `/bin/RM` is `rm`.
     pub fn covers(&self, program: &str) -> bool {
-        let name = program_name(program);
+        let name = program_name(program).to_ascii_lowercase();
         self.names.iter().any(|n| match n.strip_suffix('*') {
             Some(prefix) => name.starts_with(prefix),
             None => name == *n,
@@ -216,6 +217,7 @@ mod tests {
             assert!(is_default_locked(n), "{n}");
         }
         assert!(is_default_locked("mkfs.ext4") && is_default_locked("newfs_hfs") && is_default_locked("/bin/rm"));
+        assert!(is_default_locked("/bin/RM") && is_default_locked("Kill") && is_default_locked("MKFS.ext4") && is_critical("SUDO"));
         assert!(!is_default_locked("ls") && !is_default_locked("rmate") && !is_default_locked("git"));
         let count: usize = DEFAULT_LOCKS.iter().map(|l| l.names.len()).sum();
         assert_eq!(count, OLD.len() + 2, "the old list plus mkfs* and newfs*");
