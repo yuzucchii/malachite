@@ -105,6 +105,10 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ImportDetectedKeys { .. }
         | Request::UseDetectedKey { .. }) => return crate::providers::handle(core, req).await,
         Request::EnableProviderApi { provider } => return crate::google::enable_api(core, provider).await,
+        // ── disk space ──
+        req @ (Request::Storage { .. } | Request::StorageDetail { .. } | Request::PlanCleaning { .. } | Request::CleanStorage { .. }) => {
+            return crate::storage::handle(core, req).await;
+        }
         Request::RefreshCatalog => return crate::catalog::refresh(core).await,
         // ── letting agents go, summary on request ──
         req @ (Request::FireAgent { .. } | Request::RehireAgent { .. }) => return crate::fire::handle(core, req).await,
@@ -415,10 +419,12 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 crate::approvals::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 // pragma.md §2: the workers' model and how many run at once.
                 mlc_protocol::pragma::check_setting(&key, &value).map_err(RpcError::bad_request)?;
+                mlc_protocol::storage::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 // gemini.md §5: the Google sign-in's project and locations.
                 crate::google::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 core.store.set_setting(&key, &value)?;
                 crate::approvals::setting_changed(core, &key);
+                crate::storage::setting_changed(core, &key);
                 // A base URL set through the generic request must take effect like the dedicated one does:
                 // backends hold the URL they were built with.
                 if key == CUSTOM_PROVIDERS_SETTING || (key.starts_with("providers.") && key.ends_with(".base_url")) {

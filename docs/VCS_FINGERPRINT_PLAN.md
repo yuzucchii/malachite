@@ -131,6 +131,12 @@ the sketch above, the code wins. Decisions made without the owner are marked **(
   same entry is harmless (same contents). **No fsync (decided):** instead, an entry this process did not write
   is re-hashed on its first use in this process. A mismatch, such as a write torn by a power loss or a stray edit,
   is rewritten. For a 37.5 MB tree that check costs one read of the tree, once per daemon start.
+- **Entries from a commit.** A commit has just read the agent's file, so a file of 64 KiB or more becomes the entry by a
+  clone of itself (`FpCache::adopt`), if there is none yet. Without it the agent's file and the entry written later from
+  the store were two copies on disk of every image. The file may change between the read and the clone, so such an entry
+  counts as not verified: its first use hashes it. Smaller files are not worth the calls.
+- **Dropping entries.** `Repo::drop_cached_files` (disk space, `mlc-daemon/src/storage`) removes given entries under the
+  same rule as the release: not one used recently in this process. They are written again when needed.
 - **Working copies.** Materializing notes every fingerprint as used, creates the folders, then in parallel clones
   each file's entry (`clonefile(2)`), sets its mode (0644/0755) and records the dirstate. The clone keeps the
   entry's mtime. That is safe for a new working copy, which has no build output yet, and it keeps the dirstate

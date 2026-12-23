@@ -716,8 +716,10 @@ impl Core {
         let backend = self.backend(&info.spec.provider).ok_or_else(|| format!("provider {} is not available", info.spec.provider))?;
         self.resolve_stored_model(&mut info, &backend).await?;
         let cat = self.cat_rt(info.category).map_err(|e| e.message)?;
-        let w = info.workdir.clone();
-        blocking(move || std::fs::create_dir_all(&w).map_err(|e| RpcError::internal(format!("create {}: {e}", w.display()))))
+        // Only the folder around it: an empty working copy that is there is one whose files were all deleted, and a
+        // missing one is laid out from the branch.
+        let around = info.workdir.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        blocking(move || std::fs::create_dir_all(&around).map_err(|e| RpcError::internal(format!("create {}: {e}", around.display()))))
             .await
             .map_err(|e| e.message)?;
         let ws = cat.repo.workspace(&info.branch, &info.workdir).await.map_err(|e| vcs_err(e).message)?;

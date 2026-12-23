@@ -256,6 +256,8 @@ pub struct StoreState {
     pub workflows: crate::workflows::WorkflowsState,
     /// The owner's Pragma settings (see `pragma.rs`).
     pub pragma: crate::pragma::PragmaState,
+    /// Disk space of the data folder, once a page asked for it (see `storage.rs`).
+    pub storage: crate::storage::StorageState,
     /// Skills shelves and plan / question / grant cards (see `skills.rs`).
     pub skills: crate::skills::SkillsState,
     /// Usage meters, caps and the pause setting (see `usage.rs`); holds and spend ride on the agents' `meta`.
@@ -1214,6 +1216,10 @@ impl StoreState {
                 return followup;
             }
             Event::Lagged { .. } => return Followup::RefetchAll,
+            Event::StorageChanged(status) => {
+                self.storage.events = self.storage.events.wrapping_add(1);
+                self.set_storage(status.clone());
+            }
             Event::UpdateChanged(status) => {
                 self.update_events = self.update_events.wrapping_add(1);
                 self.set_update(status.clone());

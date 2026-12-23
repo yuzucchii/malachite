@@ -38,13 +38,15 @@ pub struct Ctx {
     pub clock: Clock,
 }
 
-/// What the CLI says about itself when it connects: it follows running turns (`Event::MessageCut`). Not part of
+/// What the CLI says about itself when it connects: it follows running turns (`Event::MessageCut`)
+/// and a look at the disk (`Event::StorageChanged`). Not part of
 /// `mlc version`'s own list, so an older mlcd is not called degraded for lacking it.
 fn hello_build() -> BuildInfo {
     let mut b = version::this_build();
-    let cap = build::caps::LIVE_TURN_V1;
-    if !b.wants.iter().any(|w| w == cap) {
-        b.wants.push(cap.to_string());
+    for cap in [build::caps::LIVE_TURN_V1, build::caps::STORAGE_V1] {
+        if !b.wants.iter().any(|w| w == cap) {
+            b.wants.push(cap.to_string());
+        }
     }
     b
 }
@@ -111,6 +113,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
         Cmd::Update { cmd } => update::kind(cmd),
         Cmd::Adk { cmd } => crate::adk::kind(cmd),
         Cmd::Merge(a) => crate::merge::kind(a, cli.json),
+        Cmd::Storage(a) => crate::storage::kind(a),
         other => lifetime::kind_of(other),
     };
     ctx.clock.arm(kind);
@@ -149,6 +152,10 @@ async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
                 "{} `mlc providers enable-api` is for a person to run, not an agent. Tell the person the Vertex AI API is off.",
                 red("error:")
             );
+            Ok(2)
+        }
+        Cmd::Storage(a) if crate::storage::owners(&a) && crate::adk::in_agent() => {
+            eprintln!("{} cleaning is for a person to decide, not an agent. Tell the person what `mlc storage` shows.", red("error:"));
             Ok(2)
         }
         cmd => {
@@ -301,6 +308,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         Cmd::Policy { cmd } => crate::policy::run(ctx, c, cmd).await,
         Cmd::Goal { cmd } => crate::goal::run(ctx, c, cmd).await,
         Cmd::Nudge { cmd } => crate::nudge::run(ctx, c, cmd).await,
+        Cmd::Storage(a) => crate::storage::run(ctx, c, a).await,
         Cmd::Watch { cmd } => crate::watch::run(ctx, c, cmd).await,
         Cmd::Merge(a) => crate::merge::run(ctx, c, a).await,
         Cmd::Search {

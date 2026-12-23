@@ -420,6 +420,10 @@ impl AppStore {
         // Pragma's settings and the running workflows (an mlcd without pragma.v1 is not asked).
         self.refresh_pragma_settings(cx).detach();
         self.refresh_workflows(cx).detach();
+        // Disk space only when somebody looked at it before: asking makes mlcd count.
+        if self.state.storage.status.is_some() {
+            self.refresh_storage(false, cx).detach();
+        }
         // Quiet: an mlcd without keys answers "unsupported" and `can_manage_keys` turns false.
         let providers = self.refresh_providers(self.state.providers.include_non_chat, cx);
         // Quiet too. An mlcd without `capabilities.v1` is not asked: its services are estimated from the keys, so

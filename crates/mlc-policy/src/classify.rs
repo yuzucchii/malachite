@@ -337,7 +337,7 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
 }
 
 /// `mlc` commands that are the owner's alone (docs/specs/gemini.md G16, `mlc providers enable-api`): installing the
-/// ADK runtime and turning a Google Cloud API on. The CLI refuses them inside an agent too; this says what to do
+/// ADK runtime, turning a Google Cloud API on, and cleaning the disk. The CLI refuses them inside an agent too; this says what to do
 /// instead before they run. Other `mlc` commands fall through to the usual rules.
 fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
     let words: Vec<&str> = cmd.args().iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
@@ -346,6 +346,13 @@ fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
     if has("adk", "install") {
         return Some(Class::Deny(
             "`mlc adk install` is the owner's command. Instead: tell the owner it is needed (ask_user); they run it in a terminal.".into(),
+        ));
+    }
+    // `--dry-run` only shows the list; without a state `auto` only shows the setting.
+    let changes_auto = words.windows(3).any(|w| w[0] == "storage" && w[1] == "auto");
+    if (has("storage", "clean") && !cmd.args().iter().any(|a| a == "--dry-run")) || changes_auto {
+        return Some(Class::Deny(
+            "`mlc storage clean` and `mlc storage auto` are the owner's commands. Instead: tell the owner what `mlc storage` shows; they decide what goes.".into(),
         ));
     }
     if has("providers", "enable-api") {

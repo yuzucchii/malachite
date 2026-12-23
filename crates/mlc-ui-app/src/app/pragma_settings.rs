@@ -949,7 +949,7 @@ fn price_text(p: &ModelPrice) -> Option<String> {
 }
 
 /// An error for people: without the `Code: ` prefix, capitalised, ending with a stop.
-fn sentence(error: &str) -> String {
+pub(super) fn sentence(error: &str) -> String {
     const CODES: [&str; 6] = ["BadRequest: ", "NotFound: ", "Conflict: ", "Unauthorized: ", "Unavailable: ", "Internal: "];
     let text = CODES.iter().find_map(|c| error.strip_prefix(c)).unwrap_or(error).trim();
     let mut chars = text.chars();

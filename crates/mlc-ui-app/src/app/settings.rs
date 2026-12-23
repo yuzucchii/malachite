@@ -1,5 +1,5 @@
 //! The settings dialog: Usage, Providers & subscriptions, Layout &
-//! appearance (with the font licenses) and Updates & About (`updates.rs`,
+//! appearance (with the font licenses), Storage (`settings/storage.rs`) and Updates & About (`updates.rs`,
 //! cmd-4: versions, signed releases, the update controls).
 //!
 //! Entry points (wired from `app.rs` / `chrome.rs` / `titlebar.rs`):
@@ -39,6 +39,7 @@ mod capabilities_settings;
 mod permissions_settings;
 #[path = "pragma_settings.rs"]
 mod pragma_settings;
+mod storage;
 mod usage;
 
 use std::time::{Duration, Instant};
@@ -73,10 +74,12 @@ pub enum Page {
     /// Blocked commands with what agents do instead, approvals ahead of time, the approval timeout
     /// (`permissions_settings.rs`).
     Permissions,
+    /// What Malachite uses on the disk, recommendations and cleaning (`settings/storage.rs`).
+    Storage,
 }
 
 /// The tabs in order: (page, name, icon, selector slug `settings-tab:<slug>`).
-const PAGES: [(Page, &str, &str, &str); 8] = [
+const PAGES: [(Page, &str, &str, &str); 9] = [
     (Page::Usage, "Usage", ic::USAGE, "usage"),
     (Page::Providers, "Providers & subscriptions", ic::PLUG, "providers"),
     (Page::Keys, "API keys & search", ic::KEY, "keys"),
@@ -85,6 +88,7 @@ const PAGES: [(Page, &str, &str, &str); 8] = [
     (Page::Updates, "Updates & About", ic::DOWNLOAD, "updates"),
     (Page::Agents, "Agents & context", ic::COMPACT, "agents"),
     (Page::Permissions, "Permissions", ic::SHIELD, "permissions"),
+    (Page::Storage, "Storage", ic::DISK, "storage"),
 ];
 
 impl Page {
@@ -97,12 +101,12 @@ impl Page {
 }
 
 /// The widest the dialog gets.
-const DIALOG_MAX_WIDTH: f32 = 1440.;
+const DIALOG_MAX_WIDTH: f32 = 1540.;
 /// From this dialog width (plus [`NAMED_PER_ZOOM`] per zoom step) every tab shows its name; below it the tabs you
-/// are not on show only their icon (the name is in the tooltip). The eight names with their icons, the gaps, the
-/// "Local preview" note and the two buttons need about 1,410 px at the default text size and about 55 px more per
+/// are not on show only their icon (the name is in the tooltip). The nine names with their icons, the gaps, the
+/// "Local preview" note and the two buttons need about 1,510 px at the default text size and about 55 px more per
 /// step; `tests/capabilities_settings.rs` measures the header with the embedded fonts.
-const NAMED_FROM: f32 = 1420.;
+const NAMED_FROM: f32 = 1520.;
 const NAMED_PER_ZOOM: f32 = 60.;
 
 /// The digit of a page's shortcut (`secondary-<digit>`), as the key handler maps it: the pages keep the order of
@@ -117,6 +121,7 @@ fn page_shortcut(page: Page) -> u8 {
         Page::Agents => 6,
         Page::Models => 7,
         Page::Permissions => 8,
+        Page::Storage => 9,
     }
 }
 
@@ -172,6 +177,8 @@ pub(super) struct Settings {
     models: Option<capabilities_settings::Models>,
     /// The Permissions page, made when it first opens (`permissions_settings.rs`).
     permissions: Option<permissions_settings::Permissions>,
+    /// The Storage page, made when it first opens (`settings/storage.rs`).
+    storage: Option<Entity<storage::StoragePage>>,
     _watch: [Subscription; 2],
     _refreshed: Option<Task<()>>,
     _tick: Option<Task<()>>,
@@ -234,6 +241,7 @@ impl MalachiteRoot {
             pragma: None,
             models: None,
             permissions: None,
+            storage: None,
             _watch: self.watch_settings(cx),
             _refreshed: None,
             _tick: demo.then(|| tick_countdowns(cx)),
@@ -252,6 +260,9 @@ impl MalachiteRoot {
         }
         if page == Page::Permissions {
             self.permissions_opened(w, cx);
+        }
+        if page == Page::Storage {
+            self.storage_opened(false, cx);
         }
         cx.notify();
     }
@@ -353,6 +364,9 @@ impl MalachiteRoot {
                 if page == Page::Permissions {
                     self.permissions_opened(w, cx);
                 }
+                if page == Page::Storage {
+                    self.storage_opened(false, cx);
+                }
             }
             Act::Manage(provider) => {
                 d.page = Page::Providers;
@@ -381,6 +395,9 @@ impl MalachiteRoot {
                 }
                 if page == Page::Permissions {
                     self.permissions_opened(w, cx);
+                }
+                if page == Page::Storage {
+                    self.storage_opened(true, cx);
                 }
                 // The status bar's memory / disk / process readings too.
                 self.monitor.refresh(cx);
@@ -539,6 +556,11 @@ impl MalachiteRoot {
         let secondary = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
         let action = match ev.keystroke.key.as_str() {
             "escape" if !mods.modified() => {
+                // A list of the Storage page goes back to the page first.
+                if d.page == Page::Storage && d.storage.clone().is_some_and(|s| s.update(cx, |s, cx| s.back(w, cx))) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if d.editor.is_some() || d.remove.is_some() || d.updates.confirming() {
                     Act::Cancel
                 } else {
@@ -562,6 +584,7 @@ impl MalachiteRoot {
             "6" if secondary => Act::Page(Page::Agents),
             "7" if secondary => Act::Page(Page::Models),
             "8" if secondary => Act::Page(Page::Permissions),
+            "9" if secondary => Act::Page(Page::Storage),
             _ => return,
         };
         self.settings_action(action, w, cx);
@@ -618,7 +641,7 @@ pub(super) const SECTION_INNER: f32 = 8.;
 pub(super) const ROW_HEIGHT: f32 = 64.;
 pub(super) const ROW_INSET: f32 = 16.;
 
-pub(super) fn page_heading(title: impl Into<SharedString>, description: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
+pub(super) fn page_heading(title: impl Into<SharedString>, description: impl Into<SharedString>, cx: &App) -> Div {
     let t = cx.theme();
     line().flex_none().min_h(px(52.)).gap(px(12.)).child(
         stack()
@@ -663,7 +686,7 @@ fn subscription(name: &str, env: usize, pinned: bool, cx: &Context<MalachiteRoot
 }
 
 /// A table row with an icon and a muted message.
-pub(super) fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
+pub(super) fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &App) -> Div {
     let t = cx.theme();
     line()
         .min_h(px(ROW_HEIGHT))
@@ -851,6 +874,7 @@ impl MalachiteRoot {
             Page::Agents => self.agents_view(d, inset, cx),
             Page::Models => self.models_view(d, inset, cx),
             Page::Permissions => self.permissions_view(d, inset, cx),
+            Page::Storage => storage::view(d),
         };
         let card = stack()
             .id("settings-dialog")

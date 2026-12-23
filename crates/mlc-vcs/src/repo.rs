@@ -1386,7 +1386,11 @@ impl Repo {
         Ok(placed.iter().filter(|p| **p == Placed::Cloned).count())
     }
 
-    /// The shared fingerprint cache's root directory.
+    /// Remove files of the shared cache that no working copy shares blocks with, although a branch still has their
+    /// contents; they are written again when a working copy needs them. Returns the ones that are gone.
+    pub fn drop_cached_files(&self, files: &[PathBuf]) -> Vec<PathBuf> { self.inner.fp_cache.drop_entries(files) }
+
+    /// The shared fingerprint cache.
     pub(crate) fn fp_cache(&self) -> &FpCache {
         &self.inner.fp_cache
     }

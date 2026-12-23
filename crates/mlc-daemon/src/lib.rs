@@ -40,6 +40,7 @@ mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)
 mod fire; // providers §11: letting agents go
 mod fork; // GUI port: ForkRoom
 mod google; // gemini.md §5: hosted:google-cloud, the Google sign-in
+mod storage; // disk space: how much of what, and cleaning
 mod resume; // turns a daemon restart cut short continue by themselves
 mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
 mod guardrails; // providers §7: which preset an agent runs with
@@ -176,6 +177,7 @@ impl Daemon {
             let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
         }
 
+        storage::put_back(&core.cfg.data_dir);
         core.unmake_left().await;
         core.restore_agents().await;
         // C2: default routing.toml / agents/chordinator.md (written if missing, kept current), then every project's @chordinator.
@@ -192,6 +194,7 @@ impl Daemon {
         workflow::start(&core, workflows); // goes on where a restart cut them (after the cut-short workers were told to continue)
         watch::start(&core); // autonomy §2.3: the event loop and tick of watches, goals and nudges
         approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
+        storage::start(&core); // disk space: what a crash left half removed, cleaning by itself
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──

@@ -27,6 +27,8 @@ pub(crate) struct Subs {
     live_turn: bool,
     /// The client's `Hello` lists `pragma.v1`: it is sent `Event::WorkflowChanged` (docs/specs/pragma.md §4.6).
     pragma: bool,
+    /// The client's `Hello` lists `storage.v1`: it is sent `Event::StorageChanged`.
+    storage: bool,
 }
 
 impl Subs {
@@ -61,6 +63,9 @@ impl Subs {
             return false;
         }
         if matches!(ev, Event::WorkflowChanged(_)) && !self.pragma {
+            return false;
+        }
+        if matches!(ev, Event::StorageChanged(_)) && !self.storage {
             return false;
         }
         match ev.category() {
@@ -167,6 +172,7 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
                 subs.lock().usage = speaks_usage(build.as_ref());
                 subs.lock().watch = speaks(build.as_ref(), mlc_protocol::build::caps::WATCH_V1);
                 subs.lock().live_turn = speaks(build.as_ref(), mlc_protocol::build::caps::LIVE_TURN_V1);
+                subs.lock().storage = speaks(build.as_ref(), mlc_protocol::build::caps::STORAGE_V1);
                 subs.lock().pragma = speaks(build.as_ref(), mlc_protocol::build::caps::PRAGMA_V1);
                 hello = true;
                 Some(Ok(Response::Hello {
@@ -324,6 +330,16 @@ mod tests {
         assert!(s.wants(&ev(a)), "still subscribed to all");
         s.unsubscribe(None);
         assert!(!s.wants(&ev(a)) && !s.wants(&global));
+    }
+
+    #[test]
+    fn storage_changed_goes_only_to_clients_that_speak_storage_v1() {
+        let ev = Event::StorageChanged(Default::default());
+        let mut s = Subs::default();
+        s.subscribe(None);
+        assert!(!s.wants(&ev) && s.wants(&Event::Lagged { skipped: 1 }));
+        s.storage = true;
+        assert!(s.wants(&ev));
     }
 
     #[test]

@@ -65,7 +65,7 @@ mod workspace;
 
 pub use diff::{MAX_DIFF_INPUT, MAX_DIFF_OUTPUT, is_binary, unified_diff};
 pub use error::{Result, VcsError};
-pub use fsutil::{is_ignored, normalize_rel_path};
+pub use fsutil::{is_ignored, normalize_rel_path, recorded_in};
 pub use gc::{FsckReport, GcOptions, GcReport, PinGuard};
 pub use id::{ObjectId, ObjectKind};
 pub use merge::MergeContent;
@@ -77,7 +77,7 @@ pub use refs::OpLogEntry;
 pub use repo::{FolderScan, Landed, MAX_IMPORT_FILE, MergeOutcome, MergePreview, Repo, RepoOptions};
 pub use store::{ObjectStore, StoreStats, WriteSession};
 pub use tree_ops::{FileMeta, FlatTree};
-pub use workspace::WorkspaceHandle;
+pub use workspace::{PutAway, UnsavedIn, WorkspaceHandle};
 
 /// Default branch name used by the daemon for imported projects.
 pub const MAIN_BRANCH: &str = "main";

@@ -926,6 +926,16 @@ impl Releases {
     /// do not understand. The caller holds [`Releases::lock`].
     pub fn prune(&self, keep: usize) -> Result<u32> {
         let mut removed = 0u32;
+        for id in self.old(keep)? {
+            self.remove(&id)?;
+            removed = removed.saturating_add(1);
+        }
+
+        Ok(removed.saturating_add(self.prune_staging()?))
+    }
+
+    /// The releases [`Releases::prune`] removes.
+    pub fn old(&self, keep: usize) -> Result<Vec<ReleaseId>> {
         let (cur, prev) = (self.current(), self.previous());
         let mut all: Vec<(u64, ReleaseId)> = Vec::new();
         for id in self.release_ids()? {
@@ -935,15 +945,7 @@ impl Releases {
             }
         }
         all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (i, (_, id)) in all.iter().enumerate() {
-            if i < keep || Some(id) == cur.as_ref() || Some(id) == prev.as_ref() {
-                continue;
-            }
-            self.remove(id)?;
-            removed = removed.saturating_add(1);
-        }
-
-        Ok(removed.saturating_add(self.prune_staging()?))
+        Ok(all.into_iter().skip(keep).map(|(_, id)| id).filter(|id| Some(id) != cur.as_ref() && Some(id) != prev.as_ref()).collect())
     }
 
     /// The staging half of [`Releases::prune`]: temporary links of an interrupted switch, `.staging-*` directories older than 10 minutes that nobody holds
