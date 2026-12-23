@@ -1,8 +1,17 @@
 # Releasing Malachite
 
-This is the maintainer's procedure for signed releases. The design and the verification rules are in
-`docs/specs/updates.md` (sections 4 to 7, 12 and 13); this document is what you do, in order, and what to do when
-something goes wrong. Nothing here publishes anything by itself: every upload is a step you take on purpose.
+How the maintainer makes a signed release, in order, and what to do when something goes wrong. The rules behind it are in
+`docs/specs/updates.md` (sections 4 to 7, 12 and 13, called "the spec" here). Nothing here publishes anything by itself: every upload is a step
+you take on purpose.
+
+**Built:** the tool `mlc-release`, `script/release.sh`, the updater that checks all this.
+
+**Not done yet:** no key exists (`release/trusted-keys.json` is empty, serial 0), no feed exists, and no release has been published. Until section 3 is
+done, no installed copy accepts an update from the network.
+
+**Checked with a debug build and throwaway keys:** `keygen`, `fingerprint`, `rotate`; `manifest`, `sign` and `verify` in the tool's tests
+(`cargo test -p mlc-release --features sign --test tool_cli`). A whole run of `script/release.sh`, code signing with an identity, GPG and uploading
+have not been tried: rehearse them first (section 4, step 5).
 
 ## 1. How trust works, in one paragraph
 
@@ -325,7 +334,7 @@ mlc-release fingerprint --trusted release/trusted-keys.json
 
 Without `--trusted`, `mlc-release verify` uses the key set compiled into that copy of the tool, so a tool built before
 the keys were committed trusts nothing and says so. `mlc-release verify` and `mlc update verify` exit 0 only if the signature, the manifest and every file check out.
-(`mlc update ...` is the CLI of work package L, spec section 9; `mlc-release verify` runs the identical library code.)
+(Both commands use the same library code.)
 
 `mlc update verify` on a directory under `$MLC_HOME/releases/` (one with a `meta.json` that names it) judges the
 manifest as of the moment the release was installed, because a manifest is only fresh for its `expires_ms` (45 days by

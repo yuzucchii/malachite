@@ -1,6 +1,6 @@
 ## 1. Overview: the UI and who may import whom
 
-The desktop client is `malachite-ui` (GPUI 0.3, Rust). Everything on screen is a **widget** in a **dock** (a tree of splits and tab panes), except the chrome around it (titlebar, status bar, terminal drawer, dialogs, settings). Widgets read data only from one shared entity, `AppStore`, which is fed by a `DataSource` (the real `mlcd` daemon, or an in-memory mock).
+The desktop client is `malachite-ui` (GPUI 0.3, Rust). Everything on screen is a **widget** in a **dock** (a tree of splits and tab panes), except the chrome around it (titlebar, status bar, dialogs, settings). Widgets read data only from one shared entity, `AppStore`, which is fed by a `DataSource` (the real `mlcd` daemon, or an in-memory mock).
 
 Crates (all under `crates/`), lowest layer first:
 
@@ -9,8 +9,8 @@ Crates (all under `crates/`), lowest layer first:
 * `mlc-ui-kit`: components (Button, TextInput, Modal, Select, Tabs, CodeBlock, Markdown, `panel` helpers).
 * `mlc-ui-workspace`: `Widget` trait, `WidgetRegistry`, `Dock`, `LayoutSnapshot`, view launcher.
 * `mlc-ui-state`: `AppStore`, `StoreState`, `DataSource`, `DaemonSource`, `MockSource`; entities, no views.
-* `mlc-ui-nav` (sidebar, forum, agents, palette, dialogs), `mlc-ui-chat` (chat, diff, symbols), `mlc-ui-system` (processes, daemons, "Apply new UI"), `mlc-ui-kdl` (`kdl:<name>` widgets from files).
-* `mlc-ui-app`: the `malachite` launcher and `malachite-ui` GUI: window, titlebar, settings pages, status bar, terminal drawer, the files / orchestration / approvals / outbox widgets, key bindings, default layout.
+* `mlc-ui-nav` (sidebar, forum, agents, palette, dialogs), `mlc-ui-chat` (chat, diff, symbols, gallery), `mlc-ui-system` (processes, daemons, "Apply new UI"), `mlc-ui-kdl` (`kdl:<name>` widgets from files).
+* `mlc-ui-app`: the `malachite` launcher and `malachite-ui` GUI: window, titlebar, settings pages, status bar, the files / orchestration / approvals / outbox / skills / terminal widgets, key bindings, default layout.
 
 Import rules, checked against the Cargo.toml files:
 * `theme <- kit <- {nav, chat, system, kdl}`; `workspace` depends only on theme and `mlc-ui-scroll` (scroll arbitration, a leaf on gpui that the kit re-exports as `scroll`); `state` depends on `mlc-protocol` and `mlc-client`, not on any UI crate (it holds entities, never views).
@@ -25,4 +25,4 @@ Two ways to add UI: a **KDL widget** (declarative, live, cannot crash the app: `
 
 Preview-only features (plans, quota windows, dollar estimates, simulated sign-in) show only when `store.source_name() == "mock"`; every other feature must work on both the mock and `mlcd`, or be gated by a capability (`StoreState::can`).
 
-Read before changing a crate: `docs/ARCHITECTURE.md` ("UI crates") and, for GPUI itself, `gpui/docs/src/concepts/` and `gpui/crates/gpui/examples/`; never guess a GPUI API.
+Read before changing a crate: `docs/specs/widgets.md` (what a widget can do today, how to build, test and install one, what is missing), `docs/ARCHITECTURE.md` ("UI crates") and, for GPUI itself, `gpui/docs/src/concepts/` and `gpui/crates/gpui/examples/`; never guess a GPUI API.

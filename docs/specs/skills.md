@@ -1,16 +1,25 @@
 # Skills, plans, permission hold and media out
 
-Status: design, 2026-12-19. Capabilities `skills.v1`, `plan.v1`, `media.v1`. Branch `feat/skills`.
-Contracts already in the tree (read them first): `crates/mlc-protocol/src/{skills,decision,media}.rs`, the
-`Skill*` / `ListDecisions` / `AnswerDecision` / `MediaTools` requests, `Event::SkillsChanged` and
-`Event::DecisionChanged` (`rpc.rs`), `Part::Decision` (`model.rs`), `ChatEvent::Media` (`mlc-llm`), the
-`AgentEnv` methods and `ToolReply` (`mlc-agent/src/env.rs`), the tool-name lists (`mlc-agent/src/skill_names.rs`),
-`mlc-client/src/skills.rs`, and the `mlc-skills` crate skeleton. Every package builds against those and changes them
-only additively.
+**Built and in use:** the shelf of skills per agent, the scan, plans and questions as cards, the hold (no loops of refused calls), sending and
+converting media, pictures and sound from models that answer with them.
 
-The owner's prompt this must support: "1. git clone `<repo>`, 2. read the SKILL.md in it and load it as a skill".
+**Planned, no code yet:** §19.
 
-## 0. Decisions taken (read before building)
+The code cites the section numbers. Capabilities: `skills.v1`, `plan.v1`, `media.v1`. The agents' side is `crates/mlc-agent`, the rules of the scan
+`crates/mlc-skills`, the daemon's side `crates/mlc-daemon/src/{skills,plans,gate,media}.rs`.
+
+```sh
+mlc skills add @wid good                    # a folder of the agent's working copy, owner/repo or an https URL
+mlc skills show @wid good                   # findings, what it asks for, files, history
+mlc skills load @wid good                   # the agent writes a plan first
+mlc skills override @wid bad --type bad     # lift the block of a harmful skill
+mlc skills commands @wid
+mlc skills fresh @wid                       # a new agent like this one, with an empty shelf
+mlc skills plan                             # the cards that wait for you (also: mlc decision plan)
+mlc media tools
+```
+
+## 0. Main rules
 
 1. **Cards are `Decision`s, not `PermissionRequest`s.** Plans, forms and skill grants are one new persisted entity
    (`mlc_protocol::decision::Decision`, id `dec_…`), shown in the transcript through `Part::Decision` (a pointer) and
@@ -24,10 +33,8 @@ The owner's prompt this must support: "1. git clone `<repo>`, 2. read the SKILL.
 3. **A skill's shelf lives outside the agent's reach and outside its spec.** Files under `<data>/skills/<agent-id>/`,
    records in a settings key. Nothing in `AgentSpec`, `tuning` or the working copy, so `ForkRoom` and `SpawnAgent`
    (which copy the spec and the branch) produce an agent without skills. That is the "unload" (section 13).
-4. **URL installs clone into a staging directory in the data dir, not into the working copy.** The owner's
-   requirement says "into the agent's working copy"; a clone there would be committed to the agent's VCS branch,
-   inherited by forks (defeating "unload") and visible to the agent's file tools before the scan. The prompt "git
-   clone then load" still works both ways: (a) `skill_install {source: "<url>"}` clones to staging, scans the copy
+4. **URL installs clone into a staging directory in the data dir, not into the working copy.** A clone in the working copy would be committed to the agent's VCS branch,
+   inherited by forks (defeating "unload") and visible to the agent's file tools before the scan. "Clone it, then load it" works both ways: (a) `skill_install {source: "<url>"}` clones to staging, scans the copy
    it makes, and never executes; (b) the agent may `git clone` into its working copy with `bash` under the normal
    policy (`git clone` is allowed in WorkspaceWrite, asks in ReadOnly) and then `skill_install {source: "<folder>"}`.
    In both cases the shelf copy, not the source, is what is scanned and pinned.
@@ -35,18 +42,8 @@ The owner's prompt this must support: "1. git clone `<repo>`, 2. read the SKILL.
    `allowed-tools` are shown on the card and not granted (each shell command keeps its per-command policy). What a
    grant really enforces: network for `skill_run` processes, extra writable directories for `skill_run`
    processes, and Agent-scope approval of non-shell tools that ask by tool name (`write_file`, `web_fetch`, …).
-6. **The capability strings are advertised in `caps::DAEMON` already** (so the mock and the UI gates work). If the
-   daemon packages are cut short, remove `SKILLS_V1`, `PLAN_V1`, `MEDIA_V1` from `DAEMON` in
-   `mlc-protocol/src/build.rs`, or the UI will offer features that answer `Unavailable`.
-7. **The Capabilities feature (chips, resolver) is out of scope.** Only `ModelCaps.input_modalities` /
-   `output_modalities` were added, filled from the catalog.
-8. **ImageMagick is not installed on this Mac** (ffmpeg 9 at `/opt/homebrew/bin/ffmpeg` and sips at `/usr/bin/sips`
-   are). Converters are detected at run time and the tool degrades (section 11). Nothing may assume `magick`.
-9. **No live model call is needed or allowed beyond one free-text-model smoke test.** No model with a price of exactly
-   zero produces media (the catalog snapshot wrongly shows `google/lyria-*` as 0/0; their `request` price is not
-   zero, and `meta/muse-image-2` has zero prompt/completion but a non-zero `image_output`). "Free" must be computed
-   over every price key. Media capture is therefore tested with scripted streams; real image models are a later,
-   paid, manual check.
+6. **Converters are looked for at run time** (`mlc media tools`), and the tool says what is missing (§11). Nothing may assume `magick`.
+7. **"Free" is computed over every price of a model**, because some models have zero for text and a price for pictures.
 
 ## 1. Vocabulary
 
@@ -69,7 +66,7 @@ A skill is a directory:
 ```
 
 Frontmatter is the first block of the file, between two lines that are exactly `---`. It is a strict YAML **subset**
-parsed by `mlc-skills` (no serde_yaml in the workspace; do not add a YAML dependency): `key: value` lines; plain,
+parsed by `mlc-skills` (no YAML library): `key: value` lines; plain,
 `'single'` and `"double"` quoted scalars; `|` and `>` block scalars; `[a, b]` flow lists of scalars; `- item` block
 lists; one list of mappings (`commands`). Anchors, tags, merge keys, multi-document and anything else are a parse
 error with the line number (the install fails, no finding: the skill is not a skill).
@@ -105,7 +102,7 @@ write roots, and the file tools of the agent do not resolve into it (the agent r
 `skill_list`, `skill_load`, `skill_run`). Records live in the settings key `shelf_setting_key(agent)` as
 `Vec<SkillRecord>` (mutate under one module-level mutex, like `META_LOCK` in `tuning.rs`), decisions under
 `decisions_setting_key(agent)`, offline notices under `notices_setting_key(agent)`. `Core::forget_agent` deletes all three keys
-and `skills/<agent-id>/`. A removed room or agent leaves nothing behind. No schema bump.
+and `skills/<agent-id>/`. A removed room or agent leaves nothing behind.
 
 ### 3.2 Install (the same function for the tool, the request and the CLI)
 
@@ -170,7 +167,7 @@ record scanned by an older `SCANNER_VERSION` is re-scanned (same tree, same pin)
 | Scanned → Proposed | `skill_load`, `SkillLoad` | history | the tool answers with the scan summary and the skill text (untrusted) and the instruction to call `submit_plan` with `skill`; `SkillLoad` posts a system input telling the agent the same (offline agents: notice key) |
 | Proposed → Loaded | `submit_plan(skill)` and `!needs_owner_approval(risk, requested)` | `plan`, `granted = {}`, `loaded_ms`, pin re-verified | plan text recorded; `ContextInjected{summary:"Skill X loaded"}`; for Claude Code agents a session restart is scheduled (section 12) |
 | Proposed → Held | `submit_plan(skill)` otherwise | `plan`, `decision` id, the `Decision` (state Pending) | `DecisionChanged`, `Part::Decision` pushed into the agent's message (or posted), `SkillsChanged`; the tool answers `HELD:` |
-| Held → Loaded | `AnswerDecision{Approve{grants,edited_plan}}` | `granted` (must be `within(requested)`), the plan (edited if changed), `loaded_ms` | grants applied (5.3 of section 9), system input to the agent (outcome text), `SkillsChanged`, `DecisionChanged` |
+| Held → Loaded | `AnswerDecision{Approve{grants,edited_plan}}` | `granted` (must be `within(requested)`), the plan (edited if changed), `loaded_ms` | grants applied (9.4), system input to the agent (outcome text), `SkillsChanged`, `DecisionChanged` |
 | Held → Denied | `AnswerDecision{Reject}` | `reason` | the denial is remembered for this hash; the agent's next `skill_load` of it answers `DENIED:`; system input to the agent |
 | Denied → Proposed | `SkillLoad` by the owner only | history | clears the denial memo for this hash |
 | any non-Loaded → removed | `SkillRemove`, `mlc skill rm` | record and files deleted; a pending `Decision` of it becomes `Expired{"skill removed"}` | `SkillsChanged` |
@@ -185,7 +182,7 @@ proposed, call skill_load; already held: HELD; already loaded).
 ## 5. The static scan
 
 Never executes, imports, follows a symlink or opens a network connection. Runs in `mlc-skills` (text rules) with shell
-analysis from the daemon through `trait ShellAnalyzer` (implemented over `mlc_policy`, section 16 L2). Input is the copied tree.
+analysis from the daemon through `trait ShellAnalyzer` (implemented over `mlc_policy`). Input is the copied tree.
 Output is `SkillScan::from_findings`. The overall risk is the maximum finding risk.
 
 All excerpts are sanitized (`\u{…}` for control, bidi and tag characters) and cut at 160 characters. A finding names
@@ -269,7 +266,7 @@ struct DenyMemo { reason: Option<String>, at_ms: u64 }
 ```
 A `Pending` owns the card. `live` is the number of futures still waiting (the creator plus joiners). When a waiter is
 dropped (turn cancelled, MCP call aborted) `live -= 1`; when it reaches 0 the card is denied with
-`cancelled: the agent's turn ended before an answer` (existing `PendingGuard` text) and the key is removed
+`cancelled: the agent's turn ended before an answer` (the text of `PendingGuard`) and the key is removed
 **without** a deny memo (`hold::is_owner_denial(reason)` is false for `cancelled:` and `expired:` reasons).
 
 ### 7.2 `Core::request_permission(req)` (the single choke point; `mlc-daemon/src/core.rs`)
@@ -284,11 +281,11 @@ key = (req.agent, req.signature)
        repeats[key] += 1; live += 1
        if repeats[key] >= STOP_AFTER_REPEATS: stop_turn(agent)
        return await a new waiter on that card                              // no new card, no event
-3. else: create the card exactly as today (store, PermissionRequested), pending[key] = Pending{.., live:1}; await.
+3. else: create the card (store, PermissionRequested), pending[key] = Pending{.., live:1}; await.
 ```
 `Core::resolve_permission(id, resolution)`: remove `pending[key]`, send the resolution to **every** waiter;
 `Denied` with `is_owner_denial(reason)` inserts `denied[key]`; `Allowed` removes `denied[key]` and `repeats[key]`
-(and records the approval as today). `expire_permission` (cancel, restart) never writes `denied`.
+(and records the approval). `expire_permission` (cancel, restart) never writes `denied`.
 
 Clearing the memo: a human message to that agent (`post_human` delivering to it), a manual `AgentOn`, the agent being
 removed (`forget_agent`), the TTL (`DENY_MEMO_TTL_MS` = 30 min), or the owner allowing the same signature. The
@@ -318,7 +315,7 @@ reachable only through `skill_run`). The MCP bridge never blocks on a skill hold
   `ToolReply::is_blocked()` or `hold::is_blocked_result(&output)`. A result that is not blocked resets the count.
   At **4** in a row (`STOP_AFTER_REPEATS + 1`) the turn ends with a new `Outcome::Waiting`, rendered like the
   "Stopped after N steps" line: `_(Waiting for you: …)_` using `hold::WAITING_NOTICE`. The counter lives in
-  `GuardState` and runs in **every** preset, including Basic (whose `after_call` returns early today). A blocked
+  `GuardState` and runs in **every** preset, including Basic (whose `after_call` returns early). A blocked
   result must not feed the "failed twice" hint (`HELD:` is not an error).
 * Claude Code loop (`mlc-agent/src/external.rs`, the `AgentEvent::ToolResult` arm): the same count; at 4 it takes the
   existing cancel path (`cancelled = true; session.interrupt()`) and posts `WAITING_NOTICE`.
@@ -335,11 +332,11 @@ reachable only through `skill_run`). The MCP bridge never blocks on a skill hold
 
 ### 7.6 Restarts
 
-Pending **permission** rows are denied "expired: the daemon restarted" as today and never memoised. A **hold** is a skill
+Pending **permission** rows are denied "expired: the daemon restarted" and never memoised. A **hold** is a skill
 record in state `Held` plus a `Decision` in state `Pending`, both persisted, so it survives restarts untouched. On start
 the daemon (a) republishes nothing (clients list decisions on connect), (b) for each resolved decision with
 `delivered == false` delivers its outcome (8.4), (c) never re-asks the agent. A turn that died mid-way with an
-unanswered tool call becomes "(interrupted)" as today; the held skill's next `skill_run` simply answers `HELD:` again.
+unanswered tool call becomes "(interrupted)"; the held skill's next `skill_run` simply answers `HELD:` again.
 
 ## 8. Plans and questions
 
@@ -360,11 +357,10 @@ unanswered tool call becomes "(interrupted)" as today; the held skill's next `sk
 ```json
 {"title":"str?","questions":[{"id":"snake","type":"choice|multi|yes_no|text|number","label":"str","options":["str"],"help":"str?","default":"v?","min":0,"max":9,"required":true}]}
 ```
-`options` only for choice and multi (2 to 12 distinct, at most 80 chars each). `FormTier` (from `AgentEnv::form_tier()`, which
-the daemon derives from the model's `ModelCaps.intelligence` and size class; the setting can override per agent):
+`options` only for choice and multi (2 to 12 distinct, at most 80 chars each). `FormTier` (from `AgentEnv::form_tier()`):
 `Standard` at most 3 questions and types choice, yes_no, text; `Open` at most 6 and every type. Validation is
 `Form::from_tool_input(v, tier)`. Answer: `HELD: your questions are waiting for the owner…`. The model never writes UI.
-The Guided tier (harness-built forms for small models) is **not built today**.
+The setting decides (`plans.rs::form_tier`): `Open` unless it says `standard`.
 
 Prompt cost: the tool definitions are offered only when `decisions_enabled()`; `prompts` add one segment `@@plan`
 (about 60 tokens) in Moderate and High only: "Use submit_plan before a skill load or any large change; use ask_user
@@ -445,8 +441,7 @@ Then by kind:
   * network = `granted.network && cfg.allow_network` (a per-call `allow_network`, not the daemon-wide switch);
   * write roots = the working copy + `granted.paths` (recorded as Agent-scope `write <abs dir>` approvals, which
     `DaemonEnv::extra_write_paths` already turns into sandbox roots) + a temp dir; the shelf is never writable;
-  * read access to its own skill dir (verify the sandbox profile allows reading under the data dir; if not, add exactly that
-    directory to the read rules);
+  * read access to its own skill dir (read-only);
   * environment: the daemon's scrubbed environment plus `SKILL_DIR`, `SKILL_NAME`, `MLC_WORKDIR`; no API keys;
   * timeout 120 s default, 600 s maximum, output kept to `MAX_TOOL_OUTPUT` (tail kept, `truncated` noted);
   * process group, subzero tag and spawn report (CLAUDE.md rule), killed on drop.
@@ -478,12 +473,7 @@ Then by kind:
 | `submit_plan`, `ask_user` | section 8.1 | `HELD:` or recorded | `decisions_enabled()` |
 | `send_media`, `convert_media` | section 11 | one line + the attachment | `media_enabled()` |
 
-Wiring for L3: add the names to `ALL_TOOLS` (in this order, after the existing ones) and `EXTERNAL_TOOLS`; the guard's
-`CORE_TOOLS` gets all eight (`submit_plan`, `ask_user`, the four skill tools; media tools go to the EXPLORE group's
-neighbour: keep them in `CORE_TOOLS` too, they only write into the chat); `agent_tool_defs` filters each group by the
-env flag. Update the three counting tests when the daemon turns the flags on (they count what the daemon offers):
-`mlc-agent/tests/agent.rs:58` (fake env: flags false, no change), `mlc-daemon/tests/e2e.rs:247`, and
-`defs_are_stable` (`tool_defs(false)` equals `ALL_TOOLS`). Tool text from skills or scans uses the untrusted wrapper
+Tool text from skills or scans uses the untrusted wrapper
 of `web.rs`.
 
 ### 10.2 The untrusted wrapper
@@ -528,12 +518,12 @@ shows `Part::ContextInjected{summary: "Skills: a, b", tokens}`.
 5. Where it lands: chat loop: the tool layer pushes `Part::Attachment` (preceded by `Part::Text{caption}` when given)
    into the turn's message through the writer. Claude Code route: the daemon's `InvokeTool` handler (`handlers.rs`)
    sees attachments in the `ToolRun` and posts an `Author::Agent` message with the parts (`text_message` + push parts +
-   `MessageCreated`). At most 8 files per turn.
+   `MessageCreated`). At most 8 files per turn through these tools.
 
 ### 11.2 `convert_media {input, output, resize?, quality?, at_seconds?, max_seconds?}`
 
 `ConvertInput::validate` first (clean relative paths, no `-`, `:`, `@`, known output extension, `resize` shapes, ranges).
-Then the planner (package L2, `mlc-policy/src/media.rs`, pure: `plan(input_head, &ConvertInput, &MediaTools) -> Result<Vec<Cmd>, String>`):
+Then the planner (`mlc-policy/src/media.rs`, pure: `plan(input_head, &ConvertInput, &MediaTools) -> Result<Vec<Cmd>, String>`):
 
 * **Engine order** (`media::engine_order`, only installed engines): image to image: ImageMagick (`magick`), then `sips`
   when it can write the format (not webp), then ffmpeg. Video to image (a poster frame), audio and video: ffmpeg only.
@@ -567,11 +557,10 @@ Then the planner (package L2, `mlc-policy/src/media.rs`, pure: `plan(input_head,
 ### 11.3 Model output becomes attachments
 
 * **Catalog**: `ModelCaps.output_modalities` / `input_modalities` (filled by `CatalogModel::caps()`; unknown = empty =
-  text only). The catalog refresh keeps text-output rows only today; image-only and video models are not offered to
-  agents (tomorrow's work). `RawPrice` must grow the media price keys so "is it free" is computed over all of them
+  text only). The catalog refresh keeps text-output rows and models that make images; `docs/specs/gemini.md` and `docs/specs/providers.md` say which. "Is it free" is computed over all price keys
   (`image_output`, `audio_output`, `request`, `image`, per-second video SKUs): a model is free only if every present
   price is exactly zero.
-* **Request** (`mlc-providers/src/openrouter.rs build_body_with`): add `"modalities": ["text","image"]` (and `"audio"` with
+* **Request** (`mlc-providers/src/openrouter.rs build_body_with`): it adds `"modalities": ["text","image"]` (and `"audio"` with
   `"audio":{"voice":"alloy","format":"pcm16"}` and streaming) **only when** `wants_modality(output_modalities, kind)`.
   A text-only model answers 404 to `modalities`, so never send it otherwise, and never send non-text modalities when the
   model does not list `text` as an output (image-only models are served on `/images`, not chat; not in scope today).
@@ -612,7 +601,7 @@ Then the planner (package L2, `mlc-policy/src/media.rs`, pure: `plan(input_head,
   again cannot make every later message fail: after the provider refused the request itself (400, 413, 415, 422) twice
   in a row (once, for a model with tools, which can `read_file` it) the files so far are not sent again.
 * Image/audio **generation through dedicated endpoints** (`/images`, `/audio/speech`, `/videos`) and a `generate_media` tool are
-  not built today; the spike notes live in the scout summary of the owner's request.
+  not built.
 
 ## 12. Claude Code agents
 
@@ -623,9 +612,8 @@ Then the planner (package L2, `mlc-policy/src/media.rs`, pure: `plan(input_head,
 * `loaded_skills_prompt` is appended to `system_prompt_append` on **every** start and restart of the session
   (`external.rs ensure_session`). The session records the combined pins it started with; before each send, if the
   current pins differ, the session is shut down and the send restarts it with `--resume <session id>` and the new
-  appended prompt. **Not verified:** that `--append-system-prompt` is honored on `--resume`. L3 verifies that with the fake
-  claude tests and, if it is not honored, instead puts the skill block into the `<malachite-context>` of the first turn
-  after a change.
+  appended prompt. It is not known whether Claude honours `--append-system-prompt` together with `--resume`; so the changed
+  part also goes in front of the first message (`external.rs`, `Resumed`).
 * The approval notice (8.4) is the user message that triggers the restart.
 * Claude's own Bash runs under a seatbelt profile that allows network, so a network grant cannot be enforced on it.
   Skill scripts are therefore reachable for Claude Code agents only through `mcp__malachite__skill_run`
@@ -638,12 +626,12 @@ No unload exists. The owner gets "New agent without skills":
 * CLI `mlc skill fresh @agent` = `Request::SpawnAgent` with the agent's spec copied (provider, model, effort, tuning,
   soul), a new channel named `<name>-2`, no history, no shelf. `mlc skill fresh @agent --with-history` = `ForkRoom{room,
   only_agent: Some(agent), agents: true, through: None}` (history copied, agent copied, shelf not copied).
-* UI: a button in the Skills panel and in the agent's context menu (U3/U4) doing the same two requests.
+* UI: a button in the Skills panel and in the agent's context menu doing the same two requests.
 * `fork.rs` needs no change (it clones the spec and branch; the shelf is keyed by agent id). A test asserts the copy's
   shelf is empty and its `loaded_skills_prompt` is `None`.
 * `ClearRoom` and compaction never touch the shelf; `RemoveAgent` deletes it.
 
-## 14. Protocol surface (all in `mlc-protocol`, additive, `API_LEVEL` not bumped)
+## 14. Protocol surface (`mlc-protocol`)
 
 Requests (`rpc.rs`): `SkillList`, `SkillShow`, `SkillInstall{agent,source,subdir,load}`, `SkillLoad`, `SkillOverride`,
 `SkillRemove`, `SkillCommands`, `ListDecisions{category,agent,pending_only}`, `AnswerDecision{id,answer}`, `MediaTools`.
@@ -659,7 +647,7 @@ Other additive fields: `ModelCaps.input_modalities/output_modalities`, `ChatEven
 Agent-side: `AgentEnv` methods (all defaulted) `skills_enabled`, `decisions_enabled`, `media_enabled`, `skill_install`, `skill_list`,
 `skill_load`, `skill_run`, `submit_plan`, `ask_user`, `form_tier`, `loaded_skills_prompt`, `loaded_skills`, `peek_permission`,
 `send_media`, `convert_media`, `media_tools`, `store_media`; types `ToolReply`, `ReplyState`, `PermissionPeek`, `GeneratedMedia`.
-CLI (D2): `mlc skill ls|show|add|load|plan|override|rm|commands|fresh @agent …`, `mlc decision ls|approve|reject|answer`,
+CLI: `mlc skills ls|show|add|load|override|rm|commands|fresh`, `mlc decision plan|approve|deny|answer`,
 `mlc media tools`. Typed client helpers are in `mlc-client/src/skills.rs`.
 
 ## 15. UI
@@ -669,7 +657,7 @@ from the store by id and re-renders only when that id's revision moved). Every c
 decision id; buttons are `Button` kit components; text from agents and skills is sanitized (`attachment::sanitize`) and
 shown as plain text or `CodeBlock`, never as markdown links or HTML.
 
-### 15.1 Cards (U2; `mlc-ui-chat/src/chat/decisions.rs`, `parts.rs`, `model.rs`)
+### 15.1 Cards (`mlc-ui-chat/src/chat/decisions.rs`, `parts.rs`, `model.rs`)
 
 * **Plan card** (`DecisionKind::Plan`): header "Plan", goal, numbered steps with tool/file chips, a "Uses the network"
   chip. Buttons: **Approve**, **Edit** (the steps become editable text rows: add, remove, reorder; **Send edits**
@@ -693,7 +681,7 @@ shown as plain text or `CodeBlock`, never as markdown links or HTML.
   (`StoreState::room_needs_attention`) and the inbox widget count `pending_permissions + pending decisions`. A
   held agent is shown `Idle` with a "waiting for you" chip, never `Thinking`.
 
-### 15.2 Skills panel (U3; `mlc-ui-state/src/skills.rs`, `mlc-ui-app/src/app/skills.rs`)
+### 15.2 Skills panel (`mlc-ui-state/src/skills.rs`, `mlc-ui-app/src/app/skills.rs`)
 
 A dock widget kind `skills`, pinned per agent (`save_state {"agent": id}`), also reachable from the agent's context menu
 ("Skills…") and the Agents widget row. Header: the agent name, **Add skill** (a field taking a git URL, `owner/repo` or a
@@ -703,19 +691,16 @@ loaded, denied, blocked), risk badge, `findings` count, 12-char hash, origin (UR
 count. Actions per state: Scanned: **Load…** (`SkillLoad`); Blocked: **Inspect**, **Override…** (a modal that shows the
 findings and a field: "type <name> to override"; the button enables only on an exact match); Held: **Open card**;
 Loaded: commands list with copy-able `/skill:command`; any not loaded: **Remove**. A detail drawer (`SkillShow`):
-body, scan findings, files with sizes and the exec flag, plan, history. **Skeuomorphic shelf (optional styling, not a
-requirement of the harness-relayed request):** the owner's coordinator notes ask for the shelf to be drawn as a real shelf
-(wooden planks, skills as spines or boxes standing on them, loaded ones with a brass tag). Build the functional panel
-first; the shelf look is a theme layer over the same rows and must keep the keyboard and list behaviour.
+body, scan findings, files with sizes and the exec flag, plan, history. The default look is a shelf with books: `docs/specs/skills-shelf.md`.
 
-### 15.3 Composer (U2; `chat/composer/skills.rs` plus small edits in `composer.rs`)
+### 15.3 Composer (`chat/composer/skills.rs`)
 
 `Suggestions::SkillCommand{start,end,query,items}` after the `/` command branch yields nothing; items from
 `SkillCommands` cached per agent and refreshed on `SkillsChanged`; fuzzy on `skill:command`; each row shows
 `/skill:command`, args hint, description; accepting inserts `/skill:command ` (`insert_completion`). Sending follows
 9.2 (nothing special client-side: the text is a normal message). Chips for attachments are unchanged.
 
-### 15.4 Rich files in chat (U1; `chat/attachments.rs`, `attachment.rs`, `chat/media.rs`, `chat/lightbox.rs`, kit files)
+### 15.4 Rich files in chat (`chat/attachments.rs`, `attachment.rs`, `chat/media.rs`, `chat/lightbox.rs`, kit files)
 
 Everything classifies with `mlc_protocol::media::classify(mime, name)` (never trust `AttachmentKind` alone: audio and
 video are `Binary`). All previews read through the existing `ReadAttachment` path and decode bytes themselves
@@ -724,7 +709,7 @@ video are `Binary`). All previews read through the existing `ReadAttachment` pat
 | class | in the row | actions |
 | --- | --- | --- |
 | Image | thumbnail (decoded at most 1280 px on the long side; the full image only for the lightbox), click opens the **lightbox** (full window, dark scrim, fit/100%, `Esc` closes, arrows step through images of the room, pinch/scroll zoom, drag pan, shows name, size, mime) | Open, Reveal, Save, Copy image |
-| Audio | player bar: play/pause, a seek bar (click to seek), elapsed/total, name; one plays at a time; play starts `afplay` as a tagged, own-group, reported process (copy `mlc-ui-app/src/app/terminal/runner.rs`) from `mlc-ui-app`, injected into the chat as a callback so `mlc-ui-chat` has no process code; until that callback exists the bar shows Open only | Open, Reveal, Save |
+| Audio | player bar: play/pause, a bar that shows the position (`afplay` cannot start in the middle, so it cannot be moved), elapsed/total, name; one plays at a time; play starts `afplay` as a tagged, own-group, reported process from `mlc-ui-app`, injected into the chat as a callback so `mlc-ui-chat` has no process code; until that callback exists the bar shows Open only | Open, Reveal, Save |
 | Video | poster card (a frame produced by the daemon: `ffmpeg -ss 1 -frames:v 1`, falling back to a film glyph) with duration, resolution, size | Open (system player via `cx.open_with_system`), Reveal, Save |
 | PDF | a card with page count when cheap to know and the first-page poster (`qlmanage -t`, daemon side, cached) | Open, Reveal, Save |
 | Markdown | rendered with `MarkdownDoc` (first 256 KiB), collapsed past 40 lines | Copy, Save |
@@ -739,134 +724,19 @@ and failed loads show "Could not open this file" with Retry. A message with many
 grid of cards. Perf: images are decoded once per id and cached with a byte budget (drop thumbnails of rows far from the
 viewport, drop all on room change); decode runs on `background_spawn`; `ensure_attachment` stays idempotent.
 
-### 15.5 Responsiveness work in the transcript (U1 for the attachment path, U2 for the rest; independent, ordered by value)
+## 18. Tests
 
-1. Cache parsed markdown per text part by (message id, part index): re-parse only the tail block while streaming.
-2. `message_raw_text` is computed lazily on copy, not on every render.
-3. `build_rows` and trajectory extraction skip work when only the last text part grew.
-These are optimisations with tests that the rows are unchanged; do them after the features work.
+| What | Where |
+|---|---|
+| States, URL rules, plans and forms, media types | `crates/mlc-protocol` (unit) |
+| Frontmatter, commands, copy limits, pin, every rule of the scan | `crates/mlc-skills` (unit) |
+| Shell findings, converter command lines | `crates/mlc-policy` (unit) |
+| Install, load, hold, grants, restart, commands | `crates/mlc-daemon/tests/{skills_e2e,skills_hold}.rs`, `src/skills/tests.rs` |
+| Send, convert, pictures from models | `crates/mlc-daemon/tests/{media_e2e,media_out}.rs` |
+| Cards, panel, shelf | `crates/mlc-ui-chat`, `crates/mlc-ui-app`, `crates/mlc-ui-kit/tests/shelf.rs` |
 
-## 16. Packages
+## 19. What is missing, and not checked
 
-| pkg | crate and files (owns) | builds | depends on |
-| --- | --- | --- | --- |
-| **L1** | `mlc-skills` (all) | frontmatter parser (subset), name/command validation, derived commands, shelf layout helpers, tree copy with limits and the pin, the text-rule scanner and `ShellAnalyzer` hook, loaded-skills prompt formatting, the quoting function for `skill_run` command lines | `mlc-protocol` only |
-| **L2** | `mlc-policy`: new `skill_scan.rs` (public `scan_shell(text) -> Vec<SkillFinding>` using `parse_full`, `is_hard_locked`, `is_secret_path`, secret dirs), new `media.rs` (the convert planner of 11.2: `plan`, the magick policy.xml text, the ffmpeg/sips/magick argv builders), `lib.rs` exports | `mlc-protocol` |
-| **L3** | `mlc-agent`: `tools.rs` (+ new `tools/skills.rs`, `tools/media.rs`, `tools/plan.rs`), `guard.rs`, `chat.rs`, `external.rs`, `inject.rs`, `prompt.rs`, `preset.rs`, `prompts/*`, `skill_names.rs` | tool defs and arms, the untrusted wrapper, `Outcome::Waiting`, peek in `authorize()`, Media handling, the skills prompt injection, Claude Code restart on pin change, the `Skill`/`SlashCommand` disallow, `PromptOptions` fields | contracts |
-| **L4** | `mlc-providers` (`catalog.rs`, `openrouter.rs`, `compat.rs`, `sse.rs`), `mlc-llm` (additive only) | `RawPrice`/`endpoints` fields and `is_free`, `modalities` gating, image and audio capture to `ChatEvent::Media`, pcm16 to WAV, SSE line limits | contracts |
-| **D1a** | `mlc-daemon`: new `skills.rs` (+ `skills/` files), `core.rs` (gate), `authorize.rs`, `handlers.rs` (one arm), `env.rs` (DaemonEnv methods), `agents.rs` (`forget_agent`), `lib.rs` (one `mod skills;` line, start-up delivery), `config.rs` (`skills_dir`), `routing.rs` (`post_human` expansion and memo clearing) | the install flow and clone, the state machine and records, decisions, grants, the permission gate, delivery, tamper checks, `loaded_skills_prompt`, `skill_run` execution | L1, L2 (scan_shell), L3 for the tool surface |
-| **D1b** | `mlc-daemon`: new `media.rs`, `attachments.rs` (additive), `env.rs` (media methods only), `handlers.rs` (`InvokeTool` posts attachments) | `send_media`, `convert_media` execution, `media_tools` detection and cache, `store_media`, the poster/thumbnail job | L2 (planner) |
-| **D2** | `mlc-cli`: new `skills.rs`, `cli.rs`/`commands.rs`/`lib.rs` lines, `format.rs` (`Part::Decision`); `mlc-daemon/tests/skills_e2e.rs`, `tests/media_e2e.rs` | the commands of section 14 and end-to-end tests | D1a, D1b |
-| **U1** | `mlc-ui-chat`: `chat/attachments.rs`, `attachment.rs`, `chat/media.rs`, `chat/lightbox.rs`, `tests/media.rs`; `mlc-ui-kit` new files `lightbox.rs`, `media_card.rs`, `audio_bar.rs` + their `lib.rs` lines | section 15.4 | contracts |
-| **U2** | `mlc-ui-chat`: `chat/decisions.rs`, `chat/composer/skills.rs`, edits in `composer.rs`, `chat.rs`, `chat/transcript.rs`, `parts.rs`, `model.rs`, `tests/decisions.rs`; `mlc-ui-kit` new `radio.rs`, `risk_badge.rs` | 15.1, 15.3, 15.5 | contracts |
-| **U3** | `mlc-ui-state`: new `skills.rs`, `state.rs` (the two Event arms), `store.rs` actions; `mlc-ui-app`: new `app/skills.rs`, `APP_KINDS` row, `chrome.rs` menu entry, `status.rs` counter; `mlc-ui-nav` agents row button | 15.2 and the badge, the store slices (`skills_for(agent)`, `decisions`, pending counts, revisions) | contracts |
-| **U4** | `mlc-ui-state`: `mock.rs` arms, new `mock/skills.rs`, `mock/seed*.rs`; `mlc-ui-app/tests`; `mlc-ui-kdl` if a widget kind list needs it | `--mock` data: a shelf with every state, a plan, a form, a grant card, an image, a WAV, a CSV, a JSON, a PDF, an archive; trigger words ("skill", "plan", "image") in `turn_body` | U3 store API |
-
-Shared-file rules: `mlc-ui-chat/src/chat.rs` is **U2's** (U1 stays inside `chat/attachments.rs`, `chat/media.rs`,
-`chat/lightbox.rs`: the lightbox is drawn by the attachment row itself as a `deferred` window-anchored overlay, like
-`popover()` in `composer.rs`, so U1 never edits `chat.rs`). `mlc-daemon/src/handlers.rs` and `lib.rs` take one arm /
-one line per package. `mlc-agent/src/env.rs` and `mlc-protocol` are the architect's: additive edits only.
-
-## 17. Integration notes (file pointers, verified against the tree on 2026-12-19)
-
-**L3**
-* `tools.rs`: `ALL_TOOLS` and `EXTERNAL_TOOLS` (name lists, stable order), `tool_defs(for_external)`, `agent_tool_defs(env, ext)`
-  gates by env methods (copy `spawn_enabled()` and `web_offered()`), `run_tool` is one big `match`, with a final
-  `other if X::TOOLS.contains(&other)` arm per module; helpers `ok()`, `err()`, `s_arg`, `opt_s`, `truncate`
-  (`MAX_TOOL_OUTPUT` 30000). Pattern modules: `tools/spawn.rs`, `tools/web.rs` (the untrusted wrapper is in `web.rs`).
-  A `ToolRun` gets `attachments: Vec<Attachment>` (the chat loop pushes them; `InvokeTool` returns them to the daemon).
-* `guard.rs`: `CORE_TOOLS` (line 19), `tools_for` (126) drops ALL_TOOLS names not in a group for Moderate/High;
-  `before_call` returns Allow at once for Basic; `after_call` early-returns for Basic: put the blocked-result counter
-  before that return. Test `core_tools_survive_every_preset`.
-* `chat.rs`: the tool loop runs calls in order; the permission wait is raced against cancel; `authorize()` in `tools.rs`
-  builds `new_permission_request` and pushes `Part::Permission`: insert `peek_permission` before the push. The
-  `ChatEvent::Media` arm currently has a TODO stub. `PromptOptions` is built as a literal at `chat.rs:134` and
-  `external.rs:58`: add fields with `..Default::default()`.
-* `inject.rs`: `SpecTexts` (Copy+Default; literals at `chat.rs:163` and in `inject.rs` tests) and `Key` take `skills`.
-* `external.rs`: `ensure_session` builds `append`; the `AgentEvent::ToolResult` arm is where blocked results are counted.
-* Existing tests that count tools: `tests/agent.rs:58`, `defs_are_stable`, `mlc-daemon/tests/e2e.rs:247`.
-* Not wrong in the scout notes, but note: `mask_old_tool_results` (`compaction.rs:78`) turns old tool output into stubs,
-  which is why skill text must live in the system prompt and why `HELD:` results are short.
-
-**L2**: `classify.rs` has the private `classify(&SimpleCommand,&[String]) -> Class`, `pub fn is_hard_locked(name)` (line
-21), `is_secret_path` / `secret_dirs`, and `parse_full` (`Parsed.commands`: `name()`, `args()`, `opaque`). `Class` is
-`pub(crate)`: expose findings, not `Class`. `git clone` is `Class::Dev`. `magick` and `convert` Ask, `sips` and
-`ffmpeg` are dev tools (DECISIONS 404): the media planner never goes through `check_command`.
-
-**D1a**
-* `core.rs:413 request_permission`, `427 resolve_permission`, `503 expire_permission`, `534 PendingGuard`: the gate (7.2).
-  `Core::new` (core.rs:119) lists fields explicitly: add `skills: crate::skills::State` (with `Default`).
-* `authorize.rs`: `classify` (line 59) allows `mcp__malachite__X` only if X is in `EXTERNAL_TOOLS` or the coordinator list;
-  `authorize_tool` (146) calls `core.request_permission(req).await` (about line 182).
-* `env.rs`: `impl AgentEnv for DaemonEnv`; one-line delegates like `crate::module::fn(&self.core, ctx, …)`;
-  `ExecRequest` for the sandbox is `mlc_policy::ExecRequest{allow_network, sandboxed, extra_write_paths, env, …}` built around line
-  180 to 205; `workdir` must be absolute, not `/` and not `$HOME` (`is_safe_writable_root`, sandbox.rs).
-* `lib.rs:106` denies every pending permission at start; decisions and shelves are not touched by it. `agents.rs:547 forget_agent`.
-* Message delivery: copy `compaction.rs:79` / `merges.rs:290` (text_message + `Event::MessageCreated` +
-  `handle.send(UserMessage{System})`). Offline: `core.can_take`, `deliver_existing` (`routing.rs`), `agent_on` (`lifecycle.rs`).
-* Long work (clone, scan, convert) via `crate::handlers::detached(async move …)` and `core::blocking`.
-* Settings API: `store.get_setting/set_setting/delete_setting`; settings values are JSON. Not a schema change.
-* `fork.rs:214` clones the spec; nothing to change. Do not put anything skill-related in `AgentSpec` or `tuning`.
-* `post_human` (`routing.rs:173`) is the single entry for human text: expand `/skill:command`, clear deny memos for that agent.
-
-**D1b**: `attachments.rs` (`add(dir, AttachmentSource, max)`, `max_bytes`, `core.is_secret`); `Core::publish` persists
-`MessageCreated`; `text_message` in `agents.rs`.
-
-**U1/U2/U3/U4**: facts in section 15 and the scout notes of the UI crate: `part_row` and `part_version` in
-`mlc-ui-chat/src/model.rs` match `Part` exhaustively (a stub `Part::Decision => None` is there now: U2 replaces it
-with a `PartRow::Decision`), `render_part` in `chat/transcript.rs` has a `_ => div()` fallback, `render_merges`
-(`chat.rs`) is the pattern for cards above the composer, `StoreState::apply` (`state.rs`) has the two new Event arms as
-no-ops, `mock.rs handle` has stub arms for the new requests, `kit::Modal` is a fixed 640x512 card (not a lightbox),
-the dock only keeps each pane's active tab live (card state belongs in the store), GPUI has no audio or video.
-
-## 18. Tests (what protects real risk)
-
-* **mlc-protocol** (done): state machine has no exit from Loaded, auto-approve rule, grants only narrow, git URL
-  rejection table, source parsing, `/skill:command` parsing, arg splitting without expansion, hold text prefixes and
-  owner-denial rule, plan and form validation limits by tier, answer checking, media classification, sniffing, engine
-  order, convert validation table, WAV wrapper.
-* **L1**: frontmatter subset (good, folded scalars, errors with line numbers, rejected YAML features); name/dir mismatch;
-  derived commands (collisions, comments, usage hint, 24 cap); copy limits (each limit over by one byte), symlink not
-  copied, `.git` skipped, hash stable across copies and changes with one byte or one exec bit; a fixture per scanner rule id
-  (positive and a near-miss negative: `rm build/` vs `rm -rf ~`, `curl x | sh` vs `curl -o x`), unicode rules, scan
-  never reads over 1 MiB; prompt formatting stays under the caps; the quoting function against `'`, `$()`, newline.
-* **L2**: `scan_shell` over the policy's own hard-lock list (every entry produces `shell.hard-locked`), pipes, `eval`,
-  secret paths; planner: argv of each engine for each good case; every forbidden token of 11.2 (`msl:`, `@x`, `url:`, `-write`, `..`,
-  http protocols, text-named-png) is refused; missing engines degrade in the documented order.
-* **L3**: a fake env with all flags on: tool defs appear only when enabled; counts per preset; schema validation errors are
-  the corrective texts; a blocked result does not count as a failed tool; 4 blocked results end the turn with
-  `Outcome::Waiting` in Basic and Moderate; a `Denied` peek answers without pushing a `Part::Permission`; a `Pending` peek
-  pushes none; the untrusted wrapper escapes its closing tag; the skills block is in the system prompt and the
-  cache key changes only when the pins change; `ChatEvent::Media` becomes a `Part::Attachment` and is not in the turns;
-  prompt token budgets. Claude Code: the restart on pin change with the fake claude binary; `Skill` is disallowed.
-* **L4**: mapper tests with scripted SSE: image in `delta.images`, in `message.images`, string `image_url`, bad base64, over-size,
-  more than 8, truncated stream, audio chunks to one WAV, usage chunk after media, a text-only model gets no `modalities`,
-  a model listing image gets `["text","image"]`; `is_free` with a zero prompt/completion but non-zero `image_output`.
-* **D1a** (unit, `Arc<Core>` fixtures; e2e in D2): gate: two identical requests make one card and one event, both
-  waiters get the resolution; an owner denial is answered instantly the second time without an event; a `cancelled:` denial is not
-  remembered; the 3rd repeat posts the waiting notice and cancels; memo cleared by a human message; the same on
-  `AuthorizeTool`; shelf: install of a good, a caution and a harmful fixture (the harmful one is Blocked and
-  `SkillLoad` is `Conflict`), override needs the exact name, plan flow harmless-auto-load vs card, `Held` survives
-  `Daemon::shutdown` + `start` with the same data dir and the card is answerable afterwards, approval delivered to an
-  offline agent on `agent_on`, `Loaded` cannot be removed or replaced, tamper detection after a byte is changed
-  on disk, `skill_run` refuses held/proposed/blocked skills with `HELD:` / error / `DENIED:`, runs with network off
-  unless granted (assert the exec request), `forget_agent` removes keys and files, a fork has no shelf.
-* **D1b**: `send_media` refuses `../x`, a symlink out of the workdir, a secret path, a directory, an oversize file;
-  mime is sniffed not trusted; `convert_media` with only sips present converts png to jpg and says so; with
-  nothing present the message lists what exists; output outside the workdir refused. Use the real `sips`/ffmpeg only
-  when present (skip otherwise).
-* **D2**: e2e with `custom:scripted` backends: the owner's prompt flow (install from a local git repo fixture served by
-  `file://` is **not** allowed by the URL rules, so the e2e installs from a working-copy folder and tests the clone
-  function with an injected command runner), plan card approve/edit/reject, form answers, hold + restart, Claude route
-  dedupe through `AuthorizeTool`, CLI output snapshots.
-* **UI**: pure view-model tests (risk badge words, grant switches produce a narrowed `SkillGrants`, form Send enablement
-  equals `check_answers`, media class to card); `VisualTestContext` selectors for each card and the lightbox open/close;
-  offscreen renders by the owner of each package (scratch crate outside the repo).
-
-## 19. Not done today / unverified
-
-Capabilities chips and resolver; the Guided form tier; the plan-first gate on spawning children; `generate_media` through
-`/images`, `/videos` and `/audio/speech` (paid models, live checks owed tomorrow: one cheap image model chat stream to settle whether
-images arrive in stream deltas); video output; `--append-system-prompt` on `--resume` (L3 verifies); whether the sandbox
-profile can read under the data dir for `skill_run` (D1a verifies); `sips` webp output (it cannot write it, assumed from its
-documentation, not tested); ImageMagick behaviour (not installed here: the planner is tested on argv only).
+* No forms built by Malachite for small models; no `generate_media` through `/images`, `/videos` and `/audio/speech`; no video from a model.
+* ImageMagick has never been run here: only its command line is tested. `sips` cannot write webp.
+* Network of Claude Code's own Bash cannot be limited per skill (§12).

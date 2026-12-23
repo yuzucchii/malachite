@@ -1,13 +1,12 @@
 # Scroll arbitration: one wheel event moves one scroll container
 
-Status: **implemented in the leaf crate `mlc-ui-scroll`** (`crates/mlc-ui-scroll/src`), which the kit re-exports (§3.0),
-tests in `crates/mlc-ui-scroll/tests/scroll.rs` plus the unit tests of `src/latch.rs`. This document describes what the
-code does. Call sites are migrated separately (§7); until they are, every container that still uses GPUI's own overflow
-is unarbitrated (§9). Where it says MUST, a test exists (§11).
+**Built and in use:** `crates/mlc-ui-scroll`, which the kit re-exports (§3.0). Every scroll container of the kit, the dock, the chat, the
+sidebar, the app and the KDL widgets uses it, and one test per crate keeps it that way (§7).
 
-The owner's report: *"when you have a scrollable inside another scrollable the harness completely breaks"*, and
-*"these GPUI problems repeat across my projects, the AI makes the same mistakes over and over"*. So this is not a patch
-for one screen: it is one primitive, one rule that is easy to follow and hard to break, a lint, and this document.
+**Missing:** §9. `LATCH_GAP` has not been tuned on a real trackpad (§3.3).
+
+Without it, one turn of the wheel over a scroll area inside another one moves both. Where this document says MUST, a test exists (§11). The code
+cites the section numbers.
 
 **The rule:** never write `overflow_y_scroll()`, `overflow_x_scroll()` or `overflow_scroll()`, and never put a bare
 `uniform_list` or `list` on screen. Make scroll containers with `ScrollExt::scroll_y/scroll_x/scroll_xy` and guard the
@@ -24,7 +23,7 @@ All of this was read in `gpui/crates/gpui/src` and reproduced with `crates/mlc-u
 | 2 | `gpui::list` does the same. A comment there says children "can stop propagation to prevent the list from scrolling"; nothing in GPUI does. | `elements/list.rs` `paint` |
 | 3 | Listeners run in registration (paint) order in the capture phase and in **reverse** order in the bubble phase, and dispatch stops at the first `stop_propagation`. A child is registered after its parent, so it hears the event first. | `window.rs` `dispatch_mouse_event` |
 | 4 | Within one element the `on_scroll` handlers register before the built-in scroll listener, so they run after it. | `interactivity.rs` `paint`: `paint_mouse_listeners` then `paint_scroll_listener` |
-| 5 | `overflow_x_scroll()` / `overflow_y_scroll()` do **not** set `restrict_scroll_to_axis` (the first brief said they did; they do not). Without it a vertical wheel over an X-only box pans the box, and a horizontal swipe over a Y-only box scrolls it. GPUI's own test `scroll_routes_input_to_enabled_axes` pins this. | `interactivity.rs` ~1560, tests ~5900 |
+| 5 | `overflow_x_scroll()` / `overflow_y_scroll()` do **not** set `restrict_scroll_to_axis` (one could think they do; they do not). Without it a vertical wheel over an X-only box pans the box, and a horizontal swipe over a Y-only box scrolls it. GPUI's own test `scroll_routes_input_to_enabled_axes` pins this. | `interactivity.rs` ~1560, tests ~5900 |
 | 6 | Without a `ScrollHandle` the offset lives in private element state: nothing outside can read it, so "did it move" cannot be asked. A handle created in `render` is a new handle every frame and resets the scroller to the top whenever its view re-renders. | `interactivity.rs` `request_layout` |
 | 7 | `scroll_to_item` & co. act only on axes whose style overflow is `Scroll`, and the handle's children are the scroller's direct children. | `ScrollHandle::scroll_to_active_item`, `Div::prepaint` |
 | 8 | macOS: a trackpad gesture is `Started`, `Moved`..., `Ended`, then the momentum arrives as plain `Moved` events **after** `Ended`. A notched wheel is `Moved` all the time, with line deltas. `ScrollEvent::position` is the pointer. There is no timestamp. | `gpui_platform_macos/src/events.rs` |
@@ -141,8 +140,7 @@ An owner is alive while `now - last < LATCH_GAP`; every decision starts by dropp
 and no other way for a latch to survive. **Invariant: a latch never outlives `LATCH_GAP` of silence.** Only the
 owner's own events renew it: a refusal does not.
 
-`LATCH_GAP = 180 ms` (typical figures; the apps could not be run on a real trackpad in this environment, so this is the
-constant to tune first if scrolling feels wrong):
+`LATCH_GAP = 180 ms` (typical figures, not measured on a real trackpad: the constant to tune first if scrolling feels wrong):
 
 * a gesture's events are far closer together (trackpad and momentum: one per display frame, 8-17 ms; a free-spinning
   wheel: 5-30 ms; macOS starts the momentum within tens of ms of the finger lifting). 180 ms is more than ten display
@@ -189,7 +187,7 @@ containers and follow the same rule, or a sideways swipe over the chat or the si
 
 ### 3.6 Alternatives considered
 
-* **Track the pointer and pick the scroller by hierarchy** (the owner's idea). GPUI already hit-tests the hierarchy
+* **Track the pointer and pick the scroller by hierarchy** . GPUI already hit-tests the hierarchy
   (`should_handle_scroll`); the missing piece is "stop after the first". Registration order *is* the hierarchy: the
   innermost listener runs first, so the guard needs no registry of scrollers and no coordinates.
 * **`on_scroll` handlers that call `stop_propagation`.** They run after the built-in listener but have no capture
@@ -197,20 +195,20 @@ containers and follow the same rule, or a sideways swipe over the chat or the si
   delta moved anything.
 * **Predicting whether the container will move** (replicating GPUI's delta math). Fragile: axis lock, concurrent
   scroll, clamping to hundredths, list anchors. Measuring is exact and short.
-* **A `Stateful<Div>` extension (`.id("x")....scroll_y()`).** What the first brief asked for. Rejected for one reason:
+* **A `Stateful<Div>` extension (`.id("x")....scroll_y()`).** Not taken for one reason:
   a `.track_scroll(&h)` applied to the `Stateful<Div>` *before* the extension is replaced by the area's own handle
-  without any sign, and about half of the existing call sites have `track_scroll` before `overflow_*_scroll`. From a
+  without any sign, and many call sites had `track_scroll` before `overflow_*_scroll`. From a
   plain `Div` the trap cannot exist, and every site that has to change fails to compile.
 
 ### 3.7 Which way a gesture goes
 
 A hand is not a ruler. A flick down often starts with a pixel to the side and has more of them in it. What one such event
-says must not decide who gets the gesture, and at first it did, twice:
+says must not decide who gets the gesture. Two ways it could:
 
-* the latch did not know axes: a dock that panned by that first pixel owned the gesture and refused the list the rest of the
-  flick was meant for; a wide code block in a page swallowed the page's scroll the same way;
+* a latch that does not know axes: a dock that pans by that first pixel owns the gesture and refuses the list the rest of the
+  flick is meant for; a wide code block in a page swallows the page's scroll the same way;
 * `restrict_scroll_to_axis` (GPUI's own filter, `OngoingScroll`) lets the first event of a gesture choose the axis until one
-  of 6 px or more disagrees: a slow scroll that started with a pixel to the side moved nothing, in a single list as well.
+  of 6 px or more disagrees: a slow scroll that starts with a pixel to the side moves nothing, in a single list as well.
 
 So a gesture has one axis, for all containers of the window: that of the way it travelled lately (`Travel`). Small events
 decide together: the axis is that of their sum, each older one counting 3/4 of the next (about four count), from nothing
@@ -257,7 +255,7 @@ pub fn keep_top_row(&UniformListScrollHandle, rows: usize, place: impl FnOnce(us
 `with_width_from_item`, `y_flipped`; `ScrollGuard<List>` forwards `with_sizing_behavior`; both forward `Styled` (and
 `InteractiveElement` where the list has it). Debug builds `debug_assert!` that a guarded element has an identity.
 
-## 5. Recipes (before, after)
+## 5. Recipes (plain GPUI, then ours)
 
 **A `div` scroller without a handle**
 
@@ -376,11 +374,9 @@ Order rules: `Div`-only methods (`on_children_prepainted`, `image_cache`, `with_
 
 ## 7. Migration and enforcement
 
-The kit is migrated: code blocks, markdown tables, the modal body, menus, the select list, item collections, the shelf and
-the multi-line text input. The call sites of `overflow_*_scroll`, `uniform_list` and `list` in the dock and the other UI
-crates are migrated with §5, crate by crate. Two guards keep it that way:
+No crate of Malachite's UI uses GPUI's own scrolling directly. Two guards, the first one on:
 
-* **a source scan**, one test per crate, added as soon as the crate is clean. It needs the feature `test-support` as a
+* **a source scan**, one test per crate (kit, workspace, nav, chat, system, kdl, app). It needs the feature `test-support` as a
   dev-dependency (of `mlc-ui-kit`, or of `mlc-ui-scroll` for the dock):
 
   ```rust
@@ -393,10 +389,9 @@ crates are migrated with §5, crate by crate. Two guards keep it that way:
 
   It reads `src/` and `examples/` and reports the three `overflow_*_scroll` methods, `Overflow::Scroll` set by hand, and
   every `uniform_list(..)` or `list(..)` without a `.guard_scroll(..)` in its **own** chain: a guarded list in a row does
-  not speak for the list around it. Comments and string literals are skipped. For a crate that is not migrated yet the
-  message is its to-do list (`lint::raw_scrollers(dir)` returns it). A site that has to stay raw says why at the end of
+  not speak for the list around it. Comments and string literals are skipped. `lint::raw_scrollers(dir)` returns what it finds. A site that has to stay raw says why at the end of
   its line: `// scroll-lint: allow(<reason>)`. The kit has no such site.
-* **clippy**, verified on a probe crate against this GPUI: a root `clippy.toml`
+* **clippy**, not switched on; it works with this GPUI: a root `clippy.toml`
 
   ```toml
   disallowed-methods = [
@@ -408,8 +403,7 @@ crates are migrated with §5, crate by crate. Two guards keep it that way:
 
   flags every call (`use of a disallowed method ...`); make it an error with `[workspace.lints.clippy]
   disallowed_methods = "deny"` plus `[lints] workspace = true` in each crate, or `cargo clippy -- -D
-  clippy::disallowed_methods` in CI. It says so while the code is written, but it cannot see a bare list. Not switched on:
-  it would flag every call site that is not migrated yet. The scroll crate and its tests never call these methods (it sets
+  clippy::disallowed_methods` in CI. It says so while the code is written, but it cannot see a bare list.  The scroll crate and its tests never call these methods (it sets
   the style through `Styled::style()`, and the controls in `tests/scroll.rs` and `tests/scroll_baseline.rs` that need plain
   GPUI scrolling do the same), so nothing in it needs an exemption.
 
@@ -434,8 +428,7 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
 
 * **A container that is not wrapped is not arbitrated.** A wrapped *inner* one protects an unwrapped outer one (the
   outer one is not moved: `a_wrapped_inner_scroller_already_protects_an_unwrapped_outer_one`), but an unwrapped inner
-  one inside a wrapped outer one still scrolls both (`an_unwrapped_inner_scroller_is_not_arbitrated...`). Migrate
-  inside-out if it has to be gradual.
+  one inside a wrapped outer one still scrolls both (`an_unwrapped_inner_scroller_is_not_arbitrated...`).
 * A pointer that moves onto another scroller in the middle of a gesture hands the gesture over to it (the latch
   follows the pointer, §3.3). macOS delivers momentum events at the *current* pointer position, so the momentum of a
   flick follows a pointer that moved. A pointer that drifts by less than `POINTER_SLACK` between two events does not
@@ -460,10 +453,9 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
   struct (`track_scroll`) when the position must survive that.
 * A scroller of a kind that is none of the above must be given a `ScrollProbe::custom`; the guard cannot see inside it.
 
-## 10. Decisions and deviations
+## 10. Choices
 
-1. **`overflow_*_scroll` does not restrict to an axis in this GPUI** (the brief said it does). `scroll_x`/`scroll_y` set
-   `restrict_scroll_to_axis` at first; now the guard sees to it (11).
+1. **`overflow_*_scroll` does not restrict to an axis in this GPUI**. The guard sees to it (11).
 2. **The extension is on `Div` and takes the id**, not on `Stateful<Div>` (§3.6, the silent `track_scroll` trap).
 3. **Position probes:** `ListState::scroll_px_offset_for_scrollbar()` (not `logical_scroll_top()`): one pixel position
    that reads the same for a list pinned to the end and one anchored at the end, so a change of representation is
@@ -476,13 +468,13 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
    that slid under a parked pointer took the rest of the flick (`an_occluding_scroller_keeps_its_gesture_...`, red
    before the change).
 7. **`LATCH_GAP` is 180 ms** (§3.3) and `Duration`-typed so tests move it with the virtual clock.
-8. **The owner keeps the gesture against a parked pointer** (the `Refuse` verdict, §3.3). The brief's rule, "the
-   innermost container that moves wins", lets a box that slides under the pointer during a flick steal the rest of
+8. **The owner keeps the gesture against a parked pointer** (the `Refuse` verdict, §3.3). "The
+   innermost container that moves wins" alone lets a box that slides under the pointer during a flick steal the rest of
    the flick (found by `content_that_passes_under_a_parked_pointer_does_not_steal_the_gesture`, red before the
    change): the page would stall on every code block. Browsers avoid it by latching to the first target; GPUI gives
    no way to keep an inner container's listener out of the event, so the guard undoes its move instead, and only
    once the owner has taken the event (a first version undid it at once and lost events when the owner had left).
-9. **A leaf crate of its own** (§3.0), moved out of the kit. The dock has the outermost scroller, so it needs the same
+9. **A leaf crate of its own** (§3.0). The dock has the outermost scroller, so it needs the same
    guard and the same latch, and it may not depend on the kit. The alternatives were to put it into `mlc-ui-theme` (which
    is colors, fonts and icons) or to let the dock depend on the kit.
 10. **Lists take vertical input only** (§3.5). Plain GPUI scrolls a `uniform_list` down for a swipe to the side and moves a
@@ -492,17 +484,17 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
 
 ## 11. Tests
 
-Pure (`src/latch.rs`, 15): every row of the §3.3 table, the gap boundary (`GAP - 1 ms` alive, `GAP` dead), the
+Pure (`src/latch.rs`): every row of the §3.3 table, the gap boundary (`GAP - 1 ms` alive, `GAP` dead), the
 phases (`Started`/`Cancelled` release, `Ended`/`Moved` do not), a clock that steps back, refusal with a parked pointer
 and its slack boundary, and two property tests over random event streams
 (`no_latch_survives_a_silence_of_latch_gap`: 400 runs of 600 events with random pauses, jitter and jumps of the pointer
 against a naive history model, asserting every verdict and that no latch outlives `LATCH_GAP`;
 `a_latch_is_dead_after_the_gap_whatever_happened_before`).
 
-The source scan (`src/lint.rs`, 6): what it reports and what it leaves alone, a guarded list in a row of an unguarded one,
+The source scan (`src/lint.rs`): what it reports and what it leaves alone, a guarded list in a row of an unguarded one,
 comments and literals, the allow marker, and a run over this crate.
 
-Through GPUI's input path (`tests/scroll.rs`, 61): nested vertical (inner moves, outer does not), the end of the inner
+Through GPUI's input path (`tests/scroll.rs`): nested vertical (inner moves, outer does not), the end of the inner
 chains (down and up), content that fits, wheel notches, X-only with a vertical wheel and with horizontal input,
 diagonal events, `wheel_pans`, both axes, inert `scroll_axes`, three levels, siblings, the latch (swallow at the
 limit, renewal by a long tail, the gap boundary, `Started`, `Ended` plus momentum, `Cancelled`, pointer elsewhere, a
@@ -518,45 +510,15 @@ list that scrolls both ways keeps its swipe), a custom probe, layout neutrality 
 latches, and a randomized run that asserts after any sequence plus one gap of silence the outer container scrolls. The
 guard with the kit's `ListScrollbar` is tested in the kit (`src/scrollbar.rs`).
 
-Which way a gesture goes (`tests/direction.rs`, 6, with real pauses between the events): a slow and a fast scroll down that
+Which way a gesture goes (`tests/direction.rs`, with real pauses between the events): a slow and a fast scroll down that
 start with a pixel to the side, over a single list, over a list in a dock that pans, over a code block in a page and in a
 transcript; a sideways pan that starts downwards; a flick with tilted events never moves the dock; a turn in the middle.
 
-Rows that change (`tests/keep.rs`, 4): the fewest splices, the row in view stays whatever comes and goes above and below
+Rows that change (`tests/keep.rs`): the fewest splices, the row in view stays whatever comes and goes above and below
 it, the next one holds the place when it goes itself, and a list at its top. Each list has its own test on the real view: the
 chat (`chat/scroll_tests.rs`), the trajectory, the history and its branches (`diff/scroll_tests.rs`), the agents (`mlc-ui-nav/tests/scroll.rs`),
 the file preview (`explorer/tests.rs`) and an open `Select` (`form.rs`).
 
-Mutation check (each edit applied alone, the file restored byte for byte afterwards; failing tests, unit plus
-integration). It was run while the module was still part of the kit; the move into this crate changed doc comments only.
-To repeat it: `cargo test -p mlc-ui-scroll --no-fail-fast --lib --test scroll`.
-
-| edit | failing tests |
-|---|---|
-| the guard neither consumes nor restores (no arbitration at all) | 32 |
-| a probe that never sees a move | 32 |
-| only `stop_propagation` removed | 28 |
-| no capture-phase snapshot | 18 |
-| the gap never expiring | 16 |
-| no latch swallow | 12 |
-| pointer never parked / always parked | 9 / 7 |
-| refusal turned into a plain pass | 8 |
-| `Started` not releasing | 6 |
-| `Ended` releasing | 5 |
-| a refusal that never puts the container back | 5 |
-| pointer-left release removed | 3 |
-| the guard hitbox ignored | 3 |
-| a container that moved without the pointer over it consuming | 2 |
-| the area's handle not persisted | 2 |
-| one-axis restriction removed | 2 |
-| a constant list probe | 2 |
-| a refusal undone at once instead of when the owner takes the event | 1 (`an_owner_that_left_the_tree...`) |
-
-Added with decisions 6 and 10, after the move:
-
-| edit | failing tests |
-|---|---|
-| a list's guard asks its own hitbox instead of the list's | 1 (`an_occluding_uniform_list...`) |
-| no axis restriction on a `uniform_list` | 1 (`a_sideways_swipe_over_a_uniform_list...`) |
-| a `gpui::list` takes sideways input | 1 (`a_sideways_swipe_over_a_list_state...`) |
-| a `gpui::list` takes only sideways input | 4 |
+**What the tests notice.** Each of these edits alone makes at least one test fail: no arbitration at all, no `stop_propagation`, no snapshot in the
+capture phase, a gap that never ends, no swallow at the limit, a pointer that is never or always parked, `Started` that does not release or `Ended`
+that does, a refusal that does not put the container back, an area whose handle is not kept, a list that takes sideways input.

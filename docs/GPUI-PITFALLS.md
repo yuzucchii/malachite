@@ -1,7 +1,7 @@
 # GPUI pitfalls: nested scrolling and overlap on resize
 
 One page to copy into any GPUI project (and into the instructions of its AI agents). Read from and tested on the GPUI 0.3
-vendored in Malachite; check the facts again after a GPUI upgrade. Names marked (M) are Malachite's own helpers, with the
+vendored in Malachite; check the facts again after a GPUI upgrade. Everything named here is built and in use in Malachite. Names marked (M) are Malachite's own helpers, with the
 idea beside them so that another project can write its own.
 
 ## Why these two bugs keep coming back
