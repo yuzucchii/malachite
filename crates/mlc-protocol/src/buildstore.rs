@@ -237,6 +237,21 @@ impl BuildStoreSettings {
     }
 }
 
+impl BuildStoreSettings {
+    /// How strongly a build is compressed: what the owner chose, else what is known about these files (`known`), else what
+    /// the level says.
+    pub fn compression(&self, project: CategoryId, language: &str, known: Option<u8>) -> u8 {
+        let mut chosen = None;
+        for rule in [Some(&self.all), self.languages.get(language), self.projects.get(&project)].into_iter().flatten() {
+            chosen = rule.compression.or(if rule.level.is_some() { None } else { chosen });
+        }
+        chosen.or(known).unwrap_or_else(|| self.policy(project, language).compression)
+    }
+
+    /// Does any rule choose `level`?
+    pub fn chooses(&self, level: BuildLevel) -> bool { self.languages.values().chain(self.projects.values()).chain([&self.all]).any(|r| r.level == Some(level)) }
+}
+
 /// `SetSetting` of a build store key: refuse a value that would not be read as meant. Every other key is `Ok`.
 pub fn check_setting(key: &str, value: &Value) -> Result<(), String> {
     if !key.starts_with(SETTINGS_PREFIX) || value.is_null() {
@@ -336,7 +351,7 @@ pub struct BuildsStatus {
     /// Answer to [`BuildsRequest::Compress`]: which builds stayed as they are, and why, a sentence each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
-    /// Languages it knows builds of, for rules.
+    /// The languages there are builds or rules of, by name. [`crate::languages::LanguagesRequest::List`] has all.
     pub languages: Vec<String>,
 }
 
@@ -375,6 +390,16 @@ mod tests {
         assert_eq!((s.policy(other, "rust").compress_after_min, s.policy(other, "rust").compression), (Some(0), 10));
         assert_eq!((s.policy(other, "node").compress_after_min, s.policy(other, "node").compression), (Some(20), 6));
         assert_eq!(s.policy(project, "rust"), BuildPolicy { level: BuildLevel::Fastest, compress_after_min: None, delete_after_days: None, compression: 3 });
+    }
+
+    #[test]
+    fn what_is_known_about_the_files_goes_before_the_level_and_after_the_owner() {
+        let s = stored(&[(COMPRESSION_SETTING, json!(7)), (LANGUAGES_SETTING, json!({"rust": {"level": "small"}, "node": {"compression": 6}}))]);
+        let p = CategoryId::new();
+        assert_eq!(["go", "node", "rust"].map(|l| s.compression(p, l, Some(1))), [7, 6, 1]);
+        assert_eq!(s.compression(p, "rust", None), 10);
+        assert_eq!(stored(&[]).compression(p, "node", Some(1)), 1);
+        assert!(s.chooses(BuildLevel::Small) && !s.chooses(BuildLevel::Smallest));
     }
 
     #[test]

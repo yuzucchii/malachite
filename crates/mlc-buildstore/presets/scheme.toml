@@ -1,0 +1,10 @@
+name = "scheme"
+title = "Scheme"
+covers = ["Guile", "Chez Scheme", "CHICKEN", "Gambit"]
+checked = "documentation"
+sources = ["https://man.archlinux.org/man/guile.1.en"]
+note = "Guile compiles into its own cache; the others write beside the source. The project has no build folder of the tool's own."
+
+[[cache]]
+name = "compiled files (Guile)"
+places = ["~/.cache/guile"]

@@ -1,0 +1,31 @@
+name = "erlang"
+title = "Erlang"
+covers = ["rebar3", "erlang.mk"]
+checked = "run"
+checked_with = "rebar3 3.28.0; erlang.mk from its documentation, 2026-12-22 (tests/tools.rs)"
+sources = [
+  "https://www.rebar3.org/docs/workflow/",
+  "https://www.rebar3.org/docs/deployment/releases/",
+  "https://www.rebar3.org/docs/configuration/configuration/",
+  "https://erlang.mk/guide/deps.html",
+]
+project = ["rebar.config", "erlang.mk"]
+
+[[folder]]
+path = "_build"
+is = "build"
+beside = ["rebar.config"]
+results = ["*/rel/**"]
+again = "rebar3 compile builds it again"
+
+[[folder]]
+path = "deps"
+is = "dependencies"
+beside = ["erlang.mk"]
+again = "make deps fetches it again"
+
+[[cache]]
+name = "downloaded packages"
+places = ["~/.cache/rebar3"]
+env = "REBAR_CACHE_DIR"
+agents = "rebar3"

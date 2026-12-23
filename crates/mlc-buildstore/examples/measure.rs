@@ -7,7 +7,7 @@
 //! ```
 
 use mlc_buildstore::cut::{Sizes, pieces};
-use mlc_buildstore::{Folder, Job, Step, Store, estimate, kinds};
+use mlc_buildstore::{Folder, Job, Presets, Step, Store, estimate};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -79,7 +79,7 @@ fn main() {
     match args[0].as_str() {
         "cut" => cut(&args[1..]),
         "estimate" => {
-            let speed = kinds::shipped()[0].speed.clone();
+            let speed = Presets::shipped().cargo().unwrap().speed.clone();
             let folders: Vec<Folder> = args[1..].iter().map(|p| Folder { path: Path::new(p), speed: &speed }).collect();
             for budget in [32u64, 64, 128, 256] {
                 let t = Instant::now();

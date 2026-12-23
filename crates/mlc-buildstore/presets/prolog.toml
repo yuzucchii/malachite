@@ -1,0 +1,6 @@
+name = "prolog"
+title = "Prolog"
+covers = ["SWI-Prolog"]
+checked = "documentation"
+sources = ["https://www.swi-prolog.org/pldoc/man?section=qlf"]
+note = "Compiled files (.qlf) lie beside the source: the project has no build folder."

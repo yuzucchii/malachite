@@ -1,0 +1,19 @@
+name = "d"
+title = "D"
+covers = ["DUB"]
+checked = "documentation"
+sources = [
+  "https://raw.githubusercontent.com/github/gitignore/main/D.gitignore",
+  "https://raw.githubusercontent.com/dlang/dub/master/source/dub/dub.d",
+  "https://dub.pm/cli-reference/dub-clean-caches/",
+]
+note = "A project's .dub may hold packages that were put there by hand, so it is never deleted."
+project = ["dub.json", "dub.sdl"]
+
+[[folder]]
+path = ".dub"
+is = "build"
+
+[[cache]]
+name = "packages and builds"
+places = ["~/.dub"]

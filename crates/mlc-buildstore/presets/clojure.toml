@@ -1,0 +1,36 @@
+name = "clojure"
+title = "Clojure"
+covers = ["ClojureScript", "Leiningen", "shadow-cljs"]
+checked = "documentation"
+sources = [
+  "https://clojure.org/reference/clojure_cli",
+  "https://clojure.org/guides/tools_build",
+  "https://codeberg.org/leiningen/leiningen/raw/branch/main/sample.project.clj",
+  "https://shadow-cljs.github.io/docs/UsersGuide.html",
+]
+project = ["deps.edn", "project.clj", "shadow-cljs.edn"]
+
+[[folder]]
+path = "target"
+is = "build"
+beside = ["project.clj", "build.clj"]
+results = ["**/*.jar"]
+again = "the build makes it again"
+
+[[folder]]
+path = ".cpcache"
+is = "cache"
+beside = ["deps.edn"]
+again = "clojure makes it again"
+
+[[folder]]
+path = ".shadow-cljs"
+is = "cache"
+beside = ["shadow-cljs.edn"]
+again = "shadow-cljs makes it again"
+
+[[cache]]
+name = "libraries from git"
+places = ["~/.gitlibs"]
+env = "GITLIBS"
+agents = "gitlibs"

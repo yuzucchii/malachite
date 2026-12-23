@@ -156,6 +156,7 @@ impl AgentEnv for DaemonEnv {
             bail!("writing {} is not allowed (credential location)", path.display());
         }
         crate::builds::reach(&self.core, ctx, path).await?;
+        crate::builds::edited(&self.core, ctx.agent, path);
         let r = mlc_agent::fs::write(path, data).await;
         self.core.touch_agent_index(ctx.agent);
         r
@@ -189,7 +190,10 @@ impl AgentEnv for DaemonEnv {
         let cfg = &self.core.cfg;
         let cwd = if req.cwd.as_os_str().is_empty() { ctx.workdir.clone() } else { req.cwd };
         let mut extra_write_paths = self.extra_write_paths(ctx);
-        let build_env = build_env(&self.core, ctx, &mut extra_write_paths).await;
+        let mut env = build_env(&self.core, ctx, &mut extra_write_paths).await;
+        if cfg.sandbox {
+            crate::languages::shared_env(&self.core, ctx.agent, &mut env);
+        }
         // Builds of a swarm take turns; the command's time begins after the wait.
         let _turn = crate::build_slots::turn(&self.core, ctx.agent, &req.command).await;
         // What was packed since is there again, and stays while the command runs.
@@ -202,7 +206,7 @@ impl AgentEnv for DaemonEnv {
             timeout: req.timeout,
             max_output: cfg.exec_max_output,
             extra_write_paths,
-            env: build_env,
+            env,
             sandboxed: cfg.sandbox,
             // The socket / auth dir / database this daemon actually uses (they
             // differ from the default paths with `mlcd --socket` or a custom data dir).
@@ -553,16 +557,17 @@ pub(crate) fn sandbox_tmp(cfg: &crate::config::DaemonConfig, ctx: &AgentCtx) -> 
 /// sccache on the daemon's `PATH`, looked up once.
 fn sccache() -> Option<&'static Path> {
     static SCCACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    SCCACHE
-        .get_or_init(|| {
-            use std::os::unix::fs::PermissionsExt;
-            let path = std::env::var_os("PATH")?;
-            std::env::split_paths(&path)
-                .filter(|d| d.is_absolute())
-                .map(|d| d.join("sccache"))
-                .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-        })
-        .as_deref()
+    SCCACHE.get_or_init(|| on_path("sccache")).as_deref()
+}
+
+/// A program on the daemon's `PATH`.
+pub(crate) fn on_path(program: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(program))
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
 /// Seconds an idle sccache server of an agent lives (sccache's default is 600).
@@ -580,8 +585,9 @@ async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) 
     let mut env = vec![("CARGO_TARGET_DIR".to_string(), target.to_string_lossy().into_owned())];
     write_paths.push(target);
     if crate::workflow::room::employs(core, ctx.agent) {
-        env.extend(crate::build_slots::frugal_env(core));
+        env.push(crate::build_slots::jobs_env(core));
     }
+    crate::languages::frugal_env(core, ctx.agent, &mut env);
     if let Some(sccache) = sccache() {
         // Same place `mlc_policy::sandbox::tool_env` points SCCACHE_DIR at.
         let dir = core.cfg.sandbox_state_dir().join("cache").join("sccache");

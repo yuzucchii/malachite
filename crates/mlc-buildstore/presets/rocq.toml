@@ -1,0 +1,10 @@
+name = "rocq"
+title = "Rocq"
+covers = ["Coq"]
+checked = "documentation"
+sources = [
+  "https://rocq-prover.org/doc/master/refman/practical-tools/utilities.html",
+  "https://dune.readthedocs.io/en/stable/rocq.html",
+]
+note = "Compiled files (.vo) lie beside the source; a project built with Dune has its _build folder (see ocaml)."
+project = ["_CoqProject", "_RocqProject"]

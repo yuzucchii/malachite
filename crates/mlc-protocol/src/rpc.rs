@@ -596,6 +596,8 @@ pub enum Request {
     // ── the builds of agents on the disk (docs/specs/build-store.md; capability `builds.v1`; additive) ──
     /// Answers [`Response::Builds`]. The settings are written with `SetSetting` (`storage.builds.*`).
     Builds(crate::buildstore::BuildsRequest),
+    /// Answers [`Response::Languages`].
+    Languages(crate::languages::LanguagesRequest),
 }
 
 fn default_true() -> bool {
@@ -722,6 +724,8 @@ pub enum Response {
     RoomPage(crate::timeline::RoomPage),
     /// Answer to `Request::Builds`.
     Builds(crate::buildstore::BuildsStatus),
+    /// Answer to `Request::Languages`.
+    Languages(crate::languages::Languages),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

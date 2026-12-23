@@ -104,7 +104,8 @@ pub mod caps {
     /// Running turns stay the newest entry of their room (docs/specs/live-turn.md): `Message::place`,
     /// `Request::RoomPage`, and `Event::MessageCut`, which is sent only to clients whose `Hello` lists this capability.
     pub const LIVE_TURN_V1: &str = "live-turn.v1";
-    /// The build store (docs/specs/build-store.md): `Request::Builds` and the `storage.builds.*` settings.
+    /// The build store (docs/specs/build-store.md): `Request::Builds`, `Request::Languages` and the `storage.builds.*`
+    /// settings.
     pub const BUILDS_V1: &str = "builds.v1";
 
     /// Everything mlcd provides.

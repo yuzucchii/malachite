@@ -326,8 +326,8 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
 }
 
 /// `mlc` commands that are the owner's alone (docs/specs/gemini.md G16, `mlc providers enable-api`): installing the
-/// ADK runtime, turning a Google Cloud API on, and how much space builds may take. The CLI refuses them inside an agent too; this says what to do
-/// instead before they run. Other `mlc` commands fall through to the usual rules.
+/// ADK runtime, turning a Google Cloud API on, how much space builds may take and what is no longer known about a language.
+/// The CLI refuses them inside an agent too; this says what to do instead before they run. Other `mlc` commands fall through to the usual rules.
 fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
     let words: Vec<&str> = cmd.args().iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
     // A global option's value (`--socket <path>`) may sit before the subcommand: look for the pair anywhere.
@@ -341,6 +341,9 @@ fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
         return Some(Class::Deny(
             "how much space builds may take is the owner's choice. Instead: tell the owner what `mlc storage builds` shows; they change it in a terminal or in Settings.".into(),
         ));
+    }
+    if words.windows(3).any(|w| w[0] == "storage" && w[1] == "languages" && w[2] == "remove") {
+        return Some(Class::Deny("what is known about a language is removed by the owner. Instead: tell the owner which preset is wrong and why.".into()));
     }
     if has("providers", "enable-api") {
         return Some(Class::Deny(

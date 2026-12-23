@@ -1,0 +1,26 @@
+name = "terraform"
+title = "Terraform"
+covers = ["OpenTofu", "Terragrunt"]
+checked = "documentation"
+sources = [
+  "https://developer.hashicorp.com/terraform/cli/init",
+  "https://developer.hashicorp.com/terraform/cli/config/config-file",
+  "https://docs.terragrunt.com/reference/lock-files/",
+]
+note = "The rest of .terraform says which workspace is chosen, and Terragrunt's folder may hold state: neither is deleted. Terraform's shared plugin cache is not safe for several agents at once, so they do not get one."
+project = ["*.tf", "*.tofu", ".terraform.lock.hcl"]
+
+[[folder]]
+path = ".terraform/providers"
+is = "dependencies"
+again = "terraform init fetches it again"
+
+[[folder]]
+path = ".terraform/modules"
+is = "dependencies"
+again = "terraform init fetches it again"
+
+[[folder]]
+path = ".terragrunt-cache"
+is = "cache"
+beside = ["terragrunt.hcl", "root.hcl"]

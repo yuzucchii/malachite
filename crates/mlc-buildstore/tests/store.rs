@@ -1,7 +1,7 @@
 //! A folder comes back as it was, whatever happens in between.
 
-use mlc_buildstore::kinds::{self, Kind};
-use mlc_buildstore::{Error, Job, Step, Store};
+use mlc_buildstore::kinds::Kind;
+use mlc_buildstore::{Error, Job, Presets, Step, Store};
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -448,7 +448,7 @@ fn a_program_listening_in_the_folder_keeps_it() {
     assert!(folder.join("a").exists());
 }
 
-fn rust() -> &'static Kind { kinds::shipped().iter().find(|k| k.language == "rust").unwrap() }
+fn rust() -> &'static Kind { Presets::shipped().cargo().unwrap() }
 
 #[test]
 fn parts_that_only_speed_up_are_left_out_when_asked() {

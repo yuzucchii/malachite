@@ -1,6 +1,6 @@
 //! The real tool: after packing and unpacking, cargo finds nothing to do.
 
-use mlc_buildstore::{Job, Store, kinds};
+use mlc_buildstore::{Job, Presets, Store};
 use std::path::Path;
 use std::process::Command;
 
@@ -39,7 +39,7 @@ fn cargo_has_nothing_to_do_after_unpacking() {
     assert!(!settled.contains("Compiling") && settled.contains("Fresh app"), "{settled}");
 
     let store = Store::open(&root.join("store")).unwrap();
-    let rust = kinds::shipped().iter().find(|k| k.language == "rust").unwrap();
+    let rust = Presets::shipped().cargo().unwrap();
     let target = project.join("target");
     for (leave_out, level) in [(Vec::new(), 3), (rust.speed.clone(), 10)] {
         let job = Job { folder: &target, owner: "a", project: "p", language: "rust", level, leave_out: &leave_out, threads: 2, used_ms: 0 };

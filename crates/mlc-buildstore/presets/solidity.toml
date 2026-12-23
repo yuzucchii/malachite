@@ -1,0 +1,28 @@
+name = "solidity"
+title = "Solidity"
+covers = ["Foundry", "Hardhat"]
+checked = "documentation"
+sources = [
+  "https://getfoundry.sh/config/reference/project",
+  "https://getfoundry.sh/reference/forge/clean",
+  "https://hardhat.org/docs/reference/configuration",
+]
+note = "Foundry's broadcast and Truffle's build/contracts record what was deployed where: they are left alone."
+project = ["foundry.toml", "hardhat.config.js", "hardhat.config.ts", "hardhat.config.cjs"]
+
+[[folder]]
+path = "out"
+is = "build"
+beside = ["foundry.toml"]
+again = "forge build makes it again"
+
+[[folder]]
+path = "cache"
+is = "cache"
+again = "the next build makes it again"
+
+[[folder]]
+path = "artifacts"
+is = "build"
+beside = ["hardhat.config.js", "hardhat.config.ts", "hardhat.config.cjs"]
+again = "hardhat build makes it again"

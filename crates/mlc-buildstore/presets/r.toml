@@ -1,0 +1,36 @@
+name = "r"
+title = "R"
+covers = ["renv", "R Markdown", "knitr"]
+checked = "documentation"
+sources = [
+  "https://rstudio.github.io/renv/articles/renv.html",
+  "https://rstudio.github.io/renv/reference/paths.html",
+  "https://yihui.org/knitr/options/",
+  "https://books.ropensci.org/targets/data.html",
+]
+note = "_targets holds computed results: it is left alone."
+project = ["renv.lock", "DESCRIPTION", "*.Rproj"]
+
+[[folder]]
+path = "renv/library"
+is = "dependencies"
+beside = ["renv.lock"]
+again = "renv::restore() fetches it again"
+
+[[folder]]
+path = "*_cache"
+is = "cache"
+beside = ["*.Rmd", "*.qmd"]
+inside = ["html", "latex", "docx", "beamer"]
+again = "the next knit computes it again"
+
+[[folder]]
+path = "_targets"
+is = "result"
+beside = ["_targets.R"]
+
+[[cache]]
+name = "packages of all projects (renv)"
+places = ["~/Library/Caches/org.R-project.R/R/renv", "~/.cache/R/renv"]
+env = "RENV_PATHS_CACHE"
+agents = "renv"

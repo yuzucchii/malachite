@@ -1,0 +1,11 @@
+name = "general"
+title = "Any other tool"
+checked = "documentation"
+sources = ["https://bford.info/cachedir/"]
+note = "A folder with a CACHEDIR.TAG says itself that it can be made again; nobody checked who wrote it, so it is never deleted. Everything else that commands build is learned, one file per tool."
+
+[[folder]]
+path = "*"
+is = "cache"
+beside = []
+inside = ["CACHEDIR.TAG"]

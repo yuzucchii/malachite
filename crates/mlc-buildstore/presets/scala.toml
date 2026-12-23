@@ -1,0 +1,56 @@
+name = "scala"
+title = "Scala"
+covers = ["sbt", "Mill", "Scala CLI"]
+checked = "documentation"
+sources = [
+  "https://www.scala-sbt.org/1.x/docs/Directories.html",
+  "https://mill-build.org/mill/fundamentals/out-dir.html",
+  "https://scalameta.org/metals/docs/editors/vscode",
+  "https://scala-cli.virtuslab.org/docs/commands/clean",
+  "https://get-coursier.io/docs/cache",
+]
+project = ["build.sbt", "build.mill", "build.sc"]
+
+[[folder]]
+path = "target"
+is = "build"
+beside = ["build.sbt", "build.properties"]
+results = ["*/*.jar"]
+again = "sbt compile builds it again"
+
+[[folder]]
+path = "target"
+is = "build"
+beside = []
+inside = ["streams", "scala-*"]
+results = ["*/*.jar"]
+again = "sbt compile builds it again"
+
+[[folder]]
+path = "out"
+is = "build"
+beside = ["build.mill", "build.sc", "build.mill.yaml"]
+results = ["**/*.jar"]
+again = "mill builds it again"
+
+[[folder]]
+path = ".bloop"
+is = "cache"
+again = "Bloop's plugin writes it again"
+
+[[folder]]
+path = ".metals"
+is = "cache"
+again = "Metals makes it again"
+
+[[folder]]
+path = ".scala-build"
+is = "build"
+beside = []
+again = "scala-cli builds it again"
+
+[[cache]]
+name = "downloaded packages (Coursier)"
+places = ["~/Library/Caches/Coursier", "~/.cache/coursier"]
+env = "COURSIER_CACHE"
+agents = "coursier"

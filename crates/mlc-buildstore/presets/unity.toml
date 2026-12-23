@@ -1,0 +1,36 @@
+name = "unity"
+title = "Unity"
+checked = "documentation"
+sources = [
+  "https://docs.unity3d.com/6000.0/Documentation/Manual/ImportingAssets.html",
+  "https://docs.unity3d.com/Manual/upm-cache.html",
+  "https://raw.githubusercontent.com/github/gitignore/main/Unity.gitignore",
+]
+project = ["ProjectSettings/ProjectVersion.txt"]
+
+[[folder]]
+path = "Library"
+is = "cache"
+again = "Unity imports the assets again, which can take long"
+
+[[folder]]
+path = "Temp"
+is = "cache"
+again = "Unity makes it again"
+
+[[folder]]
+path = "obj"
+is = "build"
+again = "the next build makes it again"
+
+[[folder]]
+path = "Build"
+is = "result"
+
+[[folder]]
+path = "Builds"
+is = "result"
+
+[[cache]]
+name = "downloaded packages"
+places = ["~/Library/Caches/Unity/upm", "~/.cache/Unity/upm"]

@@ -1,8 +1,9 @@
 //! The builds of agents on the disk (docs/specs/build-store.md): packed when nobody uses them, there again before the
 //! next command that needs them, deleted only when the owner chose that (`storage.builds.*`).
 //!
-//! * A build belongs to one agent: its cargo target dir, or a folder in its working copy that `mlc_buildstore::kinds`
-//!   knows and the version history does not have ([`builds_of`]).
+//! * A build belongs to one agent: its cargo target dir, or a folder in its working copy that a language preset names
+//!   (`crate::languages`) and the version history does not have ([`builds_of`]). Folders no preset knows are looked at too
+//!   while their agent rests: what commands build is learned (`mlc_buildstore::learn`).
 //! * Whatever may use a build enters first ([`enter`]): a shell command, a workflow's check, a file tool that reaches into
 //!   a packed folder, a tool of Claude Code before it is allowed. Entering stops a pack at work on this agent's build and
 //!   unpacks what is packed. Commands that only look at files ([`only_looks`]) do not need builds and unpack nothing.
@@ -12,12 +13,13 @@
 use crate::agents::text_message;
 use crate::core::{Core, RpcResult, blocking};
 use mlc_agent::AgentCtx;
-use mlc_buildstore::kinds::{self, Kind};
-use mlc_buildstore::{Error, Job, Step, Store};
+use mlc_buildstore::kinds::{self, Is, Kind};
+use mlc_buildstore::learn::{By, Look, Run};
+use mlc_buildstore::{Error, Job, Learner, Presets, Step, Store};
 use mlc_protocol::buildstore::*;
 use mlc_protocol::*;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -32,10 +34,12 @@ const WORTH: u64 = 8 << 20;
 /// … nor one that shares most of its files with others (clones and hard links of a package manager's store): one in this
 /// many bytes has to be its own.
 const OWN_SHARE: u64 = 4;
+/// A folder smaller than this is not worth a line: a project can have hundreds (`__pycache__`).
+const SMALL: u64 = 1 << 20;
+/// How many commands of an agent are remembered, to learn from ([`Mine::runs`]).
+const RUNS: usize = 500;
 /// What an estimate reads.
 const SAMPLE: u64 = 128 << 20;
-/// The language of the cargo target dir that every agent has.
-const RUST: &str = "rust";
 
 /// What the daemon knows about builds.
 #[derive(Default)]
@@ -47,6 +51,9 @@ pub(crate) struct State {
     wake: tokio::sync::Notify,
     /// One [`pass`] at a time, also when somebody asks for one.
     passing: tokio::sync::Mutex<()>,
+    /// What is known about languages, as the files were read last (`Core::presets`).
+    pub(crate) presets: Mutex<Option<Arc<Presets>>>,
+    learner: OnceLock<Learner>,
 }
 
 impl State {
@@ -71,6 +78,38 @@ struct Mine {
     ended: AtomicBool,
     /// "Smallest" deleted what there was, when it was last used and as the settings were: there is nothing new to look for.
     emptied: Mutex<Option<(Millis, BuildStoreSettings)>>,
+    /// The commands since the daemon started, each with its number, and whatever else wrote files: what a file's time is
+    /// compared with.
+    runs: Mutex<(u64, VecDeque<(u64, Run)>)>,
+    /// The files it wrote with its own tools.
+    edits: Mutex<HashSet<PathBuf>>,
+}
+
+impl Mine {
+    /// Files are written from now until the answer is dropped.
+    fn writes(self: &Arc<Self>, by: By) -> Writes {
+        let mut r = self.runs.lock();
+        r.0 += 1;
+        let n = r.0;
+        r.1.push_back((n, Run { by, from_ms: now_ms(), to_ms: None }));
+        if r.1.len() > RUNS {
+            r.1.pop_front();
+        }
+        Writes { mine: self.clone(), n }
+    }
+}
+
+struct Writes {
+    mine: Arc<Mine>,
+    n: u64,
+}
+
+impl Drop for Writes {
+    fn drop(&mut self) {
+        if let Some((_, r)) = self.mine.runs.lock().1.iter_mut().find(|(n, _)| *n == self.n) {
+            r.to_ms = Some(now_ms());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -86,6 +125,8 @@ impl Core {
     fn mine(&self, agent: AgentId) -> Arc<Mine> { self.builds.agents.lock().entry(agent).or_default().clone() }
 
     fn build_store(&self) -> Option<Arc<Store>> { self.builds.store.get().cloned().flatten() }
+
+    pub(crate) fn learner(&self) -> &Learner { self.builds.learner.get_or_init(|| Learner::open(&self.cfg.languages_dir())) }
 
     fn build_settings(&self) -> BuildStoreSettings { BuildStoreSettings::read(|k| self.store.get_setting(k).ok().flatten()) }
 }
@@ -140,12 +181,25 @@ pub(crate) async fn start(core: &Arc<Core>) {
 
 /// While this lives, the agent's builds are there and stay.
 pub(crate) struct Use {
-    mine: Arc<Mine>,
+    run: Running,
     _gate: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
-impl Drop for Use {
+impl Use {
+    /// Only that the command runs. Its builds stay because its agent is [`at_work`].
+    pub(crate) fn running(self) -> Running { self.run }
+}
+
+/// A command runs until this is dropped.
+pub(crate) struct Running {
+    mine: Arc<Mine>,
+    writes: Option<Writes>,
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
+        // Before anybody looks at what it left.
+        self.writes = None;
         // Whatever ran may have made or removed one: what was found before is out of date.
         *self.mine.used.lock() = now_ms();
         self.mine.ended.store(false, Ordering::SeqCst);
@@ -175,12 +229,20 @@ pub(crate) async fn enter(core: &Arc<Core>, ctx: &AgentCtx, command: &str) -> an
     let _wanted = Wanted::new(&mine);
     // What is packed changes only behind the gate: it is asked while this holds it.
     let mut gate = mine.gate.clone().read_owned().await;
-    if !mine.packed.lock().is_empty() && !only_looks(command) {
+    let needs = {
+        let packed = mine.packed.lock();
+        !packed.is_empty() && !only_looks(command, &packed)
+    };
+    if needs {
         drop(gate);
         gate = unpack(core, ctx, &mine, None).await?;
     }
-    Ok(Some(Use { mine, _gate: gate }))
+    let writes = made_by(command).map(|by| mine.writes(by));
+    Ok(Some(Use { run: Running { mine, writes }, _gate: gate }))
 }
+
+/// `agent` writes `path` with a tool of its own: no command makes that again.
+pub(crate) fn edited(core: &Core, agent: AgentId, path: &Path) { core.mine(agent).edits.lock().insert(path.to_path_buf()); }
 
 /// A file tool of `ctx.agent` is about to look at `path`: a packed folder it lies in is there when this returns.
 pub(crate) async fn reach(core: &Arc<Core>, ctx: &AgentCtx, path: &Path) -> anyhow::Result<()> {
@@ -191,13 +253,15 @@ pub(crate) async fn reach(core: &Arc<Core>, ctx: &AgentCtx, path: &Path) -> anyh
 }
 
 /// Unpack `only` that folder, or all of the agent's. They stay while the answer lives.
-async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Mine, only: Option<&Path>) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Arc<Mine>, only: Option<&Path>) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
     let alone = mine.gate.clone().write_owned().await;
     let Some(store) = core.build_store() else { return Ok(alone.downgrade()) };
     let mut folders: Vec<PathBuf> = mine.packed.lock().iter().filter(|f| only.is_none_or(|o| o == f.as_path())).cloned().collect();
     folders.sort();
     let some = !folders.is_empty();
     *mine.found.lock() = None;
+    // The files are written now, and were made by whatever made them before.
+    let _writes = some.then(|| mine.writes(By::Nobody));
     for folder in folders {
         let (s, f, cores) = (store.clone(), folder.clone(), core.cfg.mac.cores());
         let started = std::time::Instant::now();
@@ -238,15 +302,18 @@ async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Mine, only: Option<&Pat
 
 fn gb(bytes: u64) -> f64 { bytes as f64 / 1e9 }
 
-/// Does `command` only look at files or print something, so that it needs no build? A command that would show what is in a
-/// packed folder, or that it is missing, does need it.
-fn only_looks(command: &str) -> bool {
-    const LOOKS: &[&str] = &[
-        "ls", "cat", "head", "tail", "wc", "nl", "file", "stat", "echo", "printf", "pwd", "date", "true", "false", "test", "[", "cd", "sort", "uniq", "cut", "tr", "sleep", "basename", "dirname", "realpath", "which", "type",
-        "whoami", "uname", "jq", "diff", "cmp", "rg", "grep", "egrep", "fgrep", "sed", "column",
-    ];
+/// Programs that look at files or print something.
+const LOOKS: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "nl", "file", "stat", "echo", "printf", "pwd", "date", "true", "false", "test", "[", "cd", "sort", "uniq", "cut", "tr", "sleep", "basename", "dirname", "realpath", "which", "type",
+    "whoami", "uname", "jq", "diff", "cmp", "rg", "grep", "egrep", "fgrep", "sed", "column",
+];
+
+/// Does `command` only look at files or print something, so that it needs none of the `packed` builds? A command that would
+/// show what is in a packed folder, or that it is missing, does need it.
+fn only_looks(command: &str, packed: &HashSet<PathBuf>) -> bool {
     // By name, or through the variable that says where cargo builds.
-    if ["CARGO_TARGET_DIR", "*", "env"].iter().any(|w| command.contains(w)) || kinds::shipped().iter().any(|k| command.contains(&k.folder)) {
+    let named = |f: &PathBuf| f.file_name().and_then(|n| n.to_str()).is_none_or(|n| command.contains(n));
+    if ["CARGO_TARGET_DIR", "*", "env"].iter().any(|w| command.contains(w)) || packed.iter().any(named) {
         return false;
     }
     let parsed = mlc_policy::parse::parse_full(command);
@@ -257,6 +324,61 @@ fn only_looks(command: &str) -> bool {
         let everything = || c.args().iter().any(|a| a.starts_with("--no-ignore") || a.starts_with("-u"));
         c.opaque.is_none() && c.redirects.iter().all(|r| !r.dynamic) && LOOKS.contains(&c.name()) && !(recursive() && c.name() != "sort") && !(c.name() == "rg" && everything())
     })
+}
+
+/// What the files say that `command` writes: `None` when it writes none. The program and the first thing it is told
+/// (`kc build`) are what makes a build again; whatever copies, fetches or writes files for the agent makes none.
+fn made_by(command: &str) -> Option<By> {
+    const HANDS: &[&str] = &[
+        "cp", "mv", "rsync", "ditto", "install", "ln", "touch", "tee", "dd", "tar", "unzip", "gunzip", "git", "hg", "svn", "curl", "wget", "scp", "sftp", "patch", "ed", "ex", "vi", "vim", "truncate", "split", "osascript", "open", "xargs",
+    ];
+    let parsed = mlc_policy::parse::parse_full(command);
+    if parsed.syntax_error {
+        return Some(By::Unsure);
+    }
+    let mut told: Vec<String> = Vec::new();
+    let mut folders = false;
+    for c in &parsed.commands {
+        let (name, args) = (c.name(), c.args());
+        let writes = c.redirects.iter().any(|r| r.kind.writes() && !r.target.starts_with("/dev/"));
+        let in_place = match name {
+            "sed" => args.iter().any(|a| a.starts_with("-i") || a.starts_with("--in-place")),
+            "sort" => args.iter().any(|a| a.starts_with("-o") || a.starts_with("--output")),
+            _ => false,
+        };
+        // A program that comes with the command itself, not from a file of the project.
+        let typed = c.stdin_piped || c.redirects.iter().any(|r| matches!(r.kind, mlc_policy::parse::RedirectKind::Heredoc | mlc_policy::parse::RedirectKind::Herestring));
+        let inline = typed && args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-c" | "-e" | "-" | "--eval" | "-p" | "-E"));
+        if c.opaque.is_some() || writes || in_place || HANDS.contains(&name) || args.iter().any(|a| a.contains(mlc_buildstore::presets::SCRATCH)) {
+            return Some(By::Unsure);
+        }
+        match name {
+            "mkdir" => folders = true,
+            n if LOOKS.contains(&n) => {}
+            n if inline && mlc_buildstore::learn::is_interpreter(n) => return Some(By::Unsure),
+            n => {
+                let words = args.iter().zip(c.dynamic.iter().skip(1)).filter(|(a, _)| !a.starts_with('-'));
+                let mut key = n.to_string();
+                for (word, dynamic) in words {
+                    if *dynamic {
+                        return Some(By::Unsure);
+                    }
+                    key = format!("{key} {word}");
+                    if !matches!(word.as_str(), "run" | "exec" | "x") {
+                        break;
+                    }
+                }
+                if !told.contains(&key) {
+                    told.push(key);
+                }
+            }
+        }
+    }
+    match (told.is_empty(), folders) {
+        (false, _) => Some(By::Command(told.join(" && "))),
+        (true, true) => Some(By::Nobody),
+        (true, false) => None,
+    }
 }
 
 // ───────────────────────────────── rest ─────────────────────────────────
@@ -300,11 +422,13 @@ pub(crate) async fn forget(core: &Arc<Core>, ctx: &AgentCtx) {
         .await;
     }
     core.builds.agents.lock().remove(&ctx.agent);
+    core.learner().forget_owner(&ctx.agent.to_string()).unwrap_or_else(|e| tracing::warn!("what was learned about builds: {e}"));
     core.builds.look_again();
 }
 
 /// A project was deleted with everything in its folder: nobody unpacks its builds any more.
 pub(crate) fn forget_project(core: &Core, project: CategoryId) {
+    core.learner().forget(&project.to_string()).unwrap_or_else(|e| tracing::warn!("what was learned about builds: {e}"));
     let Some(store) = core.build_store() else { return };
     let gone: Vec<_> = store.packs().unwrap_or_default().into_iter().filter(|p| p.project == project.to_string()).collect();
     for p in gone {
@@ -339,7 +463,7 @@ async fn delete_cargo(core: &Arc<Core>, ctx: &AgentCtx) {
     .await;
 }
 
-/// The build folders of an agent that are there (not the packed ones).
+/// The build folders of an agent that are there (not the packed ones, and no finished results).
 async fn builds_of(core: &Arc<Core>, info: &AgentInfo) -> RpcResult<Vec<Found>> {
     let (mine, used) = (core.mine(info.id), last_used(core, info));
     if let Some((at, f)) = mine.found.lock().clone()
@@ -347,38 +471,89 @@ async fn builds_of(core: &Arc<Core>, info: &AgentInfo) -> RpcResult<Vec<Found>> 
     {
         return Ok(f);
     }
-    let (target, workdir, cat, branch) = (core.cfg.target_dir(info.category, info.id), info.workdir.clone(), core.cat_rt(info.category), info.branch.clone());
+    let rests = !at_work(core, info.id);
+    let (c, m, i) = (core.clone(), mine.clone(), info.clone());
     let found = blocking(move || {
-        let mut out: Vec<(PathBuf, Kind)> = Vec::new();
-        if let Some(rust) = kinds::shipped().iter().find(|k| k.language == RUST)
-            && std::fs::read_dir(&target).is_ok_and(|d| d.flatten().next().is_some())
-        {
-            out.push((target, rust.clone()));
+        let mut found = scan(&c, &i);
+        // What is only half done says nothing.
+        if rests && learn(&c, &m, &i, &found) {
+            found = scan(&c, &i);
         }
-        if workdir.is_dir() {
-            // What the branch has below a folder, whatever the ignore files say. Without an answer nothing is a build.
-            let tracked = cat.ok().and_then(|c| c.repo.head(&branch).and_then(|h| c.repo.list_files(&h)).ok());
-            if let Some(tracked) = tracked {
-                let kept = |rel: &str| {
-                    let below = format!("{rel}/");
-                    tracked.iter().any(|t| t.starts_with(&below)) || mlc_vcs::records_from(&workdir, rel)
-                };
-                out.extend(kinds::find(&workdir, kinds::shipped(), &kept).into_iter().map(|(p, k)| (p, k.clone())));
-            }
-        }
-        Ok(out
-            .into_iter()
-            .map(|(path, kind)| {
-                let (own, all) = mlc_buildstore::sizes(&path);
-                Found { path, kind, own, all }
-            })
-            .collect::<Vec<_>>())
+        Ok(found.0)
     })
     .await?;
-    if !at_work(core, info.id) {
+    if rests && !at_work(core, info.id) {
         *mine.found.lock() = Some((used, found.clone()));
     }
     Ok(found)
+}
+
+/// The builds of an agent, and the folders in its working copy that may be some no preset knows.
+fn scan(core: &Core, info: &AgentInfo) -> (Vec<Found>, Vec<String>) {
+    let (presets, workdir) = (core.presets(), &info.workdir);
+    let mut out: Vec<(PathBuf, Kind)> = Vec::new();
+    let target = core.cfg.target_dir(info.category, info.id);
+    if let Some(rust) = presets.cargo()
+        && std::fs::read_dir(&target).is_ok_and(|d| d.flatten().next().is_some())
+    {
+        out.push((target, rust.clone()));
+    }
+    let mut unknown = Vec::new();
+    // What the branch has below a folder, whatever the ignore files say. Without an answer nothing is a build.
+    let tracked = core.cat_rt(info.category).ok().and_then(|c| c.repo.head(&info.branch).and_then(|h| c.repo.list_files(&h)).ok());
+    if let Some(tracked) = tracked.filter(|_| workdir.is_dir()) {
+        let folders: HashSet<&str> = tracked.iter().flat_map(|t| t.match_indices('/').map(|(i, _)| &t[..i])).collect();
+        let kept = |rel: &str| folders.contains(rel) || mlc_vcs::records_from(workdir, rel);
+        let (known, rest) = kinds::look(workdir, &presets, &info.category.to_string(), &kept);
+        out.extend(known.into_iter().filter(|(_, k)| k.is != Is::Result).map(|(p, k)| (p, k.clone())));
+        unknown = rest;
+    }
+    let sized = out.into_iter().map(|(path, kind)| {
+        let (own, all) = mlc_buildstore::sizes(&path);
+        Found { path, kind, own, all }
+    });
+    (sized.filter(|f| f.all >= SMALL).collect(), unknown)
+}
+
+/// Look at what no preset knows, and again at what was learned: is it (still) what commands make? `true`: the presets
+/// changed.
+fn learn(core: &Core, mine: &Mine, info: &AgentInfo, (found, unknown): &(Vec<Found>, Vec<String>)) -> bool {
+    let presets = core.presets();
+    let learned = found.iter().filter(|f| is_learned(&presets, &f.kind)).filter_map(|f| below(info, &f.path));
+    let large = unknown.iter().filter(|u| mlc_buildstore::sizes(&info.workdir.join(u)).0 >= WORTH).cloned();
+    let folders: Vec<String> = learned.chain(large).collect();
+    if folders.is_empty() {
+        return false;
+    }
+    let runs: Vec<Run> = mine.runs.lock().1.iter().map(|(_, r)| r.clone()).collect();
+    let edits = mine.edits.lock().clone();
+    let (project, owner) = (info.category.to_string(), info.id.to_string());
+    let project_name = core.category(info.category).map(|c| c.name).unwrap_or_default();
+    let mut changed = false;
+    for folder in &folders {
+        let look = Look { project: &project, project_name: &project_name, owner: &owner, root: &info.workdir, folder, runs: &runs, edits: &edits };
+        match core.learner().look(&look) {
+            Ok(c) => {
+                if c {
+                    tracing::info!("learned about the builds of {project_name}: {folder}");
+                }
+                changed |= c;
+            }
+            Err(e) => tracing::debug!("learn about {folder}: {e}"),
+        }
+    }
+    changed
+}
+
+fn is_learned(presets: &Presets, kind: &Kind) -> bool { kind.only_in.is_some() && presets.get(&kind.language).is_some_and(|l| l.origin == mlc_buildstore::presets::Origin::Learned) }
+
+/// The path of a folder below the working copy.
+fn below(info: &AgentInfo, folder: &Path) -> Option<String> { folder.strip_prefix(&info.workdir).ok()?.to_str().map(str::to_string) }
+
+/// Can this build be made again? One that was learned also needs that nothing else came into this copy of it.
+fn deletable(core: &Core, info: &AgentInfo, folder: &Path, kind: &Kind) -> bool {
+    let sure = || below(info, folder).is_some_and(|f| core.learner().sure_of(&kind.language, &info.category.to_string(), &f, &info.id.to_string()));
+    kind.deletable(folder) && (!is_learned(&core.presets(), kind) || sure())
 }
 
 /// When the agent last used its builds, as far as anybody saw.
@@ -414,7 +589,7 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
         let smallest = |k: &Kind| settings.policy(info.category, &k.language).level == BuildLevel::Smallest;
         let now = Some((used, settings.clone()));
         let mine = core.mine(info.id);
-        if over && now_for.is_none() && kinds::shipped().iter().any(smallest) && *mine.emptied.lock() != now {
+        if over && now_for.is_none() && settings.chooses(BuildLevel::Smallest) && *mine.emptied.lock() != now {
             match delete_builds(core, info, &|_, k| smallest(k)).await {
                 Ok(n) => {
                     *mine.emptied.lock() = now;
@@ -474,7 +649,8 @@ async fn pack(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo, f: &Found,
     let stopped = Arc::new(AtomicBool::new(false));
     let (s, m, c, path, kind) = (store.clone(), mine.clone(), core.clone(), f.path.clone(), f.kind.clone());
     let (owner, project, agent, workdir) = (info.id.to_string(), info.category.to_string(), info.id, info.workdir.clone());
-    let (level, small, threads) = (i32::from(p.compression), p.level >= BuildLevel::Small, (core.cfg.mac.cores() / 2).max(1));
+    let compression = core.build_settings().compression(info.category, &kind.language, kind.compression);
+    let (level, small, threads) = (i32::from(compression), p.level >= BuildLevel::Small, (core.cfg.mac.cores() / 2).max(1));
     let work = move || {
         // Reading needs no gate: whoever wants the build stops this, and what changed meanwhile is not taken.
         let go = |_: Step| m.wanted.load(Ordering::SeqCst) == 0 && !c.is_shutting_down() && !stopped.load(Ordering::SeqCst);
@@ -523,7 +699,7 @@ async fn delete_old(core: &Arc<Core>, store: &Arc<Store>, settings: &BuildStoreS
             left.push((last_used(core, info), info, path, kind));
         }
     }
-    left.retain(|(_, _, _, k)| k.again.is_some());
+    left.retain(|(_, info, p, k)| deletable(core, info, p, k));
     left.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
     let limit = settings.limit_gb.map(|g| u64::from(g) * 1_000_000_000);
     // What is not packed, per agent: those at work count, and stay.
@@ -566,26 +742,20 @@ async fn own_of(core: &Arc<Core>, info: &AgentInfo) -> u64 { builds_of(core, inf
 /// Every build of an agent, there or packed.
 async fn all_of(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo) -> Vec<(PathBuf, Kind)> {
     let mut out: Vec<(PathBuf, Kind)> = builds_of(core, info).await.unwrap_or_default().into_iter().map(|f| (f.path, f.kind)).collect();
-    let owner = info.id.to_string();
+    let (owner, presets) = (info.id.to_string(), core.presets());
     for p in store.packs().unwrap_or_default().into_iter().filter(|p| p.owner == owner) {
-        if let Some(k) = kind_of(&p.folder, &p.language) {
+        if let Some(k) = presets.of_packed(&p.folder, &p.language) {
             out.push((p.folder, k.clone()));
         }
     }
     out
 }
 
-/// The kind of a packed folder. The cargo target dir has the name of its agent.
-fn kind_of(folder: &Path, language: &str) -> Option<&'static Kind> {
-    let of = || kinds::shipped().iter().filter(|k| k.language == language);
-    of().find(|k| folder.file_name().is_some_and(|n| n == k.folder.as_str())).or_else(|| of().next())
-}
-
 /// Delete the builds of an agent at rest that can be made again; their finished results stay. The bytes that freed.
 async fn delete_builds(core: &Arc<Core>, info: &AgentInfo, which: &(dyn Fn(&Path, &Kind) -> bool + Sync)) -> RpcResult<u64> {
     let Some(store) = core.build_store() else { return Err(RpcError::new(ErrorCode::Unavailable, "the build store could not be opened (see mlcd.log)")) };
     let mine = core.mine(info.id);
-    let folders: Vec<(PathBuf, Kind)> = all_of(core, &store, info).await.into_iter().filter(|(p, k)| k.again.is_some() && which(p, k)).collect();
+    let folders: Vec<(PathBuf, Kind)> = all_of(core, &store, info).await.into_iter().filter(|(p, k)| which(p, k) && deletable(core, info, p, k)).collect();
     if folders.is_empty() {
         return Ok(0);
     }
@@ -595,6 +765,8 @@ async fn delete_builds(core: &Arc<Core>, info: &AgentInfo, which: &(dyn Fn(&Path
     let (m, workdir, cores, name) = (mine.clone(), info.workdir.clone(), core.cfg.mac.cores(), info.spec.name.clone());
     blocking(move || {
         let mut freed = 0;
+        // Its finished results move.
+        let _writes = m.writes(By::Nobody);
         for (path, kind) in folders {
             if let Some((pid, used)) = mlc_buildstore::in_use(&[&workdir, &path]) {
                 return Err(RpcError::new(ErrorCode::Conflict, format!("a program of {name} (process {pid}) uses {}", used.display())));
@@ -675,10 +847,10 @@ async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus>
         builds.extend(packs.iter().filter(|p| p.owner == owner).map(|p| entry(&p.language, p.folder.clone(), BuildState::Compressed, p.freed)));
     }
     let t = store.totals().map_err(|e| RpcError::internal(e.to_string()))?;
-    let mut languages: Vec<String> = kinds::shipped().iter().map(|k| k.language.clone()).collect();
-    languages.dedup();
+    let settings = core.build_settings();
+    let languages: BTreeSet<String> = builds.iter().map(|b| b.language.clone()).chain(settings.languages.keys().cloned()).collect();
     Ok(BuildsStatus {
-        settings: core.build_settings(),
+        settings,
         builds,
         compressed_from: t.freed,
         // An index of nothing is no space builds take.
@@ -686,7 +858,7 @@ async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus>
         estimate: core.builds.estimate.lock().clone(),
         doing: core.builds.doing.lock().clone(),
         kept: Vec::new(),
-        languages,
+        languages: languages.into_iter().collect(),
     })
 }
 
@@ -694,24 +866,33 @@ async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus>
 async fn estimate(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<()> {
     let mut found = Vec::new();
     for info in core.list_agents(None)? {
-        found.extend(builds_of(core, &info).await?);
+        found.extend(builds_of(core, &info).await?.into_iter().map(|f| (deletable(core, &info, &f.path, &f.kind), f)));
     }
+    let presets = core.presets();
     let (s, threads) = (store.clone(), (core.cfg.mac.cores() / 2).max(1));
     let e = blocking(move || {
         let internal = |e: Error| RpcError::internal(e.to_string());
-        let folders: Vec<mlc_buildstore::Folder> = found.iter().map(|f| mlc_buildstore::Folder { path: &f.path, speed: &f.kind.speed }).collect();
+        let folders: Vec<mlc_buildstore::Folder> = found.iter().map(|(_, f)| mlc_buildstore::Folder { path: &f.path, speed: &f.kind.speed }).collect();
         // The compression of the two levels that pack.
         let level = |l: BuildLevel| i32::from(l.defaults().compression);
         let sample = mlc_buildstore::estimate(&folders, SAMPLE, (level(BuildLevel::Balanced), level(BuildLevel::Small)), threads).map_err(internal)?;
-        let own: u64 = found.iter().map(|f| f.own).sum();
+        let own: u64 = found.iter().map(|(_, f)| f.own).sum();
         let share = |n: u64| if sample.len == 0 { 0 } else { (own as f64 * (n as f64 / sample.len as f64)) as u64 };
         let t = s.totals().map_err(internal)?;
         let packed_now = if t.packs == 0 { 0 } else { t.disk };
-        let mut results: u64 = found.iter().map(|f| f.kind.results_in(&f.path).1).sum();
-        for p in s.packs().map_err(internal)? {
-            results += kind_of(&p.folder, &p.language).map_or(Ok(0), |k| s.results_in_pack(&p.folder, k)).map_err(internal)?;
+        // What nobody can make again stays, in the end compressed.
+        let mut stays = share(sample.small);
+        if own > 0 {
+            stays = (stays as f64 * (found.iter().filter(|(again, _)| !again).map(|(_, f)| f.own).sum::<u64>() as f64 / own as f64)) as u64;
         }
-        Ok(BuildEstimate { at_ms: now_ms(), bytes: [own + t.freed, share(sample.fast) + packed_now, share(sample.small) + packed_now, results], sampled: sample.read })
+        stays += found.iter().filter(|(again, _)| *again).map(|(_, f)| f.kind.results_in(&f.path).1).sum::<u64>();
+        for p in s.packs().map_err(internal)? {
+            stays += match presets.of_packed(&p.folder, &p.language) {
+                Some(k) if k.deletable(&p.folder) => s.results_in_pack(&p.folder, k).map_err(internal)?,
+                _ => (packed_now as f64 * (p.freed as f64 / t.freed.max(1) as f64)) as u64,
+            };
+        }
+        Ok(BuildEstimate { at_ms: now_ms(), bytes: [own + t.freed, share(sample.fast) + packed_now, share(sample.small) + packed_now, stays], sampled: sample.read })
     })
     .await?;
     *core.builds.estimate.lock() = Some(e);
@@ -724,12 +905,13 @@ mod tests {
 
     #[test]
     fn a_command_that_only_looks_at_files_needs_no_build() {
+        let packed = HashSet::from([PathBuf::from("/x/target/01ABC"), PathBuf::from("/x/work/a/web/node_modules")]);
         for c in ["ls -la src", "cat README.md | head -20", "echo hello", "grep -n 'fn main' src/main.rs", "rg TODO", "sed -n 1,20p a.rs && wc -l a.rs", "cd web; pwd"] {
-            assert!(only_looks(c), "{c}");
+            assert!(only_looks(c, &packed), "{c}");
         }
         for c in [
             "cargo test",
-            "ls target/debug",
+            "ls /x/target/01ABC/debug",
             "ls node_modules",
             "ls \"$CARGO_TARGET_DIR\"",
             "grep -rn foo .",
@@ -743,15 +925,41 @@ mod tests {
             "cat $(find . -name x)",
             "echo x | sh",
         ] {
-            assert!(!only_looks(c), "{c}");
+            assert!(!only_looks(c, &packed), "{c}");
         }
     }
 
     #[test]
-    fn a_packed_folder_finds_its_kind_again() {
-        assert_eq!(kind_of(Path::new("/x/work/a/web/node_modules"), "node").unwrap().folder, "node_modules");
-        assert_eq!(kind_of(Path::new("/x/work/a/venv"), "python").unwrap().folder, "venv");
-        assert_eq!(kind_of(Path::new("/x/target/01ABC"), "rust").unwrap().folder, "target");
-        assert_eq!(kind_of(Path::new("/x"), "klingon"), None);
+    fn what_a_command_leaves_says_what_makes_it_again() {
+        let of = |c: &str| made_by(c);
+        for (command, by) in [
+            ("kc build -O2 src/main.kl", "kc build"),
+            ("cd web && npm run build 2>&1 | tail -5", "npm run build"),
+            ("sh tools/build.sh", "sh tools/build.sh"),
+            ("mkdir -p out && kc --out out a.kl", "kc out"),
+            ("./configure && make -j8 > /dev/null", "configure && make"),
+            ("LANG=C kc build", "kc build"),
+        ] {
+            assert_eq!(of(command), Some(By::Command(by.into())), "{command}");
+        }
+        for c in ["ls -la", "cat a | grep b", "echo hello"] {
+            assert_eq!(of(c), None, "{c}");
+        }
+        assert_eq!(of("mkdir -p out"), Some(By::Nobody));
+        for c in [
+            "curl -o out/x https://example.org/x",
+            "cp a out/a && make",
+            "echo x > out/x",
+            "sed -i '' s/a/b/ out/x",
+            "python3 -c 'open(\"out/x\",\"w\")'",
+            "cat gen.py | python3",
+            "python3 <<'EOF'\nopen('out/x', 'w')\nEOF",
+            "python3 .scratch/code/a.py",
+            "make \"$TARGET\"",
+            "git checkout -- out",
+            "sort -o out/x a",
+        ] {
+            assert_eq!(of(c), Some(By::Unsure), "{c}");
+        }
     }
 }

@@ -46,6 +46,7 @@ pub mod appearance;
 pub mod attachment;
 pub mod build;
 pub mod buildstore;
+pub mod languages;
 pub mod capability;
 pub mod cron;
 pub mod decision;
@@ -102,6 +103,7 @@ pub use skills::{
 };
 pub use lifecycle::{AgentRef, AgentStatusEntry, AgentSwitch, Lifecycle, SwitchOutcome};
 pub use build::{BuildInfo, Compat};
+pub use languages::{LanguageCache, LanguageFolder, LanguagePreset, Languages, LanguagesRequest, PresetOrigin};
 pub use buildstore::{AgentBuild, BuildEstimate, BuildLevel, BuildPolicy, BuildRule, BuildState, BuildStoreSettings, BuildsRequest, BuildsStatus};
 pub use capability::{
     CapGroup, Capability, Carries, FactSource, HarnessServices, HelperChoice, HelperModel, NativeFact, NativeFacts, Resolution, ResolvedCap,

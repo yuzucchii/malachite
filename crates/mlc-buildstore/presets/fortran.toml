@@ -1,0 +1,13 @@
+name = "fortran"
+title = "Fortran"
+covers = ["fpm"]
+checked = "documentation"
+sources = ["https://fpm.fortran-lang.org/how-to/"]
+project = ["fpm.toml"]
+
+[[folder]]
+path = "build"
+is = "build"
+results = ["*/app/*"]
+results_run = true
+again = "fpm build makes it again"

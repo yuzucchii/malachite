@@ -1,0 +1,10 @@
+name = "elm"
+title = "Elm"
+checked = "documentation"
+sources = ["https://raw.githubusercontent.com/github/gitignore/main/Elm.gitignore"]
+project = ["elm.json"]
+
+[[folder]]
+path = "elm-stuff"
+is = "build"
+again = "elm make builds it again"

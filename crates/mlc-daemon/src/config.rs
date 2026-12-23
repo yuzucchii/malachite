@@ -198,6 +198,8 @@ impl DaemonConfig {
     pub fn kept_dir(&self, cat: mlc_protocol::CategoryId) -> PathBuf { self.category_dir(cat).join("kept") }
     /// The build store (docs/specs/build-store.md): packed builds of all agents and projects.
     pub fn builds_dir(&self) -> PathBuf { self.data_dir.join("builds") }
+    /// The owner's language presets, and the learned ones (docs/specs/build-store.md §1).
+    pub fn languages_dir(&self) -> PathBuf { self.data_dir.join("languages") }
     /// The cargo target dir of an agent (`paths::target_dir` under this data dir).
     pub fn target_dir(&self, cat: mlc_protocol::CategoryId, agent: mlc_protocol::AgentId) -> PathBuf {
         self.category_dir(cat).join("target").join(agent.to_string())

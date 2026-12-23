@@ -108,12 +108,8 @@ fn automatic(cores: usize, ram: u64) -> usize {
     (cores / 4).min((ram.saturating_sub(4 * GB) / (5 * GB)) as usize).max(1)
 }
 
-/// The environment of a workflow agent's commands: its share of the cores, and nothing written to disk that only a
-/// second build of the same person would use.
-pub(crate) fn frugal_env(core: &Core) -> [(String, String); 3] {
-    let jobs = (core.cfg.mac.cores() / cap(core)).max(1);
-    [("CARGO_BUILD_JOBS".into(), jobs.to_string()), ("CARGO_INCREMENTAL".into(), "0".into()), ("CARGO_PROFILE_DEV_DEBUG".into(), "0".into())]
-}
+/// A workflow agent's share of the cores, for its commands. (What else makes a tool frugal says its language preset.)
+pub(crate) fn jobs_env(core: &Core) -> (String, String) { ("CARGO_BUILD_JOBS".into(), (core.cfg.mac.cores() / cap(core)).max(1).to_string()) }
 
 // ───────────────────────────────── the queue ─────────────────────────────────
 
@@ -240,16 +236,16 @@ pub(crate) async fn turn(core: &Arc<Core>, agent: AgentId, command: &str) -> Opt
     }
 }
 
-/// Claude Code may run a heavy command now, which nobody here sees end: the slot stays out until its agent leaves the
+/// Claude Code may run a command now, which nobody here sees end: `held` (its [`Slot`]) stays until its agent leaves the
 /// tool. Call it before the answer goes out.
-pub(crate) fn lend(core: &Arc<Core>, agent: AgentId, slot: Slot) {
+pub(crate) fn lend<T: Send + 'static>(core: &Arc<Core>, agent: AgentId, held: T) {
     let mut events = core.bus.subscribe();
     let state = move |core: &Core| core.agent_rt(agent).filter(|rt| rt.handle.is_alive()).map(|rt| rt.handle.info().state);
     let runs = |s: &AgentState| matches!(s, AgentState::RunningTool { .. });
     let mut begun = state(core).is_some_and(|s| runs(&s));
     let (weak, longest) = (Arc::downgrade(core), core.cfg.swarm.build_slot);
     tokio::spawn(async move {
-        let _slot = slot;
+        let _held = held;
         let end = tokio::time::Instant::now() + longest;
         let begins = (tokio::time::Instant::now() + BEGINS).min(end);
         loop {

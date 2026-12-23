@@ -1,0 +1,22 @@
+name = "ada"
+title = "Ada"
+covers = ["Alire", "GPRbuild", "SPARK"]
+checked = "documentation"
+sources = [
+  "https://docs.adacore.com/gprbuild-docs/html/gprbuild_ug/gnat_project_manager.html",
+  "https://alire.ada.dev/docs/",
+]
+note = "A project file names its object folder itself; obj is known by the compiler's own files in it."
+project = ["*.gpr", "alire.toml"]
+
+[[folder]]
+path = "obj"
+is = "build"
+inside = ["*.ali", "development", "release", "validation"]
+again = "gprbuild makes it again"
+
+[[folder]]
+path = "alire/cache"
+is = "dependencies"
+beside = ["alire.toml"]
+again = "alr build fetches it again"

@@ -11,13 +11,15 @@
 //! * A piece goes when no pack refers to it ([`Store::settle`]); space inside of a file of pieces is won back by writing
 //!   what is left of it again.
 //!
-//! The caller says which folders are builds ([`kinds`]) and sees to it that nobody uses them ([`in_use`]).
+//! [`Presets`] say which folders are builds ([`kinds::find`]). The caller sees to it that nobody uses them ([`in_use`]).
 
 pub mod cut;
 mod estimate;
 mod in_use;
 pub mod kinds;
+pub mod learn;
 mod pack;
+pub mod presets;
 mod store;
 mod sys;
 mod tidy;
@@ -26,7 +28,10 @@ mod unpack;
 
 pub use estimate::{Folder, estimate};
 pub use in_use::in_use;
+pub use kinds::Kind;
+pub use learn::Learner;
 pub use pack::{Job, Prepared};
+pub use presets::Presets;
 pub use store::{Pack, Store, Totals};
 pub use tree::{matches, sizes};
 pub use unpack::Unpacked;

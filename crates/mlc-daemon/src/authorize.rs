@@ -24,6 +24,9 @@ pub enum Verdict {
 /// sub-agents whose tool uses are authorized individually, …).
 const HARMLESS: &[&str] = &["TodoWrite", "TodoRead", "Task", "Agent", "ExitPlanMode", "BashOutput", "KillShell", "KillBash"];
 
+/// Claude Code tools that write a file.
+const EDITS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
 /// Claude Code's own tools a Claude Code Chordinator keeps.
 const COORDINATOR_KEEPS: &[&str] = &["TodoWrite", "TodoRead", "ExitPlanMode"];
 
@@ -360,9 +363,21 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
     if allow && let Ok(info) = core.agent_info(agent) {
         let ctx = AgentCtx::from_info(&info);
         let ready = match name {
-            "Bash" => crate::builds::enter(core, &ctx, str_arg(&input, &["command"]).unwrap_or("")).await.map(drop),
+            // It keeps no gate shut while it waits for the tool: another command of the same message may need it.
+            "Bash" => crate::builds::enter(core, &ctx, str_arg(&input, &["command"]).unwrap_or("")).await.map(|u| {
+                if let Some(run) = u.map(crate::builds::Use::running) {
+                    crate::build_slots::lend(core, agent, run);
+                }
+            }),
             _ => match str_arg(&input, &["file_path", "path", "notebook_path"]) {
-                Some(p) => crate::builds::reach(core, &ctx, &resolve(&ctx.workdir, p)).await,
+                Some(p) => {
+                    let p = resolve(&ctx.workdir, p);
+                    let ready = crate::builds::reach(core, &ctx, &p).await;
+                    if EDITS.contains(&name) {
+                        crate::builds::edited(core, agent, &p);
+                    }
+                    ready
+                }
                 None => Ok(()),
             },
         };

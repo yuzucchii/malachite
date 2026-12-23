@@ -1,0 +1,11 @@
+name = "bazel"
+title = "Bazel"
+checked = "documentation"
+sources = ["https://bazel.build/remote/output-directories", "https://bazel.build/docs/user-manual"]
+note = "The project only has links (bazel-out and others) to the output folder, which is one per project folder."
+project = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"]
+
+[[cache]]
+name = "output folders"
+places = ["~/Library/Caches/bazel", "~/.cache/bazel"]
+clean = "bazel clean --expunge (in each project)"

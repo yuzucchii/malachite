@@ -479,6 +479,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::RemoveAgent { .. }) => return crate::manage::handle(core, req).await,
         // Builds on the disk (crate::builds, docs/specs/build-store.md).
         Request::Builds(req) => return crate::builds::handle(core, req).await,
+        Request::Languages(req) => return crate::languages::handle(core, req).await,
         // GUI port: forks (crate::fork) and read-only project files (crate::files).
         req @ Request::ForkRoom { .. } => return crate::fork::handle(core, req).await,
         req @ (Request::ListFiles { .. } | Request::ReadFile { .. } | Request::Outline { .. }) => return crate::files::handle(core, req).await,

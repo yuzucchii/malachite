@@ -1,0 +1,13 @@
+name = "godot"
+title = "Godot"
+checked = "documentation"
+sources = [
+  "https://docs.godotengine.org/en/stable/tutorials/assets_pipeline/import_process.html",
+  "https://docs.godotengine.org/en/stable/tutorials/best_practices/version_control_systems.html",
+]
+project = ["project.godot"]
+
+[[folder]]
+path = ".godot"
+is = "cache"
+again = "Godot imports the assets again"

@@ -1,0 +1,14 @@
+name = "v"
+title = "V"
+checked = "documentation"
+sources = [
+  "https://raw.githubusercontent.com/vlang/v/master/doc/docs.md",
+  "https://raw.githubusercontent.com/vlang/v/master/vlib/v/help/other/other.txt",
+]
+note = "V builds into its own cache and writes the program beside the source: the project has no build folder."
+project = ["v.mod"]
+
+[[cache]]
+name = "build cache"
+places = ["~/.vmodules/.cache"]
+clean = "v wipe-cache"

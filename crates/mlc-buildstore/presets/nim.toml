@@ -1,0 +1,26 @@
+name = "nim"
+title = "Nim"
+covers = ["Nimble"]
+checked = "documentation"
+sources = [
+  "https://nim-lang.org/docs/nimc.html",
+  "https://nim-lang.github.io/nimble/folder-structure.html",
+  "https://raw.githubusercontent.com/github/gitignore/main/Nim.gitignore",
+]
+project = ["*.nimble", "nim.cfg", "config.nims"]
+
+[[folder]]
+path = "nimcache"
+is = "build"
+beside = ["*.nimble", "nim.cfg", "config.nims", "*.nim"]
+again = "nim compiles it again"
+
+[[folder]]
+path = "nimbledeps"
+is = "dependencies"
+beside = ["*.nimble"]
+again = "nimble install -l fetches it again"
+
+[[cache]]
+name = "generated C code"
+places = ["~/.cache/nim"]

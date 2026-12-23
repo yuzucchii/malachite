@@ -1,0 +1,30 @@
+name = "php"
+title = "PHP"
+covers = ["Composer", "Laravel", "Symfony"]
+checked = "documentation"
+sources = [
+  "https://getcomposer.org/doc/01-basic-usage.md",
+  "https://getcomposer.org/doc/03-cli.md",
+  "https://getcomposer.org/doc/06-config.md",
+  "https://symfony.com/doc/current/reference/configuration/kernel.html",
+]
+project = ["composer.json"]
+
+[[folder]]
+path = "vendor"
+is = "dependencies"
+inside = ["autoload.php"]
+again = "composer install fetches it again"
+
+[[folder]]
+path = "var/cache"
+is = "cache"
+beside = ["symfony.lock", "bin/console"]
+again = "Symfony makes it again"
+
+[[cache]]
+name = "downloaded packages"
+places = ["~/Library/Caches/composer", "~/.cache/composer", "~/.composer/cache"]
+env = "COMPOSER_CACHE_DIR"
+agents = "composer"
+clean = "composer clear-cache"

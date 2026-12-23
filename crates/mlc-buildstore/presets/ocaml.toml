@@ -1,0 +1,26 @@
+name = "ocaml"
+title = "OCaml"
+covers = ["Dune", "opam", "Reason"]
+checked = "documentation"
+sources = [
+  "https://dune.readthedocs.io/en/stable/usage.html",
+  "https://dune.readthedocs.io/en/stable/reference/caches.html",
+  "https://raw.githubusercontent.com/github/gitignore/main/OCaml.gitignore",
+]
+note = "Only a local opam switch knows what was installed in it, so it is never deleted."
+project = ["dune-project", "dune-workspace", "*.opam", "_tags"]
+
+[[folder]]
+path = "_build"
+is = "build"
+results = ["default/**/*.exe"]
+again = "dune build makes it again"
+
+[[folder]]
+path = "_opam"
+is = "dependencies"
+
+[[cache]]
+name = "build cache (Dune)"
+places = ["~/.cache/dune"]
+clean = "dune cache trim --size=0"

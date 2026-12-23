@@ -39,6 +39,14 @@ fi
 "$T/app"
 "#;
 
+/// A tool nobody wrote a preset for.
+const KC: &str = r#"
+mkdir -p kout
+[ -f kout/big.kx ] || head -c 9000000 /dev/urandom > kout/big.kx
+date > kout/state
+[ -f kout/app ] || { printf '#!/bin/sh\n' > kout/app; chmod +x kout/app; }
+"#;
+
 /// Answers with the turns it was given, one after the other.
 #[derive(Default)]
 struct Script(Mutex<VecDeque<Vec<ChatEvent>>>);
@@ -130,6 +138,16 @@ impl Rig {
         }
     }
 
+    async fn languages(&self, what: LanguagesRequest) -> Languages {
+        match self.c.call(Request::Languages(what)).await.unwrap() {
+            Response::Languages(l) => l,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The name and the state of the build in `kout`.
+    async fn kout(&self) -> Option<(String, BuildState)> { self.ask(BuildsRequest::Status).await.builds.into_iter().find(|b| b.path.ends_with("kout")).map(|b| (b.language, b.state)) }
+
     async fn set(&self, key: &str, value: Value) { self.c.call_ok(Request::SetSetting { key: key.into(), value }).await.unwrap(); }
 
     fn target(&self) -> PathBuf { self.daemon.data_dir().join("categories").join(self.cat.id.to_string()).join("target").join(self.agent.id.to_string()) }
@@ -174,9 +192,10 @@ async fn scenario(dir: &Path) {
     let project = dir.join("proj");
     for (p, text) in [
         ("build.sh", BUILD),
+        ("kc.sh", KC),
         ("Cargo.toml", "[package]\n"),
         ("web/package.json", "{}"),
-        (".gitignore", "/web/node_modules/\n"),
+        (".gitignore", "/web/node_modules/\n/kout/\n"),
         // Not a build, whatever it is called: the project has it.
         ("lib/package.json", "{}"),
         ("lib/node_modules/ours/index.js", "module.exports = 'ours'\n"),
@@ -323,6 +342,65 @@ async fn scenario(dir: &Path) {
     assert!(target.join("debug/deps/lib.rlib").exists(), "21 MB are below 1 GB");
     assert!(r.c.call(Request::SetSetting { key: LIMIT_SETTING.into(), value: json!(0) }).await.is_err());
 
+    // ── what no preset knows is learned: packed when the same command writes it again, deleted when it also came back ──
+    r.set(LIMIT_SETTING, Value::Null).await;
+    let kout = r.daemon.workdir(r.cat.id, r.agent.id).join("kout");
+    let file = r.daemon.data_dir().join("languages/learned-kc.toml");
+    let text = || std::fs::read_to_string(&file).unwrap_or_default();
+    let delete = BuildsRequest::Delete { agents: vec![r.agent.id] };
+    r.bash("sh kc.sh").await;
+    assert_eq!(r.kout().await, None, "once is not enough");
+    r.bash("sh kc.sh").await;
+    assert_eq!(r.kout().await, Some(("learned-kc".into(), BuildState::Plain)));
+    assert!(text().contains("`sh kc.sh` writes it") && !text().contains("again ="), "{}", text());
+    r.ask(delete.clone()).await;
+    assert!(kout.join("big.kx").exists(), "nobody saw it come back");
+    r.ask(BuildsRequest::Compress { agent: None }).await;
+    assert!(!kout.exists());
+    r.bash("sh kc.sh").await;
+    assert!(kout.join("big.kx").exists() && !text().contains("again ="), "restoring it is no coming back: {}", text());
+    std::fs::remove_dir_all(&kout).unwrap();
+    r.bash("sh kc.sh").await;
+    r.kout().await;
+    assert!(text().contains("again = \"sh kc.sh makes it again\""), "{}", text());
+    // Something of the agent's own is in this one: it stays.
+    r.turn(&[("write_file", json!({"path": "kout/notes.md", "content": "what I found out"}))]).await;
+    r.ask(delete.clone()).await;
+    assert!(kout.join("notes.md").exists() && kout.join("big.kx").exists());
+    // Without it, everything but the finished program goes, also from one that was compressed meanwhile.
+    std::fs::remove_dir_all(&kout).unwrap();
+    r.bash("sh kc.sh").await;
+    r.ask(BuildsRequest::Compress { agent: None }).await;
+    r.ask(BuildsRequest::Restore { agent: r.agent.id }).await;
+    r.ask(delete.clone()).await;
+    assert!(!kout.join("big.kx").exists() && kout.join("app").exists());
+    r.bash("sh kc.sh").await;
+    // A file Claude Code writes counts too, though it runs its tools itself.
+    let may = |name: &str, input: Value| r.c.call(Request::AuthorizeTool { agent: r.agent.id, name: name.into(), input });
+    may("Write", json!({"file_path": "kout/state", "content": "mine"})).await.unwrap();
+    r.ask(delete.clone()).await;
+    assert!(kout.join("big.kx").exists());
+    std::fs::remove_dir_all(&kout).unwrap();
+
+    // ── what is known about languages: the owner's file holds at once, and its settings are in every command ──
+    let preset = "name = \"kc\"\ntitle = \"Klingon\"\nproject = [\"kc.sh\"]\n[[folder]]\npath = \"kout\"\nis = \"build\"\nagain = \"sh kc.sh\"\n[[setting]]\nname = \"KC_FRUGAL\"\nvalue = \"yes\"\nwhy = \"smaller\"\n";
+    let refused = r.c.call(Request::Languages(LanguagesRequest::Add { text: preset.into(), agent: Some(r.agent.id) })).await;
+    assert!(format!("{refused:?}").contains("tell the owner"), "{refused:?}");
+    r.languages(LanguagesRequest::Add { text: preset.into(), agent: None }).await;
+    let out = r.bash("sh kc.sh; echo \"frugal: $KC_FRUGAL\"; echo \"shared: $COURSIER_CACHE\"").await;
+    assert!(out.contains("frugal: yes"), "{out}");
+    assert_eq!(out.contains("sandbox/cache/coursier"), mlc_policy::sandbox::sandbox_available(), "{out}");
+    assert_eq!(r.kout().await, Some(("kc".into(), BuildState::Plain)));
+    let found = r.languages(LanguagesRequest::Check { text: preset.into(), folder: Some(kout.parent().unwrap().into()), agent: None }).await;
+    assert_eq!(found.found.iter().map(|f| (f.path.as_str(), f.is.as_str())).collect::<Vec<_>>(), [("kout", "build")]);
+    let elsewhere = LanguagesRequest::Check { text: "name = \"x\"\ntitle = \"X\"\n".into(), folder: Some(dir.into()), agent: Some(r.agent.id) };
+    assert!(format!("{:?}", r.c.call(Request::Languages(elsewhere)).await).contains("not in your working copy"));
+    assert_eq!(r.languages(LanguagesRequest::Show { name: "klingon".into() }).await.text.as_deref(), Some(preset));
+    assert!(r.c.call(Request::Languages(LanguagesRequest::Remove { name: "rust".into() })).await.is_err(), "it comes with Malachite");
+    r.languages(LanguagesRequest::Remove { name: "kc".into() }).await;
+    let all = r.languages(LanguagesRequest::List { measure: false }).await;
+    assert!(all.problems.is_empty() && !all.languages.iter().any(|l| l.name == "kc") && all.languages.iter().any(|l| l.name == "rust"));
+
     // ── the owner deletes them; and an agent that goes takes its packs along ──
     let st = r.ask(BuildsRequest::Delete { agents: vec![r.agent.id] }).await;
     assert!(!packages.exists() && target.join("debug/app").exists(), "{st:?}");
@@ -331,5 +409,9 @@ async fn scenario(dir: &Path) {
     r.c.call(Request::RemoveAgent { id: r.agent.id }).await.unwrap();
     let st = r.ask(BuildsRequest::Status).await;
     assert_eq!((st.builds.len(), st.compressed_from, st.compressed_to), (0, 0, 0));
+    // The project is deleted with what was learned in it.
+    assert!(file.exists());
+    r.c.call(Request::DeleteCategory { id: r.cat.id }).await.unwrap();
+    assert!(!file.exists());
     r.daemon.shutdown().await;
 }

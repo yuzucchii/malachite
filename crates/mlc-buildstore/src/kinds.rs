@@ -1,21 +1,52 @@
-//! Which folders are builds: data (`kinds.toml`), not code.
+//! Folders that are builds: what a preset says about one ([`Kind`]), finding them in a working copy, deleting one.
 
+use crate::presets::{Presets, name_is};
 use crate::sys;
 use crate::tree::{self, What, is_exactly};
 use crate::{Error, Result, Store, at};
 use serde::Deserialize;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-/// A kind of build folder.
+/// What a folder is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Is {
+    /// What the tool makes of the source.
+    Build,
+    /// Packages of others.
+    Dependencies,
+    /// What only makes the next run faster.
+    Cache,
+    /// Something finished that people use: it counts as a build, and is neither packed nor deleted.
+    Result,
+}
+
+/// A folder of a preset (`[[folder]]`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Kind {
-    /// `rust`, `node` …: what the settings per language go by.
+    /// The name of its preset.
+    #[serde(skip)]
     pub language: String,
-    /// The name of the folder.
-    pub folder: String,
-    /// It is one when any of these files is beside it or in it.
-    pub known_by: Vec<String>,
+    /// Its name, or a path below the project (`vendor/bundle`); a `*` is any part of a name.
+    pub path: String,
+    pub is: Is,
+    /// It is one when any of these is beside it, in the project's folder (missing: the preset's `project`; empty: it does
+    /// not matter), …
+    #[serde(default)]
+    pub beside: Option<Vec<String>>,
+    /// … any of these is in it (empty: it does not matter), …
+    #[serde(default)]
+    pub inside: Vec<String>,
+    /// … and none of these: then somebody builds in the middle of the source.
+    #[serde(default)]
+    pub unless: Vec<String>,
+    /// Only in this project (its id), and only at exactly this path. What was learned.
+    #[serde(default)]
+    pub only_in: Option<String>,
     /// Parts that only make building again faster (patterns below the folder, [`crate::matches`]).
     #[serde(default)]
     pub speed: Vec<String>,
@@ -26,27 +57,50 @@ pub struct Kind {
     /// Only the executable files among the results.
     #[serde(default)]
     pub results_run: bool,
-    /// How it comes back, in words. A kind without one is packed and never deleted.
+    /// How it comes back, in words. A folder without this is packed and never deleted.
     #[serde(default)]
     pub again: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
-    kind: Vec<Kind>,
-}
-
-/// The kinds that come with the program.
-pub fn shipped() -> &'static [Kind] {
-    static KINDS: std::sync::OnceLock<Vec<Kind>> = std::sync::OnceLock::new();
-    KINDS.get_or_init(|| toml::from_str::<File>(include_str!("kinds.toml")).expect("kinds.toml is tested").kind)
+    /// It comes back only when one of these is beside it: what to make it from.
+    #[serde(default)]
+    pub again_needs: Vec<String>,
+    /// How strongly it is compressed, instead of what the level says: 1 for files that are compressed already.
+    #[serde(default)]
+    pub compression: Option<u8>,
 }
 
 impl Kind {
-    fn is(&self, folder: &Path) -> bool {
-        let beside = folder.parent().unwrap_or(folder);
-        folder.file_name().is_some_and(|n| n == self.folder.as_str()) && self.known_by.iter().any(|f| beside.join(f).is_file() || folder.join(f).is_file())
+    /// The project's folder, when `path` ends as this kind is called.
+    pub(crate) fn ends<'p>(&self, path: &'p str) -> Option<&'p str> {
+        let (mut rest, mut whole) = (path, false);
+        for want in self.path.rsplit('/') {
+            if whole {
+                return None;
+            }
+            let (dir, name) = rest.rsplit_once('/').unwrap_or_else(|| {
+                whole = true;
+                ("", rest)
+            });
+            if !name_is(want, name) {
+                return None;
+            }
+            rest = dir;
+        }
+        Some(rest)
+    }
+
+    pub(crate) fn fits(&self, project: &str, path: &str, has: &dyn Fn(&str, &str) -> bool) -> bool {
+        if self.only_in.as_ref().is_some_and(|p| p != project || self.path != path) {
+            return false;
+        }
+        let Some(dir) = self.ends(path) else { return false };
+        let one = |folder: &str, names: &[String]| names.is_empty() || names.iter().any(|n| has(folder, n));
+        one(dir, self.beside.as_deref().unwrap_or_default()) && one(path, &self.inside) && !self.unless.iter().any(|n| has(path, n))
+    }
+
+    /// Can `folder`, which is one of these, be made again?
+    pub fn deletable(&self, folder: &Path) -> bool {
+        let beside = folder.ancestors().nth(self.path.split('/').count()).unwrap_or(folder);
+        self.again.is_some() && (self.again_needs.is_empty() || self.again_needs.iter().any(|n| beside.join(n).exists()))
     }
 
     fn is_result(&self, rel: &str, md: &std::fs::Metadata) -> bool {
@@ -84,26 +138,77 @@ impl Kind {
     }
 }
 
-/// The build folders in `root`, none inside of another. `kept(rel)`: the project's history has or would take something of
-/// that folder, so it is no build, whatever it is called.
-pub fn find<'k>(root: &Path, kinds: &'k [Kind], kept: &dyn Fn(&str) -> bool) -> Vec<(PathBuf, &'k Kind)> {
-    let mut out = Vec::new();
-    let mut open = vec![String::new()];
-    while let Some(rel) = open.pop() {
-        for e in std::fs::read_dir(root.join(&rel)).into_iter().flatten().flatten() {
-            if !e.file_type().is_ok_and(|t| t.is_dir()) || e.file_name() == ".git" {
-                continue;
-            }
-            let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
-            let below = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            match kinds.iter().find(|k| k.is(&e.path())) {
-                Some(k) if !kept(&below) => out.push((e.path(), k)),
-                _ => open.push(below),
-            }
+/// The names in a folder, and which are folders (a link is none).
+type Listing = Rc<Vec<(String, bool)>>;
+
+/// The names in the folders of a working copy; each folder is read once.
+struct Names<'r> {
+    root: &'r Path,
+    read: RefCell<HashMap<String, Listing>>,
+}
+
+impl Names<'_> {
+    fn of(&self, rel: &str) -> Listing {
+        if let Some(n) = self.read.borrow().get(rel) {
+            return n.clone();
+        }
+        let all = std::fs::read_dir(self.root.join(rel)).into_iter().flatten().flatten();
+        let names: Listing = Rc::new(all.filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.file_type().is_ok_and(|t| t.is_dir())))).collect());
+        self.read.borrow_mut().insert(rel.to_string(), names.clone());
+        names
+    }
+
+    fn has(&self, folder: &str, name: &str) -> bool {
+        match name.rsplit_once('/') {
+            Some((dir, last)) => self.has(&below(folder, dir), last),
+            None => self.of(folder).iter().any(|(n, _)| name_is(name, n)),
         }
     }
+}
+
+fn below(folder: &str, name: &str) -> String { if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") } }
+
+/// The folders in `root` that the presets know, none inside of another; `project` is the id of the project. `kept(rel)`:
+/// the project's history has or would take something of that folder, so it is no build, whatever it is called.
+pub fn find<'k>(root: &Path, presets: &'k Presets, project: &str, kept: &dyn Fn(&str) -> bool) -> Vec<(PathBuf, &'k Kind)> { look(root, presets, project, kept).0 }
+
+/// [`find`], and the outermost folders (below `root`) that the project leaves out and no preset knows: what may be learned.
+/// None of them has a build or a repository in it.
+pub fn look<'k>(root: &Path, presets: &'k Presets, project: &str, kept: &dyn Fn(&str) -> bool) -> (Vec<(PathBuf, &'k Kind)>, Vec<String>) {
+    let names = Names { root, read: RefCell::default() };
+    let mut out = Vec::new();
+    let mut unknown: Vec<(String, bool)> = Vec::new();
+    // A folder to read, and the unknown one it is in.
+    let mut open = vec![(String::new(), None::<usize>)];
+    while let Some((rel, within)) = open.pop() {
+        for (name, folder) in names.of(&rel).iter() {
+            if name == ".git" {
+                within.iter().for_each(|i| unknown[*i].1 = false);
+                continue;
+            }
+            if !folder {
+                continue;
+            }
+            let path = below(&rel, name);
+            let kind = presets.what_is(project, &path, &|f, n| names.has(f, n));
+            let left_out = (within.is_none() || kind.is_some()).then(|| !kept(&path));
+            match kind {
+                Some(k) if left_out == Some(true) => {
+                    within.iter().for_each(|i| unknown[*i].1 = false);
+                    out.push((root.join(&path), k));
+                }
+                // Where agents try things out nothing is learned, but a build is one there too.
+                _ if left_out == Some(true) || name == crate::presets::SCRATCH => {
+                    unknown.push((path.clone(), name != crate::presets::SCRATCH));
+                    open.push((path, Some(unknown.len() - 1)));
+                }
+                _ => open.push((path, within)),
+            }
+        }
+        names.read.borrow_mut().remove(&rel);
+    }
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    (out, unknown.into_iter().filter(|(_, alone)| *alone).map(|(p, _)| p).collect())
 }
 
 impl Store {
@@ -164,32 +269,5 @@ impl Store {
         }
         self.settle()?;
         Ok(before.saturating_sub(self.totals()?.disk + tree::weigh(folder).1))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write(p: &Path, text: &str) {
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, text).unwrap();
-    }
-
-    #[test]
-    fn the_shipped_kinds_are_read() {
-        assert!(shipped().iter().any(|k| k.language == "rust" && k.folder == "target"));
-        assert!(shipped().iter().all(|k| !k.known_by.is_empty() && (k.again.is_some() || k.results.is_empty())));
-    }
-
-    #[test]
-    fn a_folder_is_a_build_by_what_is_beside_it() {
-        let t = tempfile::tempdir().unwrap();
-        for f in ["Cargo.toml", "target/debug/app", "docs/target/page.md", "web/package.json", "web/node_modules/a/package.json", "web/node_modules/a/node_modules/b/x.js", "lib/package.json", "lib/node_modules/kept.js", "py/.venv/pyvenv.cfg"] {
-            write(&t.path().join(f), "x");
-        }
-        let found = find(t.path(), shipped(), &|rel| rel == "lib/node_modules");
-        let found: Vec<(String, &str)> = found.iter().map(|(p, k)| (p.strip_prefix(t.path()).unwrap().display().to_string(), k.language.as_str())).collect();
-        assert_eq!(found, [("py/.venv".to_string(), "python"), ("target".to_string(), "rust"), ("web/node_modules".to_string(), "node")]);
     }
 }

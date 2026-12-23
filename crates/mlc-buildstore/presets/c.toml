@@ -1,0 +1,70 @@
+name = "c"
+title = "C and C++"
+covers = ["C", "C++", "CMake", "Ninja", "Meson", "Make", "Autotools", "Conan", "vcpkg"]
+checked = "documentation"
+sources = [
+  "https://cmake.org/cmake/help/latest/manual/cmake.1.html",
+  "https://cmake.org/cmake/help/latest/envvar/CMAKE_LANG_COMPILER_LAUNCHER.html",
+  "https://ninja-build.org/manual.html",
+  "https://mesonbuild.com/Quick-guide.html",
+  "https://learn.microsoft.com/en-us/vcpkg/concepts/manifest-mode",
+  "https://docs.conan.io/2/reference/commands/cache.html",
+  "https://ccache.dev/manual/latest.html",
+]
+note = "A build folder is known by what the tool wrote into it, whatever it is called. The options it was made with stand only in it, so it is deleted only when a CMakePresets.json says them too. A plain Makefile names its folders itself: those are learned."
+project = ["CMakeLists.txt", "meson.build", "Makefile", "configure.ac"]
+
+[[folder]]
+path = "*"
+is = "build"
+beside = []
+inside = ["CMakeCache.txt"]
+unless = ["CMakeLists.txt"]
+results = ["*", "*/*", "bin/**"]
+results_run = true
+again = "cmake configures and builds it again"
+again_needs = ["CMakePresets.json"]
+
+[[folder]]
+path = "*"
+is = "build"
+beside = []
+inside = ["meson-private/coredata.dat"]
+unless = ["meson.build"]
+
+[[folder]]
+path = "*"
+is = "build"
+beside = []
+inside = [".ninja_log"]
+unless = ["CMakeLists.txt", "meson.build", "build.ninja.in", "configure.py", "configure"]
+
+[[folder]]
+path = "vcpkg_installed"
+is = "dependencies"
+beside = ["vcpkg.json"]
+again = "vcpkg install builds it again"
+
+[[setting]]
+name = "CMAKE_C_COMPILER_LAUNCHER"
+value = "ccache"
+program = "ccache"
+why = "What one agent compiled, another takes from the shared cache."
+
+[[setting]]
+name = "CMAKE_CXX_COMPILER_LAUNCHER"
+value = "ccache"
+program = "ccache"
+why = "What one agent compiled, another takes from the shared cache."
+
+[[cache]]
+name = "compiled files (ccache)"
+places = ["~/Library/Caches/ccache", "~/.cache/ccache", "~/.ccache"]
+env = "CCACHE_DIR"
+agents = "ccache"
+clean = "ccache --clear"
+
+[[cache]]
+name = "packages (Conan)"
+places = ["~/.conan2"]
+clean = "conan cache clean \"*\""

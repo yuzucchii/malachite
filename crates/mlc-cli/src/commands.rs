@@ -152,7 +152,7 @@ async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
             Ok(2)
         }
         Cmd::Storage { cmd } if crate::storage_builds::owners(&cmd) && crate::adk::in_agent() => {
-            eprintln!("{} how much space builds may take is for a person to decide, not an agent. Tell the person what `mlc storage builds` shows.", red("error:"));
+            eprintln!("{} this is for a person to decide, not an agent. Tell the person what `mlc storage builds` or `mlc storage languages` shows.", red("error:"));
             Ok(2)
         }
         cmd => {

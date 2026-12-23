@@ -1,0 +1,127 @@
+name = "python"
+title = "Python"
+covers = ["uv", "pip", "Poetry", "conda", "Pixi", "PDM", "pytest", "mypy", "Ruff"]
+checked = "run"
+checked_with = "uv 0.13.8, python 3.15.2 (venv); the others from their documentation, 2026-12-22 (tests/tools.rs)"
+sources = [
+  "https://docs.python.org/3/library/venv.html",
+  "https://docs.python.org/3/tutorial/modules.html",
+  "https://docs.astral.sh/uv/concepts/cache/",
+  "https://pip.pypa.io/en/stable/cli/pip_cache/",
+  "https://setuptools.pypa.io/en/latest/deprecated/distutils/builtdist.html",
+  "https://setuptools.pypa.io/en/latest/userguide/development_mode.html",
+  "https://docs.pytest.org/en/stable/how-to/cache.html",
+  "https://mypy.readthedocs.io/en/stable/command_line.html",
+  "https://docs.astral.sh/ruff/settings/",
+  "https://nox.thea.codes/en/stable/usage.html",
+  "https://tox.wiki/en/latest/reference/config.html",
+  "https://pixi.sh/latest/workspace/environment/",
+  "https://pdm-project.org/latest/usage/pep582/",
+  "https://docs.conda.io/projects/conda/en/latest/commands/clean.html",
+  "https://python-poetry.org/docs/configuration/",
+]
+note = "An environment is deleted only when a list of its packages is beside it: otherwise nobody wrote down what was installed. A setuptools build folder may be what an editable install points to, so it is never deleted."
+project = ["pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "uv.lock", "Pipfile", "poetry.lock", "pdm.lock"]
+
+[[folder]]
+path = "*"
+is = "dependencies"
+beside = []
+inside = ["pyvenv.cfg"]
+speed = ["**/__pycache__"]
+again = "made again from the project's list of packages (uv sync, pip install)"
+again_needs = ["pyproject.toml", "requirements.txt", "setup.py", "uv.lock", "Pipfile", "poetry.lock", "pdm.lock"]
+
+[[folder]]
+path = "*"
+is = "dependencies"
+beside = []
+inside = ["conda-meta/history"]
+speed = ["**/__pycache__"]
+again = "made again from environment.yml (conda env create)"
+again_needs = ["environment.yml", "environment.yaml"]
+
+[[folder]]
+path = ".pixi/envs"
+is = "dependencies"
+beside = ["pixi.toml", "pyproject.toml"]
+again = "pixi install makes it again"
+again_needs = ["pixi.lock"]
+
+[[folder]]
+path = "__pypackages__"
+is = "dependencies"
+again = "pdm install makes it again"
+again_needs = ["pdm.lock", "pyproject.toml"]
+
+[[folder]]
+path = ".tox"
+is = "build"
+beside = ["tox.ini", "tox.toml", "pyproject.toml", "setup.cfg"]
+again = "tox makes it again"
+
+[[folder]]
+path = ".nox"
+is = "build"
+beside = ["noxfile.py"]
+again = "nox makes it again"
+
+[[folder]]
+path = "build"
+is = "build"
+beside = ["setup.py", "pyproject.toml", "setup.cfg"]
+inside = ["lib", "lib.*", "bdist.*", "temp.*", "__editable__*"]
+
+[[folder]]
+path = "dist"
+is = "result"
+
+[[folder]]
+path = "__pycache__"
+is = "cache"
+beside = ["*.py"]
+again = "Python makes it again"
+
+[[folder]]
+path = ".pytest_cache"
+is = "cache"
+beside = []
+again = "pytest makes it again"
+
+[[folder]]
+path = ".mypy_cache"
+is = "cache"
+beside = []
+again = "mypy makes it again"
+
+[[folder]]
+path = ".ruff_cache"
+is = "cache"
+beside = []
+again = "ruff makes it again"
+
+[[cache]]
+name = "packages of all projects (uv)"
+places = ["~/.cache/uv"]
+env = "UV_CACHE_DIR"
+agents = "uv"
+clean = "uv cache prune"
+
+[[cache]]
+name = "downloaded packages (pip)"
+places = ["~/Library/Caches/pip", "~/.cache/pip"]
+env = "PIP_CACHE_DIR"
+agents = "pip"
+clean = "pip cache purge"
+
+[[cache]]
+name = "downloaded packages (Poetry)"
+places = ["~/Library/Caches/pypoetry", "~/.cache/pypoetry"]
+env = "POETRY_CACHE_DIR"
+agents = "poetry"
+clean = "poetry cache clear --all ."
+
+[[cache]]
+name = "downloaded packages (conda)"
+places = ["~/miniconda3/pkgs", "~/miniforge3/pkgs", "~/anaconda3/pkgs"]
+clean = "conda clean --all"

@@ -52,6 +52,7 @@ mod handlers;
 mod hello; // updates §3.4: the daemon's identity
 mod lifecycle;
 mod builds; // build-store.md: builds nobody uses are packed
+mod languages; // build-store.md §1: what is known about languages and their tools
 mod build_slots; // pragma-engine §10.3: heavy commands of workflow agents take turns
 pub mod mac; // pragma-engine §10: what this Mac has left for a swarm
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents

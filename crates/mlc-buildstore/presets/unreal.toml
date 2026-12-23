@@ -1,0 +1,23 @@
+name = "unreal"
+title = "Unreal Engine"
+checked = "documentation"
+sources = [
+  "https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-directory-structure",
+  "https://raw.githubusercontent.com/github/gitignore/main/UnrealEngine.gitignore",
+]
+note = "Saved holds automatic copies, settings and logs, and Binaries the finished programs: both are left alone."
+project = ["*.uproject", "*.uplugin"]
+
+[[folder]]
+path = "Intermediate"
+is = "build"
+again = "the next build makes it again"
+
+[[folder]]
+path = "DerivedDataCache"
+is = "cache"
+again = "the editor makes it again, which can take long"
+
+[[folder]]
+path = "Binaries"
+is = "result"
