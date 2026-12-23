@@ -22,6 +22,11 @@ libc.workspace = true
 # Only to check that `mlc adk`'s pin and runner name match the crate that runs ADK (gemini.md §9, G16).
 mlc-adk.workspace = true
 mlc-release = { workspace = true, features = ["fetch", "sign"] }
+# A real mlcd with a scripted model for tests/workflow_live.rs.
+mlc-daemon = { path = "../mlc-daemon" }
+mlc-llm.workspace = true
+async-trait.workspace = true
+futures.workspace = true
 tempfile.workspace = true
 
 [lib]

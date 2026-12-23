@@ -342,6 +342,28 @@ async fn builds_take_turns_and_the_owners_agents_do_not_wait() {
     f.ends_done(5).await;
 }
 
+/// `run_code` takes its turn for the commands that take one in `bash`: here `go run`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_that_is_compiled_takes_a_turn_to_build() {
+    let f = Fx::start(Swarm::default(), |_| {}).await;
+    f.set(settings::PRAGMA_BUILDS, json!(1)).await;
+    f.run(2).await;
+    let w = f.until("both work", |w| running(w) == 2).await;
+    let agents: Vec<AgentId> = w.tasks().filter_map(|t| t.agent).collect();
+    let home = tempfile::Builder::new().prefix("mlcwrgo").tempdir().unwrap();
+    let (go, log) = (home.path().join("go"), home.path().join("log"));
+    std::fs::write(&go, format!("#!/bin/sh\necho B >> {0}\nsleep 2\necho E >> {0}\n", log.display())).unwrap();
+    std::fs::set_permissions(&go, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |agent: AgentId| f.c.call(Request::InvokeTool { agent, name: "run_code".into(), input: json!({"title": "Try it", "language": "go", "code": "package main", "interpreter": go}) });
+    let waits = f.until("one waits for its turn", |w| w.tasks().filter(|t| t.note.as_deref() == Some("waits for its turn to build")).count() == 1);
+    let (a, b, _) = tokio::join!(run(agents[0]), run(agents[1]), waits);
+    for o in [a, b] {
+        assert!(matches!(&o, Ok(Response::ToolOutput(o)) if !o.is_error), "{o:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "B\nE\nB\nE\n", "one after the other");
+    f.ends_done(2).await;
+}
+
 /// Claude Code asks before it runs a command: the answer comes when it may build. A turn it never used comes back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claude_code_waits_for_its_turn_in_the_answer() {
@@ -357,6 +379,32 @@ async fn claude_code_waits_for_its_turn_in_the_answer() {
     assert!(began.elapsed() < Duration::from_secs(5));
     let (second, _) = tokio::join!(ask(agents[1], "cargo test"), f.until("the second waits", |w| w.tasks().filter(|t| t.note.is_some()).count() == 1));
     assert!(allowed(second) && began.elapsed() > Duration::from_secs(5), "it did not wait: {:?}", began.elapsed());
+    f.ends_done(2).await;
+}
+
+/// Nobody sees the end of a command that Claude Code runs. When its agent does not leave the tool, the turn comes back after
+/// `SwarmTimes::build_slot`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_lent_to_claude_code_comes_back_when_the_command_never_ends() {
+    let busy = Swarm { command: Some(json!({"command": "echo busy; sleep 14"})), ..Swarm::default() };
+    let f = Fx::start(busy, |cfg| cfg.swarm.build_slot = Duration::from_secs(4)).await;
+    f.set(settings::PRAGMA_BUILDS, json!(1)).await;
+    f.run(2).await;
+    let w = f.until("both work", |w| running(w) == 2).await;
+    let agents: Vec<AgentId> = w.tasks().filter_map(|t| t.agent).collect();
+    let runs = async || f.agents().await.iter().filter(|a| agents.contains(&a.id) && matches!(a.state, AgentState::RunningTool { .. })).count();
+    let since = Instant::now();
+    while runs().await < 2 {
+        assert!(since.elapsed() < WAIT, "{:#?}", f.agents().await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ask = |agent: AgentId, command: &'static str| f.c.call(Request::AuthorizeTool { agent, name: "Bash".into(), input: json!({"command": command}) });
+    let allowed = |r: Result<Response, _>| matches!(r, Ok(Response::Authorization { allow: true, .. }));
+    let began = Instant::now();
+    assert!(allowed(ask(agents[0], "cargo build").await));
+    assert!(allowed(ask(agents[1], "cargo test").await));
+    assert!(began.elapsed() > Duration::from_secs(3), "it did not wait: {:?}", began.elapsed());
+    assert_eq!(runs().await, 2, "the first one is still in its tool after {:?}", began.elapsed());
     f.ends_done(2).await;
 }
 
