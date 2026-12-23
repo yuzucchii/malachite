@@ -46,6 +46,16 @@ const PROJECTS: usize = 10;
 const DAYS: [u32; 9] = [1, 2, 3, 5, 7, 14, 30, 90, 365];
 const FREE_GB: [u32; 9] = [5, 10, 20, 30, 50, 75, 100, 200, 500];
 
+/// What a row says at its end.
+#[derive(Clone, Copy)]
+enum Amount {
+    Bytes(u64),
+    /// Somebody counts right now, for the first time.
+    Counting,
+    /// There is no result, and nobody counts: the first look failed.
+    Unknown,
+}
+
 /// What takes the place of the overview.
 enum Open {
     Shares(Shares),
@@ -372,18 +382,19 @@ impl StoragePage {
                 p.by_project = *i == 1;
                 cx.notify();
             }));
+        let none = if st.counting.is_some() { Amount::Counting } else { Amount::Unknown };
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut more = None;
         if self.by_project {
             if first {
-                rows.push(self.row(0, ic::FOLDER, "Projects".into(), None, "projects".into(), None, cx));
+                rows.push(self.row(0, ic::FOLDER, "Projects".into(), none, "projects".into(), None, cx));
             }
             let shown = if self.all_projects { st.projects.len() } else { PROJECTS };
             for (i, p) in st.projects.iter().take(shown).enumerate() {
                 let icon = if p.category.is_some() { ic::FOLDER } else { ic::LOGO };
                 let key = p.category.map_or("itself".to_string(), |c| c.to_string());
                 let whose = Whose::Project { category: p.category, name: p.name.clone().into() };
-                rows.push(self.row(i, icon, p.name.clone().into(), Some(p.bytes), key.into(), Some(whose), cx));
+                rows.push(self.row(i, icon, p.name.clone().into(), Amount::Bytes(p.bytes), key.into(), Some(whose), cx));
             }
             more = (st.projects.len() > PROJECTS).then(|| {
                 let label = if self.all_projects { "Show fewer".to_string() } else { format!("Show all {} projects", st.projects.len()) };
@@ -397,7 +408,8 @@ impl StoragePage {
         } else {
             for (i, k) in st.kinds.iter().enumerate() {
                 let whose = (k.bytes > 0).then_some(Whose::Kind(k.kind));
-                rows.push(self.row(i, kind_icon(k.kind), k.kind.label().into(), (!k.counting).then_some(k.bytes), kind_slug(k.kind).into(), whose, cx));
+                let amount = if k.counting { none } else { Amount::Bytes(k.bytes) };
+                rows.push(self.row(i, kind_icon(k.kind), k.kind.label().into(), amount, kind_slug(k.kind).into(), whose, cx));
             }
         }
         let title = if first { "Malachite".to_string() } else { format!("Malachite uses {}", size(st.bytes)) };
@@ -405,10 +417,10 @@ impl StoragePage {
         section(title, Some(by), table(&cx.theme().colors).children(rows).children(more), cx).into_any_element()
     }
 
-    /// Icon, name, size and (i). `bytes: None`: still being counted. `whose: None`: there is nothing to open.
+    /// Icon, name, size and (i). `whose: None`: there is nothing to open.
     #[allow(clippy::too_many_arguments)]
-    fn row(&mut self, i: usize, icon: &'static str, name: SharedString, bytes: Option<u64>, key: SharedString, whose: Option<Whose>, cx: &mut Context<Self>) -> AnyElement {
-        let info = self.info(i, name.clone(), key.clone(), whose.filter(|_| bytes.is_some()), cx);
+    fn row(&mut self, i: usize, icon: &'static str, name: SharedString, amount: Amount, key: SharedString, whose: Option<Whose>, cx: &mut Context<Self>) -> AnyElement {
+        let info = self.info(i, name.clone(), key.clone(), whose.filter(|_| matches!(amount, Amount::Bytes(_))), cx);
         let info = Stop::new(format!("storage:info:{key}"), &self.scroll, info);
         let t = cx.theme();
         let c = &t.colors;
@@ -421,9 +433,10 @@ impl StoragePage {
             .when(i > 0, |d| d.border_t_1().border_color(c.border))
             .child(tile(icon, 28., 8., 17., c.hover, c.text_muted))
             .child(div().flex_1().min_w_0().truncate().child(name))
-            .child(match bytes {
-                Some(b) => div().flex_none().text_color(c.text_muted).child(size(b)).into_any_element(),
-                None => calculating(("storage-counting", i)).into_any_element(),
+            .child(match amount {
+                Amount::Bytes(b) => div().flex_none().text_color(c.text_muted).child(size(b)).into_any_element(),
+                Amount::Counting => calculating(("storage-counting", i)).into_any_element(),
+                Amount::Unknown => div().debug_selector(|| "storage:not-counted".into()).flex_none().text_color(c.text_muted).child("Not counted").into_any_element(),
             })
             .child(info)
             .into_any_element()
@@ -572,6 +585,10 @@ fn caption(st: &StorageStatus, first: bool, cx: &App) -> Div {
     }
     if let Some(e) = &st.error {
         lines.push(format!("The last look failed: {}", sentence(e)));
+    }
+    if let Some(one) = &st.unread_path {
+        let more = if st.unread > 1 { format!(" and {}", plural(st.unread as usize - 1, "other folder")) } else { String::new() };
+        lines.push(format!("{}{more} could not be read, so the numbers are too small.", one.strip_prefix(&st.data_dir).unwrap_or(one).display()));
     }
     if st.shared_outside >= 1_000_000 {
         lines.push(format!("Another {} is shared with files outside Malachite's folder. Removing it here would free nothing.", size(st.shared_outside)));

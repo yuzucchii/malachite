@@ -257,6 +257,10 @@ fn overview(st: &StorageStatus, now: Millis) -> String {
     if st.shared_outside >= 1_000_000 {
         s += &format!("\n{}\n", dim(&format!("{} more are shared with files outside this folder: removing them here frees nothing.", size(st.shared_outside))));
     }
+    if let Some(one) = &st.unread_path {
+        let more = if st.unread > 1 { format!(" and {} more", st.unread - 1) } else { String::new() };
+        s += &format!("\n{} {}{more} could not be read, so the numbers are too small.\n", yellow("note:"), tilde(one));
+    }
     if let Some(e) = &st.error {
         s += &format!("\n{} the last look failed: {e}\n", yellow("note:"));
     }
@@ -356,11 +360,14 @@ mod tests {
                 StorageAdvice { action: AdviceAction::Clean { what: CleanWhat::WorkingCopies }, title: "Put away".into(), text: "Text.".into(), bytes: 3_000_000_000 },
                 StorageAdvice { action: AdviceAction::CleanByItself, title: "By itself".into(), text: "Text.".into(), bytes: 0 },
             ],
+            unread: 3,
+            unread_path: Some("/data/shut".into()),
             ..Default::default()
         };
         let s = overview(&st, 60_000);
         assert!(s.starts_with("Macintosh HD  400.00 GB of 494.00 GB used, 94.00 GB free\nMalachite  15.00 GB in /data\n"), "{s}");
         assert!(s.contains("Builds and dependencies  1.50 GB  7\n") && s.contains("mlc storage clean --working-copies") && s.contains("mlc storage auto on"), "{s}");
+        assert!(s.contains("/data/shut and 2 more could not be read, so the numbers are too small."), "{s}");
         assert!(s.contains("  Put away  3.00 GB\n") && s.contains("  By itself\n"), "{s}");
     }
 

@@ -95,7 +95,8 @@ ui/builds/                    shipped imports and staged custom UI builds (origi
 
 Disk space (`mlc-daemon/src/storage.rs`): `cache/storage/` keeps the last look at the data folder (`index`: folders and
 sizes, no contents; `result`), and can be removed at any time; `.removing/` holds what a cleaning is removing (swept at
-the start of mlcd).
+the start of mlcd). `.checking/<project>.<agent>` is a working copy that is looked through once more before it goes; found
+at the start of mlcd it is moved back, because nobody finished the check. Never remove that one by hand.
 
 Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot `default`, more slots under
 `auth/keys/<provider>/`; 0600), and `catalog/openrouter-models.json` the refreshed OpenRouter model list.
@@ -878,13 +879,21 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
       since the last look, also over a restart. For a file with several names macOS may record another name's folder, so
       folders with such files are asked for their time (a file that had two names only between two looks escapes that
       until its folder changes again; a cleaning checks for itself). `sum.rs` adds up: each block once, at the smallest folder that holds
-      everybody who shares it; a file that is also in `cache/fp` belongs to the project. `clean.rs` lists and removes.
+      everybody who shares it; a file that is also in `cache/fp` belongs to the project. A clone that was written to where
+      it is has a clone id of its own and shares the rest: only for those (`Rec::partly`), and then for one file of each set
+      of clones, the places of the blocks are asked (`F_LOG2PHYS_EXT`), and what overlaps is counted once. Folders that
+      cannot be read are named in the status (`unread`). `clean.rs` lists and removes.
     * One look at a time, on a thread of its own with low CPU and disk priority. Its index is on disk
       (`cache/storage`), in memory only while it runs; the result stays. Everything is read again after 7 days, when the
       record of changes is lost, or when `FORMAT` (bump it with `kind.rs`) differs.
+    * A build goes only when no file in it is one that a commit would record (`mlc_vcs::recorded_in`: neither committed nor
+      merely not ignored). Of the tools' folders in `sandbox/cache` only the parts in `kind::refills` go; a new one in
+      `tool_env` needs a line there (a test says so). Whether a stopped agent's files can be put away is found out after a
+      look, once until something in them changes (`review_copies`), so a recommendation names only what the list will hold.
     * A cleaning needs a list (`PlanCleaning`, good once, for an hour) and `CleanStorage`. Each item is checked again when
-      its turn comes: what kind of folder it is, committed files in it, the agent's state (before and after the move), a
-      program that runs there. What goes is renamed into `.removing` first. `storage.clean.{auto,after_days,below_gb}`:
+      its turn comes: what kind of folder it is, files of the project in it, the agent's state (before and after the move),
+      something locked in the Finder, a program that runs there or in the agent's files. What goes is renamed into
+      `.removing` first; a working copy is looked through where it is and again in `.checking`. `storage.clean.{auto,after_days,below_gb}`:
       hourly, only builds, off by default.
   * `mac.rs`: what this Mac has left (memory, disk, cores, RAM) behind the trait `Mac`, readings kept 2 s; one that
     cannot be taken holds nothing up. `DaemonConfig::with_data_dir` (tests) uses `RoomyMac`, which always has room; a test

@@ -103,6 +103,73 @@ fn shared_blocks_count_once_where_they_belong() {
     assert_eq!(sum::freed(&index, &[dir(&a), dir(&b)]).bytes, (30 + 40 + 80) * 4096);
 }
 
+/// A clone that is written to where it is (databases are) shares the rest of its blocks with the others still.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_clone_that_changed_shares_the_rest() {
+    use std::os::unix::fs::FileExt;
+    let change = |p: PathBuf, block: u64| fs::OpenOptions::new().write(true).open(p).unwrap().write_all_at(&[1; 4096], block * 4096).unwrap();
+    let f = Folder::new();
+    let (a, b) = (format!("categories/{PROJECT}/work/{A}"), format!("categories/{PROJECT}/work/{B}"));
+    f.file(&format!("{a}/a.db"), 10_000);
+    f.look();
+    // One look later, so that the short look has to notice it too.
+    f.clone(&format!("{a}/a.db"), &format!("{a}/b.db"));
+    change(f.at(&format!("{a}/b.db")), 5000);
+    // How much APFS gives a changed block: no more than 16 KB each time.
+    let near = |c: &Counted, n: u64, what: &str| {
+        let all = total(&c.projects.iter().find(|(p, _)| p.is_some()).unwrap().1).bytes / 4096;
+        assert!((n..n + 16).contains(&all) && c.outside == 0, "{what}: {all} blocks, {} outside", c.outside / 4096);
+    };
+    near(&f.whole().1, 10_001, "one agent has both");
+    let short = f.look();
+    assert!(short.0.look > 1);
+    near(&short.1, 10_001, "the short look");
+
+    // Another agent, and two files that are whole clones of each other.
+    for (from, to, block) in [("a.db", "c.db", Some(7000)), ("c.db", "d.db", None)] {
+        f.clone(&format!("{}/{from}", if from == "a.db" { &a } else { &b }), &format!("{b}/{to}"));
+        block.into_iter().for_each(|n| change(f.at(&format!("{b}/{to}")), n));
+    }
+    let (index, c) = f.look();
+    near(&c, 10_002, "two agents have it");
+    let project = share(&c, None, None).sum.bytes / 4096;
+    assert!((9_900..=10_000).contains(&project), "what both have is the project's: {project}");
+    let dir = |p: &str| index.find(p).0;
+    let (one, both) = (sum::freed(&index, &[dir(&a)]).bytes / 4096, sum::freed(&index, &[dir(&a), dir(&b)]).bytes / 4096);
+    assert!(one < 32 && both >= 10_000, "{one} {both}");
+
+    // The others go: what is left is one file's alone.
+    fs::remove_dir_all(f.at(&b)).unwrap();
+    fs::remove_file(f.at(&format!("{a}/a.db"))).unwrap();
+    near(&f.look().1, 10_000, "one file is left");
+
+    // A file outside is what it was cloned from.
+    let outside = Folder::new();
+    fs::copy(f.at(&format!("{a}/b.db")), outside.at("b.db")).unwrap();
+    change(outside.at("b.db"), 1);
+    let c = f.whole().1;
+    assert!(c.outside / 4096 > 9_900 && total(&c.kinds).bytes / 4096 < 100, "{} {}", c.outside, total(&c.kinds).bytes);
+}
+
+/// What cannot be read is said to be missing, and counted once it can be read.
+#[test]
+fn a_folder_that_cannot_be_read_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Folder::new();
+    let w = format!("categories/{PROJECT}/work/{A}");
+    f.file(&format!("{w}/open/a.png"), 10);
+    f.file(&format!("{w}/shut/b.png"), 100);
+    let mode = |m: u32| fs::set_permissions(f.at(&format!("{w}/shut")), fs::Permissions::from_mode(m)).unwrap();
+    let images = |c: &Counted| blocks(&c.kinds, StorageKind::Images);
+    mode(0o000);
+    let first = f.look().1;
+    mode(0o755);
+    let then = f.look().1;
+    assert_eq!((images(&first), &first.unread), (10, &vec![format!("{w}/shut")]));
+    assert_eq!((images(&then), then.unread.len()), (110, 0));
+}
+
 impl sum::Share {
     /// The sizes by kind of whoever this is of.
     fn items_kinds(&self, c: &Counted) -> Kinds {
@@ -170,6 +237,11 @@ fn the_largest_things_say_where_to_look() {
     assert!(s.items.iter().all(|i| f.at(&i.path).exists()));
 }
 
+fn write_into(p: &Path, block: u64) {
+    use std::os::unix::fs::FileExt;
+    fs::OpenOptions::new().write(true).open(p).unwrap().write_all_at(&[3; 100], block * 4096).unwrap();
+}
+
 /// After any mix of changes, the short look says exactly what a look at everything says.
 #[test]
 fn a_second_look_sees_what_a_first_one_would() {
@@ -177,7 +249,7 @@ fn a_second_look_sees_what_a_first_one_would() {
     let w = |a: &str| format!("categories/{PROJECT}/work/{a}");
     for a in [A, B] {
         for i in 0..40 {
-            f.file(&format!("{}/d{}/{i}.png", w(a), i % 7), 1 + i % 3);
+            f.file(&format!("{}/d{}/{i}.png", w(a), i % 7), if i % 5 == 0 { 40 } else { 1 + i % 3 });
         }
     }
     f.look();
@@ -197,7 +269,13 @@ fn a_second_look_sees_what_a_first_one_would() {
             let first = fs::read_dir(f.at(&dir)).ok().and_then(|mut d| d.find_map(|e| e.ok().filter(|e| e.path().is_file()))).map(|e| e.path());
             let new = f.at(&format!("{other}/n{}.png", dice(1_000_000)));
             fs::create_dir_all(new.parent().unwrap()).unwrap();
-            match (dice(9), first) {
+            match (dice(11), first) {
+                // Written to where it is, or a copy of it is: they share the rest.
+                (9, Some(p)) => write_into(&p, dice(3)),
+                (10, Some(p)) => {
+                    fs::copy(p, &new).unwrap();
+                    write_into(&new, dice(3));
+                }
                 (0, Some(p)) => fs::remove_file(p).unwrap(),
                 (1, Some(p)) => drop(fs::copy(p, new).unwrap()),
                 // Last, so that a look sees both names: see the limit in `Index::again`.

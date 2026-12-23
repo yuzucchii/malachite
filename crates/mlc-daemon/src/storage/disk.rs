@@ -27,7 +27,12 @@ pub(crate) struct Entry {
     /// The same for every file with the same blocks, and how many files that are. (`0, 1`: nobody shares.)
     pub clone: (u64, u32),
     pub modified_ns: i64,
+    /// Nobody may change or remove it until that is taken back (the Finder's "Locked").
+    pub locked: bool,
 }
+
+/// Blocks next to each other on the disk: where they begin and how many bytes they are.
+pub(crate) type Run = (u64, u64);
 
 /// An open folder. Everything goes from folder to folder by name, so a link is never followed and a path is never too
 /// long.
@@ -78,6 +83,48 @@ impl Folder {
         self.stat(rel).ok().map(|st| st.st_mtime.saturating_mul(1_000_000_000).saturating_add(st.st_mtime_nsec))
     }
 
+    /// Where the blocks of the file `name` are on the disk, in order of the disk. That is how one sees what a file still
+    /// shares after it was changed: the clone id is only the same for files that have everything in common.
+    #[cfg(target_os = "macos")]
+    pub fn runs(&self, name: &str) -> io::Result<Vec<Run>> {
+        /// APFS gives out blocks of this size.
+        const UNIT: i64 = 4096;
+        let name = c(name.as_ref())?;
+        // SAFETY: the descriptor is open, the name a valid C string; a pipe or device would not be waited for.
+        let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor the kernel just gave, owned by nobody else.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let len = file.metadata()?.len() as i64;
+        let (mut at, mut out) = (0, Vec::new());
+        while at < len {
+            let mut ask = libc::log2phys { l2p_flags: 0, l2p_contigbytes: len - at, l2p_devoffset: at };
+            // SAFETY: the kernel reads and writes one `log2phys`, which lives through the call.
+            let known = unsafe { libc::fcntl(fd, libc::F_LOG2PHYS_EXT, &raw mut ask) } == 0;
+            let (from, n) = (ask.l2p_devoffset, (ask.l2p_contigbytes + UNIT - 1) / UNIT * UNIT);
+            if known && from >= 0 && n > 0 {
+                out.push((from as u64, n as u64));
+                at += n;
+                continue;
+            }
+            // A hole: on to what comes after it.
+            // SAFETY: only moves the place in the descriptor, which nobody else uses.
+            let next = unsafe { libc::lseek(fd, at, libc::SEEK_DATA) };
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Nothing is shared there (see `read`), so nobody asks.
+    #[cfg(not(target_os = "macos"))]
+    pub fn runs(&self, _name: &str) -> io::Result<Vec<Run>> { Ok(Vec::new()) }
+
     fn stat(&self, rel: &str) -> io::Result<libc::stat> {
         let rel = c(if rel.is_empty() { "." } else { rel }.as_ref())?;
         // SAFETY: zeroed is a valid stat; the descriptor is open and the path a valid C string.
@@ -127,6 +174,7 @@ mod mac {
                 | libc::ATTR_CMN_NAME
                 | libc::ATTR_CMN_OBJTYPE
                 | libc::ATTR_CMN_MODTIME
+                | libc::ATTR_CMN_FLAGS
                 | libc::ATTR_CMN_FILEID;
             ask.fileattr = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE;
             ask.forkattr = EXT_PRIVATESIZE | EXT_CLONEID | EXT_CLONE_REFCNT;
@@ -162,7 +210,7 @@ mod mac {
         if common & ATTR_CMN_ERROR != 0 && r.u32()? != 0 {
             return Ok(None);
         }
-        let mut e = Entry { name: String::new(), what: What::Else, inode: 0, links: 1, size: 0, own: 0, clone: (0, 1), modified_ns: 0 };
+        let mut e = Entry { name: String::new(), what: What::Else, inode: 0, links: 1, size: 0, own: 0, clone: (0, 1), modified_ns: 0, locked: false };
         if common & libc::ATTR_CMN_NAME != 0 {
             let here = one.len() - r.0.len();
             let (offset, len) = (r.u32()? as i32, r.u32()? as usize);
@@ -181,6 +229,9 @@ mod mac {
         if common & libc::ATTR_CMN_MODTIME != 0 {
             let (s, ns) = (r.u64()? as i64, r.u64()? as i64);
             e.modified_ns = s.saturating_mul(1_000_000_000).saturating_add(ns);
+        }
+        if common & libc::ATTR_CMN_FLAGS != 0 {
+            e.locked = r.u32()? & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND) != 0;
         }
         if common & libc::ATTR_CMN_FILEID != 0 {
             e.inode = r.u64()?;
@@ -226,6 +277,7 @@ impl Folder {
                 own: size,
                 clone: (0, 1),
                 modified_ns: md.mtime().saturating_mul(1_000_000_000).saturating_add(md.mtime_nsec()),
+                locked: false,
             });
         }
         Ok(out)
@@ -373,6 +425,32 @@ mod tests {
         assert!(v.iter().all(|e| e.clone.0 == v[0].clone.0));
         assert_eq!(v.iter().map(|e| e.links).collect::<Vec<_>>(), [2, 1, 2]);
         assert_eq!(v[0].inode, v[2].inode);
+        assert!(v.iter().all(|e| !e.locked));
+        let locked = std::process::Command::new("/usr/bin/chflags").arg("uchg").arg(d.join("b")).status().unwrap();
+        assert!(locked.success() && read(d).iter().map(|e| e.locked).eq([false, true, false]));
+        std::process::Command::new("/usr/bin/chflags").arg("nouchg").arg(d.join("b")).status().unwrap();
+    }
+
+    /// Two files that have the same blocks say the same places; one that was written to has some of its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn blocks_have_places() {
+        use std::os::unix::fs::FileExt;
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        std::fs::write(d.join("a"), vec![7u8; 5 << 20]).unwrap();
+        std::fs::copy(d.join("a"), d.join("b")).unwrap();
+        std::fs::copy(d.join("a"), d.join("c")).unwrap();
+        std::fs::OpenOptions::new().write(true).open(d.join("c")).unwrap().write_all_at(b"x", 1 << 20).unwrap();
+        std::fs::File::create(d.join("holes")).unwrap().set_len(1 << 30).unwrap();
+        // SAFETY: no arguments.
+        unsafe { libc::sync() };
+        let f = Folder::open(d).unwrap();
+        let runs = |n: &str| f.runs(n).unwrap();
+        let all = |r: &[Run]| r.iter().map(|r| r.1).sum::<u64>();
+        assert_eq!((runs("a"), all(&runs("a")), all(&runs("c"))), (runs("b"), 5 << 20, 5 << 20));
+        assert_ne!(runs("a"), runs("c"));
+        assert!(runs("holes").is_empty() && f.runs("none").is_err());
     }
 
     #[test]

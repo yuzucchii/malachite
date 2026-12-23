@@ -1830,7 +1830,8 @@ Taken while the parts were put together:
 423. **Disk space is counted by what becomes free** (2026-12-22). `du` said 48.7 GB for the owner's data folder, but working
      copies share their blocks since December 17: really about 36.5 GB, and stopped agents' copies next to nothing. So
      every number answers "how much is free when this is gone": each block once, at the smallest place that holds
-     everybody who shares it. What a file outside shares is not counted and said separately.
+     everybody who shares it. What a file outside shares is not counted and said separately. A Time Machine snapshot on
+     the disk holds blocks like a file outside does; that was not tried (this Mac has none).
 424. **What changed is asked of macOS (FSEvents)**, whose record also covers the time mlcd did not run. An own watcher would
      have to run all the time for a page that is opened rarely. The index is on disk between looks, not in memory.
      With 400,000 files (debug build): first look 28 to 49 s, later ones under a second; meanwhile reading a room takes as
@@ -1838,10 +1839,14 @@ Taken while the parts were put together:
 425. **Only folders that can surely be made again are cleaned.** `dist`, `out`, `build` without the tool's project file, a
      Python environment nobody wrote a list for and `.scratch` count as what they are, are named, and stay: about 26 GB of
      the owner's folder are scratch images that exist nowhere else. A person decides about those (Show in Finder).
+     The name alone is not enough: a folder in which the project ignores not everything stays too, also `target` in a
+     project without a `.gitignore`, because a file nobody committed or ignored is somebody's work. Of the tools' own
+     folders only the caches go; programs installed with `cargo install` or `go install`, and browsers, stay.
 426. **No sharing of `node_modules` and Python environments by Malachite.** pnpm and uv already clone from their caches;
      npm and pip write into what they installed, and a folder taken from another agent would carry its state. What goes
      further is a shared cache per tool, not a shared result.
 427. **A cleaning is one list and one yes**, good once and for an hour; agents may look but not clean (CLI and policy).
+     Something locked in the Finder stays, and the folder around it whole.
      sub-zero alone keeps removing its old builds of the app, so they are not on the list.
      The Storage page follows Apple's: the bar shows the whole disk to scale, so Malachite's parts are thin when the disk is
      large (never under 3 px). Projects beyond the seventh share one grey, and no color is used twice.

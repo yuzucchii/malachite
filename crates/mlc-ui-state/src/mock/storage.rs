@@ -142,7 +142,7 @@ fn advice(db: &Db, holds: &[Hold], auto: AutoClean) -> Vec<StorageAdvice> {
         (
             CleanWhat::WorkingCopies,
             "Put away the files of stopped agents",
-            "Only where every change is committed. The files are laid out again from the version history when the agent comes back.",
+            "Everything in them is committed. The files are laid out again from the version history when the agent comes back.",
         ),
     ];
     let mut out: Vec<StorageAdvice> = texts

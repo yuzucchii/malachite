@@ -2,7 +2,7 @@
 //! changed. No contents, and names only of folders and of large files.
 
 use super::changes::Changed;
-use super::disk::{Entry, Folder, What};
+use super::disk::{Entry, Folder, Run, What};
 use super::kind::{self, Again, Spot};
 use mlc_protocol::StorageKind;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,8 @@ pub(crate) struct Rec {
 impl Rec {
     pub fn size(&self) -> u64 { u64::from(self.size) * BLOCK }
     pub fn own(&self) -> u64 { u64::from(self.own) * BLOCK }
+    /// It shares blocks, but no other file has all the same ones: a clone, or what was cloned, after one of them changed.
+    pub fn partly(&self) -> bool { self.refs <= 1 && self.own < self.size }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,9 +47,16 @@ pub(crate) struct Dir {
     pub made: Option<Option<Again>>,
     /// The look that read it last: of two answers about the same blocks, the later one is true.
     pub read: u32,
-    modified_ns: i64,
+    pub modified_ns: i64,
     ignore_ns: i64,
+    /// The newest of its files.
+    pub newest_ns: i64,
+    /// It could not be read: what is in it is not known, or only from an earlier look.
+    pub shut: bool,
     pub files: Vec<Rec>,
+    /// Where on the disk the blocks of some files are, by place in `files`: of all that are [`Rec::partly`] shared, and
+    /// if there are any, of one file for each set of clones too. Only that tells who shares what with whom.
+    pub runs: Vec<(u32, Box<[Run]>)>,
     /// Names of the large ones, by place in `files`.
     pub large: Vec<(u32, Box<str>)>,
     pub dirs: Vec<u32>,
@@ -84,7 +93,9 @@ impl Index {
         let mut index = Index { look: 1, ..Default::default() };
         let folder = Folder::open(root).map_err(|e| Stop::Failed(format!("{}: {e}", root.display())))?;
         let id = index.add("", NONE, 0, spot, None);
-        Look::new(root, &mut index, tell).walk(folder, id)?;
+        let mut look = Look::new(root, &mut index, tell);
+        look.walk(folder, id)?;
+        look.places(&HashMap::new())?;
         Ok(index)
     }
 
@@ -107,7 +118,7 @@ impl Index {
             (at, folder) = (kid, next);
         }
         // It may say itself what it is.
-        look.read(&folder, at, &mut Shared::default()).is_ok() && look.index.dirs[at as usize].made.flatten().is_some()
+        look.read(&folder, at, &mut Shared::default()).is_ok() && !look.index.dirs[at as usize].shut && look.index.dirs[at as usize].made.flatten().is_some()
     }
 
     /// Look at what changed since this was made. `false`: that cannot be known, look at everything.
@@ -119,6 +130,7 @@ impl Index {
         let look_no = self.look;
         // What shared its blocks with a file that came, went or changed says something else now, wherever it is.
         let mut touched = Shared::default();
+        let was = self.clone_places();
         let mut look = Look::new(root, self, tell);
         for (rel, deep) in folders {
             // The folder, or the nearest one above it that is known: that one has changed too then.
@@ -135,7 +147,18 @@ impl Index {
                 }
                 Ok(f) => look.once(&f, id, &mut touched)?,
                 // It is gone: its parent says so.
-                Err(_) => {}
+                Err(e) if gone(&e) => {}
+                Err(_) => look.index.dirs[id as usize].shut = true,
+            }
+        }
+        // Nobody says when a folder may be read again.
+        let shut: Vec<u32> = (0..look.index.dirs.len() as u32).filter(|id| look.index.dirs[*id as usize].shut).collect();
+        for id in shut {
+            let d = &look.index.dirs[id as usize];
+            if d.read != look_no
+                && let Ok(f) = top.descend(&look.index.path(id))
+            {
+                look.once(&f, id, &mut touched)?;
             }
         }
         // A file with several names, now or once: macOS keeps one path per file, so the record may name the folder of
@@ -186,11 +209,20 @@ impl Index {
                 look.once(&f, id, &mut Shared::default())?;
             }
         }
+        look.places(&was.into_iter().filter(|(c, _)| touched.partly.contains(c)).collect())?;
         Ok(true)
     }
 
+    /// Blocks whose places are known, by clone id.
+    fn clone_places(&self) -> HashMap<u64, Box<[Run]>> {
+        self.dirs.iter().flat_map(|d| d.runs.iter().map(|(i, r)| (d.files[*i as usize].clone, r.clone()))).collect()
+    }
+
+    /// Folders that could not be read.
+    pub fn unread(&self) -> Vec<String> { (0..self.dirs.len() as u32).filter(|d| self.dirs[*d as usize].shut).map(|d| self.path(d)).collect() }
+
     fn add(&mut self, name: &str, parent: u32, inode: u64, given: Spot, made: Option<Option<Again>>) -> u32 {
-        let dir = Dir { name: name.into(), parent, inode, spot: given, given, made, read: 0, modified_ns: 0, ignore_ns: 0, files: Vec::new(), large: Vec::new(), dirs: Vec::new() };
+        let dir = Dir { name: name.into(), parent, inode, spot: given, given, made, read: 0, modified_ns: 0, ignore_ns: 0, newest_ns: 0, shut: false, files: Vec::new(), runs: Vec::new(), large: Vec::new(), dirs: Vec::new() };
         match self.free.pop() {
             Some(id) => {
                 self.dirs[id as usize] = dir;
@@ -209,7 +241,7 @@ impl Index {
             let d = &mut self.dirs[id as usize];
             touched.add(d);
             stack.append(&mut d.dirs);
-            (d.files, d.large, d.name, d.parent, d.made, d.read) = (Vec::new(), Vec::new(), "".into(), NONE, None, 0);
+            (d.files, d.runs, d.large, d.name, d.parent, d.made, d.read, d.shut) = (Vec::new(), Vec::new(), Vec::new(), "".into(), NONE, None, 0, false);
             self.free.push(id);
         }
     }
@@ -248,6 +280,9 @@ impl Index {
 
 pub(crate) fn join(dir: &str, name: &str) -> String { if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") } }
 
+/// The folder is not there any more (as opposed to: it may not be read).
+fn gone(e: &std::io::Error) -> bool { matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) || e.raw_os_error() == Some(libc::ELOOP) }
+
 /// What files elsewhere may say something else about now.
 #[derive(Default)]
 struct Shared {
@@ -255,6 +290,8 @@ struct Shared {
     clones: HashSet<u64>,
     /// Files with several names that got one, lost one or were written to.
     files: HashSet<u64>,
+    /// Clone ids of files that shared some blocks and went or changed.
+    partly: HashSet<u64>,
 }
 
 impl Shared {
@@ -267,6 +304,9 @@ impl Shared {
             if r.links > 1 {
                 self.files.insert(r.inode);
             }
+            if r.own < r.size {
+                self.partly.insert(r.clone);
+            }
         }
     }
 
@@ -278,6 +318,8 @@ impl Shared {
         self.clones.extend(before.iter().filter(|r| r.refs > 1).map(|r| r.clone));
         self.files.extend(before.iter().filter(|r| r.links > 1 && !is.contains(&r.inode)).map(|r| r.inode));
         self.files.extend(after.iter().filter(|r| was.get(&r.inode) != Some(&says(r))).map(|r| r.inode));
+        let now: HashMap<u64, _> = after.iter().map(|r| (r.inode, says(r))).collect();
+        self.partly.extend(before.iter().filter(|r| r.own < r.size && now.get(&r.inode) != Some(&says(r))).map(|r| r.clone));
     }
 }
 
@@ -306,7 +348,13 @@ impl<'a> Look<'a> {
                 way.pop();
                 continue;
             };
-            let Ok(f) = folder.open_in(&self.index.dirs[next as usize].name) else { continue };
+            let f = match folder.open_in(&self.index.dirs[next as usize].name) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.index.dirs[next as usize].shut = !gone(&e);
+                    continue;
+                }
+            };
             self.read(&f, next, &mut Shared::default())?;
             way.push((f, self.index.dirs[next as usize].dirs.clone()));
         }
@@ -319,9 +367,12 @@ impl<'a> Look<'a> {
         let new = self.read(folder, id, touched)?;
         touched.between(&before, &self.index.dirs[id as usize].files);
         for new in new {
-            if let Ok(f) = folder.open_in(&self.index.dirs[new as usize].name) {
-                self.walk(f, new)?;
-                self.index.each_below(new, &mut |d| touched.between(&[], &d.files));
+            match folder.open_in(&self.index.dirs[new as usize].name) {
+                Ok(f) => {
+                    self.walk(f, new)?;
+                    self.index.each_below(new, &mut |d| touched.between(&[], &d.files));
+                }
+                Err(e) => self.index.dirs[new as usize].shut = !gone(&e),
             }
         }
         Ok(())
@@ -331,8 +382,11 @@ impl<'a> Look<'a> {
     fn read(&mut self, folder: &Folder, id: u32, touched: &mut Shared) -> Result<Vec<u32>, Stop> {
         // Asked first: what comes while it is read is seen next time.
         let modified_ns = folder.modified_in("").unwrap_or(0);
-        // A folder that went away, or that may not be read, is empty for us.
-        let entries = folder.read(&mut self.buf).unwrap_or_default();
+        // A folder that went away is empty; one that may not be read is said to be.
+        let (entries, shut) = match folder.read(&mut self.buf) {
+            Ok(e) => (e, false),
+            Err(e) => (Vec::new(), !gone(&e)),
+        };
         let has = |n: &str| match n.strip_prefix('*') {
             Some(end) => entries.iter().any(|e| e.name.ends_with(end)),
             None => entries.iter().any(|e| e.name == n),
@@ -343,7 +397,8 @@ impl<'a> Look<'a> {
             let d = &self.index.dirs[id as usize];
             let parent = if d.parent == NONE { String::new() } else { self.index.path(d.parent) };
             let listed = || kind::PYTHON_LISTS.iter().any(|l| self.root.join(&parent).join(l).exists());
-            let found = kind::by_contents(&d.name, &has, &listed);
+            let only = |names: &[&str]| entries.iter().all(|e| names.contains(&e.name.as_str()));
+            let found = kind::by_contents(&d.name, &has, &only, &listed);
             if let Some(f) = found {
                 spot = Spot::All(f.kind);
             }
@@ -353,7 +408,7 @@ impl<'a> Look<'a> {
         let d = &mut self.index.dirs[id as usize];
         let afresh = d.read == 0 || spot != before || d.ignore_ns != ignore_ns;
         let mut old: HashMap<Box<str>, u32> = std::mem::take(&mut d.dirs).into_iter().map(|k| (self.index.dirs[k as usize].name.clone(), k)).collect();
-        let (mut files, mut large, mut dirs, mut new) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut files, mut runs, mut large, mut dirs, mut new) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for e in &entries {
             match e.what {
                 What::File => {
@@ -365,6 +420,11 @@ impl<'a> Look<'a> {
                         self.index.named.insert(r.inode);
                     }
                     self.so_far.add(&r);
+                    if r.partly()
+                        && let Ok(at) = folder.runs(&e.name)
+                    {
+                        runs.push((files.len() as u32, at.into()));
+                    }
                     files.push(r);
                 }
                 What::Folder => {
@@ -398,11 +458,67 @@ impl<'a> Look<'a> {
         }
         let look = self.index.look;
         let d = &mut self.index.dirs[id as usize];
-        (d.files, d.large, d.dirs, d.spot, d.modified_ns, d.ignore_ns, d.read) = (files, large, dirs, spot, modified_ns, ignore_ns, look);
+        (d.files, d.runs, d.large, d.dirs, d.spot, d.modified_ns, d.ignore_ns, d.read) = (files, runs, large, dirs, spot, modified_ns, ignore_ns, look);
+        d.newest_ns = entries.iter().filter(|e| e.what != What::Folder).map(|e| e.modified_ns).max().unwrap_or(0);
+        d.shut = shut;
         if !(self.tell)(&self.so_far) {
             return Err(Stop::Asked);
         }
         Ok(new)
+    }
+
+    /// Files that share only some of their blocks. Those that had blocks in common with a file that went or changed
+    /// (`before`: where its blocks were) are read again, wherever they are: how much is their own is something else now.
+    /// Then, as long as there are any, the places of the blocks of all clones are asked for: they may be the others.
+    fn places(&mut self, before: &HashMap<u64, Box<[Run]>>) -> Result<(), Stop> {
+        let look = self.index.look;
+        let top = Folder::open(self.root).map_err(|e| Stop::Failed(format!("{}: {e}", self.root.display())))?;
+        if !before.is_empty() {
+            let mut taken: Vec<Run> = before.values().flat_map(|r| r.iter().copied()).collect();
+            taken.sort_unstable();
+            // Runs that share a beginning or lie in each other are one here.
+            taken.dedup_by(|b, a| {
+                let one = b.0 < a.0 + a.1;
+                if one {
+                    a.1 = a.1.max(b.0 + b.1 - a.0);
+                }
+                one
+            });
+            let meets = |r: &Run| taken.get(taken.partition_point(|t| t.0 + t.1 <= r.0)).is_some_and(|t| t.0 < r.0 + r.1);
+            let had = |d: &Dir| d.read != look && d.runs.iter().any(|(_, runs)| runs.iter().any(meets));
+            let ask: Vec<u32> = (0..self.index.dirs.len() as u32).filter(|id| had(&self.index.dirs[*id as usize])).collect();
+            for id in ask {
+                if let Ok(f) = top.descend(&self.index.path(id)) {
+                    self.once(&f, id, &mut Shared::default())?;
+                }
+            }
+        }
+        if !self.index.dirs.iter().any(|d| d.files.iter().any(Rec::partly)) {
+            self.index.dirs.iter_mut().for_each(|d| d.runs = Vec::new());
+            return Ok(());
+        }
+        let mut known: HashSet<u64> = self.index.clone_places().into_keys().collect();
+        for id in 0..self.index.dirs.len() {
+            let d = &self.index.dirs[id];
+            let mut ask: HashMap<u64, u32> = d.files.iter().enumerate().filter(|(_, r)| r.refs > 1 && known.insert(r.clone)).map(|(i, r)| (r.inode, i as u32)).collect();
+            if ask.is_empty() {
+                continue;
+            }
+            // Its name is not kept.
+            let Ok(folder) = top.descend(&self.index.path(id as u32)) else { continue };
+            for e in folder.read(&mut self.buf).unwrap_or_default() {
+                if let Some(i) = ask.remove(&e.inode)
+                    && e.clone.0 == self.index.dirs[id].files[i as usize].clone
+                    && let Ok(at) = folder.runs(&e.name)
+                {
+                    self.index.dirs[id].runs.push((i, at.into()));
+                }
+            }
+            if !(self.tell)(&self.so_far) {
+                return Err(Stop::Asked);
+            }
+        }
+        Ok(())
     }
 
     fn folder(&mut self, parent: u32, spot: Spot, name: &str, has: &dyn Fn(&str) -> bool) -> (Spot, Option<Option<Again>>) {

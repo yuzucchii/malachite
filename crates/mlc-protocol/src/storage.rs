@@ -4,6 +4,7 @@
 //! **Sizes** are blocks on disk, and always answer one question: how much becomes free when this is gone? A hard link
 //! counts once. Blocks that files share (APFS clones) belong to the smallest place that holds all of the files: to the
 //! agent when only its own files share them, to the project when several agents do. So the parts add up to the total.
+//! A clone that was written to since shares the rest of its blocks, and those count the same way.
 //! Blocks shared with a file outside the data folder are free only when that file goes too: they are not counted, and
 //! named in [`StorageStatus::shared_outside`].
 
@@ -81,7 +82,7 @@ pub struct KindSize {
     pub kind: StorageKind,
     pub bytes: u64,
     pub files: u64,
-    /// Still being counted for the first time: the number grows ("Calculating…").
+    /// There is no number yet. While the first look runs ([`StorageStatus::counting`]) it grows ("Calculating…").
     #[serde(default)]
     pub counting: bool,
 }
@@ -120,6 +121,12 @@ pub struct StorageStatus {
     /// Used by files here and by a file outside the data folder: not in `bytes`, nothing here can free it alone.
     #[serde(default)]
     pub shared_outside: u64,
+    /// Folders that could not be read: what is in them is missing in the numbers, or is from an earlier look.
+    #[serde(default)]
+    pub unread: u64,
+    /// One of those.
+    #[serde(default)]
+    pub unread_path: Option<PathBuf>,
     /// Every kind, in the order of [`StorageKind::ALL`].
     pub kinds: Vec<KindSize>,
     /// Largest first.

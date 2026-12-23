@@ -1,11 +1,12 @@
 //! From the index to numbers that are true: what becomes free when something goes, each block once.
 
+use super::disk::Run;
 use super::index::{Index, NONE, Rec, join};
-use super::kind::{Again, Spot};
+use super::kind::{Again, Spot, refills};
 use mlc_protocol::{AgentId, CategoryId, Millis, StorageKind};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Sum {
@@ -48,12 +49,61 @@ struct Same {
     rec: Rec,
     read: u32,
     seen: u32,
+    who: Who,
+}
+
+/// Those who hold the same blocks.
+#[derive(Clone, Copy)]
+struct Who {
     /// The smallest folder with all of them; the shelf (`cache/fp`) aside.
     holds: u32,
     shelf: u32,
     kind: StorageKind,
     /// One of them: folder and place.
     one: (u32, u32),
+}
+
+/// Blocks of one file, or of files that have all of them in common, that somebody else may have too.
+struct Part<'a> {
+    who: Who,
+    bytes: u64,
+    runs: &'a [Run],
+    others: Others,
+}
+
+/// Who has the blocks of a [`Part`] too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Others {
+    /// All of them are in the index.
+    Here,
+    /// One of them is not.
+    Outside,
+    /// Only the places of the blocks say it.
+    Unknown,
+}
+
+/// Which parts have blocks in common, and how many bytes: by their places in `parts`.
+fn in_common(parts: &[Part]) -> BTreeMap<Vec<u32>, u64> {
+    let mut edges: Vec<(u64, bool, u32)> = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        edges.extend(p.runs.iter().flat_map(|(from, n)| [(*from, true, i as u32), (from + n, false, i as u32)]));
+    }
+    edges.sort_unstable();
+    let mut out = BTreeMap::new();
+    // How often each part has the block at `at`.
+    let (mut here, mut at) = (BTreeMap::<u32, u32>::new(), 0);
+    for (to, begins, i) in edges {
+        if here.len() > 1 && to > at {
+            *out.entry(here.keys().copied().collect()).or_default() += to - at;
+        }
+        at = to;
+        let n = here.entry(i).or_default();
+        *n = if begins { *n + 1 } else { n.saturating_sub(1) };
+        if *n == 0 {
+            here.remove(&i);
+        }
+    }
+    out
 }
 
 /// What everything below each folder comes to.
@@ -74,9 +124,6 @@ struct Adding<'a> {
 impl Adding<'_> {
     /// The smallest folder with both.
     fn holds(&self, mut a: u32, mut b: u32) -> u32 {
-        if a == NONE {
-            return b;
-        }
         while a != b {
             if self.depth[a as usize] < self.depth[b as usize] {
                 b = self.index.dirs[b as usize].parent;
@@ -87,23 +134,29 @@ impl Adding<'_> {
         a
     }
 
+    fn who(&self, dir: u32, one: (u32, u32), kind: StorageKind) -> Who {
+        let shelf = self.index.dirs[dir as usize].spot == Spot::Shelf;
+        Who { holds: if shelf { NONE } else { dir }, shelf: if shelf { dir } else { NONE }, kind, one }
+    }
+
+    fn both(&self, a: Who, b: Who) -> Who {
+        let shelf = if a.shelf == NONE { b.shelf } else { a.shelf };
+        match (a.holds, b.holds) {
+            (NONE, _) => Who { shelf, ..b },
+            (_, NONE) => Who { shelf, ..a },
+            (x, y) => Who { holds: self.holds(x, y), shelf, kind: a.kind.min(b.kind), one: a.one },
+        }
+    }
+
     fn join(&self, s: &mut Same, dir: u32, one: (u32, u32), kind: StorageKind) {
+        let who = self.who(dir, one, kind);
+        s.who = if s.seen == 0 { who } else { self.both(s.who, who) };
         s.seen += 1;
-        if self.index.dirs[dir as usize].spot == Spot::Shelf {
-            s.shelf = dir;
-            return;
-        }
-        if s.holds == NONE {
-            (s.kind, s.one) = (kind, one);
-        } else if kind < s.kind {
-            s.kind = kind;
-        }
-        s.holds = self.holds(s.holds, dir);
     }
 
     /// Where the blocks of `s` belong. A file that is on the shelf too stays there when an agent goes: that is the
     /// project's, not the agent's.
-    fn place(&self, s: &Same) -> (u32, StorageKind) {
+    fn place(&self, s: &Who) -> (u32, StorageKind) {
         if s.holds == NONE {
             return (s.shelf, StorageKind::Caches);
         }
@@ -145,7 +198,7 @@ impl Totals {
 
         // Which blocks have several owners. The latest answer counts: another file may have been cloned since.
         let (mut links, mut clones): (HashMap<u64, Same>, HashMap<u64, Same>) = (HashMap::new(), HashMap::new());
-        let same = |r: &Rec, read: u32| Same { rec: *r, read, seen: 0, holds: NONE, shelf: NONE, kind: r.kind, one: (NONE, 0) };
+        let same = |r: &Rec, read: u32| Same { rec: *r, read, seen: 0, who: Who { holds: NONE, shelf: NONE, kind: r.kind, one: (NONE, 0) } };
         for (d, _, r) in files() {
             let read = index.dirs[d as usize].read;
             for (map, key, several) in [(&mut links, r.inode, r.links > 1), (&mut clones, r.clone, r.refs > 1)] {
@@ -166,6 +219,18 @@ impl Totals {
             }
         }
 
+        // Where the blocks of files are that share some of theirs, and of one file of each set of clones.
+        let mut of_file: HashMap<(u32, u32), &[Run]> = HashMap::new();
+        let mut of_clones: HashMap<u64, &[Run]> = HashMap::new();
+        for d in &order {
+            let it = &index.dirs[*d as usize];
+            for (i, runs) in &it.runs {
+                of_file.insert((*d, *i), runs);
+                of_clones.insert(it.files[*i as usize].clone, runs);
+            }
+        }
+        let mut parts: Vec<Part> = Vec::new();
+
         // A file: what is its own goes with it, the rest with the last of those who share it.
         let mut file = |a: &mut Adding, dir: u32, one: (u32, u32), r: &Rec, kind: StorageKind| {
             if let Some(s) = clones.get_mut(&r.clone).filter(|s| s.rec.refs > 1 && r.clone != 0) {
@@ -173,7 +238,10 @@ impl Totals {
                 a.bytes(dir, kind, s.rec.own(), one);
             } else {
                 a.bytes(dir, kind, r.own(), one);
-                a.own.outside += r.size().saturating_sub(r.own());
+                if r.partly() {
+                    let runs = of_file.get(&one).copied().unwrap_or_default();
+                    parts.push(Part { who: a.who(dir, one, kind), bytes: r.size().saturating_sub(r.own()), runs, others: Others::Unknown });
+                }
             }
         };
         for (d, i, r) in files() {
@@ -185,19 +253,45 @@ impl Totals {
         }
         for s in links.values().filter(|s| s.rec.links > 1) {
             if s.seen >= s.rec.links {
-                let (dir, kind) = a.place(s);
-                file(&mut a, dir, s.one, &s.rec, kind);
+                let (dir, kind) = a.place(&s.who);
+                file(&mut a, dir, s.who.one, &s.rec, kind);
             } else {
                 a.own.outside += s.rec.own();
             }
         }
         for s in clones.values().filter(|s| s.rec.refs > 1) {
-            let shared = s.rec.size().saturating_sub(s.rec.own());
-            if s.seen >= s.rec.refs {
-                let (dir, kind) = a.place(s);
-                a.bytes(dir, kind, shared, s.one);
+            let runs = of_clones.get(&s.rec.clone).copied().unwrap_or_default();
+            let others = if s.seen >= s.rec.refs { Others::Here } else { Others::Outside };
+            parts.push(Part { who: s.who, bytes: s.rec.size().saturating_sub(s.rec.own()), runs, others });
+        }
+        // Files that do not go with the chosen folders hold their blocks like files outside.
+        for d in order.iter().filter(|d| only.is_some_and(|o| !o[**d as usize])) {
+            let it = &index.dirs[*d as usize];
+            for (i, runs) in &it.runs {
+                let r = &it.files[*i as usize];
+                if r.partly() || !clones.contains_key(&r.clone) {
+                    parts.push(Part { who: a.who(*d, (*d, *i), r.kind), bytes: 0, runs, others: Others::Outside });
+                }
+            }
+        }
+        // Blocks that several of them have count once, where all of them are. (That a file outside has these too, macOS
+        // does not say.) What a file shares with none of them it shares with one outside.
+        for (who, bytes) in in_common(&parts) {
+            let all = who.iter().map(|i| parts[*i as usize].who).reduce(|x, y| a.both(x, y));
+            who.iter().for_each(|i| parts[*i as usize].bytes = parts[*i as usize].bytes.saturating_sub(bytes));
+            if let Some(all) = all.filter(|_| who.iter().all(|i| parts[*i as usize].others != Others::Outside)) {
+                let (dir, kind) = a.place(&all);
+                a.bytes(dir, kind, bytes, all.one);
             } else {
-                a.own.outside += shared;
+                a.own.outside += bytes;
+            }
+        }
+        for p in &parts {
+            if p.others == Others::Here {
+                let (dir, kind) = a.place(&p.who);
+                a.bytes(dir, kind, p.bytes, p.who.one);
+            } else {
+                a.own.outside += p.bytes;
             }
         }
         let mut own = a.own;
@@ -251,7 +345,25 @@ pub(crate) struct Tool {
     pub name: String,
     /// `None`: a result may be in it that is nowhere else.
     pub again: Option<Again>,
+    /// A file in it (path in the agent's folder) that the project does not ignore: a commit records it, so it is work.
+    pub ours: Option<String>,
     pub sum: Sum,
+}
+
+impl Tool {
+    /// Cleaning may remove it.
+    pub fn goes(&self) -> bool { self.again.is_some() && self.ours.is_none() }
+}
+
+/// The working copy of an agent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Copy {
+    pub category: CategoryId,
+    pub agent: AgentId,
+    /// Without what counts as shared.
+    pub sum: Sum,
+    /// Another number as soon as something in it changes.
+    pub mark: u64,
 }
 
 /// Everything a page needs, for as long as nobody looks again.
@@ -266,10 +378,13 @@ pub(crate) struct Counted {
     pub tools: Vec<Tool>,
     /// Scratch folders of agents: in no version, never cleaned.
     pub scratch: Vec<(CategoryId, AgentId, String, Sum)>,
-    /// Working copies, without what counts as shared.
-    pub copies: Vec<(CategoryId, AgentId, Sum)>,
-    /// Caches of the agents' tools, and copies of files that no working copy uses.
+    pub copies: Vec<Copy>,
+    /// What fills again by itself: caches of the agents' tools, and copies of files that no working copy uses.
     pub caches: Vec<(String, Sum)>,
+    /// What else is in the folders of those tools: programs that agents installed, settings.
+    pub installed: Vec<(String, Sum)>,
+    /// Folders that could not be read: what is in them is missing here.
+    pub unread: Vec<String>,
     pub releases: Vec<(String, Sum)>,
 }
 
@@ -283,7 +398,7 @@ pub(crate) fn id<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> { serd
 
 pub(crate) fn count(index: &Index, at_ms: Millis) -> Counted {
     let t = Totals::of(index, None);
-    let mut c = Counted { at_ms, outside: t.outside, kinds: t.below[0], ..Default::default() };
+    let mut c = Counted { at_ms, outside: t.outside, kinds: t.below[0], unread: index.unread(), ..Default::default() };
     let kids = |d: u32| index.dirs[d as usize].dirs.iter().copied();
     let named = |d: u32, name: &str| kids(d).find(|k| &*index.dirs[*k as usize].name == name);
     let name = |d: u32| &*index.dirs[d as usize].name;
@@ -313,7 +428,7 @@ pub(crate) fn count(index: &Index, at_ms: Millis) -> Counted {
             for d in &dirs {
                 tools(index, &t, *d, category, agent, &mut c.tools);
                 if index.dirs[*d as usize].spot == Spot::Copy {
-                    c.copies.push((category, agent, total(&t.below[*d as usize])));
+                    c.copies.push(Copy { category, agent, sum: total(&t.below[*d as usize]), mark: mark(index, *d) });
                     if let Some(s) = named(*d, mlc_agent::SCRATCH_DIR) {
                         c.scratch.push((category, agent, index.path(s), total(&t.below[s as usize])));
                     }
@@ -323,9 +438,23 @@ pub(crate) fn count(index: &Index, at_ms: Millis) -> Counted {
         }
         shares(index, &t, &mut c.shares, (Some(category), None), &beside, &[p], &theirs);
     }
-    for (room, list) in [("sandbox/cache", &mut c.caches), ("releases", &mut c.releases)] {
-        if let (d, true) = index.find(room) {
-            list.extend(kids(d).map(|k| (index.path(k), total(&t.below[k as usize]))));
+    let one = |d: u32| (index.path(d), total(&t.below[d as usize]));
+    if let (d, true) = index.find("releases") {
+        c.releases.extend(kids(d).map(one));
+    }
+    if let (room, true) = index.find("sandbox/cache") {
+        for tool in kids(room) {
+            let (path, mut rest) = one(tool);
+            for part in refills(name(tool)).unwrap_or_default() {
+                if let (d, true) = index.find(&format!("{path}/{part}")) {
+                    let (path, sum) = one(d);
+                    rest = Sum { bytes: rest.bytes.saturating_sub(sum.bytes), files: rest.files.saturating_sub(sum.files) };
+                    c.caches.push((path, sum));
+                }
+            }
+            if rest.files > 0 {
+                c.installed.push((path, rest));
+            }
         }
     }
     if let (d, true) = index.find(SHELF) {
@@ -341,6 +470,20 @@ pub(crate) fn count(index: &Index, at_ms: Millis) -> Counted {
     c
 }
 
+/// Of all that is below `dir`, whatever the order it was read in.
+fn mark(index: &Index, dir: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let (mut sum, mut stack) = (0u64, vec![dir]);
+    while let Some(d) = stack.pop() {
+        let it = &index.dirs[d as usize];
+        let mut h = std::hash::DefaultHasher::new();
+        (&it.name, it.modified_ns, it.newest_ns, it.files.len()).hash(&mut h);
+        sum = sum.wrapping_add(h.finish());
+        stack.extend(&it.dirs);
+    }
+    sum
+}
+
 /// The folders of tools below `dir`, the outermost ones.
 fn tools(index: &Index, t: &Totals, dir: u32, category: CategoryId, agent: AgentId, out: &mut Vec<Tool>) {
     let whole = index.dirs[dir as usize].spot == Spot::All(StorageKind::Builds);
@@ -354,7 +497,7 @@ fn tools(index: &Index, t: &Totals, dir: u32, category: CategoryId, agent: Agent
             Some(again) => {
                 let path = index.path(d);
                 let name = if whole { "Build folder".into() } else { path[top.len() + 1..].to_string() };
-                out.push(Tool { path, category, agent, name, again, sum: total(&t.below[d as usize]) });
+                out.push(Tool { path, category, agent, name, again, ours: None, sum: total(&t.below[d as usize]) });
             }
             None if it.spot.is_files() => stack.extend(&it.dirs),
             None => {}

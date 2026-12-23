@@ -49,7 +49,8 @@ impl Again {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Found {
     pub kind: K,
-    /// It can surely be made again. `None`: it is what a build leaves, but might also be the only copy of a result.
+    /// It can surely be made again, as far as names say it. `None`: it is what a build leaves, but might also be the only
+    /// copy of a result. Files in it that a commit would record are looked for besides ([`super::sum::Tool::ours`]).
     pub again: Option<Again>,
 }
 
@@ -95,15 +96,43 @@ pub(crate) fn folder(name: &str, beside: &dyn Fn(&str) -> bool, ignored: &dyn Fn
     })
 }
 
-/// A folder that says itself what it is, by what is in it. `listed`: a list of Python packages is next to it.
-pub(crate) fn by_contents(name: &str, has: &dyn Fn(&str) -> bool, listed: &dyn Fn() -> bool) -> Option<Found> {
+/// What `venv`, `virtualenv`, `uv` and `pip` put into an environment. Anything else was put there by somebody: a folder of
+/// one's own in which `python -m venv .` ran (which also makes the project ignore all of it), sources of `pip -e`.
+const PYTHON_ENV: [&str; 15] =
+    ["bin", "include", "lib", "lib64", "share", "etc", "man", "Include", "Lib", "Scripts", "pyvenv.cfg", ".gitignore", "CACHEDIR.TAG", ".lock", ".DS_Store"];
+
+/// A folder that says itself what it is, by what is in it. `only`: there is nothing in it but these. `listed`: a list of
+/// Python packages is next to it.
+pub(crate) fn by_contents(name: &str, has: &dyn Fn(&str) -> bool, only: &dyn Fn(&[&str]) -> bool, listed: &dyn Fn() -> bool) -> Option<Found> {
     if has("pyvenv.cfg") {
-        return Some(if listed() { INSTALL } else { MAYBE });
+        return Some(if only(&PYTHON_ENV) && listed() { INSTALL } else { MAYBE });
     }
     if has("CACHEDIR.TAG") {
         return Some(if name.contains("target") || has(".rustc_info.json") { BUILD } else { TOOL });
     }
     has("CMakeCache.txt").then_some(MAYBE)
+}
+
+/// The parts of the folder `name` in the agents' tool caches (`sandbox/cache`; the variables that lead there are in
+/// `mlc_policy::sandbox::tool_env`) that a tool fills again by itself when it needs them; `""` is all of it. Some of those
+/// folders are a tool's home: programs that agents installed, settings and data in there come back by nobody's doing.
+/// `None`: nobody knows it, so it stays.
+pub(crate) fn refills(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "npm" | "node-gyp" | "pnpm-store" | "yarn" | "bun" | "go-build" | "pip" | "uv" | "pipenv" | "xdg" | "sccache" | "ccache" | "homebrew" | "nuget"
+        | "gem-specs" | "turbo" | "pre-commit" | "m2" => &[""],
+        "cargo" => &["registry", "git"],
+        "go" => &["pkg/mod", "pkg/sumdb"],
+        "deno" => &["deps", "dl", "gen", "npm", "registries", "remote"],
+        "yarn-global" => &["cache"],
+        "poetry" => &["artifacts", "cache"],
+        "gradle" => &["caches", "daemon", "wrapper/dists"],
+        "pub" => &["_temp", "git", "hosted", "hosted-hashes"],
+        "bundle" => &["cache"],
+        // Browsers: `playwright install` and `puppeteer browsers install` put them there.
+        "ms-playwright" | "puppeteer" => &[],
+        _ => return None,
+    })
 }
 
 impl Spot {
@@ -247,13 +276,29 @@ mod tests {
 
     #[test]
     fn a_folder_says_itself_what_it_is() {
-        let says = |name: &str, inside: &str, listed: bool| by_contents(name, &|n| n == inside, &|| listed);
+        let says = |name: &str, inside: &str, listed: bool| by_contents(name, &|n| n == inside, &|only| only.contains(&inside), &|| listed);
         assert_eq!(says("env", "pyvenv.cfg", true), Some(INSTALL));
         assert_eq!(says("env", "pyvenv.cfg", false), Some(MAYBE), "nobody wrote down what was installed");
         assert_eq!(says("target-lane", "CACHEDIR.TAG", false), Some(BUILD));
         assert_eq!(says("models", "CACHEDIR.TAG", false), Some(TOOL));
         assert_eq!(says("cbuild", "CMakeCache.txt", false), Some(MAYBE), "the options it was made with are only there");
         assert_eq!(says("src", "main.rs", true), None);
+        let mixed = by_contents("tool", &|n| ["pyvenv.cfg", "main.py"].contains(&n), &|only| only.contains(&"main.py"), &|| true);
+        assert_eq!(mixed, Some(MAYBE), "somebody's own files are in it");
+    }
+
+    /// A tool that gets a folder there has to be thought about here.
+    #[test]
+    fn every_tool_cache_is_known() {
+        let req = mlc_policy::ExecRequest { state_dir: Some("/s".into()), workdir: "/w".into(), ..Default::default() };
+        let mut names: Vec<String> = Vec::new();
+        for (_, v) in mlc_policy::sandbox::tool_env(&req) {
+            names.extend(v.split_once("/s/cache/").map(|(_, rest)| rest.split('/').next().unwrap().to_string()));
+        }
+        assert!(names.len() > 25 && names.contains(&"puppeteer".to_string()), "{names:?}");
+        let unknown: Vec<_> = names.iter().filter(|n| refills(n).is_none()).collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert!(!refills("cargo").unwrap().contains(&"") && !refills("go").unwrap().contains(&"") && refills("my-tool").is_none());
     }
 
     #[test]

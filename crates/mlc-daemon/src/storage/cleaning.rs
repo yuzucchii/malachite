@@ -221,6 +221,200 @@ async fn every_item_is_checked_again() {
     d.daemon.shutdown().await;
 }
 
+/// A folder with the name of a build, or an environment in a folder of one's own, may hold work that nobody committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_in_what_looks_like_a_build_stays() {
+    let d = Demo::new().await;
+    let a = d.agent("a", "custom:mock").await;
+    let at = |p: &str| a.workdir.join(p);
+    std::fs::write(at("settings.gradle"), "include 'build'\n").unwrap();
+    std::fs::write(at("requirements.txt"), "flask\n").unwrap();
+    // `python -m venv .` in a folder of one's own; a new Python makes the project ignore all of it.
+    std::fs::create_dir_all(at("ignored")).unwrap();
+    for (p, text) in [("tool/pyvenv.cfg", ""), ("ignored/pyvenv.cfg", ""), ("ignored/.gitignore", "*\n")] {
+        std::fs::create_dir_all(at(p).parent().unwrap()).unwrap();
+        std::fs::write(at(p), text).unwrap();
+    }
+    for p in ["build/src/main/java/App.java", "tool/lib/x.py", "ignored/main.py", "target/debug/app"] {
+        fill(&at(p), 2 * MB);
+    }
+    let plan = d.plan(&[CleanWhat::Builds]).await;
+    assert_eq!(owned(&plan), [("@a in demo".to_string(), "target".to_string())]);
+    let why = |end: &str| plan.kept.iter().find(|k| k.path.ends_with(end)).map(|k| k.reason.as_str()).unwrap_or_default();
+    assert!(why("build").contains("does not ignore") && why("build").contains("build/src/main/java/App.java"), "{:?}", plan.kept);
+    assert!(why("tool").contains("does not ignore") && why("ignored").contains("nowhere else"), "{:?}", plan.kept);
+
+    // The project stops ignoring it while the list is open.
+    std::fs::write(at(".gitignore"), "node_modules/\n").unwrap();
+    let r = d.clean(&plan, &[]).await;
+    assert!(r.removed == 0 && r.kept[0].reason.contains("does not ignore"), "{r:?}");
+    assert!(["build/src/main/java/App.java", "tool/lib/x.py", "ignored/main.py", "target/debug/app"].iter().all(|p| at(p).exists()));
+    d.daemon.shutdown().await;
+}
+
+/// A build an agent left running works in its folder and writes to the one next to it (`CARGO_TARGET_DIR`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_folder_stays_while_a_program_runs_in_the_agents_files() {
+    let d = Demo::new().await;
+    let a = d.agent("a", "custom:mock").await;
+    let room = d.data().join(format!("categories/{}/target/{}", d.cat.id, a.id));
+    fill(&room.join("debug/x"), 2 * MB);
+    let plan = d.plan(&[CleanWhat::Builds]).await;
+    assert_eq!(plan.items.len(), 1);
+    let mut program = std::process::Command::new("/bin/sleep").arg("120").current_dir(&a.workdir).env("CARGO_TARGET_DIR", &room).spawn().unwrap();
+    let r = d.clean(&plan, &[]).await;
+    let _ = program.kill();
+    let _ = program.wait();
+    assert!(r.removed == 0 && r.kept[0].reason.contains("program still runs") && room.join("debug/x").exists(), "{r:?}");
+    d.daemon.shutdown().await;
+}
+
+/// What the Finder calls locked is to stay, and nothing around it goes.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_with_a_locked_file_stays_whole() {
+    let d = Demo::new().await;
+    let a = d.agent("a", "custom:mock").await;
+    let at = |p: &str| a.workdir.join(p);
+    fill(&at("target/debug/app"), 2 * MB);
+    fill(&at("target/debug/locked"), 2 * MB);
+    let flag = |f: &str| assert!(std::process::Command::new("/usr/bin/chflags").arg(f).arg(at("target/debug/locked")).status().unwrap().success());
+    flag("uchg");
+    let plan = d.plan(&[CleanWhat::Builds]).await;
+    let r = d.clean(&plan, &[]).await;
+    flag("nouchg");
+    assert!(r.removed == 0 && r.kept[0].path == at("target") && r.kept[0].reason.contains("locked debug/locked"), "{r:?}");
+    assert!(at("target/debug/app").exists() && at("target/debug/locked").exists());
+    d.daemon.shutdown().await;
+}
+
+/// mlcd dies while a working copy is looked through on its way out: at the next start it is back, with what only it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_working_copy_whose_check_did_not_end_is_back_after_a_restart() {
+    let mut d = Demo::new().await;
+    let (a, b) = (d.agent("a", "custom:mock").await, d.agent("b", "custom:mock").await);
+    for x in [&a, &b] {
+        d.off(x).await;
+    }
+    fill(&a.workdir.join("out/film.mov"), 2 * MB);
+    d.daemon.shutdown().await;
+    let room = d.data().join(".checking");
+    let trial = |x: &AgentInfo| room.join(format!("{}.{}", x.category, x.id));
+    std::fs::create_dir_all(&room).unwrap();
+    std::fs::rename(&a.workdir, trial(&a)).unwrap();
+    // Somebody made files in its old place since: neither is lost.
+    fill(&trial(&b).join("only.txt"), 8);
+    // What was already decided goes.
+    fill(&d.data().join(".removing/old/x"), 8);
+    d.daemon = start(d.dir.path(), Arc::new(crate::mac::RoomyMac)).await;
+    assert!(a.workdir.join("out/film.mov").exists() && !trial(&a).exists());
+    assert!(trial(&b).join("only.txt").exists() && b.workdir.join("Cargo.toml").exists());
+    d.c = Client::connect_as(d.daemon.socket_path(), "storage", None).await.unwrap();
+    d.c.call(Request::AgentOn { agent: AgentRef::Id { id: a.id }, deliver: None }).await.unwrap();
+    assert!(a.workdir.join("out/film.mov").exists());
+    assert_eq!(d.changed(&a).await, Vec::<String>::new());
+    tokio::time::timeout(WAIT, async {
+        while d.data().join(".removing/old").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    d.daemon.shutdown().await;
+}
+
+/// A recommendation promises what the list then holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_agents_are_recommended_only_when_their_files_can_go() {
+    let d = Demo::new().await;
+    let (dirty, done) = (d.agent("dirty", "custom:mock").await, d.agent("done", "custom:mock").await);
+    fill(&dirty.workdir.join("art/big.psd"), 80 * MB);
+    // What is committed is in the history anyway; what putting it away frees is the build.
+    fill(&done.workdir.join("target/debug/app"), 60 * MB);
+    for a in [&dirty, &done] {
+        d.off(a).await;
+    }
+    let said = async || {
+        // SAFETY: no arguments.
+        unsafe { libc::sync() };
+        d.daemon.core.clone().storage_refresh().await;
+        let c = d.status().await;
+        c.advice.iter().find(|a| a.action == AdviceAction::Clean { what: CleanWhat::WorkingCopies }).map_or(0, |a| a.bytes) / MB as u64
+    };
+    let first = said().await;
+    let plan = d.plan(&[CleanWhat::WorkingCopies]).await;
+    assert_eq!((first, plan.items.iter().map(|i| i.agent).collect::<Vec<_>>()), (plan.bytes / MB as u64, vec![Some(done.id)]));
+    assert!(first >= 60, "{first}");
+    // It is looked at again when something changed, in the files or in the history.
+    std::fs::write(done.workdir.join("later.txt"), "x").unwrap();
+    assert_eq!(said().await, 0);
+    d.commit(&done).await;
+    assert_eq!(said().await, first);
+    d.daemon.shutdown().await;
+}
+
+/// `cargo install` and `go install` put programs next to the caches: nothing brings those back by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn programs_that_agents_installed_are_no_cache() {
+    let d = Demo::new().await;
+    let at = |p: &str| d.data().join("sandbox/cache").join(p);
+    let stay = ["cargo/bin/ripgrep", "go/bin/gopls", "unknown/data"];
+    let go = ["cargo/registry/cache/x.crate", "go/pkg/mod/y@v1/y.go", "npm/_cacache/z"];
+    stay.iter().chain(&go).for_each(|p| fill(&at(p), 2 * MB));
+    let plan = d.plan(&[CleanWhat::Caches]).await;
+    let mut names: Vec<&str> = plan.items.iter().map(|i| i.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["Cache of cargo/registry", "Cache of go/pkg/mod", "Cache of npm"]);
+    let kept: Vec<&Path> = plan.kept.iter().filter(|k| k.reason.contains("installed")).map(|k| k.path.as_path()).collect();
+    assert!(kept.len() == 3 && kept.contains(&at("cargo").as_path()), "{:?}", plan.kept);
+    let r = d.clean(&plan, &[]).await;
+    assert_eq!((r.removed, r.kept.len()), (3, 0), "{r:?}");
+    assert!(stay.iter().all(|p| at(p).exists()) && !go.iter().any(|p| at(p).exists()));
+    d.daemon.shutdown().await;
+}
+
+/// Versions of Malachite that are neither running nor the way back nor among the newest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_versions_go_and_the_ones_in_use_stay() {
+    use mlc_release::layout::{KEEP_RELEASES, Releases};
+    let d = Demo::new().await;
+    let r = Releases::new(&d.data());
+    let mut ids = Vec::new();
+    for n in 0..KEEP_RELEASES + 3 {
+        let bins = d.dir.path().join(format!("bins{n}"));
+        mlc_release::manifest::BINARIES.iter().for_each(|b| fill(&bins.join(b), MB));
+        std::fs::write(bins.join("mlcd"), format!("version {n}")).unwrap();
+        let _lock = r.lock().unwrap();
+        ids.push(r.import_local(&bins).unwrap().id);
+        // When it came is what "newest" goes by.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let id = |n: usize| mlc_release::manifest::ReleaseId::parse(&ids[n]).unwrap();
+    r.switch_current(&id(0)).unwrap();
+    let plan = d.plan(&[CleanWhat::Releases]).await;
+    let mut names: Vec<String> = plan.items.iter().map(|i| i.name.clone()).collect();
+    names.sort();
+    let mut old = [format!("Version {}", ids[1]), format!("Version {}", ids[2])];
+    old.sort();
+    assert_eq!(names, old);
+    // One of them is put to use while the list is open.
+    r.switch_current(&id(1)).unwrap();
+    let report = d.clean(&plan, &[]).await;
+    assert!(report.removed == 1 && report.kept.len() == 1 && report.kept[0].reason.contains("in use"), "{report:?}");
+    let there: Vec<bool> = (0..ids.len()).map(|n| r.dir(&id(n)).exists()).collect();
+    assert_eq!(there, [true, true, false, true, true, true]);
+    d.daemon.shutdown().await;
+}
+
+/// Without a result there are no numbers, whether somebody counts right now or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_counted_is_not_zero() {
+    let d = Demo::new().await;
+    let st = d.daemon.core.storage_status();
+    assert!(st.counted_ms.is_none() && st.counting.is_none() && st.kinds.iter().all(|k| k.counting), "{st:?}");
+    d.daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_of_a_stopped_agent_are_put_away_and_come_back() {
     let d = Demo::new().await;

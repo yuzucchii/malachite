@@ -163,6 +163,22 @@ fn a_row_says_calculating_until_it_is_counted(cx: &mut TestAppContext) {
     assert!(shown(vcx, "storage:list"));
 }
 
+/// The first look failed: no row says a size, and none says that somebody still counts.
+#[gpui::test]
+fn a_row_nobody_counted_says_so(cx: &mut TestAppContext) {
+    let daemon = Daemon::new(false);
+    let (_root, store, vcx) = open(cx, &daemon, SettingsPage::Storage);
+    let mut st = status(&store, vcx);
+    assert!(!shown(vcx, "storage:not-counted"));
+    (st.counted_ms, st.counting, st.error, st.bytes) = (None, None, Some("it cannot be read".into()), 0);
+    (st.advice, st.projects) = (Vec::new(), Vec::new());
+    st.kinds.iter_mut().for_each(|k| (k.bytes, k.counting) = (0, true));
+    daemon.mock.emit(Event::StorageChanged(st));
+    assert!(shown(vcx, "storage:row:images") && shown(vcx, "storage:not-counted"));
+    click(vcx, "storage:info:images");
+    assert!(!shown(vcx, "storage:list"));
+}
+
 #[gpui::test]
 fn an_older_daemon_is_told_from_an_empty_disk(cx: &mut TestAppContext) {
     let daemon = Daemon::new(true);

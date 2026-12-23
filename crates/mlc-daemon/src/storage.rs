@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sum::{Counted, Kinds, Sum, total};
+use sum::{Copy, Counted, Kinds, Sum, Tool, total};
 
 /// A result this young is not looked at again just because somebody asks.
 const YOUNG_MS: Millis = 30_000;
@@ -47,6 +47,8 @@ pub(crate) struct State {
     inner: Mutex<Inner>,
     /// Held by the look that runs.
     looking: Arc<tokio::sync::Mutex<()>>,
+    /// Held while the files of stopped agents are looked through.
+    reviewing: tokio::sync::Mutex<()>,
     clean: clean::State,
 }
 
@@ -57,6 +59,8 @@ struct Inner {
     loaded: bool,
     now: Option<(StorageCounting, SoFar)>,
     error: Option<String>,
+    /// Whether the files of a stopped agent can be put away, as of this state of its files and of its branch.
+    reviewed: HashMap<AgentId, (u64, ChangesetId, bool)>,
     last_clean: Option<CleanReport>,
 }
 
@@ -70,7 +74,7 @@ struct Kept {
 }
 
 /// Changes with the shape of [`Kept`] or [`Counted`], and with what [`kind`] says about the same names.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 fn keep<T: Serialize>(dir: &Path, name: &str, value: &T) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -106,12 +110,31 @@ fn look(data: &Path, tell: index::Tell) -> Result<(Index, Counted), Stop> {
         Some(a) => a,
         None => (Index::all(data, Spot::Root, tell)?, now),
     };
-    let counted = sum::count(&index, now);
+    let mut counted = sum::count(&index, now);
+    find_ours(data, &mut counted.tools);
+    if let Some(one) = counted.unread.first() {
+        tracing::warn!("storage: {} folders cannot be read, so the numbers are too small: {one}", counted.unread.len());
+    }
     let k = Kept { format: FORMAT, mark, whole_ms, index };
     if let Err(e) = keep(&room, "index", &k).and_then(|()| keep(&room, "result", &(FORMAT, &counted))) {
         tracing::warn!("storage: cannot keep what was counted: {e}");
     }
     Ok((k.index, counted))
+}
+
+/// Look for files of the project in what looks like a build ([`Tool::ours`]).
+fn find_ours(data: &Path, tools: &mut [Tool]) {
+    let mut by_copy: HashMap<(CategoryId, AgentId), Vec<&mut Tool>> = HashMap::new();
+    for t in tools.iter_mut().filter(|t| t.again.is_some()) {
+        by_copy.entry((t.category, t.agent)).or_default().push(t);
+    }
+    for ((category, agent), mut tools) in by_copy {
+        let copy = format!("categories/{category}/work/{agent}");
+        // Next to the copy there are only builds.
+        tools.retain(|t| t.path.starts_with(&copy));
+        let found = mlc_vcs::recorded_in(&data.join(copy), &tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>());
+        tools.iter_mut().zip(found).for_each(|(t, ours)| t.ours = ours);
+    }
 }
 
 impl Core {
@@ -170,6 +193,39 @@ impl Core {
         rx.await.map_err(|_| RpcError::internal("counting the disk space stopped"))?
     }
 
+    /// Look, and then at what the recommendations need to know.
+    pub(self) async fn storage_refresh(self: Arc<Self>) {
+        if self.storage_look(Manners::Waited, |_, _| ()).await.is_ok() {
+            self.review_copies().await;
+        }
+    }
+
+    /// Find out which stopped agents' files can be put away, so that a recommendation promises only what a cleaning
+    /// frees. What was looked through stays known until something in it changes.
+    async fn review_copies(self: &Arc<Self>) {
+        let _one = self.storage.reviewing.lock().await;
+        let Some(c) = self.storage_counted() else { return };
+        let mut news = false;
+        for copy in c.copies.iter().filter(|c| c.sum.bytes >= clean::LINE) {
+            if self.is_shutting_down() {
+                return;
+            }
+            let Ok(info) = self.agent_info(copy.agent) else { continue };
+            let Some(head) = self.cat_rt(copy.category).ok().and_then(|cat| cat.repo.head(&info.branch).ok()) else { continue };
+            let known = |r: &(u64, ChangesetId, bool)| (r.0, r.1) == (copy.mark, head);
+            if self.effective_state(&info).lifecycle() != Lifecycle::Offline || self.storage.inner.lock().reviewed.get(&copy.agent).is_some_and(known) {
+                continue;
+            }
+            let goes = matches!(clean::saved(self, &info).await, Ok(None));
+            self.storage.inner.lock().reviewed.insert(copy.agent, (copy.mark, head, goes));
+            news = true;
+        }
+        self.storage.inner.lock().reviewed.retain(|a, _| c.copies.iter().any(|c| c.agent == *a));
+        if news {
+            self.storage_changed();
+        }
+    }
+
     /// The last result, from the last run of mlcd if there is none of this one.
     fn storage_counted(&self) -> Option<Arc<Counted>> {
         let mut s = self.storage.inner.lock();
@@ -202,13 +258,15 @@ impl Core {
             (None, Some((_, so_far))) => so_far.kinds.map(|(bytes, files)| Sum { bytes, files }),
             (None, None) => Kinds::default(),
         };
-        let first = counted.is_none() && now.is_some();
+        let first = counted.is_none();
         st.kinds = StorageKind::ALL.iter().map(|k| kind_size(*k, kinds[*k as usize], first)).collect();
         let all = total(&kinds);
         (st.bytes, st.files) = (all.bytes, all.files);
         if let Some(c) = counted {
             st.counted_ms = Some(c.at_ms);
             st.shared_outside = c.outside;
+            st.unread = c.unread.len() as u64;
+            st.unread_path = c.unread.first().map(|p| self.cfg.data_dir.join(p));
             let names = self.storage_names();
             st.projects = c
                 .projects
@@ -268,7 +326,7 @@ impl Core {
         let free = |a: AgentId| names.agents.get(&a).is_none_or(|i| self.at_work(i).is_none());
         let builds = |idle_ms: Millis| {
             let rested = |a: AgentId| names.agents.get(&a).is_none_or(|i| now_ms().saturating_sub(self.activity.last_active(i)) >= idle_ms);
-            c.tools.iter().filter(|t| t.again.is_some() && free(t.agent) && rested(t.agent)).map(|t| t.sum.bytes).sum::<u64>()
+            c.tools.iter().filter(|t| t.goes() && free(t.agent) && rested(t.agent)).map(|t| t.sum.bytes).sum::<u64>()
         };
         clean(
             CleanWhat::Builds,
@@ -284,12 +342,16 @@ impl Core {
             "Remove old versions of Malachite",
             "Versions that are neither running nor the one to go back to.",
         );
-        let stopped = |a: &AgentId| names.agents.get(a).is_some_and(|i| self.effective_state(i).lifecycle() == mlc_protocol::Lifecycle::Offline);
+        let reviewed = self.storage.inner.lock().reviewed.clone();
+        let goes = |c: &Copy| {
+            let stopped = names.agents.get(&c.agent).is_some_and(|i| self.effective_state(i).lifecycle() == Lifecycle::Offline);
+            stopped && reviewed.get(&c.agent).is_some_and(|(mark, _, goes)| *goes && *mark == c.mark)
+        };
         clean(
             CleanWhat::WorkingCopies,
-            c.copies.iter().filter(|(_, a, _)| stopped(a) && !c.scratch.iter().any(|s| s.1 == *a && s.3.files > 1)).map(|(.., s)| s.bytes).sum(),
+            c.copies.iter().filter(|c| goes(c)).map(|c| c.sum.bytes).sum(),
             "Put away the files of stopped agents",
-            "Only where every change is committed. The files are laid out again from the version history when the agent comes back.",
+            "Everything in them is committed. The files are laid out again from the version history when the agent comes back.",
         );
         for (_, agent, path, s) in c.scratch.iter().filter(|s| s.3.bytes >= MUCH).take(3) {
             out.push(StorageAdvice {
@@ -300,7 +362,7 @@ impl Core {
             });
         }
         let short = st.disk.as_ref().is_some_and(|d| d.free < 2 * u64::from(st.auto.below_gb) * GB);
-        let all = c.tools.iter().filter(|t| t.again.is_some()).map(|t| t.sum.bytes).sum::<u64>();
+        let all = c.tools.iter().filter(|t| t.goes()).map(|t| t.sum.bytes).sum::<u64>();
         if !st.auto.on && (short || all >= 5 * MUCH) {
             out.push(StorageAdvice {
                 action: AdviceAction::CleanByItself,
@@ -344,8 +406,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             }
             drop(s);
             if look {
-                let core = core.clone();
-                tokio::spawn(async move { core.storage_look(Manners::Waited, |_, _| ()).await });
+                tokio::spawn(core.clone().storage_refresh());
             }
             Ok(Response::Storage(core.storage_status()))
         }
@@ -364,6 +425,9 @@ pub(crate) fn setting_changed(core: &Core, key: &str) {
 }
 
 pub(crate) fn start(core: &Arc<Core>) { clean::start(core) }
+
+/// Before any agent is there: what a crash caught between two places goes back to where it was.
+pub(crate) use clean::put_back;
 
 #[cfg(test)]
 mod cleaning;
