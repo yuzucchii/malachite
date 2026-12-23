@@ -1611,7 +1611,11 @@ mod tests {
                     let s = &s;
                     sc.spawn(move || {
                         let mut v = Vec::new();
-                        for i in 0..3000 {
+                        // At least two seals meet the puts, also where each waits long for the disk.
+                        for i in 0.. {
+                            if i >= 3000 && s.generation() > 1 {
+                                break;
+                            }
                             if i % 3 == 0 {
                                 let mut w = s.writer();
                                 v.push(w.put(ObjectKind::Blob, format!("s {t} {i}").as_bytes()).unwrap());

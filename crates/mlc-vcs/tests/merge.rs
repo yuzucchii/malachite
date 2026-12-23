@@ -298,7 +298,8 @@ fn abort_leaves_the_target_untouched() {
     assert!(matches!(repo.abort_merge(&id), Err(e) if e.is_not_found()));
     assert!(matches!(repo.resolve_merge_file(&id, "f", MergeChoice::Side(MergeSide::Ours), Author::Human, ""), Err(e) if e.is_not_found()));
     assert!(matches!(repo.pending_merge("../../etc/passwd"), Err(e) if e.is_not_found()));
-    // Merging again starts over.
+    // Merging again starts over. The time is part of the id, in milliseconds.
+    std::thread::sleep(std::time::Duration::from_millis(2));
     let again = repo.merge("B", "A").unwrap();
     assert!(again.is_pending() && again.pending.as_deref() != Some(id.as_str()));
 }

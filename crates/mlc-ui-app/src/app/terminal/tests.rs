@@ -221,7 +221,9 @@ fn the_daemon_mode_is_a_real_terminal(cx: &mut TestAppContext) {
     wait_for(&terminal, id, &format!("n={narrow}"), cx);
 
     // Ctrl+C is the shell's: it ends what runs, not the shell.
-    enter("sleep 60; echo not-this", cx);
+    // The program says that it runs: until it has the terminal, Ctrl+C would only reach the shell, which then waits for it.
+    enter("sh -c 'echo up-$((40+2)); exec sleep 60'; echo not-this", cx);
+    wait_for(&terminal, id, "up-42", cx);
     enter("echo typed-ahead", cx);
     cx.simulate_keystrokes("ctrl-c");
     enter("echo aft''er", cx);

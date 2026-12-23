@@ -2028,10 +2028,11 @@ async fn mcp_ends_when_its_parent_dies() {
     let dir = tempfile::tempdir().unwrap();
     let (sock, w) = start_fake(dir.path()).await;
     // A shell parent (standing in for `claude`) runs mlc mcp in the background
-    // on the shell's own stdin, prints its pid and waits.
+    // on the shell's own stdin, prints its pid and waits. The copy on 3 is for
+    // dash, where 0 of a command in the background is already /dev/null.
     let mut sh = confined(tokio::process::Command::new("/bin/sh"), dir.path());
     sh.arg("-c")
-        .arg("\"$0\" \"$@\" <&0 & echo $!; wait")
+        .arg("exec 3<&0; \"$0\" \"$@\" <&3 3<&- & echo $!; wait")
         .arg(env!("CARGO_BIN_EXE_mlc"))
         .arg("--socket")
         .arg(&sock)
