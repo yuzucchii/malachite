@@ -259,6 +259,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
     while let Ok(Some(frame)) = read_frame::<_, ClientFrame>(&mut rd).await {
         let id = frame.id;
         let mut after: Vec<Event> = vec![];
+        let asks_who = matches!(frame.request, Request::PostMessage { .. });
         let result: Result<Response, RpcError> = match frame.request {
             Request::Hello { .. } => Ok(Response::Hello {
                 protocol_version: PROTOCOL_VERSION,
@@ -348,7 +349,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                     PolicyDecision::Allow
                 }))
             }
-            Request::SendMessage { room, text } => {
+            Request::SendMessage { room, text } | Request::PostMessage { room, text, .. } => {
                 let human = Message {
                     id: MessageId::new(),
                     category: w.cat.id,
@@ -423,7 +424,11 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                         status: MessageStatus::Complete,
                     });
                 }
-                Ok(Response::Message(human))
+                let route = RouteOutcome::DefaultAgent { agent: w.agent.id, name: w.agent.spec.name.clone() };
+                Ok(match asks_who {
+                    true => Response::Posted(PostResult { message: human, mentions: vec![], route }),
+                    false => Response::Message(human),
+                })
             }
             Request::ResolvePermission {
                 id,

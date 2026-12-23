@@ -2022,3 +2022,16 @@ Taken while the parts were put together:
      ends at the time that is shown.
 440. **The commit after a turn the system began is named after its files.** "You are back after an interruption" said nothing
      about the work, and stood in the history and in `mlc merge`.
+441. **The policy knows what mlcd sets for a command** (2026-12-23). An agent that ran `$CARGO_TARGET_DIR/debug/x`, a program
+     it had just built, was asked even in full-auto: unquoted, a variable without a known value may be any command. The daemon
+     now passes the variables a command starts with, and the policy reads them unless the text may change them. The folders
+     behind them (build output, caches, temporary files) count as the agent's own, as in the sandbox; otherwise a known path
+     into them would be a question that an unknown one was not. The data folder has a blank in its name, so of an unquoted path
+     only the file name is taken as certain: zsh does not split it, and what bash would start is no program. A link made in
+     the same command keeps such a path uncertain where it names a secret, git's or Claude Code's settings. The locks see
+     through it as well. The replay is unchanged (6,983: 6,749 allowed, 105 asked, 129 refused; none of them ran a program
+     by such a path).
+442. **`mlc send` says who did not get the message, and exits with 3** (2026-12-23). It printed "sent" for an agent that was off,
+     and with `--wait` waited for its reply. It now asks with `PostMessage`, as the app does, so the reason is in the terminal
+     (and in `--json` as `delivered`) and no longer a line in the room. The message stays in the room and is not handed over
+     later, which is said too. 1 stays for errors, where nothing was posted.
