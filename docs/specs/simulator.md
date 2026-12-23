@@ -18,6 +18,24 @@ python3 script/gen-devices.py --check        # up to date: 90 devices
 xcrun simctl list devices booted
 ```
 
+## 0.1 The owner's requirement of 2026-12-23: macOS only
+
+"A widget for Xcode, for the iPhone Simulator; it should work with the iPad Simulator too if possible. Omit this widget
+on both Windows and Linux, simply don't install it." So on any system but macOS the feature is **not there**, not merely
+hidden. Where this contradicts a sentence below (3.1 decision 10, 5.3 "Not macOS"), this section wins.
+
+| part | on macOS | elsewhere |
+|---|---|---|
+| crates `mlc-sim`, `mlc-ui-sim` | built | the library is empty (`#![cfg(target_os = "macos")]`) and has no dependencies |
+| dependencies on those two crates, `tonic`, `prost`, `plist`, `objc2-*` for them | declared under `[target.'cfg(target_os = "macos")'.dependencies]` | not in the dependency graph |
+| daemon service `sim`, `mlc sim`, the `sim_*` tools and their prompt, client helpers, UI state and mock, widget registration, launcher entry, command, settings section | compiled | not compiled |
+| `mlc-protocol` `sim` types and requests | compiled | compiled too: the wire contract is one for all systems (a Mac app may talk to a Linux daemon) |
+
+A daemon that is not on macOS answers every simulator request with its ordinary "not supported" error, which the app
+already reads as "this daemon has no simulator". A saved layout that holds a `simulator` tab opens elsewhere as the dock's
+ordinary placeholder for an unknown kind. The check is `cargo tree --target x86_64-unknown-linux-gnu` and
+`--target x86_64-pc-windows-msvc`: neither crate nor its dependencies may appear.
+
 ## 0. The goal
 
 A **Simulator widget** (dock kind `simulator`) that shows a live iOS, iPadOS or iPhone Duo simulator inside Malachite,
@@ -298,8 +316,7 @@ Duo's display change. Everything of this kind is written as a requirement with a
    time into a cache; a procedural frame drawn from a geometry table is the fallback (section 6).
 9. **The widget never touches the system.** Booting, shutting down, creating and erasing are requests to the daemon;
    the widget has no `Command`.
-10. **Only macOS.** Every part compiles on other platforms (the types, the fake, the widget on the mock) but the
-    service reports `SimProblem::UnsupportedPlatform` and the widget is hidden from the launcher there.
+10. **Only macOS.** On other systems nothing of it is built or installed (section 0.1). Only the wire types are there.
 
 ### 3.2 Crates and modules
 
@@ -831,7 +848,7 @@ All are full-widget panels (icon, one line of what, one line of why, **one** pri
 
 | state | detected by | text | action |
 |---|---|---|---|
-| Not macOS | `platform_ok = false` | the widget is not in the launcher; a saved one says "The simulator needs macOS." | none |
+| Daemon not on macOS | `SimDevices` answers "unsupported request" | on a system that is not macOS the app has no such widget (0.1); a Mac app talking to such a daemon says "This daemon cannot run the simulator." | none |
 | Daemon too old | `SimDevices` answers "unsupported request" | "This Malachite is older than the simulator widget." | **Update** (opens the existing updates page) |
 | No Xcode | `xcode-select -p` fails or no `Xcode.app` | "Xcode is not installed. The simulator comes with it." | **Open the App Store** (`macappstore://` link) |
 | No iOS runtime | no iOS runtime in `simctl list runtimes` | "Xcode has no iOS simulator runtime." | **Copy** `xcodebuild -downloadPlatform iOS` |
@@ -1342,7 +1359,7 @@ Live tests live in `crates/mlc-daemon/tests/sim_live.rs` (owned by Z1), are `#[i
 
 1. **Install the companion for people who lack it?** Default: no, show the `brew install facebook/fb/idb-companion` line;
    Malachite does not run Homebrew. (It is already installed on this machine.)
-2. **Draw all frames from `devices.json`, or import Apple's artwork at run time?** The numbers are in the repository. Drawn
+2. *(2026-12-23: both are built now; the drawn frame is also the fallback.)* **Draw all frames from `devices.json`, or import Apple's artwork at run time?** The numbers are in the repository. Drawn
    frames work for every device and need no Xcode files; imported ones look more like the real thing. Default: drawn first,
    importer later or never.
 3. **Agent control default**: `on` (agents may drive; the banner and Take over are always there), with `ask` available.
