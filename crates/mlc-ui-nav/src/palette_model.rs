@@ -173,6 +173,8 @@ pub fn palette_items(state: &StoreState) -> Vec<PaletteItem> {
     // the app's `PanelShortcuts` (`palette::catalog`): nav binds none of them.
     for (kind, label, detail, icon) in [
         ("terminal", "Open terminal", "", icons::TERMINAL),
+        #[cfg(target_os = "macos")]
+        ("simulator", "Open Simulator", "", "\u{e1e0}"),
         ("files", "Browse files", "", icons::FOLDER_OPEN),
         ("sidebar", "Show projects", "", icons::SIDEBAR),
         ("agents", "Show agents", "", icons::AGENT),
