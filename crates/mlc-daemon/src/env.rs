@@ -517,8 +517,9 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn finish_merge(&self, ctx: &AgentCtx, merge: &str) -> Result<mlc_agent::FinishedMerge> {
-        let o = crate::merges::agent_finish(&self.core, ctx, merge).await.map_err(rpc)?;
-        Ok(mlc_agent::FinishedMerge { head: o.head, waiting: o.pending, conflicts: o.conflicts, land_on: crate::landing::ordered(&self.core, ctx.agent) })
+        let (m, o) = crate::merges::agent_finish(&self.core, ctx, merge).await.map_err(rpc)?;
+        let land_on = crate::landing::order(&self.core, ctx.agent).map(|o| o.into).filter(|into| m.from.as_ref() == Some(into));
+        Ok(mlc_agent::FinishedMerge { head: o.head, waiting: o.pending, conflicts: o.conflicts, land_on })
     }
 
     // ── bringing branches in and landing (crate::landing) ──

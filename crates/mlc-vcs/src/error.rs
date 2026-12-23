@@ -53,6 +53,10 @@ pub enum VcsError {
     /// A pending merge cannot land yet: these files still need a decision.
     #[error("{} file(s) still need a decision: {}", .0.len(), .0.join(", "))]
     Unresolved(Vec<String>),
+    /// Somebody merges `from` into `into` and has chosen something in that
+    /// waiting merge already: it is theirs to finish.
+    #[error("somebody is merging {from} into {into} and has decided a part of it")]
+    MergeBegun { from: String, into: String },
     /// The working copy's last change waits for a decision on merge `.0`
     /// (it raced a concurrent change to its branch); commit and sync wait too.
     #[error("this working copy's last change is waiting for a merge decision ({0})")]

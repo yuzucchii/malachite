@@ -271,6 +271,7 @@ pub(crate) async fn finish(core: &Arc<Core>, category: CategoryId, merge: String
     .await?;
     if let Some(changeset) = landed.clone().filter(|_| !outcome.up_to_date) {
         core.publish(Event::Committed { category, changeset });
+        crate::landing::landed_on(core, category, &before.into).await;
     }
     core.publish(Event::MergeFinished { category, merge: before.id.clone(), into: before.into.clone(), landed });
     replaced(core, category, &before.into, &outcome, Some(&before.id));
@@ -400,11 +401,15 @@ pub(crate) async fn run_merge(core: &Arc<Core>, category: CategoryId, branch: &s
 }
 
 /// Turn waiting merge `id` around ([`Repo::turn_merge`]): its target goes into its branch, with the decisions taken.
-pub(crate) async fn turn(core: &Arc<Core>, category: CategoryId, id: &str, by: Author) -> RpcResult<Ran> {
+/// `keep`: `id` goes on waiting too.
+pub(crate) async fn turn(core: &Arc<Core>, category: CategoryId, id: &str, by: Author, keep: bool) -> RpcResult<Ran> {
     let m = get(core, category, id).await?;
     let branch = m.from.clone().ok_or_else(|| RpcError::bad_request("this merge brings in a single change, not a branch"))?;
     let id = m.id.clone();
-    let mut ran = merged(core, category, &branch, move |repo: &Repo, _: &str| repo.turn_merge(&id, by)).await?;
+    let mut ran = merged(core, category, &branch, move |repo: &Repo, _: &str| repo.turn_merge(&id, by, keep)).await?;
+    if keep {
+        return Ok(ran);
+    }
     core.publish(Event::MergeFinished { category, merge: m.id.clone(), into: m.into, landed: None });
     ran.outcome.replaced.retain(|r| *r != m.id);
     Ok(ran)
@@ -434,15 +439,37 @@ where
     let moved = before.zip(info.as_ref().map(|c| c.id));
     if let Some(changeset) = info {
         core.publish(Event::Committed { category, changeset });
+        crate::landing::landed_on(core, category, into).await;
     }
     replaced(core, category, into, &outcome, None);
     Ok(Ran { outcome, waiting, moved })
 }
 
 /// `Merge`, asked for by a person: a waiting result is theirs to decide (or to leave to an agent), a landed one is
-/// `Committed`.
+/// `Committed`. Asked for again, one that waits is made again from what the branch has now, unless they have chosen
+/// something in it: then they go on with that one, and no choice is lost to what came on the branch since.
 pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String, into: Option<String>) -> RpcResult<Response> {
     let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+    let agent = core.list_agents(Some(category))?.into_iter().find(|a| a.branch == branch);
+    let (rt, b, t) = (core.cat_rt(category)?, branch.clone(), into.clone());
+    let (begun, left) = blocking(move || {
+        let all = rt.repo.pending_merges().map_err(vcs_err)?;
+        let begun = match all.iter().find(|m| m.brings(&b, &t) && m.chosen) {
+            Some(m) => Some(Response::Merged { head: rt.repo.head(&t).map_err(vcs_err)?, conflicts: m.unresolved(), merge: Some(m.id.clone()) }),
+            None => None,
+        };
+        Ok((begun, all.into_iter().find(|m| m.brings(&t, &b)).map(present)))
+    })
+    .await?;
+    if let Some((a, m)) = agent.zip(left).filter(|(a, _)| settles(core, a, &into)) {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!("{} is settling this merge ({} of {} files still open), because it was left to it. `mlc merge {branch} --abort` takes it back", a.spec.name, m.undecided().count(), m.files.len()),
+        ));
+    }
+    if let Some(answer) = begun {
+        return Ok(answer);
+    }
     let ran = run_merge(core, category, &branch, &into, Author::Human, None).await?;
     if let Some(merge) = ran.waiting {
         core.publish(Event::MergePending { category, merge });
@@ -453,7 +480,11 @@ pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String
     Ok(Response::Merged { head: ran.outcome.head, conflicts: ran.outcome.conflicts, merge: ran.outcome.pending })
 }
 
-/// Branches with work `into` does not have, newest first, and how merging each would go. Nothing moves.
+/// Did a person leave the merge of this agent's branch into `into` to it, and has it not landed?
+fn settles(core: &Core, agent: &AgentInfo, into: &str) -> bool { crate::landing::order(core, agent.id).is_some_and(|o| o.into == into) }
+
+/// Branches with work `into` does not have, newest first, and how merging each would go. Nothing moves. `only`: one
+/// branch, or a waiting merge by its id. A branch that is asked for is there too when only its note has something to say.
 async fn mergeable(core: &Arc<Core>, category: CategoryId, into: Option<String>, only: Option<String>) -> RpcResult<Vec<MergeableBranch>> {
     let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
     let agents = core.list_agents(Some(category))?;
@@ -461,32 +492,36 @@ async fn mergeable(core: &Arc<Core>, category: CategoryId, into: Option<String>,
     let (rt, one) = (core.cat_rt(category)?, only.clone());
     let found = blocking(move || {
         rt.repo.head(&into).map_err(vcs_err)?;
-        let branches = match one {
-            Some(b) => vec![rt.repo.branch(&b).map_err(vcs_err)?],
-            None => rt.repo.branches(),
+        let waiting = rt.repo.pending_merges().map_err(vcs_err)?;
+        let named = one.is_some();
+        let sources: Vec<(String, ChangesetId)> = match one {
+            Some(b) => match waiting.iter().find(|m| m.id == b) {
+                Some(m) => vec![(m.from.clone().unwrap_or(b), m.theirs)],
+                None => vec![(b.clone(), rt.repo.head(&b).map_err(vcs_err)?)],
+            },
+            None => rt.repo.branches().into_iter().map(|b| (b.name, b.head)).collect(),
         };
         let mut out = Vec::new();
-        for b in branches.into_iter().filter(|b| b.name != into) {
-            // A branch that went away meanwhile is none to list.
-            let Some(p) = (match rt.repo.preview_merge(&b.name, &into) {
-                Err(e) if e.is_not_found() => None,
-                r => r.map_err(vcs_err)?,
-            }) else {
-                continue;
-            };
-            if !p.files.is_empty() {
-                out.push((b.name, rt.repo.changeset(&b.head).map_err(vcs_err)?, p));
+        for (name, head) in sources.into_iter().filter(|(name, _)| *name != into) {
+            let p = rt.repo.preview_merge(&head, &into).map_err(vcs_err)?.unwrap_or_default();
+            if named || !p.files.is_empty() {
+                let left = waiting.iter().find(|m| m.brings(&into, &name)).map(|m| m.id.clone());
+                out.push((name, rt.repo.changeset(&head).map_err(vcs_err)?, p, left));
             }
         }
-        out.sort_by_key(|(_, last, _)| std::cmp::Reverse(last.created_ms));
-        Ok(out)
+        out.sort_by_key(|(_, last, ..)| std::cmp::Reverse(last.created_ms));
+        Ok((into, out))
     })
     .await?;
-    let mut list = Vec::new();
-    for (branch, last, p) in found {
+    let ((into, found), mut list) = (found, Vec::new());
+    for (branch, last, p, left) in found {
         let agent = on(&branch);
-        let note = if only.is_some() { crate::landing::not_in_it(core, agent.clone()).await } else { None };
-        list.push(MergeableBranch { branch, agent: agent.map(|a| a.id), last, files: p.files, conflicts: p.conflicts, note });
+        let note = if only.as_ref() == Some(&branch) { crate::landing::not_in_it(core, agent.clone()).await } else { None };
+        let settling = left.filter(|_| agent.as_ref().is_some_and(|a| settles(core, a, &into)));
+        if p.files.is_empty() && note.is_none() && settling.is_none() {
+            continue;
+        }
+        list.push(MergeableBranch { branch, agent: agent.map(|a| a.id), last, files: p.files, conflicts: p.conflicts, places: p.places, settling, note });
     }
     Ok(list)
 }
@@ -838,8 +873,8 @@ pub(crate) async fn agent_resolve(core: &Arc<Core>, ctx: &AgentCtx, merge: &str,
     resolve(core, ctx.category, m.id, path.to_string(), pick, why.to_string(), Author::Agent(ctx.agent)).await
 }
 
-/// Finish a merge into the agent's branch; its working copy has the result right after.
-pub(crate) async fn agent_finish(core: &Arc<Core>, ctx: &AgentCtx, merge: &str) -> RpcResult<MergeOutcome> {
+/// Finish a merge into the agent's branch; its working copy has the result right after. The merge, and what became of it.
+pub(crate) async fn agent_finish(core: &Arc<Core>, ctx: &AgentCtx, merge: &str) -> RpcResult<(PendingMerge, MergeOutcome)> {
     let m = agent_merge(core, ctx, merge).await?;
     let (m, o) = finish(core, ctx.category, m.id).await?;
     if !o.is_pending() {
@@ -847,7 +882,7 @@ pub(crate) async fn agent_finish(core: &Arc<Core>, ctx: &AgentCtx, merge: &str) 
         core.touch_agent_index(ctx.agent);
         crate::landing::settled(core, ctx, &m);
     }
-    Ok(o)
+    Ok((m, o))
 }
 
 /// The merge an agent's new commit waits in: it raced its branch, is kept, and is not on the branch yet.

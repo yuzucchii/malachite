@@ -725,15 +725,15 @@ fn choices_in_half_a_file_are_kept() {
 fn a_merge_can_be_looked_at_before_it_is_made() {
     let t = tempfile::tempdir().unwrap();
     let (repo, base) = fork(t.path(), &[("f", "f\n"), ("g", "g\n"), ("h", "h\n")]);
-    assert_eq!(repo.preview_merge("A", "main").unwrap(), None, "main has all of it");
+    assert_eq!(repo.preview_merge(&repo.head("A").unwrap(), "main").unwrap(), None, "main has all of it");
     change_as(&repo, "A", &[("f", Some(b"fa\n")), ("g", None)], &[], Author::Human, "a");
-    let p = repo.preview_merge("A", "main").unwrap().unwrap();
+    let p = repo.preview_merge(&repo.head("A").unwrap(), "main").unwrap().unwrap();
     assert_eq!((p.files, p.conflicts), (vec!["f".to_string(), "g".into()], vec![]), "main only has to move forward");
     change_as(&repo, "B", &[("f", Some(b"fb\n")), ("h", Some(b"hb\n"))], &[], Author::Human, "b");
-    let p = repo.preview_merge("B", "A").unwrap().unwrap();
+    let p = repo.preview_merge(&repo.head("B").unwrap(), "A").unwrap().unwrap();
     assert_eq!((p.files, p.conflicts), (vec!["f".to_string(), "h".into()], vec!["f".to_string()]));
     let stored = repo.store().len();
-    repo.preview_merge("B", "A").unwrap();
+    repo.preview_merge(&repo.head("B").unwrap(), "A").unwrap();
     assert_eq!(repo.store().len(), stored, "asking again stores nothing new");
     assert_eq!(repo.head("main").unwrap(), base);
     assert!(repo.pending_merges().unwrap().is_empty());

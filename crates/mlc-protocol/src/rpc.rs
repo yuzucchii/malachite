@@ -305,11 +305,11 @@ pub enum Request {
     /// combined on their own. Answers [`Response::Diff`].
     MergeResult { category: CategoryId, merge: String },
     /// Branches with work that `into` (default `main`) does not have, newest first, and how merging each would go.
-    /// Nothing moves. `branch`: only this one (an empty list when `into` has all of it). Answers
-    /// [`Response::MergeableBranches`].
+    /// Nothing moves. `branch`: only this one, or what the waiting merge with this id brings. An empty list when `into`
+    /// has all of it and there is no more to say (`note`, `settling`). Answers [`Response::MergeableBranches`].
     MergeableBranches { category: CategoryId, into: Option<String>, branch: Option<String> },
-    /// Undo the one step that brought `branch` (default `main`) to `change` (an id or a unique prefix), also when more
-    /// landed since: then a new change takes it out again. Answers [`Response::Undone`].
+    /// Undo the one step that brought `branch` (default `main`) to `change` (an id or a unique prefix) with a new change
+    /// that takes it out again, also when more landed since. Answers [`Response::Undone`].
     UndoChange { category: CategoryId, branch: Option<String>, change: String },
 
     // ── agentic UI (docs/specs/agentic-ui.md; additive) ──

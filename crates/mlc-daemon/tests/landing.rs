@@ -146,6 +146,56 @@ impl Fixture {
         }
     }
 
+    /// Wait until the agent's turn (on something it was told) is over.
+    async fn rest(&self, a: &AgentInfo) {
+        let end = std::time::Instant::now() + WAIT;
+        loop {
+            let Response::Agents(all) = self.call(Request::ListAgents { category: Some(self.cat) }).await else { panic!() };
+            let now = all.iter().find(|x| x.id == a.id).unwrap();
+            if matches!(now.state, AgentState::Idle) {
+                return;
+            }
+            assert!(std::time::Instant::now() < end, "{:?}", now.state);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Main and the agent both changed `a.txt` and `b.txt`; the owner has begun to merge the agent's branch. Its id.
+    async fn begun(&self, a: &AgentInfo) -> String {
+        self.work(a, &[("a.txt", "agent\n"), ("b.txt", "agent\n")], "its work").await;
+        let root = self.dir.path().join("proj");
+        std::fs::write(root.join("a.txt"), "owner\n").unwrap();
+        std::fs::write(root.join("b.txt"), "owner\n").unwrap();
+        self.call(Request::VcsCommit { category: self.cat, branch: None, message: "mine".into(), paths: vec![] }).await;
+        self.merge(a).await.expect("it waits")
+    }
+
+    /// The owner merges the agent's branch; the id when it waits.
+    async fn merge(&self, a: &AgentInfo) -> Option<String> {
+        match self.call(Request::Merge { category: self.cat, branch: a.branch.clone(), into: None }).await {
+            Response::Merged { merge, .. } => merge,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn look(&self, branch: &str) -> Option<MergeableBranch> {
+        match self.call(Request::MergeableBranches { category: self.cat, into: None, branch: Some(branch.into()) }).await {
+            Response::MergeableBranches(mut v) => v.pop(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn decide(&self, merge: &str, path: &str, pick: ConflictChoice) {
+        self.call(Request::ResolveFile { category: self.cat, merge: merge.into(), path: path.into(), pick, why: String::new() }).await;
+    }
+
+    async fn refused(&self, req: Request) -> String {
+        match self.c.call(req).await {
+            Err(mlc_client::ClientError::Rpc(e)) => e.message,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn cards(&self) -> Vec<PermissionRequest> { self.asked.lock().unwrap().clone() }
 
     async fn waiting(&self) -> Vec<PendingMerge> {
@@ -362,17 +412,26 @@ async fn a_landing_can_be_taken_back() {
     let ann = f.agent("Ann", FullAuto).await;
     let bob = f.agent("Bob", FullAuto).await;
     f.work(&ann, &[("a.txt", "ann\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"), ("new.txt", "n\n")], "Ann's work").await;
-    let before = f.head("main").await;
     let said = f.land(&ann).await;
     let id = f.head("main").await.short();
     let line = format!("`{}` is on `main` now: 2 files changed (`a.txt`, `new.txt`). Undo: `mlc vcs undo 'my game' --change {id}`", ann.branch);
     assert_eq!(f.lines(ann.room).await.iter().filter(|l| **l == line).count(), 1, "{:#?}", f.lines(ann.room).await);
     assert!(said.contains(&format!("mlc vcs undo 'my game' --change {id}")), "{said}");
     let undo = |change: &str| Request::UndoChange { category: f.cat, branch: None, change: change.to_string() };
-    f.call(undo(&id)).await;
-    assert_eq!(f.head("main").await, before);
-    assert!(ann.workdir.join("new.txt").is_file(), "Ann keeps her work and can land it again");
-    f.land(&ann).await;
+    let Response::Undone { head: back } = f.call(undo(&id)).await else { panic!() };
+    assert_eq!((f.head("main").await, back.parents[0].short()), (back.id, id.clone()), "a new change, always");
+    assert_eq!((f.on_main("a.txt").await.as_deref(), f.on_main("new.txt").await), (Some(TEN), None));
+    // Ann hears it, and what the owner undid stays undone when she lands her next work.
+    let told = f.lines(ann.room).await.pop().unwrap();
+    assert!(told.starts_with(&format!("The owner took \"Ann's work\" ({id}) off `main` again.")) && told.contains(&format!("`mlc vcs undo 'my game' --change {}`", back.id.short())), "{told}");
+    f.rest(&ann).await;
+    f.work(&ann, &[("good.txt", "g\n")], "Ann's next").await;
+    let said = f.land(&ann).await;
+    assert!(said.contains("1 file changed (good.txt)"), "{said}");
+    assert_eq!((f.on_main("a.txt").await.as_deref(), f.on_main("new.txt").await), (Some(TEN), None));
+    // Taking the undo back puts the work back.
+    f.call(undo(&back.id.short())).await;
+    assert_eq!(f.on_main("new.txt").await.as_deref(), Some("n\n"));
     // Bob lands on top of it, then Ann's is taken out: his work stays.
     f.work(&bob, &[("bob.txt", "b\n")], "Bob's work").await;
     f.land(&bob).await;
@@ -451,5 +510,115 @@ async fn who_a_merge_can_be_left_to() {
     let Response::MergeSettling(s) = f.call(settle(None)).await else { panic!() };
     assert_eq!((s.merge, s.landed.map(|c| c.id)), (None, Some(f.head("main").await)));
     assert_eq!(f.on_main("a.txt").await.as_deref(), Some("eve\n"));
+    f.d.shutdown().await;
+}
+
+const OURS: ConflictChoice = ConflictChoice::Side { side: CandidateSide::Ours };
+
+/// The word that an agent may land a merge ends with that merge, also when the owner lands it themselves, and an undo
+/// does not bring it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_to_land_is_for_its_merge_only() {
+    let f = Fixture::new(&[("a.txt", "a\n"), ("b.txt", "b\n")]).await;
+    let ann = f.agent("Ann", WorkspaceWrite).await;
+    let id = f.begun(&ann).await;
+    f.call(Request::SettleMerge { category: f.cat, merge: id, agent: None }).await;
+    f.rest(&ann).await;
+    // Beside it the owner cannot begin the same merge again.
+    let said = f.refused(Request::Merge { category: f.cat, branch: ann.branch.clone(), into: None }).await;
+    assert!(said.contains("Ann is settling this merge (2 of 2 files still open)") && said.contains("--abort` takes it back"), "{said}");
+    assert_eq!(f.look(&ann.branch).await.unwrap().settling, Some(f.waiting().await[0].id.clone()));
+    for path in ["a.txt", "b.txt"] {
+        f.ok(&ann, "resolve_conflict", json!({"path": path, "pick": "target", "why": "the owner asked for it"})).await;
+    }
+    f.ok(&ann, "finish_merge", json!({})).await;
+    // It is settled, and the owner is faster.
+    assert_eq!(f.merge(&ann).await, None);
+    assert_eq!(f.head("main").await, f.head(&ann.branch).await);
+    f.work(&ann, &[("unrelated.txt", "x\n")], "something else").await;
+    let (card, o) = f.answering(&ann, json!({"into": "main"}), false, PermissionScope::Once).await;
+    assert!(o.is_error && card.reason.ends_with("into main: 1 file"), "{card:?} {o:?}");
+    // Stepping main back to before the merge does not renew the order.
+    f.call(Request::VcsUndo { category: f.cat, branch: None }).await;
+    f.call(Request::SendMessage { room: ann.room, text: "again".into() }).await;
+    let (_, o) = f.answering(&ann, json!({"into": "main"}), false, PermissionScope::Once).await;
+    assert!(o.is_error, "{o:?}");
+    f.d.shutdown().await;
+}
+
+/// Taking a merge back from the agent: it hears so, and lands nothing without a card any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_is_taken_back_from_the_agent() {
+    let f = Fixture::new(&[("a.txt", "a\n"), ("b.txt", "b\n")]).await;
+    let ann = f.agent("Ann", WorkspaceWrite).await;
+    let id = f.begun(&ann).await;
+    f.call(Request::SettleMerge { category: f.cat, merge: id, agent: None }).await;
+    f.rest(&ann).await;
+    let left = f.look(&ann.branch).await.unwrap().settling.unwrap();
+    f.call(Request::AbortMerge { category: f.cat, merge: left.clone() }).await;
+    let told = f.lines(ann.room).await.pop().unwrap();
+    assert!(told.starts_with("The owner took the merge into `main` back from you") && told.contains(&left), "{told}");
+    f.rest(&ann).await;
+    assert_eq!(f.look(&ann.branch).await.unwrap().settling, None);
+    assert!(f.merge(&ann).await.is_some(), "the owner can begin again");
+    f.d.shutdown().await;
+}
+
+/// While the owner decides a merge, the agent of that branch goes on: it brings main in with a merge of its own, in which
+/// the owner's decisions count, and does not land over what the owner has chosen. Theirs waits exactly as they left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_the_owner_began_stays_theirs() {
+    let f = Fixture::new(&[("a.txt", "a\n"), ("b.txt", TEN)]).await;
+    let ann = f.agent("Ann", FullAuto).await;
+    let bob = f.agent("Bob", FullAuto).await;
+    let b = |who: &str| TEN.replace("2\n", &format!("{who}2\n")).replace("9\n", &format!("{who}9\n"));
+    f.work(&bob, &[("a.txt", "bob\n"), ("b.txt", &b("b"))], "Bob's").await;
+    f.land(&bob).await;
+    f.work(&ann, &[("a.txt", "ann\n"), ("b.txt", &b("a"))], "Ann's").await;
+    let id = f.merge(&ann).await.expect("it waits");
+    f.decide(&id, "a.txt", OURS).await;
+    f.decide(&id, "b.txt", ConflictChoice::Draft { picks: vec![Some(PartPick::Both), None] }).await;
+    let mine = f.waiting().await;
+    let parts = || Request::ConflictParts { category: f.cat, merge: id.clone(), path: "b.txt".into() };
+    let main = f.head("main").await;
+    let said = f.fails(&ann, "merge_branch", json!({"into": "main"})).await;
+    assert!(said.contains("the owner is merging") && said.contains("--agent`"), "{said}");
+    let said = f.ok(&ann, "merge_branch", json!({"branch": "main"})).await;
+    assert!(said.contains("a.txt [decided: incoming by a person") && said.contains("b.txt [UNDECIDED]"), "{said}");
+    f.ok(&ann, "resolve_conflict", json!({"path": "b.txt", "pick": "target", "why": "mine"})).await;
+    f.ok(&ann, "finish_merge", json!({})).await;
+    assert!(f.fails(&ann, "merge_branch", json!({"into": "main"})).await.contains("the owner is merging"));
+    assert_eq!((f.waiting().await, f.head("main").await), (mine, main));
+    let Response::ConflictParts(p) = f.call(parts()).await else { panic!() };
+    assert_eq!(p.picks, [Some(PartPick::Both), None]);
+    // Asked for again, with Ann's branch further on: the same merge, not one in which her answers have replaced theirs.
+    assert_eq!(f.merge(&ann).await.as_deref(), Some(id.as_str()));
+    f.decide(&id, "b.txt", ConflictChoice::Parts { picks: vec![PartPick::Both, PartPick::Ours] }).await;
+    f.call(Request::FinishMerge { category: f.cat, merge: id }).await;
+    assert_eq!((f.on_main("a.txt").await.as_deref(), f.on_main("b.txt").await), (Some("bob\n"), Some(b("b").replace("b2\n", "b2\na2\n"))));
+    f.d.shutdown().await;
+}
+
+/// What is known about a branch before it is merged: how many places ask for a choice, and what its agent has not
+/// committed, also when that is all there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_is_looked_at() {
+    let f = Fixture::new(&[("a.txt", TEN)]).await;
+    let ann = f.agent("Ann", FullAuto).await;
+    let bob = f.agent("Bob", FullAuto).await;
+    assert_eq!(f.look(&ann.branch).await, None);
+    std::fs::write(ann.workdir.join("work.txt"), "w\n").unwrap();
+    let b = f.look(&ann.branch).await.expect("her work is not on the branch");
+    assert!(b.files.is_empty() && b.note.as_deref().unwrap().contains("@ann has 1 file it has not committed (`work.txt`)"), "{b:?}");
+    let two = |who: &str| TEN.replace("2\n", &format!("{who}\n")).replace("9\n", &format!("{who}\n"));
+    f.work(&bob, &[("a.txt", &two("bob"))], "Bob's").await;
+    f.land(&bob).await;
+    f.work(&ann, &[("a.txt", &two("ann"))], "Ann's").await;
+    let b = f.look(&ann.branch).await.unwrap();
+    assert_eq!((b.conflicts.len(), b.places, b.note), (1, 2, None), "two conflicts in one file");
+    // What a waiting merge brings is what its branch had then.
+    let id = f.merge(&ann).await.unwrap();
+    f.work(&ann, &[("later.txt", "l\n")], "later").await;
+    assert_eq!(f.look(&id).await.unwrap().files, ["a.txt", "work.txt"]);
     f.d.shutdown().await;
 }

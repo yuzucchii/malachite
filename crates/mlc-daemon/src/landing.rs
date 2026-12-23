@@ -11,7 +11,12 @@
 //!   workspace-write with one card (and "Always"), in read-only never.
 //! * [`settle`]: the owner began a merge and leaves the rest to an agent. The
 //!   merge moves to that agent's branch with the owner's decisions, and the
-//!   agent may land it without another question.
+//!   agent may land it without another question: it, not what comes after it
+//!   ([`Order`]).
+//!
+//! A merge the owner began and did not hand over stays theirs: an agent that
+//! brings the target in gets a merge of its own beside it, and does not land
+//! over choices the owner has made in theirs.
 //!
 //! The project folder is never written by any of this: what the owner changed
 //! there reaches the project with their own commit (`crate::vcs_human`), which
@@ -130,11 +135,12 @@ async fn bring_in(core: &Arc<Core>, ctx: &AgentCtx, from: &str) -> RpcResult<Bro
         }
         got.saved = Some(saved);
     }
-    // The same two branches may wait the other way round (the owner began it): its decisions are kept.
+    // The same two branches may wait the other way round, because the owner is merging them: what they decided so far
+    // counts here too, and their merge goes on as it is.
     let (repo, f, own) = (cat.repo.clone(), from.to_string(), ctx.branch.clone());
     let begun = blocking(move || Ok(repo.pending_merges().map_err(vcs_err)?.into_iter().find(|m| m.into == f && m.from.as_deref() == Some(&own)))).await?;
     let ran = match begun {
-        Some(m) => merges::turn(core, ctx.category, &m.id, Author::Agent(ctx.agent)).await?,
+        Some(m) => merges::turn(core, ctx.category, &m.id, Author::Agent(ctx.agent), true).await?,
         None => merges::run_merge(core, ctx.category, from, &ctx.branch, Author::Agent(ctx.agent), None).await?,
     };
     let Ran { outcome, waiting, moved } = ran;
@@ -172,22 +178,65 @@ fn signature(into: &str) -> String { format!("merge into {into}") }
 
 fn order_key(agent: AgentId) -> String { format!("merges.order.{agent}") }
 
-/// The branch the owner told this agent to land its merge on ([`settle`]).
-pub(crate) fn ordered(core: &Core, agent: AgentId) -> Option<String> {
-    core.store.get_setting(&order_key(agent)).ok().flatten().and_then(|v| v.as_str().map(str::to_string))
+/// The owner's word that an agent lands the merge they left to it ([`settle`]). It is about that merge: once `into` has
+/// `change`, whoever landed it, or the merge is given up, the word is used up.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Order {
+    pub(crate) into: String,
+    /// What the agent's branch held when the merge was left to it.
+    change: ChangesetId,
 }
 
-/// `m` was abandoned: nobody may land it unasked any more.
-pub(crate) fn forget_order(core: &Core, category: CategoryId, m: &PendingMerge) {
-    let agents = core.list_agents(Some(category)).unwrap_or_default();
-    for a in agents.iter().filter(|a| a.branch == m.into && ordered(core, a.id) == m.from) {
-        clear_order(core, a.id);
-    }
+pub(crate) fn order(core: &Core, agent: AgentId) -> Option<Order> {
+    core.store.get_setting(&order_key(agent)).ok().flatten().and_then(|v| serde_json::from_value(v).ok())
 }
 
 fn clear_order(core: &Core, agent: AgentId) {
     if let Err(e) = core.store.delete_setting(&order_key(agent)) {
         tracing::warn!("forget an order to land: {e}");
+    }
+}
+
+/// `into` moved: orders whose merge it has now are carried out. Called at every landing, so that an undo afterwards does
+/// not bring an old order back.
+pub(crate) async fn landed_on(core: &Arc<Core>, category: CategoryId, into: &str) {
+    // What landed has landed; `plan` looks again before anything goes without a question.
+    if let Err(e) = orders_met(core, category, into).await {
+        tracing::warn!("orders to land on {into}: {}", e.message);
+    }
+}
+
+async fn orders_met(core: &Arc<Core>, category: CategoryId, into: &str) -> RpcResult<()> {
+    let open: Vec<(AgentId, Order)> = core.list_agents(Some(category))?.iter().filter_map(|a| Some((a.id, order(core, a.id).filter(|o| o.into == into)?))).collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let (cat, into) = (core.cat_rt(category)?, into.to_string());
+    let met = blocking(move || {
+        let head = cat.repo.head(&into).map_err(vcs_err)?;
+        let mut met = Vec::new();
+        for (agent, o) in open {
+            if cat.repo.is_ancestor(&o.change, &head).map_err(vcs_err)? {
+                met.push(agent);
+            }
+        }
+        Ok(met)
+    })
+    .await?;
+    for agent in met {
+        clear_order(core, agent);
+    }
+    Ok(())
+}
+
+/// `m` was given up by a person: whoever they had left it to is told, and may not land it unasked any more.
+pub(crate) fn forget_order(core: &Arc<Core>, category: CategoryId, m: &PendingMerge) {
+    let agents = core.list_agents(Some(category)).unwrap_or_default();
+    for a in agents.iter().filter(|a| a.branch == m.into) {
+        if let Some(o) = order(core, a.id).filter(|o| m.from.as_ref() == Some(&o.into)) {
+            clear_order(core, a.id);
+            tell(core, a, &format!("The owner took the merge into `{}` back from you (merge `{}`). There is nothing left to decide or to land in it: your branch is as it was before.", o.into, m.id));
+        }
     }
 }
 
@@ -206,17 +255,27 @@ pub(crate) async fn plan(core: &Arc<Core>, ctx: &AgentCtx, into: &str) -> RpcRes
     if !open.is_empty() {
         return Err(RpcError::new(ErrorCode::Conflict, format!("{} not committed yet ({}): commit what belongs to this work and restore the rest, then land", files(open.len()), named(&open))));
     }
+    let cat = core.cat_rt(ctx.category)?;
+    let (repo, own, target) = (cat.repo.clone(), ctx.branch.clone(), into.to_string());
+    // Before anything is settled for nothing: `land` looks again.
+    if blocking(move || Ok(repo.pending_merges().map_err(vcs_err)?.iter().any(|m| m.brings(&own, &target) && m.chosen))).await? {
+        return Err(vcs_err(mlc_vcs::VcsError::MergeBegun { from: ctx.branch.clone(), into: into.to_string() }));
+    }
     if let Some(first) = take_in(core, ctx, into).await? {
         return Ok(LandingPlan::First(Box::new(first)));
     }
-    let cat = core.cat_rt(ctx.category)?;
+    orders_met(core, ctx.category, into).await?;
+    let ordered = order(core, ctx.agent).is_some_and(|o| o.into == into);
     let (own, target) = (ctx.branch.clone(), into.to_string());
     let (came, gone) = blocking(move || merges::changed_paths(&cat.repo, &cat.repo.head(&target).map_err(vcs_err)?, &cat.repo.head(&own).map_err(vcs_err)?)).await?;
     if came.is_empty() && gone.is_empty() {
+        if ordered {
+            clear_order(core, ctx.agent);
+        }
         return Ok(LandingPlan::Nothing);
     }
     let signature = signature(into);
-    let allowed = ctx.mode == PermissionMode::FullAuto || core.policy.is_approved(ctx.agent, ctx.category, &signature) || ordered(core, ctx.agent).as_deref() == Some(into);
+    let allowed = ctx.mode == PermissionMode::FullAuto || core.policy.is_approved(ctx.agent, ctx.category, &signature) || ordered;
     let decision = if allowed { PolicyDecision::Allow } else { PolicyDecision::Ask { reason: format!("Merge {} into {into}: {}", ctx.branch, files(came.len() + gone.len())), signature } };
     Ok(LandingPlan::Ready(Landing { branch: ctx.branch.clone(), into: into.to_string(), files: came, removed: gone, decision }))
 }
@@ -248,14 +307,14 @@ pub(crate) async fn land(core: &Arc<Core>, ctx: &AgentCtx, into: &str) -> RpcRes
             }
         }
     };
-    clear_order(core, ctx.agent);
+    landed_on(core, ctx.category, into).await;
     let (repo, before, head) = (cat.repo.clone(), landed.before, landed.head);
     let (change, came, gone) = blocking(move || {
         let (came, gone) = merges::changed_paths(&repo, &before, &head)?;
         Ok((repo.changeset(&head).map_err(vcs_err)?, came, gone))
     })
     .await?;
-    let undo = format!("mlc vcs undo {} --change {}", shell_word(&core.category(ctx.category)?.name), change.id.short());
+    let undo = undo_command(core, ctx.category, &change.id)?;
     if before != head {
         core.publish(Event::Committed { category: ctx.category, changeset: change.clone() });
         for merge in landed.replaced {
@@ -268,6 +327,35 @@ pub(crate) async fn land(core: &Arc<Core>, ctx: &AgentCtx, into: &str) -> RpcRes
         tracing::info!("agent {} landed {} on {into} ({})", ctx.agent, ctx.branch, head.short());
     }
     Ok(Landed::Done { change, undo })
+}
+
+/// The owner's command that takes `change` off `main`.
+fn undo_command(core: &Core, category: CategoryId, change: &ChangesetId) -> RpcResult<String> {
+    Ok(format!("mlc vcs undo {} --change {}", shell_word(&core.category(category)?.name), change.short()))
+}
+
+/// The owner took `undone` off `main` with the new change `undo`. The agent whose branch it was made on still has it there
+/// and would not know why it goes when `main` comes in.
+pub(crate) async fn taken_back(core: &Arc<Core>, category: CategoryId, undone: ChangesetInfo, undo: ChangesetId) -> RpcResult<()> {
+    let cat = core.cat_rt(category)?;
+    let made_on = match undone.parents.get(1).filter(|_| undone.branch == MAIN_BRANCH).copied() {
+        Some(merged) => blocking(move || cat.repo.changeset(&merged).map_err(vcs_err)).await?.branch,
+        None => undone.branch.clone(),
+    };
+    let back = undo_command(core, category, &undo)?;
+    let agents = core.list_agents(Some(category))?;
+    for a in agents.iter().filter(|a| made_on != MAIN_BRANCH && a.branch == made_on) {
+        tell(
+            core,
+            a,
+            &format!(
+                "The owner took \"{}\" ({}) off `{MAIN_BRANCH}` again. Your branch still has it; it goes from there when you bring `{MAIN_BRANCH}` in. Leave it out until they ask for it. `{back}` (the owner's command) puts it back.",
+                undone.message.lines().next().unwrap_or("").trim(),
+                undone.id.short(),
+            ),
+        );
+    }
+    Ok(())
 }
 
 /// A word a shell reads back as it is.
@@ -309,11 +397,13 @@ pub(crate) async fn settle(core: &Arc<Core>, category: CategoryId, id: String, a
     }
     let incoming = m.from.as_ref().map_or_else(|| "a change".to_string(), |f| format!("`{f}`"));
     let mut waiting = Some(m);
-    if into != info.branch {
+    if into != info.branch
+        && let Some(m) = waiting.take()
+    {
         // It is settled on the agent's own branch, where the agent can try the result, and lands from there.
-        core.store.set_setting(&order_key(info.id), &serde_json::Value::String(into.clone()))?;
-        let id = waiting.take().map(|m| m.id).unwrap_or_default();
-        let turned = merges::turn(core, category, &id, Author::Human).await;
+        let order = serde_json::to_value(Order { into: into.clone(), change: m.theirs }).map_err(|e| RpcError::internal(e.to_string()))?;
+        core.store.set_setting(&order_key(info.id), &order)?;
+        let turned = merges::turn(core, category, &m.id, Author::Human, false).await;
         if turned.is_err() {
             clear_order(core, info.id);
         }
@@ -360,11 +450,21 @@ fn pick_agent(core: &Arc<Core>, category: CategoryId, m: &PendingMerge, wanted: 
 
 /// Words of the system the agent acts on now.
 fn hand_over(core: &Arc<Core>, info: &AgentInfo, text: &str) -> RpcResult<()> {
-    let rt = core.agent_rt(info.id).filter(|rt| rt.handle.is_alive()).ok_or_else(|| RpcError::new(ErrorCode::Unavailable, format!("{} went offline", info.spec.name)))?;
+    if core.agent_rt(info.id).is_none_or(|rt| !rt.handle.is_alive()) {
+        return Err(RpcError::new(ErrorCode::Unavailable, format!("{} went offline", info.spec.name)));
+    }
+    tell(core, info, text);
+    Ok(())
+}
+
+/// Words of the system in the agent's room, which it hears now. One that is offline reads them when it comes back, and
+/// so does everybody while no turn may start (`crate::quiesce`).
+fn tell(core: &Arc<Core>, info: &AgentInfo, text: &str) {
     let msg = text_message(info.category, info.room, Author::System, text);
     core.publish(Event::MessageCreated(msg.clone()));
-    rt.handle.send(AgentCommand::UserMessage { text: text.to_string(), author: Author::System, message: Some(msg.id) });
-    Ok(())
+    if let Some(rt) = core.agent_rt(info.id).filter(|rt| rt.handle.is_alive() && !crate::quiesce::is_quiesced(core)) {
+        rt.handle.send(AgentCommand::UserMessage { text: text.to_string(), author: Author::System, message: Some(msg.id) });
+    }
 }
 
 // ───────────────────────────── the quiet line ─────────────────────────────

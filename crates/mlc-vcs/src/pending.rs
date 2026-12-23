@@ -160,9 +160,17 @@ pub struct PendingMerge {
     pub files: Vec<MergeFile>,
     /// Files both sides changed that the line merge combined on its own.
     pub premerged: Vec<String>,
+    /// Somebody has chosen something in it: a file, one conflict of a file,
+    /// or that a file is left to the agent.
+    pub chosen: bool,
 }
 
 impl PendingMerge {
+    /// Does it bring branch `from` into `into`?
+    pub fn brings(&self, from: &str, into: &str) -> bool {
+        self.into == into && self.from.as_deref() == Some(from)
+    }
+
     /// Paths still waiting for a decision.
     pub fn unresolved(&self) -> Vec<String> {
         self.files.iter().filter(|f| !f.is_resolved()).map(|f| f.path.clone()).collect()
@@ -776,6 +784,10 @@ impl Repo {
                 })
                 .collect(),
             premerged: rec.premerged.clone(),
+            chosen: rec.files.iter().any(|f| {
+                let drafted = f.draft.as_ref().is_some_and(|d| d.to_agent || d.picks.iter().any(Option::is_some));
+                f.resolution.is_some() || drafted
+            }),
         }
     }
 
@@ -1129,9 +1141,21 @@ impl Repo {
         let path = fsutil::normalize_rel_path(path)?;
         let rec = self.load_record(id)?.ok_or_else(|| no_such_merge(id))?;
         let f = &rec.files[file_index(&rec, id, &path)?];
-        let to_agent = f.draft.as_ref().is_some_and(|d| d.to_agent);
-        let whole = |why: &str| ConflictParts { path: path.clone(), parts: vec![], whole: Some(why.to_string()), picks: vec![], to_agent };
-        let (o, t) = match (f.content(MergeSide::Ours), f.content(MergeSide::Theirs)) {
+        let ancestor = f.content(MergeSide::Ancestor).file().copied().filter(|_| !f.ambiguous_ancestor);
+        let mut p = self.parts_between(&f.path, f.content(MergeSide::Ours), f.content(MergeSide::Theirs), ancestor)?;
+        p.to_agent = f.draft.as_ref().is_some_and(|d| d.to_agent);
+        if p.whole.is_none() {
+            p.picks = f.draft.as_ref().map(|d| d.picks.clone()).filter(|v| v.len() == p.conflicts()).unwrap_or_else(|| vec![None; p.conflicts()]);
+        }
+        Ok(p)
+    }
+
+    /// The parts of a file `ours` and `theirs` both changed since `ancestor`,
+    /// with nothing chosen.
+    pub(crate) fn parts_between(&self, path: &str, ours: MergeContent, theirs: MergeContent, ancestor: Option<FileMeta>) -> Result<ConflictParts> {
+        let path = path.to_string();
+        let whole = |why: &str| ConflictParts { path: path.clone(), parts: vec![], whole: Some(why.to_string()), picks: vec![], to_agent: false };
+        let (o, t) = match (ours, theirs) {
             (MergeContent::File(o), MergeContent::File(t)) => (o, t),
             (MergeContent::Missing, _) => return Ok(whole("the target has no such file")),
             (_, MergeContent::Missing) => return Ok(whole("the incoming side has no such file")),
@@ -1146,26 +1170,26 @@ impl Repo {
         let (Some(ours), Some(theirs)) = (lines::mergeable(&ob), lines::mergeable(&tb)) else {
             return Ok(whole(if ob.len().max(tb.len()) > crate::MAX_DIFF_INPUT { "it is too large to compare by lines" } else { "it is a binary file" }));
         };
-        let base = match f.content(MergeSide::Ancestor) {
-            MergeContent::File(a) if a.kind == EntryKind::File && !f.ambiguous_ancestor => Some(read(&a)?),
+        let base = match ancestor {
+            Some(a) if a.kind == EntryKind::File => Some(read(&a)?),
             _ => None,
         };
         let parts = match base.as_deref().and_then(lines::mergeable) {
             Some(base) => lines::merge3(base, ours, theirs),
             None => lines::merge2(ours, theirs),
         };
-        let mut p = ConflictParts { path, parts, whole: None, picks: vec![], to_agent };
-        p.picks = f.draft.as_ref().map(|d| d.picks.clone()).filter(|v| v.len() == p.conflicts()).unwrap_or_else(|| vec![None; p.conflicts()]);
-        Ok(p)
+        Ok(ConflictParts { path, parts, whole: None, picks: vec![], to_agent: false })
     }
 
     /// Turn pending merge `id` around: instead of its branch waiting to land
     /// on the target, the target is merged into the branch, where whoever
     /// works on it can settle the files and try the result. Decisions already
     /// taken are kept (each side keeps meaning the same contents); if none is
-    /// left to take, the turned merge lands on the branch at once. `id` is
-    /// gone afterwards ([`MergeOutcome::replaced`] names it).
-    pub fn turn_merge(&self, id: &str, author: Author) -> Result<MergeOutcome> {
+    /// left to take, the turned merge lands on the branch at once.
+    ///
+    /// `keep`: merge `id` goes on waiting as it is, for whoever began it.
+    /// Otherwise it is gone afterwards ([`MergeOutcome::replaced`] names it).
+    pub fn turn_merge(&self, id: &str, author: Author, keep: bool) -> Result<MergeOutcome> {
         let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
         let _g = self.inner.merges.lock();
@@ -1187,8 +1211,10 @@ impl Repo {
                 out.replaced.extend(replaced);
             }
         }
-        self.remove_record(id)?;
-        out.replaced.insert(0, id.to_string());
+        if !keep {
+            self.remove_record(id)?;
+            out.replaced.insert(0, id.to_string());
+        }
         Ok(out)
     }
 

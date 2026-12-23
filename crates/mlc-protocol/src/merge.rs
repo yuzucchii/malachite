@@ -343,6 +343,9 @@ pub struct VersionContents {
     pub truncated: bool,
 }
 
+/// Largest file a project can have, in bytes: neither an import nor a decision takes a larger one.
+pub const MAX_PROJECT_FILE: u64 = 256 << 20;
+
 /// Max bytes of text a `ShowVersion` answer carries. `Request::VersionText` has the rest.
 pub const MAX_VERSION_TEXT: usize = 1024 * 1024;
 
@@ -358,10 +361,18 @@ pub struct MergeableBranch {
     pub agent: Option<crate::ids::AgentId>,
     /// Its newest change.
     pub last: ChangesetInfo,
-    /// The files it changed since the two had the same state, sorted.
+    /// The files it changed since the two had the same state, sorted. Empty for a branch with nothing new that was asked
+    /// for by name and has a `note`.
     pub files: Vec<String>,
     /// Those that would need a decision now. Empty: it merges cleanly.
     pub conflicts: Vec<String>,
+    /// How many places in them ask for a choice (a text file can have several).
+    #[serde(default)]
+    pub places: usize,
+    /// A person left this merge to the branch's agent, which is settling it: the merge that waits on its branch
+    /// (`Request::SettleMerge`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settling: Option<String>,
     /// What is not in the branch yet, in a sentence ("@ann has 1 file it has not committed"). Only looked up when one
     /// branch was asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
