@@ -1,7 +1,7 @@
 //! Taking a folder out of the store.
 
-use crate::pack::{is_hole, quietly, take_out, takes};
-use crate::store::{BACK, COMING, DROPPED, Hash, PACKED, Store, distinct, get, has_something, name, read_entries};
+use crate::pack::{is_hole, quietly, takes};
+use crate::store::{BACK, COMING, DROPPED, FILLING, Hash, PACKED, Store, distinct, get, has_something, name, read_entries};
 use crate::tree::{self, Entry, What};
 use crate::{Error, Result, at};
 use rayon::prelude::*;
@@ -11,7 +11,7 @@ use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// A piece and where it is in its frame.
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +36,8 @@ pub(crate) struct Frame {
 pub struct Unpacked {
     pub files: u64,
     pub len: u64,
+    /// The files that are not, because the disk lost a piece of them. Only of a folder nobody can make again.
+    pub missing: Vec<PathBuf>,
 }
 
 /// Why a frame gave nothing.
@@ -46,8 +48,14 @@ pub(crate) enum Bad {
     Failed(Error),
 }
 
-/// Read a frame and give each of its pieces to `take`, once it was compared with its hash.
+/// Read a frame and give its pieces to `take`, once all of them were compared with their hashes.
 pub(crate) fn check(path: &Path, f: &Frame, mut take: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<(), Bad> {
+    // What is damaged is lost, so it is read twice before it counts as that.
+    let raw = read(path, f).or_else(|bad| if matches!(bad, Bad::Rotten(_)) { read(path, f) } else { Err(bad) })?;
+    f.pieces.iter().enumerate().try_for_each(|(i, p)| take(i, &raw[p.off as usize..(p.off + p.len) as usize])).map_err(Bad::Failed)
+}
+
+fn read(path: &Path, f: &Frame) -> Result<Vec<u8>, Bad> {
     use std::io::ErrorKind::{NotFound, UnexpectedEof};
     let gone = |e: std::io::Error| {
         // A disk that cannot read it any more (EIO) has lost it as well.
@@ -58,14 +66,13 @@ pub(crate) fn check(path: &Path, f: &Frame, mut take: impl FnMut(usize, &[u8]) -
     let mut small = vec![0u8; f.len as usize];
     file.read_exact_at(&mut small, f.off).map_err(gone)?;
     let raw = zstd::bulk::decompress(&small, f.raw as usize).map_err(|e| Bad::Rotten(e.to_string()))?;
-    for (i, p) in f.pieces.iter().enumerate() {
+    for p in &f.pieces {
         let bytes = raw.get(p.off as usize..(p.off + p.len) as usize).ok_or_else(|| Bad::Rotten("a piece is too short".into()))?;
         if *blake3::hash(bytes).as_bytes() != p.hash {
             return Err(Bad::Rotten("a piece is not what was stored".into()));
         }
-        take(i, bytes).map_err(Bad::Failed)?;
     }
-    Ok(())
+    Ok(raw)
 }
 
 /// Where a piece goes: the entry, and the place in its file.
@@ -82,7 +89,7 @@ impl Store {
             let n = rest.iter().enumerate().take_while(|(i, id)| **id == first + *i as u64).count();
             let mut rows = q.query(params![*first as i64, (first + n as u64 - 1) as i64])?;
             while let Some(r) = rows.next()? {
-                let hash: Hash = r.get(1)?;
+                let hash = crate::store::hash(r, 1)?;
                 by_frame.entry(r.get(2)?).or_default().push(Place { id: get(r, 0)?, off: r.get(3)?, len: r.get(4)?, hash });
             }
             rest = &rest[n..];
@@ -96,26 +103,29 @@ impl Store {
         Ok(out)
     }
 
-    /// Make `folder` again as it was packed. `None`: it is not packed, or there is something in its place (which wins).
-    /// A damaged pack is dropped and nothing is left in the place; with any other error it stays packed.
+    /// Make `folder` again as it was packed. What somebody put in its place stays, and the rest comes in beside it. `None`: it
+    /// is not packed; or it cannot come back just now because its place is a file or a link, or its project is not there: it
+    /// stays packed. With an error it does too, but a damaged one is dropped ([`crate::Job::again`]).
     /// [`Store::settle`] afterwards, when nobody waits.
     pub fn unpack(&self, folder: &Path, threads: usize) -> Result<Option<Unpacked>> {
-        let row: Option<(i64, Vec<u8>, [u64; 3])> = self
+        let row: Option<(i64, Vec<u8>, [u64; 3], bool)> = self
             .db
             .lock()
-            .query_row("SELECT id, entries, len, files, takes FROM pack WHERE folder = ?1 AND state = 0", [name(folder)?], |r| Ok((r.get(0)?, r.get(1)?, [get(r, 2)?, get(r, 3)?, get(r, 4)?])))
+            .query_row("SELECT id, entries, len, files, takes, again FROM pack WHERE folder = ?1 AND state = 0", [name(folder)?], |r| {
+                Ok((r.get(0)?, r.get(1)?, [get(r, 2)?, get(r, 3)?, get(r, 4)?], r.get(5)?))
+            })
             .optional()?;
-        let Some((id, entries, [len, files, takes])) = row else { return Ok(None) };
-        if has_something(folder) {
-            self.set_state(id, DROPPED)?;
-            return Ok(None);
-        }
+        let Some((id, entries, [len, files, takes], again)) = row else { return Ok(None) };
         // The project may be laid out without this part of it just now: the pack waits.
-        if !folder.parent().is_some_and(Path::is_dir) {
+        if !folder.parent().is_some_and(Path::is_dir) || folder.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
             return Ok(None);
         }
-        let made = read_entries(&entries).map_err(|why| Error::Damaged { folder: folder.to_path_buf(), why }).and_then(|e| self.make(folder, &e, takes, threads));
-        let making = match made {
+        let making = self.coming(id);
+        let made = read_entries(&entries).map_err(|why| Error::Damaged { folder: folder.to_path_buf(), why }).and_then(|e| {
+            let missing = self.make(folder, &making, &e, takes, threads, !again)?;
+            Ok(missing.into_iter().map(|i| tree::path_in(folder, &e[i as usize].path)).collect::<Vec<_>>())
+        });
+        let missing = match made {
             Ok(m) => m,
             Err(e) => {
                 if matches!(e, Error::Damaged { .. }) {
@@ -124,14 +134,15 @@ impl Store {
                 return Err(e);
             }
         };
-        let placed = self.set_state(id, COMING).and_then(|()| self.place(folder, &making));
+        let placed = self.set_state(id, COMING).and_then(|()| self.place(folder, &making, || self.set_state(id, FILLING)));
         if let Err(e) = placed {
             let _ = tree::remove(&making);
             self.set_state(id, PACKED)?;
             return Err(e.full(&self.dir, takes));
         }
         self.set_state(id, BACK)?;
-        Ok(Some(Unpacked { files, len }))
+        let _ = tree::remove(&making);
+        Ok(Some(Unpacked { files: files - missing.len() as u64, len, missing }))
     }
 
     /// Put `entries` of its pack in the place of `folder`; the pack is not touched.
@@ -139,36 +150,47 @@ impl Store {
         if has_something(folder) {
             return Err(Error::Refused(format!("there is something else in {}", folder.display())));
         }
-        let making = self.make(folder, entries, takes(entries), threads)?;
-        self.place(folder, &making).inspect_err(|_| drop(tree::remove(&making)))
+        let making = self.making();
+        self.make(folder, &making, entries, takes(entries), threads, false)?;
+        let placed = self.place(folder, &making, || Ok(()));
+        let _ = tree::remove(&making);
+        placed
     }
 
-    fn place(&self, folder: &Path, making: &Path) -> Result<()> {
-        if folder.exists() {
-            take_out(folder, &self.making())?;
+    /// Move `making` to the place of `folder` in one step; or, after `filling`, what is in it into the folder that is there.
+    pub(crate) fn place(&self, folder: &Path, making: &Path, filling: impl FnOnce() -> Result<()>) -> Result<()> {
+        let taken = |e: &Error| matches!(e, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists);
+        let whole = || quietly(folder, || tree::moving(making, folder, || crate::sys::rename_new(making, folder)));
+        let mut placed = whole();
+        // An empty folder is nothing (the daemon makes the cargo target dir before each command). Only an empty one goes.
+        if placed.as_ref().is_err_and(taken) && quietly(folder, || std::fs::remove_dir(folder)).is_ok() {
+            placed = whole();
         }
-        quietly(folder, || tree::moving(making, folder, || std::fs::rename(making, folder)))
+        if placed.as_ref().is_err_and(taken) {
+            filling()?;
+            return tree::fill(making, folder).map_err(at(folder));
+        }
+        placed
     }
 
-    /// Make `entries` beside the store. Nothing is left of it when that fails.
-    fn make(&self, folder: &Path, entries: &[Entry], takes: u64, threads: usize) -> Result<PathBuf> {
+    /// Make `entries` in `making`. Nothing is left of it when that fails. `rest`: damage takes only the files that are damaged,
+    /// and these come back.
+    fn make(&self, folder: &Path, making: &Path, entries: &[Entry], takes: u64, threads: usize, rest: bool) -> Result<Vec<u32>> {
         if let Some(free) = crate::free(&self.dir)
             && free < takes + (256 << 20)
         {
             return Err(Error::NoSpace { needs: takes, free });
         }
-        let making = self.making();
-        match self.write(folder, &making, entries, threads) {
-            Ok(()) => Ok(making),
-            Err(e) => {
-                let e = e.full(&self.dir, takes);
-                let _ = tree::remove(&making);
-                Err(e)
-            }
-        }
+        // What an attempt before left when it could not be removed.
+        tree::remove(making).map_err(at(making))?;
+        self.write(folder, making, entries, threads, rest).map_err(|e| {
+            let e = e.full(&self.dir, takes);
+            let _ = tree::remove(making);
+            e
+        })
     }
 
-    fn write(&self, folder: &Path, making: &Path, entries: &[Entry], threads: usize) -> Result<()> {
+    fn write(&self, folder: &Path, making: &Path, entries: &[Entry], threads: usize, rest: bool) -> Result<Vec<u32>> {
         let damaged = |why: &str| Error::Damaged { folder: folder.to_path_buf(), why: why.into() };
         // Nothing of a pack may lead out of its folder.
         if entries.iter().skip(1).any(|e| e.path.is_empty() || e.path[0] == b'/' || e.path.split(|b| *b == b'/').any(|p| p == b".." || p.is_empty())) {
@@ -212,6 +234,7 @@ impl Store {
             }
             waits[n].store(count, Ordering::Relaxed);
         }
+        let lost: Vec<AtomicBool> = entries.iter().map(|_| AtomicBool::new(false)).collect();
         crate::pool(threads, false)?.install(|| {
             // Empty files wait for no piece.
             entries.par_iter().enumerate().filter(|(_, e)| matches!(e.what, What::File { len: 0, .. })).try_for_each(|(i, e)| {
@@ -242,10 +265,25 @@ impl Store {
                     }
                     Ok(())
                 });
-                checked.map_err(|bad| self.bad(folder, f, bad))
+                match checked {
+                    Err(bad @ Bad::Rotten(_)) if rest => {
+                        tracing::warn!("build store: {}", self.bad(folder, f, bad));
+                        f.pieces.iter().filter_map(|p| place(p.id)).flat_map(|i| &uses[i]).for_each(|(n, _)| lost[*n as usize].store(true, Ordering::Relaxed));
+                        Ok(())
+                    }
+                    r => r.map_err(|bad| self.bad(folder, f, bad)),
+                }
             })
         })?;
-        for (e, p) in entries.iter().zip(&paths) {
+        let mut missing = Vec::new();
+        for (i, (e, p)) in entries.iter().zip(&paths).enumerate() {
+            let of = if let What::Same(first) = e.what { first as usize } else { i };
+            if lost.get(of).is_some_and(|l| l.load(Ordering::Relaxed)) {
+                missing.push(i as u32);
+                // As far as it was written.
+                let _ = std::fs::remove_file(p);
+                continue;
+            }
             match &e.what {
                 What::Link(to) => std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(to), p).and_then(|()| tree::dress(p, e)).map_err(at(p))?,
                 What::Same(first) => {
@@ -261,6 +299,6 @@ impl Store {
                 tree::dress(p, e).map_err(at(p))?;
             }
         }
-        Ok(())
+        Ok(missing)
     }
 }

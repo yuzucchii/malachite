@@ -1,7 +1,7 @@
 //! Putting a folder into the store.
 
 use crate::cut::{self, Sizes};
-use crate::store::{DROPPED, Hash, PACKED, Store, name, write_entries};
+use crate::store::{DROPPED, Hash, PACKED, RECORDED, Store, name, write_entries};
 use crate::sys;
 use crate::tree::{self, Entry, Tree, What};
 use crate::unpack::{Bad, Frame, Place, check};
@@ -41,6 +41,8 @@ pub struct Job<'a> {
     pub level: i32,
     /// Parts that only make building again faster (patterns below the folder, [`crate::matches`]): not stored.
     pub leave_out: &'a [String],
+    /// All of it can be made again: when it is damaged it goes as a whole, for a tool would take the rest of it for all of it.
+    pub again: bool,
     pub threads: usize,
     pub used_ms: mlc_protocol::Millis,
 }
@@ -145,6 +147,9 @@ impl Store {
         }
         let writer = self.writer.lock();
         self.settle_with(&writer)?;
+        // One that was recorded and never taken away.
+        self.recorded(folder)?.into_iter().try_for_each(|id| self.put_back(id, job.folder))?;
+        self.settle_with(&writer)?;
         let skip = skips(job.leave_out);
         let mut tree = tree::read(job.folder, &skip)?;
         // What it may take before the folder goes: more than its files never, and less in every build measured.
@@ -201,8 +206,8 @@ impl Store {
             }
             let files = tree.entries.iter().filter(|e| matches!(e.what, What::File { .. } | What::Same(_))).count();
             tx.execute(
-                "INSERT INTO pack (folder, owner, project, language, state, boot, entries, files, len, freed, left_out, added, packed_ms, used_ms, takes)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                "INSERT INTO pack (folder, owner, project, language, boot, entries, files, len, freed, left_out, added, packed_ms, used_ms, takes, state, again)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     folder,
                     job.owner,
@@ -217,12 +222,14 @@ impl Store {
                     added as i64,
                     mlc_protocol::now_ms() as i64,
                     job.used_ms as i64,
-                    takes(&tree.entries).saturating_sub(holes) as i64
+                    takes(&tree.entries).saturating_sub(holes) as i64,
+                    RECORDED,
+                    job.again
                 ],
             )?;
             let id = tx.last_insert_rowid();
             let note = self.note(id);
-            std::fs::write(&note, format!("{}\n{folder}", job.owner)).map_err(at(&note))?;
+            std::fs::write(&note, format!("{}\n{}\n{folder}", job.owner, if job.again { "again" } else { "only here" })).map_err(at(&note))?;
             tx.commit()?;
             id
         };
@@ -236,24 +243,47 @@ impl Store {
     }
 
     /// Take the packed folder out of its place, if it is still what was packed, and remove it. Whoever uses it is the
-    /// caller's to know, and to keep out until this returns.
+    /// caller's to know, and to keep out until this returns. Who writes in it all the same is noticed: then it is in its
+    /// place again, with what was written.
     pub fn swap(&self, p: &Prepared, go: Go<'_>) -> Result<()> {
         let state: Option<i64> = self.db.lock().query_row("SELECT state FROM pack WHERE id = ?1", [p.id], |r| r.get(0)).optional()?;
-        if state != Some(PACKED) {
+        if state != Some(RECORDED) {
             return Err(Error::Changed(p.folder.clone()));
         }
         if !tree::unchanged(&p.folder, &p.tree, &skips(&p.leave_out)) {
             self.set_state(p.id, DROPPED)?;
             return Err(Error::Changed(p.folder.clone()));
         }
-        let aside = self.making();
-        if let Err(e) = take_out(&p.folder, &aside) {
+        let aside = self.aside(p.id);
+        // Of a pack before it that had the same number.
+        let free = tree::remove(&aside).map_err(at(&aside));
+        if let Err(e) = free.and_then(|()| take_out(&p.folder, &aside)) {
             // It stays where it is, and then it is no pack.
             self.set_state(p.id, DROPPED)?;
             return Err(e);
         }
+        // Nobody finds it any more. Who has something of it open can still write; when nobody has, what is seen now is all.
+        let still = go(Step::Aside) && crate::in_use(&[&aside]).is_none() && tree::unchanged_in(&aside, &p.tree, &skips(&p.leave_out));
+        let counts = if still { self.set_state(p.id, PACKED) } else { Err(Error::Changed(p.folder.clone())) };
+        if let Err(e) = counts {
+            self.put_back(p.id, &p.folder)?;
+            return Err(e);
+        }
         go(Step::Moved);
-        tree::remove(&aside).map_err(at(&aside))
+        // What stays of it goes when the store is opened again.
+        tree::remove(&aside).unwrap_or_else(|e| tracing::warn!("build store: {}: {e}", aside.display()));
+        Ok(())
+    }
+
+    /// The folder of a pack that was recorded and does not count is in its place, and the pack is not wanted.
+    pub(crate) fn put_back(&self, id: i64, folder: &Path) -> Result<()> {
+        let aside = self.aside(id);
+        if aside.exists() {
+            self.place(folder, &aside, || Ok(()))?;
+            // What it left there is in the folder in a newer version.
+            tree::remove(&aside).map_err(at(&aside))?;
+        }
+        self.set_state(id, DROPPED)
     }
 
     /// Read, cut and compress the files of `tree`; its entries get their pieces. The new frames come back, and how many
@@ -335,9 +365,10 @@ impl Store {
             Bad::Failed(e) => return e,
             Bad::Rotten(why) => why,
         };
-        // Nobody finds these pieces any more, so that the next pack stores them anew.
+        // Nobody finds these pieces any more, so that the next pack stores them anew. Who has them still knows what they were
+        // ([`crate::store::hash`]): the disk may read them again another time.
         let forgotten = self.db.lock().execute(
-            "UPDATE piece SET hash = randomblob(32) WHERE frame IN (SELECT id FROM frame WHERE segment = ?1 AND off = ?2)",
+            "UPDATE piece SET hash = CAST(hash || randomblob(8) AS BLOB) WHERE length(hash) = 32 AND frame IN (SELECT id FROM frame WHERE segment = ?1 AND off = ?2)",
             params![f.segment, f.off as i64],
         );
         if let Err(e) = forgotten {

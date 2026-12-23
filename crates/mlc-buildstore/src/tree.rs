@@ -203,6 +203,14 @@ pub fn sizes(root: &Path) -> (u64, u64) {
 /// Is `root` still what [`read`] found? What was read since changed no `ctime`.
 pub fn unchanged(root: &Path, t: &Tree, skip: &dyn Fn(&str) -> bool) -> bool { read(root, skip).is_ok_and(|now| now.seen == t.seen) }
 
+/// The same of a folder that was moved, which changes its own `ctime` and nothing in it.
+pub fn unchanged_in(root: &Path, t: &Tree, skip: &dyn Fn(&str) -> bool) -> bool {
+    read(root, skip).is_ok_and(|mut now| {
+        now.seen.iter_mut().zip(&t.seen).take(1).for_each(|(n, t)| n.ctime = t.ctime);
+        now.seen == t.seen
+    })
+}
+
 /// Give `path` everything about `e` but its contents.
 pub fn dress(path: &Path, e: &Entry) -> std::io::Result<()> {
     for (name, value) in &e.xattrs {
@@ -236,6 +244,55 @@ pub fn moving(folder: &Path, to: &Path, go: impl Fn() -> std::io::Result<()>) ->
         }
         r => r,
     }
+}
+
+/// Change something in the folders `dirs`, also when their own permissions forbid that. They have them again afterwards.
+pub fn in_folders(dirs: &[&Path], go: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    match go() {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let before = dirs.iter().map(|d| Ok((std::fs::symlink_metadata(d)?.permissions(), sys::acl(d)?))).collect::<std::io::Result<Vec<_>>>()?;
+            dirs.iter().for_each(|d| open(d));
+            let done = go();
+            for (d, (mode, acl)) in dirs.iter().zip(before) {
+                std::fs::set_permissions(d, mode)?;
+                if acl.is_some() {
+                    sys::set_acl(d, acl.as_deref())?;
+                }
+            }
+            done
+        }
+        r => r,
+    }
+}
+
+/// Move what is in the folder `from` into the folder `to`. What `to` has stays as it is, and so do its times. Interrupted, it
+/// can be done again with a new `from`.
+pub fn fill(from: &Path, to: &Path) -> std::io::Result<()> {
+    let before = std::fs::symlink_metadata(to)?;
+    let kind = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.file_type());
+    for e in std::fs::read_dir(from)? {
+        let name = e?.file_name();
+        let a = from.join(&name);
+        let put = |b: &Path| in_folders(&[from, to], || moving(&a, b, || sys::rename_new(&a, b)));
+        match put(&to.join(&name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            r => {
+                r?;
+                continue;
+            }
+        }
+        let b = to.join(&name);
+        let (mine, theirs) = (kind(&a)?, kind(&b)?);
+        if mine.is_dir() && theirs.is_dir() {
+            fill(&a, &b)?;
+        } else if mine.is_dir() || theirs.is_dir() {
+            // Neither is a newer version of the other: both stay.
+            let beside = |n: u32| to.join(format!("{} (restored{})", name.to_string_lossy(), if n == 1 { String::new() } else { format!(" {n}") }));
+            let free = (1..).map(beside).find(|p| std::fs::symlink_metadata(p).is_err());
+            free.map_or(Ok(()), |p| put(&p))?;
+        }
+    }
+    sys::set_times(to, time(before.atime(), before.atime_nsec()), time(before.mtime(), before.mtime_nsec()), None)
 }
 
 /// Let its owner do everything with it. What cannot be opened shows when it is used.

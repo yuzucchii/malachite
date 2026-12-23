@@ -256,6 +256,18 @@ pub fn exchange(a: &Path, b: &Path) -> io::Result<()> {
     ok(rc)
 }
 
+/// Give `a` the name `b`, unless something is called that already (then nothing happens, and the error says so).
+pub fn rename_new(a: &Path, b: &Path) -> io::Result<()> {
+    let (a, b) = (c_path(a)?, c_path(b)?);
+    // SAFETY: both paths end in NUL.
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+    // SAFETY: as above.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
+    ok(rc)
+}
+
 /// The name of this start of the machine: what was written before another one may not have reached the disk.
 #[cfg(target_os = "macos")]
 pub fn boot() -> String {
@@ -325,6 +337,10 @@ mod tests {
         assert!(a.join("in-b").is_dir() && b.join("in-a").is_dir());
         assert!(exchange(&a, &t.path().join("none")).is_err());
         sync_volume(t.path()).unwrap();
+        // One that is taken is not replaced.
+        assert_eq!(rename_new(&a, &b).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        rename_new(&a, &t.path().join("c")).unwrap();
+        assert!(t.path().join("c/in-b").is_dir() && b.join("in-a").is_dir() && !a.exists());
     }
 
     #[cfg(target_os = "macos")]

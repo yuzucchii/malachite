@@ -42,7 +42,7 @@ fn cargo_has_nothing_to_do_after_unpacking() {
     let rust = Presets::shipped().cargo().unwrap();
     let target = project.join("target");
     for (leave_out, level) in [(Vec::new(), 3), (rust.speed.clone(), 10)] {
-        let job = Job { folder: &target, owner: "a", project: "p", language: "rust", level, leave_out: &leave_out, threads: 2, used_ms: 0 };
+        let job = Job { folder: &target, owner: "a", project: "p", language: "rust", level, leave_out: &leave_out, again: true, threads: 2, used_ms: 0 };
         let packed = store.pack(&job, &|_| true).unwrap();
         store.swap(&packed, &|_| true).unwrap();
         assert!(!target.exists());

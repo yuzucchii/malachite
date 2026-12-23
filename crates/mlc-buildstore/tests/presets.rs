@@ -224,7 +224,7 @@ fn a_folder_is_deleted_only_with_what_it_is_made_from_beside_it() {
 
 /// Put `folder` into the store, without its parts for speed.
 fn put_away(store: &Store, folder: &Path, kind: &Kind) {
-    let job = Job { folder, owner: "a", project: "p", language: &kind.language, level: 1, leave_out: &kind.speed, threads: 2, used_ms: 0 };
+    let job = Job { folder, owner: "a", project: "p", language: &kind.language, level: 1, leave_out: &kind.speed, again: true, threads: 2, used_ms: 0 };
     let done = store.pack(&job, &|_| true).unwrap();
     store.swap(&done, &|_| true).unwrap();
     assert!(!folder.exists());
@@ -297,6 +297,13 @@ fn what_is_finished_stays_when_its_build_goes() {
             "target/m.jar target/classes/a.class target/debug/app target/debug/deps/liba.rlib",
             "target/debug/app",
             "target/debug/app target/m.jar",
+        ),
+        (
+            "Art somebody put into a build",
+            "Cargo.toml",
+            "target/debug/deps/a.rlib target/renders/final.PNG target/renders/sheet/01.webp target/voice.wav target/renders/list.json",
+            "",
+            "target/renders/final.PNG target/renders/sheet/01.webp target/voice.wav",
         ),
         ("Godot's passwords", "project.godot", ".godot/export_credentials.cfg .godot/imported/a.ctex", "", ".godot/export_credentials.cfg"),
     ] {

@@ -6,10 +6,12 @@
 //!
 //! * The original goes only after everything it consists of was read back from the store and compared, and only when it did
 //!   not change meanwhile ([`Store::pack`], then [`Store::swap`]).
-//! * Whatever happens at whatever moment, the folder or its pack is whole. What is there wins: a pack whose folder exists
-//!   is dropped. A folder that was unpacked keeps its pack until its files are on the disk itself, not only in memory.
-//! * Only what is damaged is lost: a pack goes when a piece it needs is not what was stored, or when the index has lost
-//!   something of it ([`Store::lost`]). Any other error keeps it.
+//! * Whatever happens at whatever moment, the folder or its pack is whole. What somebody put in the place of a packed
+//!   folder stays, and what is packed comes in beside it. A folder that was unpacked keeps its pack until its files are on
+//!   the disk itself, not only in memory.
+//! * Only what is damaged is lost: when a piece is not what was stored, a build that is made again ([`Job::again`]) goes, and
+//!   of any other folder only the files with that piece ([`Unpacked::missing`]); or when the index has lost something of a
+//!   pack ([`Store::lost`]). Any other error keeps it.
 //! * A piece goes when no pack refers to it ([`Store::settle`]); space inside of a file of pieces is won back by writing
 //!   what is left of it again.
 //!
@@ -51,7 +53,9 @@ pub enum Step {
     Compared,
     /// The store knows the pack; the folder is still there.
     Recorded,
-    /// The folder is out of its place and not yet removed.
+    /// The folder is out of its place, and goes back when the answer is `false`.
+    Aside,
+    /// Only the store counts now; the folder is not yet removed.
     Moved,
 }
 
@@ -74,7 +78,7 @@ pub enum Error {
     Changed(PathBuf),
     #[error("stopped")]
     Stopped,
-    /// The pack is not what was stored. It is gone from the store; the build has to be made again.
+    /// The pack is not what was stored. A build that can be made again is gone from the store.
     #[error("the compressed build {} is damaged ({why})", folder.display())]
     Damaged { folder: PathBuf, why: String },
     #[error("{needs} bytes are needed and {free} are free")]

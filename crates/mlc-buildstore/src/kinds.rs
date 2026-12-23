@@ -24,6 +24,13 @@ pub enum Is {
     Result,
 }
 
+/// Pictures, sound, films, models and printed pages. Agents and people put them where a build is as well, a script may have
+/// paid for each of them, and no tool that builds says which of them it made: in a build they stay like finished results.
+const WORKS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "avif", "heic", "tif", "tiff", "bmp", "exr", "hdr", "svg", "psd", "psb", "ai", "eps", "xcf", "kra", "clip", "procreate", "sketch", "fig", "blend", "fbx", "glb", "gltf", "vrm", "stl", "mp4", "mov",
+    "webm", "mkv", "avi", "m4v", "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "aif", "aiff", "mid", "pdf", "docx", "xlsx", "pptx", "key", "pages", "numbers",
+];
+
 /// A folder of a preset (`[[folder]]`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,7 +137,8 @@ impl Kind {
     /// Does the file `rel` stay? `runs`: it is one that can be run.
     fn is_result(&self, rel: &str, runs: bool) -> bool {
         let one = |of: &[String]| of.iter().any(|p| is_exactly(p, rel));
-        one(&self.results) || (runs && one(&self.programs))
+        let work = || self.is == Is::Build && rel.rsplit_once('.').is_some_and(|(_, end)| WORKS.contains(&end.to_ascii_lowercase().as_str()));
+        one(&self.results) || (runs && one(&self.programs)) || work()
     }
 
     /// The finished results in `folder`, by their place in it, and the bytes they take.
@@ -148,7 +156,7 @@ impl Kind {
 
     fn look(&self, folder: &Path, rel: String, found: &mut dyn FnMut(String, &std::fs::Metadata)) {
         use std::os::unix::fs::PermissionsExt;
-        if self.results.is_empty() && self.programs.is_empty() {
+        if self.results.is_empty() && self.programs.is_empty() && self.is != Is::Build {
             return;
         }
         for e in std::fs::read_dir(folder.join(&rel)).into_iter().flatten().flatten() {
@@ -280,8 +288,12 @@ impl Store {
 
     /// [`Kind::deletable`], also of a folder that is packed.
     pub fn deletable(&self, folder: &Path, kind: &Kind) -> Result<bool> {
-        if folder.exists() {
-            return Ok(kind.deletable(folder));
+        // Both, when somebody put something in the place of a packed one.
+        if folder.exists() && !kind.deletable(folder) {
+            return Ok(false);
+        }
+        if !self.has(folder)? {
+            return Ok(folder.exists());
         }
         kind.comes_back(folder, &|| Ok(self.entries_of(folder)?.iter().skip(1).filter(|e| !e.path.contains(&b'/')).map(|e| String::from_utf8_lossy(&e.path).into_owned()).collect()))
     }

@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn job(folder: &Path) -> Job<'_> { Job { folder, owner: "agent", project: "project", language: "rust", level: 3, leave_out: &[], threads: 4, used_ms: 1 } }
+fn job(folder: &Path) -> Job<'_> { Job { folder, owner: "agent", project: "project", language: "rust", level: 3, leave_out: &[], again: true, threads: 4, used_ms: 1 } }
 
 fn put_away(store: &Store, folder: &Path) {
     let p = store.pack(&job(folder), &|_| true).unwrap();
@@ -425,16 +425,250 @@ fn a_damaged_index_starts_empty() {
     put_away(&store, &p.folder);
 }
 
+/// Somebody wrote into the place of a packed folder: a merge that brings a file of the project, another agent, the owner.
 #[test]
-fn what_is_there_wins_over_its_pack() {
+fn what_came_into_the_place_of_a_pack_stays_and_the_rest_comes_back() {
     let p = place();
     build(&p.folder);
+    write(&p.folder.join("art/final.png"), noise(4, 90_000));
+    let before = look(&p.folder);
     let store = Store::open(&p.store).unwrap();
     put_away(&store, &p.folder);
     write(&p.folder.join("new"), "made by somebody meanwhile");
-    assert_eq!(store.unpack(&p.folder, 4).unwrap(), None);
+    write(&p.folder.join("debug/deps/text.d"), "changed by somebody meanwhile");
+    // Also when the store is opened in between.
+    drop(store);
+    let store = Store::open(&p.store).unwrap();
+    assert!(store.unpack(&p.folder, 4).unwrap().is_some());
     assert!(!store.has(&p.folder).unwrap());
-    assert_eq!(look(&p.folder).len(), 2);
+    let after = look(&p.folder);
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(std::fs::read(p.folder.join("new")).unwrap(), b"made by somebody meanwhile");
+    assert_eq!(std::fs::read(p.folder.join("debug/deps/text.d")).unwrap(), b"changed by somebody meanwhile");
+    for f in ["art/final.png", "debug/app", "debug/latest", "debug/deps/libbig.rlib", "ro/file"] {
+        assert_eq!(after.get(Path::new(f)), before.get(Path::new(f)), "{f}");
+    }
+    store.settle().unwrap();
+    assert_eq!(store.totals().unwrap().distinct, 0);
+}
+
+#[test]
+fn a_link_or_a_file_in_the_place_of_a_pack_loses_nothing() {
+    let p = place();
+    let elsewhere = p.folder.with_file_name("elsewhere");
+    write(&elsewhere.join("theirs"), "theirs");
+    for file in [false, true] {
+        write(&p.folder.join("art.png"), noise(4, 90_000));
+        let store = Store::open(&p.store).unwrap();
+        put_away(&store, &p.folder);
+        if file { std::fs::write(&p.folder, "a note").unwrap() } else { symlink(&elsewhere, &p.folder).unwrap() }
+        drop(store);
+        let store = Store::open(&p.store).unwrap();
+        assert_eq!(store.unpack(&p.folder, 4).unwrap(), None);
+        assert!(store.has(&p.folder).unwrap(), "it waits");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+        std::fs::remove_file(&p.folder).unwrap();
+        store.unpack(&p.folder, 4).unwrap().unwrap();
+        assert_eq!(std::fs::read(p.folder.join("art.png")).unwrap(), noise(4, 90_000));
+        store.settle().unwrap();
+        std::fs::remove_dir_all(&p.folder).unwrap();
+    }
+}
+
+/// What cannot be looked into may hold anything.
+#[test]
+fn a_folder_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+    let p = place();
+    write(&p.folder.join("old"), noise(4, 90_000));
+    let store = Store::open(&p.store).unwrap();
+    put_away(&store, &p.folder);
+    write(&p.folder.join("mine"), "nowhere else");
+    let mode = |m| std::fs::set_permissions(&p.folder, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    let _ = store.unpack(&p.folder, 4);
+    drop(store);
+    let store = Store::open(&p.store).unwrap();
+    mode(0o755);
+    assert_eq!(std::fs::read(p.folder.join("mine")).unwrap(), b"nowhere else");
+    store.unpack(&p.folder, 4).unwrap();
+    assert_eq!(std::fs::read(p.folder.join("old")).unwrap(), noise(4, 90_000));
+}
+
+/// A program nobody saw writes one file after the other while the folder is taken away.
+#[test]
+fn whatever_is_written_while_a_folder_goes_is_there_afterwards() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let p = place();
+    for i in 0..4000u64 {
+        write(&p.folder.join(format!("{}/{i}", i % 80)), i.to_le_bytes());
+    }
+    let store = Store::open(&p.store).unwrap();
+    for round in 0..6 {
+        let packed = store.pack(&job(&p.folder), &|_| true).unwrap();
+        let (go, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+        let written = std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let mut done = Vec::new();
+                go.store(true, Ordering::SeqCst);
+                for i in 0u64.. {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    // It makes no folder: once this one is gone, writing fails, and the program knows.
+                    let name = p.folder.join(format!("0/written-{round}-{i}"));
+                    if std::fs::write(&name, i.to_le_bytes()).is_ok() {
+                        done.push((name, i));
+                    }
+                }
+                done
+            });
+            while !go.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            // The writer began after the store looked: as late as somebody can.
+            let _ = store.swap(&packed, &|_| true);
+            stop.store(true, Ordering::SeqCst);
+            writer.join().unwrap()
+        });
+        store.unpack(&p.folder, 4).unwrap();
+        for (name, i) in written {
+            assert_eq!(std::fs::read(&name).ok(), Some(i.to_le_bytes().to_vec()), "round {round}: {}", name.display());
+        }
+    }
+}
+
+/// Whoever has a file open can write in it when the folder is out of its place already, and whoever wants it can come back.
+#[test]
+fn a_folder_that_somebody_still_writes_in_is_back_in_its_place() {
+    use std::io::{Read, Write};
+    let p = place();
+    build(&p.folder);
+    write(&p.folder.join("log"), "one\n");
+    let store = Store::open(&p.store).unwrap();
+    // This program itself, seen by what changed.
+    let mut log = std::fs::File::options().append(true).open(p.folder.join("log")).unwrap();
+    let packed = store.pack(&job(&p.folder), &|_| true).unwrap();
+    let said = store.swap(&packed, &|s| {
+        if s == Step::Aside {
+            assert!(!p.folder.exists());
+            (&log).write_all(b"two\n").unwrap();
+        }
+        true
+    });
+    assert!(matches!(said, Err(Error::Changed(_))), "{said:?}");
+    log.write_all(b"three\n").unwrap();
+    assert_eq!(std::fs::read(p.folder.join("log")).unwrap(), b"one\ntwo\nthree\n");
+    drop(log);
+
+    // Another program, seen by what it has open.
+    let mut sh = Command::new("/bin/sh").args(["-c", "exec 5>>log; echo; read x; echo four >&5"]).current_dir(&p.folder).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    sh.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+    let packed = store.pack(&job(&p.folder), &|_| true).unwrap();
+    let said = store.swap(&packed, &|_| true);
+    drop(sh.stdin.take());
+    sh.wait().unwrap();
+    assert!(matches!(said, Err(Error::Changed(_))), "{said:?}");
+    assert_eq!(std::fs::read(p.folder.join("log")).unwrap(), b"one\ntwo\nthree\nfour\n");
+
+    // Its agent wants it, and somebody was faster with a folder of that name.
+    let before = look(&p.folder);
+    let packed = store.pack(&job(&p.folder), &|_| true).unwrap();
+    let said = store.swap(&packed, &|s| {
+        if s == Step::Aside {
+            write(&p.folder.join("debug/mine"), "mine");
+        }
+        s != Step::Aside
+    });
+    assert!(matches!(said, Err(Error::Changed(_))), "{said:?}");
+    let mut after = look(&p.folder);
+    assert!(after.remove(Path::new("debug/mine")).is_some());
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    assert!(!store.has(&p.folder).unwrap());
+    put_away(&store, &p.folder);
+    store.unpack(&p.folder, 4).unwrap().unwrap();
+    assert_eq!(std::fs::read(p.folder.join("debug/mine")).unwrap(), b"mine");
+}
+
+#[test]
+fn a_crash_while_the_folder_is_out_of_its_place_brings_it_back() {
+    let p = place();
+    build(&p.folder);
+    let before = look(&p.folder);
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "killed_on_purpose", "--nocapture"])
+        .envs([("BUILDSTORE_DIES_AT", Path::new("Aside")), ("BUILDSTORE_STORE", &p.store), ("BUILDSTORE_FOLDER", &p.folder)])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && !p.folder.exists());
+    // Somebody made something of that name before the store was opened again.
+    write(&p.folder.join("new"), "new");
+    let store = Store::open(&p.store).unwrap();
+    assert_eq!(std::fs::read(p.folder.join("new")).unwrap(), b"new");
+    assert_eq!(look(&p.folder).len(), before.len() + 1);
+    assert!(!store.has(&p.folder).unwrap());
+    store.settle().unwrap();
+    assert_eq!(store.totals().unwrap().distinct, 0);
+    assert_eq!(std::fs::read_dir(p.store.join("making")).unwrap().count(), 0);
+}
+
+/// A file where a folder was: neither is a newer version of the other.
+#[test]
+fn a_file_with_the_name_of_a_packed_folder_loses_neither() {
+    let p = place();
+    write(&p.folder.join("art/final.png"), noise(4, 90_000));
+    write(&p.folder.join("notes"), "old notes");
+    let store = Store::open(&p.store).unwrap();
+    put_away(&store, &p.folder);
+    write(&p.folder.join("art"), "a file");
+    write(&p.folder.join("notes/new"), "a folder");
+    store.unpack(&p.folder, 4).unwrap().unwrap();
+    for (f, text) in [("art", b"a file".to_vec()), ("art (restored)/final.png", noise(4, 90_000)), ("notes/new", b"a folder".to_vec()), ("notes (restored)", b"old notes".to_vec())] {
+        assert_eq!(std::fs::read(p.folder.join(f)).unwrap(), text, "{f}");
+    }
+}
+
+/// Of what nobody can make again, damage takes only the files it is in, and they are named.
+#[test]
+fn damage_in_a_folder_that_cannot_be_made_again_takes_only_its_files() {
+    let p = place();
+    for i in 0..12u64 {
+        write(&p.folder.join(format!("art/{i:02}.png")), noise(i, 1 << 20));
+    }
+    std::fs::hard_link(p.folder.join("art/05.png"), p.folder.join("again.png")).unwrap();
+    let store = Store::open(&p.store).unwrap();
+    let packed = store.pack(&Job { again: false, ..job(&p.folder) }, &|_| true).unwrap();
+    store.swap(&packed, &|_| true).unwrap();
+    spoil(&p.store);
+    let back = store.unpack(&p.folder, 4).unwrap().unwrap();
+    assert!(!back.missing.is_empty() && back.missing.len() < 6, "{back:?}");
+    for i in 0..12u64 {
+        let f = p.folder.join(format!("art/{i:02}.png"));
+        if back.missing.contains(&f) {
+            assert!(!f.exists());
+        } else {
+            assert_eq!(std::fs::read(&f).unwrap(), noise(i, 1 << 20));
+        }
+    }
+    assert!(!store.has(&p.folder).unwrap());
+}
+
+/// What the disk could not read once is no reason to forget what it was.
+#[test]
+fn a_piece_that_can_be_read_again_is_whole_again() {
+    let p = place();
+    let other = p.folder.with_file_name("other");
+    write(&p.folder.join("big"), noise(1, 18 << 20));
+    write(&other.join("art.png"), noise(2, 2 << 20));
+    let store = Store::open(&p.store).unwrap();
+    put_away(&store, &p.folder);
+    put_away(&store, &other);
+    write(&p.folder.with_file_name("third").join("x"), noise(2, 2 << 20));
+    // Somebody else needs the same pieces while they cannot be read right.
+    spoil(&p.store);
+    assert!(store.pack(&job(&p.folder.with_file_name("third")), &|_| true).is_err());
+    spoil(&p.store);
+    store.unpack(&other, 4).unwrap().unwrap();
+    assert_eq!(std::fs::read(other.join("art.png")).unwrap(), noise(2, 2 << 20));
 }
 
 #[test]

@@ -17,7 +17,7 @@ const TABLES: [(&str, &str, &str); 4] = [
     ("segment", "id, len", "ii"),
     ("frame", "id, segment, off, len, raw, live, level", "iiiiiii"),
     ("piece", "id, hash, frame, off, len, refs", "ibiiii"),
-    ("pack", "id, folder, owner, project, language, state, boot, entries, files, len, takes, freed, left_out, added, packed_ms, used_ms", "ittttitbiiiiiiii"),
+    ("pack", "id, folder, owner, project, language, state, boot, entries, files, len, takes, freed, left_out, added, packed_ms, used_ms, again", "ittttitbiiiiiiiii"),
 ];
 
 /// The index in `dir`; `connect` opens one, or makes an empty one.

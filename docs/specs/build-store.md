@@ -56,7 +56,8 @@ clean = "kc clean --all"         # the tool's own command
 Whatever a preset says, a folder is no build when the version history has or would take something of it
 (`mlc_vcs::recorded_in`, `Repo::list_files`). A folder that is a result for one preset is one for all; then what is
 inside it says more than its name, and a name more than any name (`*`). Where several fit equally (a `target` of Cargo and Maven), the
-results of all of them stay. A packed folder is asked about in the same way, with the names its pack has. Every shipped preset has a made-up project in `tests/presets.rs`, sources with the names of builds included.
+results of all of them stay. Pictures, sound, films, models and printed pages in a build stay like its results, whatever the preset says
+(`kinds::WORKS`): nobody can tell which of them a tool made and which an agent put there. A packed folder is asked about in the same way, with the names its pack has. Every shipped preset has a made-up project in `tests/presets.rs`, sources with the names of builds included.
 `tests/tools.rs` tries the ones whose tools are here: build, pack, unpack, nothing to do again, delete, build again.
 
 This is the only place that says which folders are builds. `Presets::what_is(project, path, has)` answers for one folder from names
@@ -93,7 +94,8 @@ stored a second time.
 * `index.db` (SQLite): segments, frames, pieces (BLAKE3 hash, frame, place, number of packs that refer to it) and packs (the
   folder, its agent, project and language, and the list of its entries).
 * `packs/<id>`: the agent and the folder of each pack, so that one the index has lost can still be named.
-* `making/`: folders on their way in or out. Emptied when the store opens.
+* `making/`: folders on their way in (`out-<pack>`) or out (`in-<pack>`). Emptied when the store opens, but for a folder that has to go back
+  to its place first.
 
 Pieces are cut by content (FastCDC, 16 to 256 KB, 64 KB on average), so what moved inside a file is still found. An entry
 holds contents, permissions, times (with nanoseconds, also of folders), links, hard links, flags, extended attributes and access lists. Holes
@@ -101,18 +103,23 @@ of 64 KB and more stay holes. What shares its bytes with files outside of the fo
 
 **Packing** (`Store::pack`, then `Store::swap`): read, cut, write new pieces, write them through to the disk, read every
 piece back and compare it with its hash, record the pack, look again whether the folder is as it was read, move it aside
-with one rename, delete it. **Unpacking** (`Store::unpack`): make the folder in `making/`, check every piece against its
-hash, move it into place with one rename. It begins only with room for what the files take on the disk (by blocks, not by length)
+with one rename. Nobody finds it any more then: does its agent want it, has a program something of it open, or did anything change since?
+Then it goes back to its place, with what was written meanwhile. Else the pack counts from here on, and the folder is deleted.
+**Unpacking** (`Store::unpack`): make the folder in `making/`, check every piece against its
+hash, move it into place with one rename. **What somebody put in the place of a packed folder stays**, and what is packed comes in
+beside it, one file after the other; where a file has the name of a folder, both stay (`x (restored)`). When its place is a file or a
+link, the pack waits. Unpacking begins only with room for what the files take on the disk (by blocks, not by length)
 and 256 MB more. Packing asks for the length of the files and 1 GB: that is more than their pieces need, as small files share frames.
 A folder that cannot be moved away (its parent may not be written) is no pack: it stays, and `mlcd` tries again when it was used.
 
-**A crash at any moment leaves the folder or its pack whole.** What is there wins: a pack whose folder exists is dropped
-when the store opens. An unpacked folder keeps its pack until its files are on the disk itself (`sync_volume_np`); if the
-power goes before that, the files that nobody changed since are compared with the pack: if they are whole the folder stays, with
-everything written after it came back, else the pack is unpacked again. `tests/store.rs` kills the program at each step and looks.
+**A crash at any moment leaves the folder or its pack whole.** A folder that was on its way out goes back to its place when the store
+opens; one that was filled in part is filled further the next time. An unpacked folder keeps its pack until its files are on the disk itself (`sync_volume_np`); if the
+power goes before that, the files that nobody changed since are compared with the pack. The ones that are not whole are taken away and
+come back out of the pack; everything written since stays. `tests/store.rs` kills the program at each step and looks.
 
-**A damaged pack** is found by its hash. The build is made again; the agent's room gets one line that says so and that no
-work is lost. Other packs that do not use the damaged piece are not touched. **Any other error keeps the pack** (a full disk, a file
+**A damaged pack** is found by its hash, after it was read twice. What can be made again as a whole (packages, a build without finished
+results) goes and is made again; the agent's room gets one line that says so and that no
+work is lost. Of any other folder everything comes back but the files the damage is in, and the line names them. Other packs that do not use the damaged piece are not touched. **Any other error keeps the pack** (a full disk, a file
 that cannot be read just now): the command that needs the build does not run, and its agent is told why.
 
 **A damaged index** (`PRAGMA quick_check` when the store opens) is read row by row into a new one (`repair.rs`). Packs that need
@@ -130,7 +137,7 @@ written again (`Store::tidy`).
 * **Before a command** (`bash`, `run_code`, a workflow's check, a shell command of Claude Code) all packed builds of the agent
   come back, unless the command only looks at files that are in none of them (`needs`: `cat`, `rg`, `grep` without `-r`, …). An `ls`
   of the folder a packed one is in brings back that one. So does every tool that reaches into it: files, pictures, conversions,
-  files sent to another agent, a pattern that names it (`**/*.js` does not). `list_dir` names packed folders and leaves them packed.
+  files sent to another agent (also with a folder it is in), a pattern that names it (`**/*.js` does not). `list_dir` names packed folders and leaves them packed.
 * **Once a minute**, and when an agent comes to rest: pack what is due, delete what the owner's choices say, tidy. One folder
   at a time, on half of the cores, in the background class of macOS. With less than 20 GB free, builds at rest are packed
   without waiting.

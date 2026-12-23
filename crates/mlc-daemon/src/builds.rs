@@ -159,7 +159,7 @@ pub(crate) async fn start(core: &Arc<Core>) {
     for l in store.iter().flat_map(|s| s.lost()) {
         tracing::warn!("the compressed build {} is lost: the index was damaged", l.folder.display());
         if let Some(info) = l.owner.parse().ok().and_then(|a| core.agent_info(a).ok()) {
-            say_gone(core, &AgentCtx::from_info(&info), &l.folder);
+            say_gone(core, &AgentCtx::from_info(&info), &l.folder, l.again);
         }
     }
     let there = store.is_some();
@@ -262,6 +262,16 @@ pub(crate) async fn reach(core: &Arc<Core>, ctx: &AgentCtx, path: &Path) -> anyh
     fetch(core, ctx, |folder| path.starts_with(folder) || real_path(path).starts_with(real_path(folder))).await
 }
 
+/// The same for whoever takes everything at `path`: also the packed folders in it.
+pub(crate) async fn reach_all(core: &Arc<Core>, ctx: &AgentCtx, path: &Path) -> anyhow::Result<()> {
+    let real = real_path(path);
+    fetch(core, ctx, |folder| {
+        let of = real_path(folder);
+        path.starts_with(folder) || folder.starts_with(path) || real.starts_with(&of) || of.starts_with(&real)
+    })
+    .await
+}
+
 /// The same for files that match `pattern` in `base`.
 pub(crate) async fn reach_glob(core: &Arc<Core>, ctx: &AgentCtx, base: &Path, pattern: &str) -> anyhow::Result<()> {
     let all = base.join(pattern);
@@ -306,11 +316,30 @@ fn leads_into(pattern: &Path, folder: &Path) -> bool {
     all(&want, &names.split('/').collect::<Vec<_>>())
 }
 
-fn say_gone(core: &Core, ctx: &AgentCtx, folder: &Path) {
-    let line = format!(
-        "The compressed build in {} was damaged and could not be restored, so it is built again; packages in it are installed again. No work is lost.",
-        folder.file_name().unwrap_or_default().to_string_lossy()
+/// `again`: all of it can be made again.
+fn say_gone(core: &Core, ctx: &AgentCtx, folder: &Path, again: bool) {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    say(
+        core,
+        ctx,
+        if again {
+            format!("The compressed build in {name} was damaged and could not be restored, so it is built again; packages in it are installed again. No work is lost.")
+        } else {
+            format!("The compressed folder {} was damaged on the disk and could not be restored. A build is made again; finished files that were in it are lost.", folder.display())
+        },
     );
+}
+
+/// Of a folder that came back, these files did not.
+fn say_missing(core: &Core, ctx: &AgentCtx, folder: &Path, missing: &[PathBuf]) {
+    const NAMED: usize = 10;
+    let names: Vec<_> = missing.iter().take(NAMED).map(|m| m.strip_prefix(folder).unwrap_or(m).display().to_string()).collect();
+    let more = if missing.len() > NAMED { format!(" and {} more", missing.len() - NAMED) } else { String::new() };
+    let files = if missing.len() == 1 { "1 file" } else { &format!("{} files", missing.len()) };
+    say(core, ctx, format!("The compressed folder {} was damaged on the disk: {files} in it could not be restored ({}{more}). Everything else in it is there.", folder.display(), names.join(", ")));
+}
+
+fn say(core: &Core, ctx: &AgentCtx, line: String) {
     core.publish(Event::MessageCreated(text_message(ctx.category, ctx.room, Author::System, &line)));
 }
 
@@ -327,16 +356,23 @@ async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Arc<Mine>, only: Option
     for folder in folders {
         let (s, f, cores) = (store.clone(), folder.clone(), core.cfg.mac.cores());
         let started = std::time::Instant::now();
-        match tokio::task::spawn_blocking(move || (s.unpack(&f, cores), s.has(&f).unwrap_or(false))).await {
-            // It stays packed: the part of the project it belongs to is not laid out.
-            Ok((Ok(None), true)) => {}
-            Ok((Ok(back), _)) => {
+        match tokio::task::spawn_blocking(move || {
+            let again = s.again(&f).unwrap_or(false);
+            (s.unpack(&f, cores), s.has(&f).unwrap_or(false), again)
+        })
+        .await {
+            // It stays packed: the part of the project it belongs to is not laid out, or a file or a link has its name.
+            Ok((Ok(None), true, _)) => {}
+            Ok((Ok(back), ..)) => {
                 if let Some(b) = back {
                     tracing::info!("unpacked {} for {}: {} files, {} MB in {} ms", folder.display(), ctx.name, b.files, b.len / 1_000_000, started.elapsed().as_millis());
+                    if !b.missing.is_empty() {
+                        say_missing(core, ctx, &folder, &b.missing);
+                    }
                 }
                 mine.packed.lock().remove(&folder);
             }
-            Ok((Err(Error::NoSpace { needs, free }), _)) => anyhow::bail!(
+            Ok((Err(Error::NoSpace { needs, free }), ..)) => anyhow::bail!(
                 "the build in {} is compressed to save space, and restoring it needs {:.1} GB while {:.1} GB are free on this disk. Nothing was run. Tell the owner: they make room, or delete this build with `mlc storage builds delete {}`, and it is built again",
                 folder.display(),
                 gb(needs),
@@ -344,13 +380,13 @@ async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Arc<Mine>, only: Option
                 ctx.agent
             ),
             // The store has let it go.
-            Ok((Err(e @ Error::Damaged { .. }), _)) => {
+            Ok((Err(e @ Error::Damaged { .. }), _, again)) => {
                 tracing::warn!("unpack {}: {e}", folder.display());
                 mine.packed.lock().remove(&folder);
-                say_gone(core, ctx, &folder);
+                say_gone(core, ctx, &folder, again);
             }
             // That says nothing about the pack, which may be the only copy.
-            Ok((Err(e), _)) => anyhow::bail!(
+            Ok((Err(e), ..)) => anyhow::bail!(
                 "the build in {} is compressed and could not be restored just now: {e}. Nothing was run, and the build is not lost. Try again; if this stays, tell the owner: they correct the cause, or restart Malachite",
                 folder.display()
             ),
@@ -823,16 +859,22 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
 /// Pack one build, unless its agent wants it meanwhile.
 async fn pack(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo, f: &Found, p: &BuildPolicy, used: Millis) -> Result<(), Error> {
     let mine = core.mine(info.id);
-    let stopped = Arc::new(AtomicBool::new(false));
+    // Somebody put something in its place while it was packed: first it is one folder again.
+    if mine.packed.lock().contains(&f.path) {
+        let _wanted = Wanted::new(&mine);
+        unpack(core, &AgentCtx::from_info(info), &mine, Some(std::slice::from_ref(&f.path))).await.map_err(|e| Error::Refused(format!("{e:#}")))?;
+        return Err(Error::Changed(f.path.clone()));
+    }
     let (s, m, c, path, kind) = (store.clone(), mine.clone(), core.clone(), f.path.clone(), f.kind.clone());
     let (owner, project, agent, workdir) = (info.id.to_string(), info.category.to_string(), info.id, info.workdir.clone());
     let compression = core.build_settings().compression(info.category, &kind.language, kind.compression);
     let (level, threads) = (i32::from(compression), (core.cfg.mac.cores() / 2).max(1));
     // What only speeds up goes, so it is asked for like whatever goes.
-    let leave_out = if p.level >= BuildLevel::Small && deletable(core, store, info, &f.path, &f.kind) { kind.speed.clone() } else { Vec::new() };
+    let again = deletable(core, store, info, &f.path, &f.kind);
+    let leave_out = if p.level >= BuildLevel::Small && again { kind.speed.clone() } else { Vec::new() };
     let work = move || {
         // Reading needs no gate: whoever wants the build stops this, and what changed meanwhile is not taken.
-        let go = |_: Step| m.wanted.load(Ordering::SeqCst) == 0 && !c.is_shutting_down() && !stopped.load(Ordering::SeqCst);
+        let go = |_: Step| m.wanted.load(Ordering::SeqCst) == 0 && !c.is_shutting_down();
         let quiet = || !at_work(&c, agent) && mlc_buildstore::in_use(&[&workdir, &path]).is_none();
         if !quiet() {
             return Err(Error::Stopped);
@@ -844,6 +886,8 @@ async fn pack(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo, f: &Found,
             language: &kind.language,
             level,
             leave_out: &leave_out,
+            // Its finished results stay whatever happens to the rest.
+            again: again && kind.results_in(&path).0.is_empty(),
             threads,
             used_ms: used,
         };
@@ -856,8 +900,13 @@ async fn pack(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo, f: &Found,
             s.drop_pack(&path)?;
             return Err(Error::Stopped);
         }
-        s.swap(&packed, &|_| true)?;
+        // Known as packed before it is gone: a file tool that looks for it in between waits for the gate.
         m.packed.lock().insert(path.clone());
+        let swapped = s.swap(&packed, &|step| step != Step::Aside || (go(step) && !at_work(&c, agent)));
+        if swapped.is_err() {
+            m.packed.lock().remove(&path);
+        }
+        swapped?;
         m.refused.lock().remove(&path);
         *m.found.lock() = None;
         tracing::info!("packed {}: {} MB on the disk, {} MB more in the store", path.display(), packed.freed / 1_000_000, packed.added / 1_000_000);

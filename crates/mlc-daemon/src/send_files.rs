@@ -56,6 +56,9 @@ async fn try_send(core: &Arc<Core>, ctx: &AgentCtx, req: SendFilesInput) -> Resu
     let to = receiver(core, &me, &req.to)?;
     let at = at_name(&to.spec.name);
     let blind = opens_no_paths(core, &to).await;
+    for p in &req.paths {
+        crate::builds::reach_all(core, ctx, &ctx.workdir.join(p.trim())).await.map_err(|e| format!("{e:#}"))?;
+    }
     let (c, x) = (core.clone(), ctx.clone());
     let found = tokio::task::spawn_blocking(move || collect(&c, &x, &req.paths)).await.map_err(|e| format!("the files could not be read: {e}"))??;
     if blind && found.files.len() > mlc_protocol::tuning::MAX_REQUEST_FILES {

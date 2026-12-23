@@ -77,7 +77,7 @@ impl Try {
         let before = times();
         let packed: Vec<(PathBuf, String)> = found().into_iter().map(|(p, k)| (p, k.language.clone())).collect();
         for (folder, language) in &packed {
-            let job = Job { folder, owner: "a", project: "p", language, level: 3, leave_out: &[], threads: 4, used_ms: 0 };
+            let job = Job { folder, owner: "a", project: "p", language, level: 3, leave_out: &[], again: true, threads: 4, used_ms: 0 };
             let done = store.pack(&job, &|_| true).unwrap();
             store.swap(&done, &|_| true).unwrap();
             assert!(!folder.exists());

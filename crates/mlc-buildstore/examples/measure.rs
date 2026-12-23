@@ -99,7 +99,7 @@ fn main() {
                     }
                     true
                 };
-                let p = store.pack(&Job { folder: Path::new(f), owner: "x", project: "p", language: "rust", level, leave_out: &[], threads: cores / 2, used_ms: 0 }, &go).unwrap();
+                let p = store.pack(&Job { folder: Path::new(f), owner: "x", project: "p", language: "rust", level, leave_out: &[], again: true, threads: cores / 2, used_ms: 0 }, &go).unwrap();
                 store.swap(&p, &go).unwrap();
                 println!("pack {f}: {:.0} MB (on disk {:.0}) added {:.0} MB, {:.1} s ({}), peak {:.0} MB", mb(p.len), mb(p.freed), mb(p.added), t.elapsed().as_secs_f64(), last.lock().join(", "), peak());
             }

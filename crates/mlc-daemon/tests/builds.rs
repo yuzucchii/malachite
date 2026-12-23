@@ -152,8 +152,9 @@ impl Rig {
     /// How often its room was told that a compressed build is gone.
     async fn gone(&self) -> usize {
         let Response::Messages(m) = self.c.call(Request::History { room: self.agent.room, before: None, limit: 500 }).await.unwrap() else { panic!() };
-        let line = "was damaged and could not be restored, so it is built again; packages in it are installed again. No work is lost.";
-        m.iter().filter(|m| m.author == Author::System && m.text().contains(line)).count()
+        // Packages, and what has finished programs in it.
+        let lines = ["was damaged and could not be restored, so it is built again; packages in it are installed again. No work is lost.", "was damaged on the disk"];
+        m.iter().filter(|m| m.author == Author::System && lines.iter().any(|l| m.text().contains(l))).count()
     }
 
     async fn set(&self, key: &str, value: Value) { self.c.call_ok(Request::SetSetting { key: key.into(), value }).await.unwrap(); }
@@ -311,6 +312,30 @@ async fn scenario(dir: &Path) {
         let out = r.turn(&[(tool, input)]).await.remove(0);
         assert!(r.packages().exists() && out.contains(says), "{tool}: {out}");
     }
+
+    // ── files go to another agent out of a compressed folder, by its name or with the folder it is in ──
+    let spec = AgentSpec { name: "taker".into(), ..r.agent.spec.clone() };
+    let Response::Agent(taker) = r.c.call(Request::SpawnAgent { category: r.cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await.unwrap() else { panic!() };
+    for path in [picture, "web"] {
+        r.ask(BuildsRequest::Compress { agent: Some(r.agent.id) }).await;
+        assert!(!r.packages().exists());
+        let out = r.turn(&[("send_files", json!({"to": "taker", "paths": [path], "text": "look"}))]).await.remove(0);
+        assert!(out.starts_with("Sent ") && r.packages().join("left-pad/a.png").exists(), "{out}");
+    }
+    r.c.call(Request::RemoveAgent { id: taker.id }).await.unwrap();
+
+    // ── somebody writes into the place of a compressed folder: that stays, and the rest comes back to it, also after a restart ──
+    r.ask(BuildsRequest::Compress { agent: Some(r.agent.id) }).await;
+    let theirs = r.packages().join("left-pad/theirs.txt");
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::fs::write(&theirs, "theirs").unwrap();
+    r.daemon.shutdown().await;
+    let (daemon, c) = start(dir, &r.chat).await;
+    (r.daemon, r.c) = (daemon, c);
+    assert!(!r.packages().join("left-pad/a.png").exists());
+    let out = r.bash("sh build.sh && cat web/node_modules/left-pad/theirs.txt").await;
+    assert!(out.contains("nothing to do") && out.contains("theirs") && r.packages().join("left-pad/a.png").exists(), "{out}");
+    std::fs::remove_file(&theirs).unwrap();
 
     // ── the project's own Python is used though it is compressed; and nothing would bring back what only speeds it up ──
     let venv = r.daemon.workdir(r.cat.id, r.agent.id).join(".venv");
