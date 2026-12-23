@@ -718,10 +718,8 @@ impl Element for SelectArea {
                     mlc_ui_theme::control_menu(mlc_ui_theme::Control::Text, ev.position, window, cx);
                 }
                 // A click anywhere else puts the selection away as well, unless something in front (a menu) keeps it.
-                (DispatchPhase::Bubble, MouseButton::Left, false) => {
-                    if super::store(cx).within(&area, window.window_handle().window_id()).is_some() {
-                        super::leave(window, cx);
-                    }
+                (DispatchPhase::Bubble, MouseButton::Left, false) if super::store(cx).within(&area, window.window_handle().window_id()).is_some() => {
+                    super::leave(window, cx);
                 }
                 _ => {}
             }
