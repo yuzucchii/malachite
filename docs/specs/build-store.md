@@ -2,7 +2,7 @@
 
 Status: built (crate `mlc-buildstore`, `mlcd`, `mlc storage builds`, the row `mlc_ui_nav::BuildSpace`).
 What it is for: what agents build takes little space and is still there when they need it, and the owner chooses how much
-space against how much speed (DECISIONS 428 to 431).
+space against how much speed (DECISIONS 428 to 432).
 
 A build folder nobody uses is **packed**: cut into pieces, each distinct piece kept once for all agents and projects, and
 compressed. It is **unpacked** before the next command of its agent that needs it, so exactly that the build tool finds
@@ -30,8 +30,9 @@ is = "build"                     # build, dependencies, cache; result: finished 
 beside = ["kc.toml"]             # one of these is beside it (missing: `project`; []: does not matter)
 inside = ["kc.lock"]             # and one of these is in it
 unless = ["main.kl"]             # and none of these
-speed = ["cache"]                # parts that only make the next build faster
-results = ["bin/**"]             # what stays when it is deleted (results_run = true: only programs)
+speed = ["cache"]                # parts that only make the next build faster; needs `again`, they are deleted
+results = ["bin/**"]             # what stays when it is deleted
+programs = ["bin/*"]             # and of these the ones that can be run
 again = "kc build makes it again" # without this it is packed and never deleted
 again_needs = ["kc.lock"]        # and it is deleted only with one of these beside it
 compression = 1                  # for files that are compressed already; the owner's own choice goes first
@@ -46,14 +47,15 @@ workflow_only = true             # only for agents of a workflow
 [[cache]]                        # one outside of projects
 name = "modules"
 places = ["~/.kc"]               # the user's own: shown, never touched
-env = "KC_HOME"                  # agents share another one instead, <data>/sandbox/cache/<agents>
+env = "KC_HOME"                  # or a list, when versions read different names; agents share another one instead, <data>/sandbox/cache/<agents>
 agents = "kc"
 clean = "kc clean --all"         # the tool's own command
 ```
 
 Whatever a preset says, a folder is no build when the version history has or would take something of it
-(`mlc_vcs::records_from`, `Repo::list_files`). A folder that is a result for one preset is one for all; a name goes before any
-name (`*`). Every shipped preset has a made-up project in `tests/presets.rs`, sources with the names of builds included.
+(`mlc_vcs::records_from`, `Repo::list_files`). A folder that is a result for one preset is one for all; then what is
+inside it says more than its name, and a name more than any name (`*`). Where several fit equally (a `target` of Cargo and Maven), the
+results of all of them stay. A packed folder is asked about in the same way, with the names its pack has. Every shipped preset has a made-up project in `tests/presets.rs`, sources with the names of builds included.
 `tests/tools.rs` tries the ones whose tools are here: build, pack, unpack, nothing to do again, delete, build again.
 
 `Presets::what_is(project, path, has)` answers for one folder from names alone, for whoever else has to tell builds from work.
@@ -86,22 +88,31 @@ stored a second time.
 * `pieces/<n>`: files of at most 256 MB with **frames**. A frame is about 1 MB of new pieces compressed together with zstd.
 * `index.db` (SQLite): segments, frames, pieces (BLAKE3 hash, frame, place, number of packs that refer to it) and packs (the
   folder, its agent, project and language, and the list of its entries).
+* `packs/<id>`: the agent and the folder of each pack, so that one the index has lost can still be named.
 * `making/`: folders on their way in or out. Emptied when the store opens.
 
 Pieces are cut by content (FastCDC, 16 to 256 KB, 64 KB on average), so what moved inside a file is still found. An entry
-holds contents, permissions, times (with nanoseconds, also of folders), links, hard links, flags and extended attributes.
+holds contents, permissions, times (with nanoseconds, also of folders), links, hard links, flags, extended attributes and access lists. Holes
+of 64 KB and more stay holes. What shares its bytes with files outside of the folder (hard links, clones) comes back as a copy.
 
 **Packing** (`Store::pack`, then `Store::swap`): read, cut, write new pieces, write them through to the disk, read every
 piece back and compare it with its hash, record the pack, look again whether the folder is as it was read, move it aside
 with one rename, delete it. **Unpacking** (`Store::unpack`): make the folder in `making/`, check every piece against its
-hash, move it into place with one rename.
+hash, move it into place with one rename. It begins only with room for what the files take on the disk (by blocks, not by length)
+and 256 MB more. Packing asks for the length of the files and 1 GB: that is more than their pieces need, as small files share frames.
+A folder that cannot be moved away (its parent may not be written) is no pack: it stays, and `mlcd` tries again when it was used.
 
 **A crash at any moment leaves the folder or its pack whole.** What is there wins: a pack whose folder exists is dropped
 when the store opens. An unpacked folder keeps its pack until its files are on the disk itself (`sync_volume_np`); if the
-power goes before that, the pack is unpacked again. `tests/store.rs` kills the program at each step and looks.
+power goes before that, the files that nobody changed since are compared with the pack: if they are whole the folder stays, with
+everything written after it came back, else the pack is unpacked again. `tests/store.rs` kills the program at each step and looks.
 
 **A damaged pack** is found by its hash. The build is made again; the agent's room gets one line that says so and that no
-work is lost. Other packs that do not use the damaged piece are not touched.
+work is lost. Other packs that do not use the damaged piece are not touched. **Any other error keeps the pack** (a full disk, a file
+that cannot be read just now): the command that needs the build does not run, and its agent is told why.
+
+**A damaged index** (`PRAGMA quick_check` when the store opens) is read row by row into a new one (`repair.rs`). Packs that need
+what cannot be read are gone, their agents' rooms get the same line, and the space of their pieces comes back.
 
 **Space comes back** when the last pack that refers to a piece goes. A file of pieces that is less than 70% in use is
 written again (`Store::tidy`).
@@ -113,8 +124,9 @@ written again (`Store::tidy`).
   directory, a listening server or an open file in the working copy or the build (`in_use.rs`, libproc)? A command that wants
   the build stops the pack at once; the folder was not touched yet.
 * **Before a command** (`bash`, `run_code`, a workflow's check, a shell command of Claude Code) all packed builds of the agent
-  come back, unless the command only looks at files that are in none of them (`only_looks`: `ls`, `cat`, `rg`, `grep` without
-  `-r`, …). A file tool that reaches into a packed folder brings back that one.
+  come back, unless the command only looks at files that are in none of them (`needs`: `cat`, `rg`, `grep` without `-r`, …). An `ls`
+  of the folder a packed one is in brings back that one. So does every tool that reaches into it: files, pictures, conversions,
+  files sent to another agent, a pattern that names it (`**/*.js` does not). `list_dir` names packed folders and leaves them packed.
 * **Once a minute**, and when an agent comes to rest: pack what is due, delete what the owner's choices say, tidy. One folder
   at a time, on half of the cores, in the background class of macOS. With less than 20 GB free, builds at rest are packed
   without waiting.
@@ -152,8 +164,8 @@ folders took, and the size of the store with its index.
   --project p] [--clear]`, `compress [agent]`, `restore <agent>`, `delete <agent>…`; `--json`. What changes something is refused to
   agents, by `mlc` and by the policy.
 * `mlc storage languages` (`--caches`: how large the Mac's own caches are, and each tool's command that clears it), `show <name>`,
-  `check <file> [--in <folder>]`, `add <file>`, `remove <name>`. An agent may add a preset that names folders. What lets a build be
-  deleted (`again`), settings, caches, a file that is there already and `remove` are the owner's. The shell of an agent in the
+  `check <file> [--in <folder>]`, `add <file>`, `remove <name>`. An agent may add a preset that names folders no preset knows yet, under a
+  name that is not taken. What lets a build or a part of it be deleted (`again`, `speed`), settings, caches, a file that is there already and `remove` are the owner's. The shell of an agent in the
   sandbox does not reach `mlcd`: there the agent tells the owner.
 * `mlc_ui_nav::BuildSpace`: the row for Settings, an entity a page makes when it opens.
 * Protocol: `Request::Builds`, `Request::Languages` and their answers (capability `builds.v1`). A request to compress answers with what stayed and why.

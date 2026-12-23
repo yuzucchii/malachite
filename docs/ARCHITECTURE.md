@@ -449,8 +449,9 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
 A leaf crate (depends only on `mlc-protocol`; only `mlc-daemon` uses it) that packs build folders and brings them back.
 * `Store::pack` cuts files into pieces by content (`cut.rs`), keeps each once for all agents and projects, compresses about
   1 MB of new ones together (zstd), reads everything back, compares it, and only then records the pack. `Store::swap` takes
-  the folder away; `Store::unpack` makes it again: contents, times, permissions, links, attributes.
-* A crash leaves the folder or its pack whole; what is there wins. `settle` and `tidy` win space back.
+  the folder away; `Store::unpack` makes it again: contents, times, permissions, links, attributes, access lists, holes.
+* A crash leaves the folder or its pack whole; what is there wins. Only what is damaged is lost: `repair.rs` saves what can
+  be read of a damaged index, `Store::lost` names the rest. `settle` and `tidy` win space back.
 * `presets/*.toml` (one file per language, read by `presets.rs`; the owner's and learned ones in `<data>/languages`) say which
   folders are builds and how they come back, `learn.rs` learns the ones nobody wrote down, `in_use.rs` whether a program uses one, `estimate.rs` what a level would save.
 * Tests: `tests/store.rs` (exactness, sharing, a kill at every step, damage), `tests/cargo.rs` (cargo compiles nothing).
@@ -1134,7 +1135,7 @@ unit-tested there.
     it left (`AgentEnv::process_released` → `ReleaseOwner`); the agent stays online and resumes with `--resume`.
   * After an mlcd restart the agents that were online come back, most recently active first, up to the cap.
   * Builds nobody uses are packed (`mlc-daemon/src/builds.rs`, `docs/specs/build-store.md`): whatever may use a build
-    calls `builds::enter` (a command) or `builds::reach` (a file) first.
+    calls `builds::enter` (a command) or `builds::reach` (a file; `reach_glob` for a pattern) first, and stops on its error.
   * Every exec, and the Claude Code process, gets `CARGO_TARGET_DIR=paths::target_dir(cat, agent)`, plus
     `RUSTC_WRAPPER=sccache` with a per-agent server when sccache is installed.
   * Orchestrators still prefer a separate agent per task over one ever-growing task.

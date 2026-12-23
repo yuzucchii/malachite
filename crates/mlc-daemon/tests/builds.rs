@@ -418,6 +418,8 @@ async fn scenario(dir: &Path) {
     r.set(DELETE_AFTER_SETTING, json!(300)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(stamp(), before, "it was not read again");
+    let st = r.ask(BuildsRequest::Delete { agents: vec![r.agent.id] }).await;
+    assert!(st.kept.len() == 1 && st.kept[0].starts_with("The node build of worker was not deleted: ") && r.packages().exists(), "{st:?}");
     mode(0o755);
     r.set(DELETE_AFTER_SETTING, Value::Null).await;
     r.set(LEVEL_SETTING, json!("balanced")).await;

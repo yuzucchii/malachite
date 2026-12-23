@@ -1846,3 +1846,9 @@ Taken while the parts were put together:
      have changed while a command ran that does not only fetch or copy. Written again by the same command: packed. Came back
      after it was gone, or in another agent's fresh copy: may be deleted, if the owner chose that. Agents may add presets, but
      not what deletes builds or changes the commands of other agents.
+432. **A pack goes only when it is damaged, and a command does not run without the build it needs** (2026-12-22). A restore that
+     fails for any other reason (no room, a file that cannot be read) stops the command with that reason: run without the
+     build, it would make another in its place and the pack would be dropped for it. A packed folder is judged by the same
+     rules as one that is there, so packing never makes something deletable. An `ls` restores what it would show; before, it
+     hid the folder, and an agent would have installed the packages again. Nobody but the owner says anything of a folder that
+     a preset knows already.

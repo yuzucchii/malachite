@@ -470,6 +470,27 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_folder_counts_also_while_another_is_packed() {
+        let (_t, _folder, store) = after_a_restart(BACK, |_| {});
+        let packing = store.writer.lock();
+        std::thread::scope(|s| {
+            s.spawn(|| store.settle().unwrap());
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let landed = loop {
+                if !store.ids("SELECT id FROM pack WHERE state = 2").unwrap().is_empty() {
+                    break true;
+                }
+                if std::time::Instant::now() > end {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            drop(packing);
+            assert!(landed, "it waited for the other one");
+        });
+    }
+
+    #[test]
     fn a_full_disk_is_told_apart() {
         let error = |n| Error::Io { path: "x".into(), source: std::io::Error::from_raw_os_error(n) }.full(Path::new("/"), 7);
         assert!(matches!(error(libc::ENOSPC), Error::NoSpace { needs: 7, .. }));
