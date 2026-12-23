@@ -414,9 +414,10 @@ async fn a_landing_can_be_taken_back() {
     f.work(&ann, &[("a.txt", "ann\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"), ("new.txt", "n\n")], "Ann's work").await;
     let said = f.land(&ann).await;
     let id = f.head("main").await.short();
-    let line = format!("`{}` is on `main` now: 2 files changed (`a.txt`, `new.txt`). Undo: `mlc vcs undo 'my game' --change {id}`", ann.branch);
+    let line = format!("`{}` is on `main` now: 2 files changed (`a.txt`, `new.txt`). Your project folder is as it was: `mlc vcs export 'my game'` puts `main` into its git repository when you want it there. Undo: `mlc vcs undo 'my game' --change {id}`", ann.branch);
     assert_eq!(f.lines(ann.room).await.iter().filter(|l| **l == line).count(), 1, "{:#?}", f.lines(ann.room).await);
     assert!(said.contains(&format!("mlc vcs undo 'my game' --change {id}")), "{said}");
+    assert!(said.contains("The owner's project folder is as it was"), "{said}");
     let undo = |change: &str| Request::UndoChange { category: f.cat, branch: None, change: change.to_string() };
     let Response::Undone { head: back } = f.call(undo(&id)).await else { panic!() };
     assert_eq!((f.head("main").await, back.parents[0].short()), (back.id, id.clone()), "a new change, always");
@@ -439,6 +440,32 @@ async fn a_landing_can_be_taken_back() {
     assert_eq!((f.on_main("a.txt").await.as_deref(), f.on_main("new.txt").await, f.on_main("bob.txt").await.as_deref()), (Some(TEN), None, Some("b\n")));
     assert!(matches!(f.c.call(undo(&id)).await, Err(mlc_client::ClientError::Rpc(e)) if e.message == "nothing more to undo on main"));
     assert!(matches!(f.c.call(undo("feedfeed")).await, Err(mlc_client::ClientError::Rpc(e)) if e.code == ErrorCode::NotFound));
+    f.d.shutdown().await;
+}
+
+/// The owner takes work back while its agent is off: it hears that when it is on again, before it does anything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_is_off_hears_later_what_was_taken_back() {
+    let f = Fixture::new(&[("a.txt", TEN)]).await;
+    let ann = f.agent("Ann", FullAuto).await;
+    f.work(&ann, &[("new.txt", "n\n")], "Ann's work").await;
+    f.land(&ann).await;
+    let id = f.head("main").await.short();
+    let me = || AgentRef::Id { id: ann.id };
+    f.call(Request::AgentOff { agent: me(), confirm_busy: true }).await;
+    f.call(Request::UndoChange { category: f.cat, branch: None, change: id }).await;
+    let answers = async || match f.call(Request::History { room: ann.room, before: None, limit: 200 }).await {
+        Response::Messages(m) => m.into_iter().filter(|m| m.author == Author::Agent(ann.id)).map(|m| m.text()).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(answers().await, Vec::<String>::new());
+    f.call(Request::AgentOn { agent: me(), deliver: None }).await;
+    let end = std::time::Instant::now() + WAIT;
+    // The mock says back what it was told.
+    while !answers().await.iter().any(|t| t.contains("The owner took \"Ann's work\"")) {
+        assert!(std::time::Instant::now() < end, "it was never told: {:?}", answers().await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     f.d.shutdown().await;
 }
 

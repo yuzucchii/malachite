@@ -424,8 +424,8 @@ say "a merge `id` waiting for decisions" and never use storage words.
   branch meanwhile, but its landing is refused until the person's merge is over;
 - agents see and decide only merges into their own branch. When their own commit raced the branch, or a person merged
   something into it that needs decisions, they get a short notice;
-- nothing here writes into the project folder. What the owner has not committed there stays as it is; their next
-  `mlc vcs commit` is merged like every other change, and what clashes waits for them;
+- nothing here writes into the project folder; the line in the room and the tool say so and name the owner's step
+  (`mlc vcs export`). What the owner has not committed there stays as it is; their next `mlc vcs commit` is merged like every other change, and what clashes waits for them;
 - **an agent's why is required, a person's may be empty (decided).** It is cut to one line of at most 300
   characters.
 

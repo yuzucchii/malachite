@@ -115,7 +115,7 @@ Send independent requests at once (`{{p}}ask_child`, `wait: false`), then collec
 /// When an agent brings a branch in, when it lands its own, and how it settles files both sides changed
 /// (`docs/VCS_FINGERPRINT_PLAN.md` §6). In every system prompt.
 pub const MERGE_GUIDELINE: &str = r#"- `merge_branch` with `branch` (a branch, `main`, or `@agent`) brings that work into your branch and working copy. No question comes.
-- `merge_branch` with `into` = "main" puts your branch on `main`, the owner's project. Do it when the owner asked for it, or asked for the result in their project; otherwise offer it in one line. Commit and run your check first.
+- `merge_branch` with `into` = "main" puts your branch on `main`, where the project's work comes together (the owner's own folder is theirs to update). Do it when the owner asked for it, or asked for the result in their project; otherwise offer it in one line. Commit and run your check first.
 - Files both sides changed are yours to settle: never ask the owner which version to keep. Read both sides (`merge_conflicts`, with `path` conflict by conflict) and what each was for. Combine them by default (`resolve_conflict`). When they contradict, follow the owner's newest words, else the side that was checked. Give the reason in one line, `finish_merge`, run the narrowest check of the result, and name contradictions in your report."#;
 
 /// Does not depend on the agent: built once.

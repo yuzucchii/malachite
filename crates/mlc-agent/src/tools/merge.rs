@@ -181,8 +181,8 @@ async fn land(env: &dyn AgentEnv, ctx: &AgentCtx, into: &str, ui: Option<&mut dy
     authorize(env, ctx, decision, subject, ui).await?;
     Ok(match env.land(ctx, &into).await.map_err(|e| format!("{e:#}"))? {
         Landed::First(b) => err(first(&b, ctx, &into)),
-        Landed::Done { change, undo } => ok(format!(
-            "Your branch is on {into} now ({}): {} changed ({}){}. The room says so already. To take it back: `{undo}` (the owner's command).",
+        Landed::Done { change, undo, export } => ok(format!(
+            "Your branch is on {into} now ({}): {} changed ({}){}. The room says so already. The owner's project folder is as it was: that is a step of theirs, `{export}`. To take it back: `{undo}` (theirs too).",
             change.id.short(),
             files(changed.len()),
             names(&changed),

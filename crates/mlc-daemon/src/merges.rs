@@ -21,13 +21,13 @@
 //!   waits for that person, who can leave the rest to an agent
 //!   ([`crate::landing::settle`]);
 //! * workflows ([`merge_worker`], [`worker_merge_state`], docs/specs/pragma.md
-//!   §4.3): a worker's branch goes into its orchestrator's branch between two
-//!   phases. The orchestrator is asked for decisions like for any merge into
-//!   its branch; the worker, whose task is over, is not woken for them.
+//!   §4.3): a worker's branch goes into its orchestrator's branch as soon as
+//!   its task is done. Where both changed something the worker combines the two
+//!   on its own branch first ([`bring`]); only what stays open after that is
+//!   asked of the orchestrator, like any merge into its branch.
 
-use crate::agents::text_message;
 use crate::core::{AgentRt, Core, RpcResult, blocking, vcs_err};
-use mlc_agent::{AgentCommand, AgentCtx};
+use mlc_agent::AgentCtx;
 use mlc_protocol::*;
 use mlc_vcs::{MAIN_BRANCH, MergeChoice, MergeContent, MergeOutcome, MergePick, MergeSide, MergeVersion, Repo};
 use std::sync::Arc;
@@ -333,10 +333,9 @@ fn abandoned_commit(core: &Arc<Core>, category: CategoryId, m: &PendingMerge, ch
         if files.is_empty() { "any file the branch changed too".to_string() } else { files.join(", ") },
     );
     for a in agents.iter().filter(|a| a.branch == m.into) {
-        let Some(rt) = core.agent_rt(a.id).filter(|rt| rt.handle.is_alive()) else { continue };
-        let msg = text_message(category, a.room, Author::System, &text);
-        core.publish(Event::MessageCreated(msg.clone()));
-        rt.handle.send(AgentCommand::UserMessage { text: text.clone(), author: Author::System, message: Some(msg.id) });
+        if core.agent_rt(a.id).is_some_and(|rt| rt.handle.is_alive()) {
+            crate::plans::tell_agent(core, a, &text, &text);
+        }
     }
 }
 
@@ -355,11 +354,10 @@ pub(crate) fn opened(core: &Arc<Core>, category: CategoryId, m: PendingMerge) {
         }
     };
     for a in agents.iter().filter(|a| a.branch == m.into) {
-        let Some(rt) = core.agent_rt(a.id).filter(|rt| rt.handle.is_alive()) else { continue };
-        let text = notice(&m);
-        let msg = text_message(category, a.room, Author::System, &text);
-        core.publish(Event::MessageCreated(msg.clone()));
-        rt.handle.send(AgentCommand::UserMessage { text, author: Author::System, message: Some(msg.id) });
+        if core.agent_rt(a.id).is_some_and(|rt| rt.handle.is_alive()) {
+            let text = notice(&m);
+            crate::plans::tell_agent(core, a, &text, &text);
+        }
     }
 }
 
@@ -790,12 +788,7 @@ pub(crate) async fn arrived(core: &Arc<Core>, category: CategoryId, from: &str, 
     for (a, rt) in on_branch {
         let followed = follow(&rt, &a.spec.name, after).await;
         let text = arrived_notice(from, &came, &gone, followed);
-        let msg = text_message(category, a.room, Author::System, &text);
-        core.publish(Event::MessageCreated(msg.clone()));
-        // Telling it starts a turn: not while quiesced for an update (the notice stays in the room).
-        if !crate::quiesce::is_quiesced(core) {
-            rt.handle.send(AgentCommand::UserMessage { text, author: Author::System, message: Some(msg.id) });
-        }
+        crate::plans::tell_agent(core, &a, &text, &text);
     }
 }
 

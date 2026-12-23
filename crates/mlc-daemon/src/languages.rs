@@ -196,10 +196,14 @@ mod tests {
         let state = Path::new("/state");
         let sandbox = mlc_policy::sandbox::tool_env(&mlc_policy::ExecRequest { state_dir: Some(state.into()), workdir: "/w".into(), ..Default::default() });
         let mut both = 0;
-        for (name, value) in Presets::shipped().shared_caches(&state.join("cache")) {
-            if let Some((_, theirs)) = sandbox.iter().find(|(n, _)| *n == name) {
-                assert_eq!(&value, theirs, "{name}");
+        let shared = Presets::shipped().shared_caches(&state.join("cache"));
+        for (name, value) in &shared {
+            if let Some((_, theirs)) = sandbox.iter().find(|(n, _)| n == name) {
+                assert_eq!(value, theirs, "{name}");
                 both += 1;
+            } else {
+                // A tool that read one name before and another now is given both.
+                assert!(!sandbox.iter().any(|(_, v)| v == value), "{name} is the other name of a folder the sandbox gives");
             }
         }
         assert!(both >= 10, "{both}");

@@ -25,7 +25,7 @@
 use crate::agents::text_message;
 use crate::core::{Core, RpcResult, blocking, vcs_err};
 use crate::merges::{self, Ran};
-use mlc_agent::{AgentCommand, AgentCtx, BroughtIn, Landed, Landing, LandingPlan};
+use mlc_agent::{AgentCtx, BroughtIn, Landed, Landing, LandingPlan};
 use mlc_protocol::*;
 use mlc_vcs::MAIN_BRANCH;
 use std::sync::Arc;
@@ -315,6 +315,7 @@ pub(crate) async fn land(core: &Arc<Core>, ctx: &AgentCtx, into: &str) -> RpcRes
     })
     .await?;
     let undo = undo_command(core, ctx.category, &change.id)?;
+    let export = format!("mlc vcs export {}", shell_word(&core.category(ctx.category)?.name));
     if before != head {
         core.publish(Event::Committed { category: ctx.category, changeset: change.clone() });
         for merge in landed.replaced {
@@ -322,11 +323,11 @@ pub(crate) async fn land(core: &Arc<Core>, ctx: &AgentCtx, into: &str) -> RpcRes
         }
         let gone_text = if gone.is_empty() { String::new() } else { format!(", {} removed", gone.len()) };
         let list = if came.is_empty() { String::new() } else { format!(" ({})", named(&came)) };
-        say(core, ctx.category, ctx.room, &format!("`{}` is on `{into}` now: {} changed{list}{gone_text}. Undo: `{undo}`", ctx.branch, files(came.len())));
+        say(core, ctx.category, ctx.room, &format!("`{}` is on `{into}` now: {} changed{list}{gone_text}. Your project folder is as it was: `{export}` puts `{into}` into its git repository when you want it there. Undo: `{undo}`", ctx.branch, files(came.len())));
         merges::arrived(core, ctx.category, &ctx.branch, into, before, head).await;
         tracing::info!("agent {} landed {} on {into} ({})", ctx.agent, ctx.branch, head.short());
     }
-    Ok(Landed::Done { change, undo })
+    Ok(Landed::Done { change, undo, export })
 }
 
 /// The owner's command that takes `change` off `main`.
@@ -457,15 +458,9 @@ fn hand_over(core: &Arc<Core>, info: &AgentInfo, text: &str) -> RpcResult<()> {
     Ok(())
 }
 
-/// Words of the system in the agent's room, which it hears now. One that is offline reads them when it comes back, and
-/// so does everybody while no turn may start (`crate::quiesce`).
-fn tell(core: &Arc<Core>, info: &AgentInfo, text: &str) {
-    let msg = text_message(info.category, info.room, Author::System, text);
-    core.publish(Event::MessageCreated(msg.clone()));
-    if let Some(rt) = core.agent_rt(info.id).filter(|rt| rt.handle.is_alive() && !crate::quiesce::is_quiesced(core)) {
-        rt.handle.send(AgentCommand::UserMessage { text: text.to_string(), author: Author::System, message: Some(msg.id) });
-    }
-}
+/// Words of the system in the agent's room, which it hears now. One that cannot take them (it is offline, its workflow has
+/// it wait, or no turn may start) hears them when it goes on.
+fn tell(core: &Core, info: &AgentInfo, text: &str) { crate::plans::tell_agent(core, info, text, text); }
 
 // ───────────────────────────── the quiet line ─────────────────────────────
 

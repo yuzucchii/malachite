@@ -682,6 +682,25 @@ world_test!(a_pause_cuts_every_turn_and_resume_goes_on, hangs, |w| {
     w.all_done().await;
 });
 
+// The owner merges something into the branch of an agent that stands still: it is told when it goes on, not now.
+world_test!(a_merge_into_a_paused_agents_branch_does_not_wake_it, hangs, |w| {
+    w.hangs().await;
+    w.act(WorkflowAction::Pause).await.unwrap();
+    w.stands().await;
+    let a = w.worker("a").await.unwrap();
+    std::fs::write(w.boss.workdir.join("extra.txt"), "more\n").unwrap();
+    w.call(Request::InvokeTool { agent: w.boss.id, name: "commit".into(), input: json!({"message": "more"}) }).await;
+    w.call(Request::Merge { category: w.cat, branch: w.boss.branch.clone(), into: Some(a.branch.clone()) }).await;
+    let told = |m: &Message| m.author == Author::System && m.text().contains("was merged into your branch");
+    assert_eq!(w.history(a.room).await.iter().filter(|m| told(m)).count(), 1, "{}", w.dump().await);
+    w.stands().await;
+    w.team.open("go");
+    w.act(WorkflowAction::Resume).await.unwrap();
+    w.ends(WorkflowState::Done).await;
+    let asks = w.team.asks.lock().unwrap();
+    assert!(asks.iter().any(|x| x.who == "a" && x.said.contains("was merged into your branch")), "{asks:#?}");
+});
+
 // What is changed while it stands still (from a terminal, say) reaches every client at once.
 world_test!(a_change_during_a_pause_is_announced, hangs, |w| {
     w.hangs().await;
