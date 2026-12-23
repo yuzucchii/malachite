@@ -1,13 +1,11 @@
 # The skills shelf: a per-agent shelf that looks like Malachite
 
-Status: **built** as `crates/mlc-ui-kit/src/shelf/` (it replaced the wooden bookcase of the first design, which the owner
-rejected) and rendered offscreen by the harness in `docs/specs/skills-shelf-proto/` (`cargo run --release`, PNGs in `png/`).
-The skills feature itself is `docs/specs/skills.md` (panel: section 15.2). Everything marked PROVEN was rendered with
-`HeadlessAppContext` (Metal, no screen capture) and looked at; UNVERIFIED was not.
+**Built and in use:** `crates/mlc-ui-kit/src/shelf/`, the default look of the Skills panel (`docs/specs/skills.md` §15.2).
 
-The owner's brief: consistent with the app (green accent, a bit of line art, modern, rounded corners), skeuomorphic only
-20 to 30 percent, the shelf idea readable but not "a wooden furniture render", and then, simpler: they are just books,
-state is mostly the book's colour, no object per state.
+**Missing:** §8.
+
+It looks like the rest of the app: books stand on a slim shelf, and the state of a skill is mostly the colour of its book. The pictures in
+`docs/specs/skills-shelf-proto/png/` were drawn offscreen with the program in that folder. PROVEN means: drawn there and looked at.
 
 ## 1. The look
 
@@ -24,7 +22,7 @@ skills, rows), `empty.png`.
 * **A book** is a slim, tall rounded tile (32 to 38 px wide, 112 to 127 px tall, from the name's hash, so a row reads as
   books and not as a table), top corners `radius(7)`, bottom corners 2. It carries **one glyph** at the head (Phosphor line
   icon) and the title.
-* **State is the colour. That is nearly all there is** (the owner's list, nothing added):
+* **State is the colour:**
 
 | Protocol (`SkillState` x `SkillRisk`) | Book | Cue besides colour |
 |---|---|---|
@@ -70,7 +68,7 @@ skills, rows), `empty.png`.
   commands and sources. Icons: Phosphor Regular (`mlc_ui_theme::icons`; book-open `e0e6` and note-pencil `e34c` are used by
   code point, the others exist as constants).
 * Both appearances come from `cx.theme()` every frame (light and dark, zoom, high contrast, corner style); no wood, no paper.
-  **Note for the owner**: the light theme's `accent` is blue (`0x4d6bfe`), the dark theme's is green. "Loaded" uses `success`, which
+  The light theme's `accent` is blue (`0x4d6bfe`), the dark theme's is green. "Loaded" uses `success`, which
   is green in both, so a loaded book is green in both themes; focus rings and primary buttons follow `accent` like the rest of the
   app (blue in light).
 * All colour maths is in `palette.rs` (`mix`, `tone_of`, `colors`): pure, unit-tested for title contrast (4.5:1 text, 3:1 glyph)
@@ -121,23 +119,20 @@ The ledge (`shelf/shelf.rs::ledge`): a `div` with `rounded(radius(5))`, `border_
 | `shelf.rs` | `Shelf` entity: `layout()` (pure, cached per width), ledge rows in a `uniform_list` (narrow: one scrolling row), hover, keyboard, animation tick, accessibility nodes, the measuring canvas |
 | `detail.rs` | `card_overlay`, `install_popover` (kit `Button`, `Chip`, `RiskBadge`, `CopyButton`, `IconButton`) |
 
-The public API did not change (`Shelf::new(cx, views, dark)`, `set_skills`, `ShelfEvent::{Approve, Deny, Load, Override,
-Install}`, `SkillView`, `Finding`, `ShelfState`, `ShelfRisk`, the public fields the panel uses); `Shelf::new`'s `dark`
-argument is now ignored (the theme is read each frame). Deleted: the procedural textures (wood, leather, cloth, paper), the
-rotating `Pen`, the cornice, plinth, plank, wax seal, chain, brass and paper drawing, about 1,700 lines.
+The API: `Shelf::new(cx, views, dark)` (`dark` is ignored, the theme is read each frame), `set_skills`, `ShelfEvent::{Approve, Deny, Load,
+Override, Install}`, `SkillView`, `Finding`, `ShelfState`, `ShelfRisk`.
 
-**Mapping to the protocol** (`docs/specs/skills.md` 15.2; the mapping is `shelf_view_of` in `mlc-ui-app/src/app/skills.rs`, unchanged):
+**Mapping to the protocol** (`docs/specs/skills.md` 15.2; the mapping is `shelf_view_of` in `mlc-ui-app/src/app/skills.rs`):
 `SkillState` maps 1:1 to `ShelfState`, `SkillRisk` 1:1 to `ShelfRisk`, `SkillFinding.why` to `Finding.text`, the command list
 to `/skill:command` strings. Section 15.2 wants **Remove** for every state but Loaded and **Inspect** for Blocked; the shelf
 view does not draw them (the card has no such events). They stay in the panel's List, Grid and Cards views, which remain a
-click away (`Shelf` is the panel's default look, not the only one); adding `ShelfEvent::Remove` and `Inspect` buttons to the
-card is a small additive change when the panel owner wants it.
+click away (`Shelf` is the panel's default look, not the only one).
 
 ## 5. Behaviour and accessibility
 
 * One tab stop (`SkillShelf` key context), roving focus: Left and Right, Home and End (the "+" tile is the last stop), Up and
   Down between rows keeping the column, Enter or Space opens the card or the popover, Escape closes the card, then the popover.
-  PROVEN with dispatched keystrokes (`tests/shelf.rs`, and `cargo run --release -- keys`). While the popover's real input is up,
+  PROVEN with sent keystrokes (`tests/shelf.rs`). While the popover's real input is up,
   its keys are the input's.
 * Roles: shelf `List` "Skills shelf"; book `ListItem` labelled "name, state words, risk word" with position and set size; "+"
   `Button` "Add a skill"; card and popover `Dialog`; segments `RadioGroup` and `RadioButton`. Colour is never the only carrier
@@ -151,23 +146,20 @@ card is a small additive change when the panel owner wants it.
 * `crates/mlc-ui-kit/tests/shelf.rs` (headless gpui): keyboard walk, escape order, red books last, event emission, button
   rules and the plain wording, popover and install event, reduced motion reaches its targets on the first frame, and a smoke
   render of every state x risk in both themes at 900, 420 and 320 px with card and popover open.
-* `mlc-ui-app` Skills panel tests (5) still pass against the new shelf.
-* The harness is the visual test: `cd docs/specs/skills-shelf-proto && CARGO_TARGET_DIR=/Users/yuzu/malachite.nosync/target cargo run --release`
-  (scenes: `dark light hover card card_light popover narrow empty compare keys many bench`; PNGs in `out/`, the kept ones at
-  1x in `png/`). The harness is its own cargo workspace with absolute paths into this checkout and is not part of the build.
+* The tests of the Skills panel in `mlc-ui-app/src/app/skills.rs`.
+* The drawing program in `docs/specs/skills-shelf-proto/` (scenes: `dark light hover card card_light popover narrow empty compare keys many bench`)
+  is its own cargo workspace, not part of the build. Its `Cargo.toml` holds absolute paths into one checkout: change them before you run it.
 
-## 7. Performance (release, Apple silicon, the swarm compiling, offscreen Metal)
+## 7. Performance (release build, Apple silicon, offscreen)
 
 Dock chrome included, 760 px wide: **200 skills, full re-layout and repaint plus capture: 4.1 ms per frame** (capture alone
 3.3 ms, so the shelf costs under 1 ms); narrow mode with all 200 books in one scrolling row: 2.6 ms. Rows are virtualised by
 `uniform_list`; a book is three elements (hit div with the visual inside, a glyph div, one canvas); the layout is cached per
 width; no frame is requested at rest. UNVERIFIED on a real window (ProMotion pacing, the dock's cached views with the tween loop).
 
-## 8. Honest gaps
+## 8. What is missing
 
-* The harness's "Skills" header (chips, Add skill, view switch) and the Agents pane are **stand-ins built from the same kit
-  components**; the real `SkillsPanel` was not instantiated offscreen (it needs the app store). Its own tests pass against the
-  restyled shelf. The real app was not opened.
+* The program that drew the pictures uses stand-ins for the panel's header and the Agents pane; the real `SkillsPanel` needs the app's store.
 * Tooltips and the tween mid-flight were not captured offscreen (a pointer-driven tooltip needs a live window); the lift is shown
   at its end value.
 * Spine titles are cut by a character-width estimate (about 0.5 em at 12 px), not measured; the longest names end in an ellipsis
@@ -176,6 +168,5 @@ width; no frame is requested at rest. UNVERIFIED on a real window (ProMotion pac
 * Narrow mode builds the elements of all books (no culling by scroll offset); measured fine at 200.
 * No Remove, Inspect or "show finding excerpt" in the card (section 4); no drag-to-remove; a loaded skill changed on disk is
   mapped to a red finding by the panel but the book itself does not turn red (`tampered` is not a shelf field).
-* The comments and a few names in `mlc-ui-app/src/app/skills.rs` still say "bookcase" and "skeuomorphic"; behaviour is unaffected.
 * The light theme's ribbon is the theme's dark amber (`0x9a6700`), correct but browner than in dark.
 * `Translucency` (see-through panes) is not specially handled: the case uses solid `background`.
