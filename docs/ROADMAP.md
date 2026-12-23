@@ -20,6 +20,7 @@ One line per piece of work, checked against the code on 2026-12-23. How a piece 
 | Providers, keys, effort; Gemini by Google sign-in and ADK | `mlc-providers`, `mlc-adk` | `specs/providers.md`, `specs/gemini.md` |
 | Signed releases and updates | `mlc-release`, `mlc-subzero` | `specs/updates.md` (lists what is missing) |
 | The desktop app: dock, chat, terminal as a widget, scrolling, layout by size | `mlc-ui-*` | `ARCHITECTURE.md` "UI crates", `specs/scroll.md` |
+| iPhone and iPad Simulator widget (macOS only) | `mlc-sim`, `mlc-ui-sim` | `ARCHITECTURE.md`, `specs/simulator.md` (lists what is missing) |
 
 ## Not built
 
@@ -27,7 +28,7 @@ One line per piece of work, checked against the code on 2026-12-23. How a piece 
 |---|---|---|
 | The depot: storage in a process of its own (F4), a file service for CI (F5) | `VCS_FINGERPRINT_PLAN.md` §3, §7 | Plan. mlcd owns the storage. |
 | Ops panel and Memory panel in the app | `specs/ops-and-memory-views.md` | Usage is in the app's Settings, memory is reached by `mlc memory` and the agents' tools. There are no panels, no table of usage events and no rates file. A "soul" is one text per agent (`mlc agent spawn --soul`), not a record with versions. |
-| iOS Simulator widget | `specs/simulator.md` | Design. `crates/mlc-sim` holds only data about devices; it is not a crate. |
+| Agents on the Simulator (`sim_*` tools), rotation, H.264, Xcode's device artwork | `specs/simulator.md` | The widget exists for a person. The daemon has no simulator service. |
 | Speech, voice rooms, a browser that agents drive | `specs/round3-plan.md` V, W, B | Plan. |
 | Changes linked to the turn that made them, a changeset browser, more of Mercurial's commands | `VCS_EXPERIENCE_SPEC.md` §5 | Plan. |
 | Linux, and more agents than one Mac can run | `LINUX.md` | Not started; the document hands the work over. |

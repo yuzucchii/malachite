@@ -145,6 +145,8 @@ pub(crate) fn register_widgets(cx: &mut App) {
     tools::register(cx);
     skills::register(cx);
     terminal::register(cx);
+    #[cfg(target_os = "macos")]
+    mlc_ui_sim::register(cx);
     let registry = cx.default_global::<WidgetRegistry>();
     for (kind, min, hidden, keywords, icon) in APP_KINDS {
         registry

@@ -26,6 +26,7 @@ members = [
     "crates/mlc-release",
     "crates/mlc-search",
     "crates/mlc-skills",
+    "crates/mlc-sim",
     # ── UI (gpui) ────────────────────────────────────────────────────
     "crates/mlc-ui-theme",
     "crates/mlc-ui-scroll",
@@ -36,6 +37,7 @@ members = [
     "crates/mlc-ui-chat",
     "crates/mlc-ui-kdl",
     "crates/mlc-ui-system",
+    "crates/mlc-ui-sim",
     "crates/mlc-ui-app",
 ]
 
@@ -76,6 +78,8 @@ mlc-ui-nav = { path = "crates/mlc-ui-nav" }
 mlc-ui-chat = { path = "crates/mlc-ui-chat" }
 mlc-ui-kdl = { path = "crates/mlc-ui-kdl" }
 mlc-ui-system = { path = "crates/mlc-ui-system" }
+mlc-sim = { path = "crates/mlc-sim" }
+mlc-ui-sim = { path = "crates/mlc-ui-sim" }
 
 # gpui from the local checkout (Metal Toolchain is not installed → runtime shaders;
 # `font-kit` is the macOS text system: without it no text is rendered)

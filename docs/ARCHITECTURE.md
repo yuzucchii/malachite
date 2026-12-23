@@ -739,7 +739,7 @@ The modules, by what they are about. Each begins with a description of itself.
   It serves the Unix socket at `paths::socket_path()` (replacing a stale socket, and refusing to start if
   another daemon answers `Hello`). One task per connection with subscription filtering.
   It has a global `broadcast<Event>` bus, and a lagging client gets `Event::Lagged`.
-* `ImportT3` (`import_t3.rs`, DECISIONS 451): T3 Code history, read only: the main conversation into an empty
+* `ImportT3` (`import_t3.rs`, DECISIONS 454): T3 Code history, read only: the main conversation into an empty
   `#general`, the rest into the forums `#t3` and `#t3-subagents` per project, signed by an offline `@t3` agent;
   ids derived from the T3 ids so a second run skips what it wrote.
 * Implements every `Request`. CreateCategory = store + `vcs import_dir(root)` into `main`
@@ -1099,7 +1099,7 @@ sub-zero; the exceptions are named. Rooms are written `project/#channel` or `pro
 | `setting <key> [value]` | Read or write a setting of mlcd. A setting that was never written has no value; the default is not shown |
 | `update status\|check\|download\|apply\|rollback\|install-local\|verify\|keys` | Releases. Checking, downloading and verifying happen in `mlc` itself, so they work when mlcd is down or too old. The feed comes from `MLC_UPDATE_FEED_DIR`, `MLC_UPDATE_URL`, then the setting `updates.url` |
 | `mcp --agent <id>` | The MCP server that Claude Code starts (`mlc_claude_code::mcp::serve_stdio`) |
-| `import t3 <statev2.sqlite> [--map FROM=TO] [--create-projects] [--only TITLE] [--dry-run]` | T3 Code history into a `#t3` forum per project (DECISIONS 451) |
+| `import t3 <statev2.sqlite> [--map FROM=TO] [--create-projects] [--only TITLE] [--dry-run]` | T3 Code history into a `#t3` forum per project (DECISIONS 454) |
 
 When mlcd does not fit this build, every command says so in one line on stderr. `mlc --version` and `mlc --build-info` answer
 before anything is read or connected.
@@ -1366,6 +1366,22 @@ unit-tested there.
   merging a new default into a custom Rust UI is not built.
 * Shipped widgets are managed defaults (`mlc-daemon::defaults`): release assets under `assets/defaults` are the
   `upstream` branch and are merged into `main`; a conflict waits as a pending merge and the widgets keep running.
+
+### mlc-sim and mlc-ui-sim — the Simulator widget (macOS only; docs/specs/simulator.md)
+On any other system both crates are empty, have no dependencies and are not in the app's dependency graph.
+
+`mlc-sim` is headless and depends on `mlc-protocol` only. `Session` runs a thread with its own tokio runtime: the UI sends
+`Command`s and watches two channels, the `State` and the newest `Frame`. `simctl` lists, boots and shuts down devices. For
+the watched device it starts one `idb_companion` on a private Unix socket (tagged for sub-zero, its own process group,
+ended when the watch ends) and speaks gRPC to it with hand-written messages (`proto/idb.proto`, MIT): `describe`,
+`video_stream` (MINICAP: one JPEG per changed picture) and `hid`. A finger that is down keeps one `hid` call open, so the
+device sees it move. The companion here (1.7.8) refuses the text event, so text is typed as key strokes from a table for the
+device's keyboard layout (`keys.rs`). `examples/drive.rs` drives a simulator of your own without the app.
+
+`mlc-ui-sim` is the widget `simulator`. It owns one session, so a hidden widget (dropped by the dock) costs nothing and
+devices stay booted. The wheel is a finger too (`geometry.rs`): down only after 12 points, lifted after it was still.
+
+Until the daemon has a simulator service, `mlc-ui-sim` uses `mlc-sim` directly and agents do not see the widget.
 
 ### UI crates (GPUI, `gpui/` local checkout)
 GPUI 0.3 API notes: the entry point is `gpui_platform::application().run(|cx: &mut App| …)`.
@@ -1700,7 +1716,7 @@ The crates and what is in them:
     registered with sub-zero (Unbounded, one owner per shell; not on Windows). Closing the tab, "New session", removing the project
     and quitting close the pseudoconsole and release the owner; a hidden tab goes on (`keep_alive`). A missing or blocked folder is
     said, and no shell starts elsewhere. It is a person's terminal, so `mlc-policy` does not apply. On Windows our Bash reads
-    `bashrc.sh`, which says in the window title where the shell is and whether it runs something (DECISIONS 457–460).
+    `bashrc.sh`, which says in the window title where the shell is and whether it runs something (DECISIONS 460–463).
   * App kinds: `files` (explorer over `ListFiles` / `ReadFile` / `Outline` and a quiet `Grep`, `main` or a branch;
     "Open in terminal", copy contents up to 8 MiB), `terminal`, `skills` (an agent's shelf, drawn by `mlc_ui_kit::shelf`),
     `orchestration` (delegates only through the delivery queue), `approvals` and `outbox` (cross-project inboxes). Default layout

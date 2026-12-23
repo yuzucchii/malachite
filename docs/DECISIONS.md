@@ -2063,10 +2063,16 @@ Taken while the parts were put together:
 450. **`mlc send` says when somebody else got the message** (2026-12-23; found while trying out the guide). "Send your notes to
      @ann", written to ben, goes to ann alone (85, 86), and `send --wait` waited ten minutes for ben. It now names who has it,
      who lives in the room and does not, and how to change that. It waits only when one who has it lives in the room.
+451. **The Simulator is macOS only and not installed elsewhere** (owner, 2026-12-23). Both crates are empty on other systems
+     and every dependency on them is declared for macOS only; hiding the widget would still have built and shipped it.
+452. **The first version of the widget talks to the simulator itself, without the daemon** (2026-12-23; the owner put time
+     first). `mlc-sim` is headless, so the daemon can take it over; until then agents have no `sim_*` tools.
+453. **The wheel is a finger, not a swipe** (2026-12-23, from the owner's first try). Short swipes are flicks, and one of two
+     points is a tap: scrolling coasted and pressed things. It goes down after 12 points and lifts after 100 ms of rest.
 
 ### T3 Code history (branch feat/import-t3, 2026-12-23)
 
-451. **T3 Code history comes in as a `#t3` forum per project** (`Request::ImportT3`, `mlc import t3`, capability
+454. **T3 Code history comes in as a `#t3` forum per project** (`Request::ImportT3`, `mlc import t3`, capability
      `import.t3`, `mlc_protocol::history`, `mlc-daemon/src/import_t3.rs`). The T3 database is only read. A T3 project
      goes to the project with the same root (after `--map FROM=TO`, for T3 on Windows and mlcd on Linux), or with
      `--create-projects` to a new one when the directory exists; otherwise it is reported as skipped. Each live T3
@@ -2084,52 +2090,52 @@ Taken while the parts were put together:
 
 ### Builds for three platforms, and the app on Windows (2026-12-23)
 
-452. **One script builds every platform** (`script/build.sh`, BUILDING.md): Linux and Windows in Docker, macOS on a Mac. No CI yet. The compiled
+455. **One script builds every platform** (`script/build.sh`, BUILDING.md): Linux and Windows in Docker, macOS on a Mac. No CI yet. The compiled
      Direct3D shaders are in the repository with the hash of their source, because only Windows can make them.
-453. **On Windows the app is only a client.** It starts no daemon, no supervisor and no agents; it reaches `mlcd` in the container `malachite`. The
+456. **On Windows the app is only a client.** It starts no daemon, no supervisor and no agents; it reaches `mlcd` in the container `malachite`. The
      container is the only isolation of its agents, so the rule of LINUX.md §1 is still open for a daemon that runs directly on Linux.
-454. **Shortcuts off the Mac** use Ctrl where macOS uses Command. The dock's own ones add Shift or Alt where the terminal or a text field needs the
+457. **Shortcuts off the Mac** use Ctrl where macOS uses Command. The dock's own ones add Shift or Alt where the terminal or a text field needs the
      plain one.
-455. **The mock provider is hidden** from the lists of a real daemon. Agents that already use it keep it.
-456. **Numbered code and diffs of tool calls do not wrap; they scroll sideways.** Each column is then one text instead of several elements per line
+458. **The mock provider is hidden** from the lists of a real daemon. Agents that already use it keep it.
+459. **Numbered code and diffs of tool calls do not wrap; they scroll sideways.** Each column is then one text instead of several elements per line
      (perf.md §4).
 
 ### A real terminal, and the look of the app (2026-12-23)
 
-457. **The terminal is a real one.** Each project has a live shell on a pseudoconsole (ConPTY on Windows, a pty elsewhere) instead of one
+460. **The terminal is a real one.** Each project has a live shell on a pseudoconsole (ConPTY on Windows, a pty elsewhere) instead of one
      `$SHELL -lc` per line, so colours, Tab, editors, pagers and other agents work. The emulation is `alacritty_terminal` (Apache-2.0); the drawing,
      the keys and the colours are ours. A program can neither read nor write the clipboard (OSC 52 is off), a paste cannot end itself, and only http(s)
      links open, with Ctrl and a click.
-458. **A shell starts when its project is shown** in a terminal, after a quarter of a second, and only in the project's folder or the one it was in.
+461. **A shell starts when its project is shown** in a terminal, after a quarter of a second, and only in the project's folder or the one it was in.
      This replaces the part of 177 that the app touches the folder only for a command. A shell in which nothing was ever typed ends when another
      project is shown. Nothing of what was typed or printed is saved, only the folder.
-459. **The keys of a shell are the shell's.** With the focus in it, Ctrl+A, C, K, N, T, W and `\` and Alt+Left and Right go to the shell and not to the
+462. **The keys of a shell are the shell's.** With the focus in it, Ctrl+A, C, K, N, T, W and `\` and Alt+Left and Right go to the shell and not to the
      app. Escape too, so it no longer leaves the terminal; Ctrl+` does. Ctrl+C copies when something is selected.
-460. **On Windows the terminal runs on the computer, not in mlcd's container**, in the Bash of Git, else PowerShell. Docker is asked for the
+463. **On Windows the terminal runs on the computer, not in mlcd's container**, in the Bash of Git, else PowerShell. Docker is asked for the
      container's bind mounts to turn a project's path into one of the computer. Sub-zero does not see these shells: its pids are the container's.
-461. **Blue is the only colour of the brand**, with warm greys for everything else. Selection and focus are grey; a state (running, failed, waiting)
+464. **Blue is the only colour of the brand**, with warm greys for everything else. Selection and focus are grey; a state (running, failed, waiting)
      keeps its colour. The accent, light or dark, and the width of the text of a conversation can be chosen in Settings → Appearance.
-462. **A list of choices is drawn over the page**, never in it, by one component (`mlc-ui-kit`, `dropdown`), so opening one moves nothing.
-463. **Search groups what it finds** by projects, coordinators and conversations, and a coordinator is shown by its project's name: every project has
+465. **A list of choices is drawn over the page**, never in it, by one component (`mlc-ui-kit`, `dropdown`), so opening one moves nothing.
+466. **Search groups what it finds** by projects, coordinators and conversations, and a coordinator is shown by its project's name: every project has
      one called the same.
 
 ### Prompts, safety and limits of the daemon (2026-12-23)
 
-464. **What differs between agents comes last in the prompt.** Name, branch, mode, workspace and abilities stand under "This agent", after
+467. **What differs between agents comes last in the prompt.** Name, branch, mode, workspace and abilities stand under "This agent", after
      everything the agents of a preset share, so providers can cache the shared part.
-465. **A summary is made from the whole older conversation.** It was cut to 30 KB first. Now the limit follows the model's window, the middle is
+468. **A summary is made from the whole older conversation.** It was cut to 30 KB first. Now the limit follows the model's window, the middle is
      what goes, and a refusal for length is retried once with a quarter.
-466. **One rule says which environment variables are secrets**: `mlc_protocol::keys::is_credential_env`, for commands, Claude Code and ADK.
+469. **One rule says which environment variables are secrets**: `mlc_protocol::keys::is_credential_env`, for commands, Claude Code and ADK.
      `DATABASE_URL` is not one of them, because projects need it.
-467. **Grouped short options are read like single ones.** `fd -Hx rm` and `sort -uo FILE` passed as read-only.
-468. **A dropped command ends with its process group**, also when its turn or install step is cancelled.
-469. **An agent whose task panics reads as failed**, and the panic is in `mlcd.log`. Turning it on starts it anew.
-470. **`mlcd.log` holds 32 MiB**, with one older file, `mlcd.log.1`.
-471. **A provider that is silent for 10 minutes is given up on**, also before its first header.
-472. **The page shortcuts of Settings follow the order of the list.** They kept the numbers of an older order.
-473. **The app on Windows starts its container** when nothing answers, once per run of the app. It never creates one.
-474. **Whether an agent rests is asked again right before its builds are deleted or compressed.** One that worked again meanwhile lost its build.
-475. **A run of a command starts, for its files, by the clock that stamps files** (`learn::file_now_ms`). On Linux that clock is up to 10 ms
+470. **Grouped short options are read like single ones.** `fd -Hx rm` and `sort -uo FILE` passed as read-only.
+471. **A dropped command ends with its process group**, also when its turn or install step is cancelled.
+472. **An agent whose task panics reads as failed**, and the panic is in `mlcd.log`. Turning it on starts it anew.
+473. **`mlcd.log` holds 32 MiB**, with one older file, `mlcd.log.1`.
+474. **A provider that is silent for 10 minutes is given up on**, also before its first header.
+475. **The page shortcuts of Settings follow the order of the list.** They kept the numbers of an older order.
+476. **The app on Windows starts its container** when nothing answers, once per run of the app. It never creates one.
+477. **Whether an agent rests is asked again right before its builds are deleted or compressed.** One that worked again meanwhile lost its build.
+478. **A run of a command starts, for its files, by the clock that stamps files** (`learn::file_now_ms`). On Linux that clock is up to 10 ms
      behind, so what a command made was often taken for the owner's, and the build was kept.
-476. **`run_code` tells Python to write no `__pycache__`**, which showed up as a change of the project.
-477. **Tests that need the shells, the sandbox or the `sed` of macOS say so** and check the rest on Linux.
+479. **`run_code` tells Python to write no `__pycache__`**, which showed up as a change of the project.
+480. **Tests that need the shells, the sandbox or the `sed` of macOS say so** and check the rest on Linux.

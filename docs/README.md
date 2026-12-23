@@ -18,7 +18,7 @@ they stay when a text changes.
 | Document | What it is |
 |---|---|
 | [specs/widgets.md](specs/widgets.md) | What a widget can do today, how one is written, tested and installed (KDL or Rust), and what is missing |
-| [specs/simulator.md](specs/simulator.md) | The widget for the iOS Simulator: planned; only the numbers of the devices exist |
+| [specs/simulator.md](specs/simulator.md) | The widget for the iOS Simulator: a first version is built; the rest of the design is not |
 | [../crates/mlc-sim/data/README.md](../crates/mlc-sim/data/README.md) | Those numbers: where they come from and how they are made again |
 | [specs/agentic-ui.md](specs/agentic-ui.md) | Agents in rooms: spawning, mentions, schedules, files between agents, the category "Malachite" |
 | [specs/skills-shelf.md](specs/skills-shelf.md) | How the shelf of skills looks and is drawn ([pictures and drawing program](specs/skills-shelf-proto/)) |
