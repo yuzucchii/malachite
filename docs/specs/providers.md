@@ -1,24 +1,34 @@
 # Providers, keys, effort, guardrails and cheaper context
 
-Status: **implemented** (December 2026, branch `feat/providers`). This text was brought in line with the code after the
-build: every place where the implementation differs from the first draft says so ("Implemented as", "Differs"), and §16
-lists them together. It stays **normative**: where code and this text disagree, the text is the intent and the code is
-fixed (or the text is changed deliberately, with the reason). Every test in the suite runs against local fake servers;
-none calls a real provider. Read the whole document before touching code; CLAUDE.md and docs/ARCHITECTURE.md still
-apply.
+**Built and in use:** everything here. Paragraphs marked **Limit** say what is missing; §16 lists them together.
+
+**Planned, no code yet:** nothing in this document.
+
+The code cites the section numbers. All tests use local fake servers. None calls a real provider, so the wire formats follow the
+providers' documentation.
+
+```sh
+mlc keys ls                                # keys per provider; a value is never shown
+mlc providers ls
+mlc providers show google-cloud
+mlc models custom:mock --detail
+mlc agent set @wid --effort default
+```
+
+`mlc keys set <provider> -` reads a key from standard input.
 
 ## 0. What this is
 
-Malachite talks to many more models than before and gives the person running it control over how each agent runs:
+Malachite talks to many models and lets the person choose how each agent runs:
 
 * every provider OpenRouter lists (135) plus OpenRouter itself, with an API key per provider (several named keys
   per provider, one active, an agent can pin one) and web search (Brave Search, Firecrawl);
 * effort levels and thinking on/off that depend on the model, and a fast mode;
-* three guardrail presets (Basic, Moderate, High) chosen from the model, with a much smaller and faster context
-  injection, and compaction that never loses the conversation;
+* three guardrail presets (Basic, Moderate, High) chosen from the model, a small context, and compaction that never loses the
+  conversation;
 * agents that spawn agents, and a way to fire an underperforming one.
 
-## 1. Decisions (owner, December 2026)
+## 1. Decisions of the owner
 
 1. **Gateway plus direct providers, no magic between them.** `ProviderId::OpenRouter` reaches every model OpenRouter
    lists with one key. `ProviderId::Hosted(slug)` reaches one provider's own API with that provider's key. A model
@@ -26,8 +36,7 @@ Malachite talks to many more models than before and gives the person running it 
    ids differ). Providers without a direct API Malachite knows are reached through OpenRouter only.
 2. **Anthropic is allowed everywhere.** The `claude` CLI stays the default way to run Claude (subscription, effort
    low..max). Claude models are also available through OpenRouter and through a direct Anthropic API key
-   (`hosted:anthropic`, Messages API). This replaces the older "Anthropic only through the CLI" rule of CLAUDE.md
-   (DECISIONS 203). Never read, copy or reuse Claude subscription OAuth tokens; never pass
+   (`hosted:anthropic`, Messages API). Never read, copy or reuse Claude subscription OAuth tokens; never pass
    `--dangerously-skip-permissions`.
 3. **Several named keys per provider**, one active; an agent may pin a slot (`AgentTuning::key`).
 4. **Keys from the shell.** `mlcd` is started by a LaunchAgent and does not see `~/.zshrc`. Malachite reads literal
@@ -36,10 +45,7 @@ Malachite talks to many more models than before and gives the person running it 
 5. **Spawning is on for every agent, with limits**: depth 2, 6 live children per agent, 24 live spawned agents per
    project. Children inherit the parent's model and effort unless the parent picks others. All limits are settings
    (§8).
-6. **Live proof** was planned with the owner's own keys, read by the product's own code (one OpenRouter call on a free
-   model, a few Firecrawl calls). That is a manual check, not part of the code or the tests: the suite uses local
-   fake servers only, so the wire shapes follow each provider's documentation and have not been confirmed against the
-   real services by any test.
+6. **No test uses the owner's keys** or calls a real provider.
 7. **Marks** (logos) per provider: a Phosphor logo glyph when Phosphor has one; else an SVG vendored from
    `https://artificialanalysis.ai/img/logos/<name>.svg` (56 are vendored); else a generic monogram badge. xAI uses
    Phosphor's `x-logo` (U+E4BC): never a lightning bolt.
@@ -53,7 +59,7 @@ Malachite talks to many more models than before and gives the person running it 
 
 ## 2. Provider ids
 
-`mlc_protocol::ProviderId` gains `OpenRouter` and `Hosted(String)` (the catalog slug). Display: `openrouter`,
+`mlc_protocol::ProviderId` has among others `OpenRouter` and `Hosted(String)` (the catalog slug). Display: `openrouter`,
 `hosted:<slug>`. `FromStr` also takes `or` for OpenRouter and a catalog slug, alias or name that is not a built-in name (`groq`,
 `z.ai`, `together`); `xai` and `x-ai` are `ProviderId::Xai` (the existing xAI backend; `x-ai` is OpenRouter's prefix
 for its models, so a catalog row can never shadow it: `hosted:xai` parses to `Xai` too), `openai` stays the ChatGPT
@@ -105,7 +111,7 @@ say why in `notes`. `logo` is the stem of a vendored logo (§13).
 `mlc_protocol::providers::catalog()` merges the files once; the test `the_embedded_catalog_is_consistent` fails when a
 row is malformed, a slug is unknown or a base URL is not https.
 
-**What research found.** Of the 135 OpenRouter providers 118 are `chat`, 13 `media`, 1 `embedding` and 3 `other`. 86
+Of the 135 OpenRouter providers 118 are `chat`, 13 `media`, 1 `embedding` and 3 `other`. 86
 have a `direct` row (85 `open_ai_chat`, one `anthropic_messages`: Anthropic itself). The other 49 have none: 17 are
 not chat providers, and 32 chat providers have no first-party API that could be confirmed or one that needs more than
 a key, so they are reached through OpenRouter only. Only `chat` rows get a backend. A row's API root can be replaced by the setting `providers.<slug>.base_url` (`SetProviderConfig`): the
@@ -137,8 +143,7 @@ byte, within 45 s). The backend (`GeminiChat`):
   with 400.
 * image models (`*-image`): no tools (tool calls and results in the history become text), no `thinkingConfig`,
   `responseModalities: ["TEXT", "IMAGE"]`. `inlineData` images in the answer become `ChatEvent::Media` through the
-  checks of `media_out.rs` (size, real type); audio likewise. Images sent TO a model were not supported here
-  (DECISIONS 225); round 3 added `Content::Media`, sent as `inlineData` (docs/specs/capabilities.md §5).
+  checks of `media_out.rs` (size, real type); audio likewise. Images sent to a model go as `inlineData` (docs/specs/capabilities.md §5).
 * errors: 400 with `API_KEY_INVALID` and 401 are a rejected key; 403 is "the key works but may not use this"; 404 names
   the model as not available to this key; 429 is a rate limit (with `Retry-After` or Google's `RetryInfo`); a prompt
   that is too long is a context overflow; a blocked prompt or a safety stop says so. Project numbers in Google's
@@ -150,7 +155,7 @@ byte, within 45 s). The backend (`GeminiChat`):
 per million tokens, vendor, intelligence, fast mode, open weights.
 
 * **OpenRouter models**: `crates/mlc-providers/data/openrouter-models.json` (generated by `script/gen-catalog.py`,
-  477 models) is the snapshot in the binary; `mlc_providers::catalog::Catalog` parses it. The daemon keeps a fresher
+  487 models) is the snapshot in the binary; `mlc_providers::catalog::Catalog` parses it. The daemon keeps a fresher
   copy at `<data dir>/catalog/openrouter-models.json`, read at start, refreshed 30 s after start when the catalog in
   use is older than 20 h, then about every 24 h (23 to 25), and on `RefreshCatalog`. Only the model list is fetched (`GET
   openrouter.ai/api/v1/models`, anonymous: `User-Agent: malachite/<version>` and nothing else; `catalog.refresh =
@@ -164,12 +169,8 @@ per million tokens, vendor, intelligence, fast mode, open weights.
 * **Claude Code**: `ClaudeCodeBackend::model_list()` carries its own caps for `opus`, `sonnet`, `haiku` and `fable`:
   efforts low, medium, high, xhigh, max; thinking can be switched off only on full model ids that accept it, not on
   the aliases; fast mode only for Opus 5 and 5.5 (and the `opus` alias), see §5.
-* `ModelCaps::intelligence` comes from `mlc_providers::intelligence` (§7.3). **Differs:** only the model lists of
-  direct providers and of the Anthropic API fill it in. OpenRouter, ChatGPT, xAI and Claude Code models carry
-  `None`; the daemon looks the intelligence up itself when it resolves a preset (`guardrails.rs`). The agent dialogs
-  read `caps.intelligence` for their "default for this model" hint, so for an OpenRouter model they say "model
-  intelligence unknown" (Moderate) even where the daemon will run Basic. Known gap; the fix is to fill `caps` in the
-  daemon's model list.
+* `ModelCaps::intelligence` comes from `mlc_providers::intelligence` (§7.3). mlcd fills it into every model list that does not carry one
+  (`fill_intelligence` in `crates/mlc-daemon/src/backends.rs`), so pickers, dialogs and the choice of a preset use the same number.
 
 ## 5. Effort, thinking and fast mode
 
@@ -185,7 +186,7 @@ Wire spelling, as implemented:
 
 * OpenRouter: `reasoning: {"effort": level}`; `{"enabled": false}` for an explicit "none" on a model that is on by
   default; `{"enabled": true}` for "on" on a model that is off by default; nothing when the model's own default is
-  wanted or it cannot reason. **Differs:** `exclude` is not sent.
+  wanted or it cannot reason. `exclude` is not sent.
 * ChatGPT sign-in (Responses API): `reasoning: {effort, summary: "auto"}` from the model's own levels (the Codex model
   table, not OpenRouter's), `{"effort": "none"}` when off.
 * xAI: `reasoning_effort` only for models whose caps list levels (grok-4 style models reject the field). Custom
@@ -295,10 +296,9 @@ work (the owner's newest message first, understand the goal, look first, plan an
 evidence, fetch what is missing, claim only what a check showed, report and stop), habits (small outputs, long commands
 and servers, no polling for outside events, harness tools before scripts, never look for keys or dig in the harness's
 data, images, downloads in `$TMPDIR`, refusals, scope) and how to talk to people (the owner's language only, one short
-report: outcome, evidence, next step; corrections). The rules come from the failures in the owner's transcripts
-(DECISIONS 236). **The last step of a turn is the report**: four steps before the step cap the last tool result says so,
+report: outcome, evidence, next step; corrections). **The last step of a turn is the report**: four steps before the step cap the last tool result says so,
 before the last step it says that the next answer ends the turn and its tool calls will not run, and they do not
-(`chat.rs` `step_notice`); before, six of sixteen long turns ended at the cap with no word to the owner.
+(`chat.rs` `step_notice`).
 Claude Code agents get a short variant (`method_external`): their CLI has its own way of working.
 
 * **Basic**: the agent is free. A lean system prompt (identity, the working method, workspace, the facts the harness
@@ -320,12 +320,12 @@ Claude Code agents get a short variant (`method_external`): their CLI has its ow
   steps (the others: 64) and has at most 256 (the others: 512); tool results cut to
   `tool_result_chars` (3,000), head and tail kept. And the cheapest context: a tiny cached prefix, no repository map up
   front (the agent asks for it with `repo_map` and `outline`), at most 24 raw messages of history plus the rolling
-  summary. **Differs:** committing a unit of work and the final summary are prompt rules (rules 6 and 9), not checks
-  the guard enforces; the harness auto-commits what is left at the end of a turn, as it always did.
+  summary. Committing a unit of work and the final summary are prompt rules (6 and 9), not checks of the guard; what is left at the end of a turn is
+  committed by the harness.
 * **High**: Moderate's guardrails and prompt rules plus the harness guide: how to build widgets and the GUI (the
   widget model, the workspace and dock, the kit components, the theme, how to build and `stage_ui_build`, how to check
-  a layout offscreen), as one stable block that providers cache (7 files in `crates/mlc-agent/prompts/high/`, about 35
-  KB or 8,950 estimated tokens; its tests check that every path it names exists). It keeps `stage_ui_build` and
+  a layout offscreen), as one stable block that providers cache (8 files in `crates/mlc-agent/prompts/high/`, just under the limit
+  of 10,000 estimated tokens; its tests check that every path it names exists). It keeps `stage_ui_build` and
   `delegate`, the full step budget and the full history window; its repository map is capped at 2,000 tokens, tool
   results at 20,000 characters. For agents that build Malachite's own features.
 
@@ -333,7 +333,7 @@ Claude Code agents get a short variant (`method_external`): their CLI has its ow
 
 `mlc-agent`: `preset` (prompts, with `guide` for High), `guard` (tools, arguments, loops, budgets), `inject` (context),
 `compaction`. The daemon resolves the preset and everything else into `EffectiveTuning` once per turn
-(`AgentEnv::effective`; `tuning.rs` and `guardrails.rs`). **Differs for Claude Code agents:** they get the preset's
+(`AgentEnv::effective`; `tuning.rs` and `guardrails.rs`). **Claude Code agents** get the preset's
 prompt appended (`preset::external_prompt`, tool names with the `mcp__malachite__` prefix) and the compaction
 threshold of the policy, but not the guard: the CLI runs its own tool loop, so argument repair, loop detection,
 budgets and tool subsets do not apply, and `--disallowedTools` is still only the Chordinator's list. They are Basic by
@@ -355,8 +355,8 @@ its roughly 214 models, so most OpenRouter models are guessed.
 ## 8. Agents that spawn agents
 
 Tools `spawn_agent {task, name?, model?, effort?, guardrails?, memory?}`, `list_children`, `fire_child {agent, reason}`
-for every worker agent (also over MCP for Claude Code; the `@chordinator` does not get them). They are in the tool
-list while spawning is on (`agents.spawn.enabled`). **Differs:** an agent that is forbidden (`tuning.spawn = false`)
+for every worker agent (also over MCP for Claude Code) and for the `@chordinator`. They are in the tool
+list while spawning is on (`agents.spawn.enabled`). An agent that is forbidden (`tuning.spawn = false`)
 or already at the depth limit keeps the tools; the daemon refuses the call with a sentence that tells it to do the
 work itself. `EffectiveTuning::may_spawn` is computed but nothing in `mlc-agent` reads it yet.
 
@@ -394,7 +394,7 @@ parent as for a summary. A model only ever reads the names, sizes and paths, nev
 `spawn_agent {model: "google-vertex:gemini-3.1-flash-image", task: "a flat illustration of a pineapple cake"}`, then
 the parent uses `generated/<child>/001.png` in its npm work.
 
-### 8.1 Talking to a child again: `ask_child` (DECISIONS 263–270, 276–278)
+### 8.1 Talking to a child again: `ask_child`
 
 An image child is a conversation, not a one-shot. Tool `ask_child {agent, text, files?, save_as?, variants?, wait?,
 timeout_s?, remove_background?}` (`mlc_protocol::AskChild`, cap `children.ask.v1`) sends a live child its next
@@ -425,7 +425,9 @@ request; `spawn_agent` takes the same `files`, `save_as`, `variants`, `wait` and
   A child with an open request keeps its place under `agents.max_online`, also while it waits for a limit. What was due
   while mlcd was quiesced goes on at `Resume`. A child in error gets the next request without being started again. A
   request that can never be handed over (its message was deleted, the child's queue at a limit is full) is reported.
-* **What the child sees.** The files of this request only; with none, the last picture it made for the parent, all
+* **Limits of a provider.** When the limit resets, each request that waited is drawn on its own and its file goes to whoever asked. A request that was
+  cancelled, stopped or deleted is never drawn. When mlcd stops between two pictures, the finished one is still delivered.
+* **What the child sees.** The files of this request only, at most 8 at once; with none, the last picture it made for the parent, all
   versions of it when there were several (skills.md §11). Attach every reference that matters.
 * **Names.** Results go to `save_as` or `generated/<child>/<NNN>[-vK].<ext>` (NNN the request number). The extension
   comes from the bytes (a JPEG becomes `.jpg`). Nothing is overwritten: `<stem>-2`, `-3`; the report states the real
@@ -479,8 +481,8 @@ Goal: far fewer tokens and much faster starts, most of all for small models.
    before masking, characters of a tool result): Basic 70, 8, 6, 12,000; Moderate 50, 4, 2, 3,000; High 70, 10, 8,
    20,000. Settings `agents.compaction.enabled`, `.threshold` (10 to 95), `.model`; per-agent `tuning.compact`
    overrides. When the model returns nothing the older turns are replaced by a one-line note and nothing is persisted.
-   **Differs:** the summary is always written by the agent's own model. `agents.compaction.model` is read into the
-   policy but the chat loop cannot reach another provider's backend, so it is not used yet.
+   **Limit:** the summary is always written by the agent's own model. `agents.compaction.model` is read into the
+   policy but not used: the chat loop cannot reach another provider's backend.
 4. **Micro-compaction** (no model call, every preset): tool outputs older than `mask_after_turns` exchanges become a
    one-line stub ("... output omitted ... ask again if you need it"), call ids kept so calls and results still pair
    up; errors are only shortened. The guard cuts a tool result to `tool_result_chars` when it enters the transcript, for
@@ -499,8 +501,7 @@ Goal: far fewer tokens and much faster starts, most of all for small models.
 6. The `claude` CLI compacts itself; its threshold follows the policy (`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, or
    `DISABLE_AUTO_COMPACT=1` when compaction is off). `SummarizeAgent` on a Claude Code agent is refused with a
    `Conflict` saying the CLI compacts its own conversation.
-7. `AgentStats::saved_tokens` counts what compaction and masking kept out of requests (estimated tokens). **Differs:**
-   the UI shows it as "Tokens saved" in the inspector's Performance block, not in the composer.
+7. `AgentStats::saved_tokens` counts what compaction and masking kept out of requests (estimated tokens). The UI shows it as "Tokens saved" in the inspector's Performance block, not in the composer.
 
 ## 10. Web
 
@@ -511,7 +512,7 @@ them: `web_search` with a Brave key, a Firecrawl key or a self-hosted Firecrawl 
 setting `search.fetch` is false.
 
 `web_search`: Brave, else Firecrawl (setting `search.provider`: `brave`, `firecrawl`, `auto`); an explicit source in
-the call names one backend and never falls back. `web_fetch`: Firecrawl, else the plain fetch. **Fallback, as built:**
+the call names one backend and never falls back. `web_fetch`: Firecrawl, else the plain fetch. **Fallback:**
 only a Quota or Unauthorized answer from the first backend moves the call to the next one that is configured, once;
 every other failure is final. Credit-spending calls are never retried against the same backend. Per agent 20 calls a
 minute and per project 120 an hour (in memory; a refusal says how long to wait). Tool arguments: a query is at most 400
@@ -546,7 +547,7 @@ The `@chordinator` cannot be fired. `fire_child` is the same for the agent that 
 children. The GUI shows `AgentStats` and marks `underperforming()` agents (at least 5 turns with half failed, or at
 least 20 tool calls with half of them errors); the Fire button is on every agent row and in the inspector's Performance
 block, with a reason field and a confirmation ("Let @name go?"). Fired agents move to a "Fired" filter, where Rehire
-is. **Differs:** only the chat loop records `AgentStats`; a Claude Code agent's statistics stay at zero, so it is never
+is. **Limit:** only the chat loop records `AgentStats`; a Claude Code agent's statistics stay at zero, so it is never
 marked underperforming (it can still be fired by hand).
 
 ## 12. Surfaces
@@ -581,106 +582,32 @@ marked underperforming (it can still be fired by hand).
 `script/fetch-provider-logos.py` from `https://artificialanalysis.ai/img/logos/<name>.svg`, sanitized, embedded and listed
 in a generated `provider_logos.rs`) -> a monogram badge (first letter, hue from the slug). The claude CLI keeps the quill
 and OpenRouter a fork glyph. The fetch script is a maintainer tool: the app never downloads logos at run time.
-**Implemented as:** 56 logos are vendored (the script's index covers the 56 slugs). Two logos that are a tile with the
-mark cut out (z-ai, xiaomi) and one pure wordmark (thinking machines) were dropped: as a one-colour mask the tile is a
-solid block and the wordmark is unreadable at 28 px; those providers get the monogram (DECISIONS 214).
+56 logos are vendored. Providers without a usable one (z-ai, xiaomi, thinking machines) get the monogram.
 
-## 14. Work packages
+## 14. Where the code is
 
-How the work was divided, kept as the map of who owned which file. Every package had one role and owned the files
-listed; nothing else could be edited (rule 1 of §15). Frozen during the work: `mlc-protocol`, every `Cargo.toml`,
-`Cargo.lock`, this document. All packages are done and integrated; the places where the result differs from §1 to §13
-as first written are corrected there and listed in §16.
+| Part | Where |
+|---|---|
+| Catalog, ids, keys, tuning (contracts) | `crates/mlc-protocol/src/{providers,keys,reasoning,tuning}.rs`, `crates/mlc-protocol/data/providers/` |
+| Keys and shell files | `crates/mlc-auth/src/{keys,shellenv}.rs` |
+| Backends, model catalog, intelligence | `crates/mlc-providers/src/` |
+| The `claude` CLI | `crates/mlc-claude-code/src/backend.rs` |
+| Web search and fetch | `crates/mlc-search/src/` |
+| Prompts, guard, context, compaction | `crates/mlc-agent/src/{preset,guard,inject,compaction}.rs`, `crates/mlc-agent/prompts/` |
+| In mlcd | `crates/mlc-daemon/src/{providers,backends,catalog,tuning,guardrails,spawn,search,compaction,fire}.rs` |
+| In the app | `crates/mlc-ui-app/src/app/providers.rs`, `crates/mlc-ui-chat/src/chat/composer/picker.rs`, `crates/mlc-ui-nav/src/forms.rs`, `crates/mlc-ui-nav/src/agents/` |
 
-| id | role | owns |
-|---|---|---|
-| R1..R8 | research the providers' own APIs for a slice of the catalog (§3) | `crates/mlc-protocol/data/providers/direct/0N.json` |
-| INT1 | Artificial Analysis intelligence table and the guess | `crates/mlc-providers/data/intelligence.json`, `src/intelligence.rs` |
-| L1 | fetch, sanitize and register provider logos | `script/fetch-provider-logos.py`, `crates/mlc-ui-theme/assets/providers/`, `crates/mlc-ui-theme/src/provider_logos.rs`, the logo hook in `assets.rs` |
-| L2 | `provider_mark` and replace every hand-written provider icon match (xAI gets `x-logo`) | `crates/mlc-ui-kit/src/provider_mark.rs` (+ `lib.rs` line), the provider-mark spots in `mlc-ui-app/src/app/{status,settings}.rs`, `mlc-ui-chat/src/chat/composer.rs` + `composer/{picker,queue}.rs` (only those spots), `mlc-ui-nav/src/status.rs` |
-| P1 | OpenRouter backend | `crates/mlc-providers/src/openrouter.rs` |
-| P2 | direct providers backend | `crates/mlc-providers/src/hosted.rs` |
-| P3 | Anthropic Messages API backend | `crates/mlc-providers/src/anthropic.rs` |
-| P4 | model catalog: cache, refresh, matching, caps for direct models | `crates/mlc-providers/src/catalog.rs` |
-| P5 | OpenAI and xAI: effort, priority tier, cache keys | `crates/mlc-providers/src/{openai,compat}.rs` |
-| A1 | key slots | `crates/mlc-auth/src/keys.rs` (+ the hooks in `manager.rs`, `store.rs`) |
-| A2 | shell-file key detection | `crates/mlc-auth/src/shellenv.rs` |
-| S1 | Brave and Firecrawl clients | `crates/mlc-search/src/{brave,firecrawl}.rs` |
-| S2 | guarded fetch and HTML to text | `crates/mlc-search/src/{fetch,html}.rs` |
-| G1 | spawn tools | `crates/mlc-agent/src/tools/spawn.rs` |
-| G2 | web tools | `crates/mlc-agent/src/tools/web.rs` |
-| GR1 | preset prompts (Basic, Moderate) and assembly | `crates/mlc-agent/src/preset.rs`, `crates/mlc-agent/prompts/{basic,moderate}.md` |
-| GR2 | the High harness guide | `crates/mlc-agent/prompts/high/*.md`, `crates/mlc-agent/src/guide.rs` (new) |
-| GR3 | guard: tool subsets, argument repair, loops, budgets | `crates/mlc-agent/src/guard.rs` |
-| CTX1 | fast, small context injection | `crates/mlc-agent/src/inject.rs`, `crates/mlc-agent/src/prompt.rs` (only what injection needs) |
-| CMP1 | compaction engine | `crates/mlc-agent/src/compaction.rs` |
-| G4 | claude CLI: effort, fast mode, thinking off, auto-compact env, model caps | `crates/mlc-claude-code/src/backend.rs` |
-| N1 | key RPCs | `crates/mlc-daemon/src/providers.rs` |
-| N2 | backend registry, model lists, catalog refresh | `crates/mlc-daemon/src/{backends,catalog}.rs` |
-| N3 | effective tuning, effort clamping, per-agent tuning persistence, stats | `crates/mlc-daemon/src/tuning.rs` (+ the hooks in `manage.rs`, `agents.rs`) |
-| GR4 | default preset resolution | `crates/mlc-daemon/src/guardrails.rs` |
-| N4 | spawning, server side | `crates/mlc-daemon/src/spawn.rs` |
-| N5 | web glue | `crates/mlc-daemon/src/search.rs` |
-| N6 | compaction on request, summary persistence | `crates/mlc-daemon/src/compaction.rs` |
-| N7 | firing | `crates/mlc-daemon/src/fire.rs` |
-| C1 | `mlc keys`, `mlc providers` | `crates/mlc-cli/src/{keys,providers}.rs` |
-| C2 | `mlc agent set|fire|rehire|summarize`, `mlc models --detail` | `crates/mlc-cli/src/agentx.rs` |
-| U1 | providers, keys, firing and compaction in the UI store + the mock | `crates/mlc-ui-state/src/providers.rs`, `mock/providers.rs` (new) |
-| U2 | the API keys & search page | `crates/mlc-ui-app/src/app/providers.rs` |
-| U3 | model picker: efforts, thinking, fast, vendor groups | `crates/mlc-ui-chat/src/chat/composer/picker.rs` |
-| U4 | agent dialogs: presets, speed, compaction, key, spawning | `crates/mlc-ui-nav/src/{forms,dialogs}.rs` |
-| U5 | children under parents | `crates/mlc-ui-nav/src/agents/{model,row}.rs` |
-| U6 | Fire button, dialog, Fired filter, stats | `crates/mlc-ui-nav/src/agents/{toolbar,review}.rs`, `crates/mlc-ui-chat/src/inspector.rs` |
-| U7 | `/compact`, compaction notices, saved tokens | `crates/mlc-ui-chat/src/chat/composer/{assist,suggestions}.rs`, `parts.rs` (only the context notice) |
-| Z1 | integrate: build, clippy, tests, live proof | anything, last |
-| Z2 | docs | `docs/ARCHITECTURE.md`, `docs/DECISIONS.md` (from 200), `README.md`, `CLAUDE.md`, this file |
+## 15. Tests
 
-## 15. Rules for agents
+`cargo test -p mlc-providers`, `-p mlc-auth`, `-p mlc-search`, `-p mlc-agent`; in mlcd `crates/mlc-daemon/tests/{provider_keys,provider_import,tuning,manage}.rs`.
+Untrusted input (answers of providers, web pages, files) must never panic, and its size is limited.
 
-1. Edit only the files your package owns. Everything else is read-only: put the exact diff and the reason into
-   `contract_requests` and design around it.
-2. No state-changing git commands. `cargo check|test|clippy -p <crate>` only; never `--workspace`, never `cargo clean`.
-   Use the `CARGO_TARGET_DIR` your brief gives you.
-3. Tests use a temp `MLC_HOME`; never touch the real data directory, real sockets or running processes; never read the
-   user's shell files except through the code under test with a temp `HOME`; never print or log a key.
-4. Untrusted input (provider responses, web pages, JSON, files) never panics; sizes are bounded.
-5. Write the tests that protect real risk (wire shapes, security rules, parsing edge cases, a regression you fixed): no
-   tests that restate the code.
-6. Replace every stub of your package; leave no `todo!()`; remove `#[allow(dead_code)]` you no longer need.
-7. Keep `cargo clippy -p <your crates> --all-targets` free of warnings.
-8. Final message: the JSON report required by the schema; say what is real and what is not.
+## 16. Limits of today
 
-## 16. Where the implementation differs from the first draft
-
-Each item is corrected in its own section; this is the list in one place.
-
-* **Intelligence in `ModelCaps`** (§4): only direct-provider and Anthropic-API model lists carry it. The daemon resolves
-  a preset from the table and the guess itself, but the agent dialogs' "default for this model" hint reads
-  `caps.intelligence` and says "unknown" for OpenRouter, ChatGPT, xAI and Claude Code models. Known gap.
-* **OpenRouter `reasoning.exclude`** is not sent (§5).
-* **Caching** (§9.1): `prompt_cache_key` goes out only on the ChatGPT backend; xAI and direct providers cache by prefix
-  on their own; no direct OpenAI-style provider has a fast tier (§5).
-* **Basic prompt** is about 700 tokens, not 350 to 600 (§7.1).
-* **Guard** (§7.1): a repeated call is refused the third time in a row (there is no nudge before the refusal; the
-  nudge is for a call that failed twice); Moderate's step budget is 32 and High's is unchanged; "commit checkpoints"
-  and "a final summary" are prompt rules, not checks.
-* **Claude Code agents** (§7.2) get the preset's prompt and the compaction threshold, not the guard, and no preset
-  tool exclusions; they record no `AgentStats` (§11).
-* **Spawning** (§8): `may_spawn` is not read by the agent crate; forbidden and depth-limited agents keep the tools and
-  are refused at the call.
-* **`agents.compaction.model`** (§9.3) is read but not used: summaries are written by the agent's own model.
-* **`SummarizeAgent`** (§9.5) is refused for Claude Code agents and for offline agents.
-* **Tokens saved** (§9.7) shows in the inspector, not in the composer.
-* **Web** (§10): a Quota or Unauthorized answer moves a call to the other configured backend once; the plain fetch only
-  connects to ports 443 and 8443 and pins the checked addresses; `search.fetch` turns `web_fetch` off.
-* **Key resolution** (§6.2): a pinned slot that is missing is an error; shell files are not read by a daemon that does
-  not use the real data directory.
-* **Catalog refresh** (§4): only the model list is fetched; the provider list is compiled in; `catalog.refresh = "off"`
-  also skips the cache.
-* **Marks** (§13): 56 logos are vendored; the tile and wordmark logos were dropped.
-* **Where tuning lives**: `AgentTuning` is persisted with the agent's spec (`AgentSpec::tuning`); the
-  `settings::agent_tuning` key helper in `mlc-protocol` is not used. `agent.<id>.meta`, `.summary`, `.summarize_next` and
-  `.spawn_result` are settings keys.
-* **CLI help**: `mlc agent spawn -p` accepts every provider id (`openrouter`, `hosted:<slug>`, a catalog slug), but its
-  help text still lists only the older names and its `--effort` help says `low | medium | high`.
-* **Live proof** (§1.6) is not part of the tests.
+* A Claude Code agent has no guard (argument repair, loop detection, budgets) and no `AgentStats`, so it is never marked as underperforming.
+* `agents.compaction.model` is read but not used.
+* A summary on request is refused for Claude Code agents and for agents that are off.
+* An agent that may not spawn still sees the spawn tools; mlcd refuses the call. `EffectiveTuning::may_spawn` is not read by `mlc-agent`.
+* There is no settings page for the default preset and the limits of spawning: `mlc setting agents.guardrails.default moderate`.
+* Only the model list of OpenRouter is refreshed; the list of providers is compiled in.
+* Direct providers and xAI have no fast mode.
