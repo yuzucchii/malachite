@@ -739,6 +739,9 @@ The modules, by what they are about. Each begins with a description of itself.
   It serves the Unix socket at `paths::socket_path()` (replacing a stale socket, and refusing to start if
   another daemon answers `Hello`). One task per connection with subscription filtering.
   It has a global `broadcast<Event>` bus, and a lagging client gets `Event::Lagged`.
+* `ImportT3` (`import_t3.rs`, DECISIONS 454): T3 Code history, read only: the main conversation into an empty
+  `#general`, the rest into the forums `#t3` and `#t3-subagents` per project, signed by an offline `@t3` agent;
+  ids derived from the T3 ids so a second run skips what it wrote.
 * Implements every `Request`. CreateCategory = store + `vcs import_dir(root)` into `main`
   + index open/refresh in the background (`IndexUpdated`). SpawnAgent = create a room per placement,
   create branch `agent/<slug>-<4 chars>` from `main`, materialize the workdir, and start the agent actor
@@ -1096,6 +1099,7 @@ sub-zero; the exceptions are named. Rooms are written `project/#channel` or `pro
 | `setting <key> [value]` | Read or write a setting of mlcd. A setting that was never written has no value; the default is not shown |
 | `update status\|check\|download\|apply\|rollback\|install-local\|verify\|keys` | Releases. Checking, downloading and verifying happen in `mlc` itself, so they work when mlcd is down or too old. The feed comes from `MLC_UPDATE_FEED_DIR`, `MLC_UPDATE_URL`, then the setting `updates.url` |
 | `mcp --agent <id>` | The MCP server that Claude Code starts (`mlc_claude_code::mcp::serve_stdio`) |
+| `import t3 <statev2.sqlite> [--map FROM=TO] [--create-projects] [--only TITLE] [--dry-run]` | T3 Code history into a `#t3` forum per project (DECISIONS 454) |
 
 When mlcd does not fit this build, every command says so in one line on stderr. `mlc --version` and `mlc --build-info` answer
 before anything is read or connected.
@@ -1696,8 +1700,8 @@ The crates and what is in them:
     "Clone project…" / "Fork project with history…" ask for a folder.
   * Appearance (`ui.appearance`: zoom, contrast, reduce transparency) is applied with `Theme::desktop_for`,
     `ReduceEffects` and the window background. Settings (Usage, Providers & subscriptions, API keys &
-    search, Models, Layout & appearance, Updates & About, Agents & context, Permissions, Storage; ⌘1–⌘9 in the order the pages
-    came; `Page::named` opens one by slug or name; in a dialog narrower than about 1,520 px the tabs not shown keep only their
+    search, Models, Layout & appearance, Updates & About, Agents & context, Permissions, Storage; ⌘1–⌘9 in the order of the
+    list; `Page::named` opens one by slug or name; in a dialog narrower than about 1,520 px the tabs not shown keep only their
     icon) is the only sign-in surface (OpenAI in the browser, API keys for providers without one, Claude Code external)
     and follows 106. The account book (`app::accounts`) feeds `prefs.model_accounts`.
   * Status bar: connection, usage of the active chat (with `usage.v1`: a hold, else the binding window with a small
@@ -1705,12 +1709,14 @@ The crates and what is in them:
     tokens), queue count, pending approvals (opens the oldest), agents online, sub-zero processes, the terminal
     button, and a telemetry entity (memory, disk, process tree, clock; sampled every 5 s on macOS) that never
     re-renders the root.
-  * Terminal (`app/terminal`, kind `terminal`): a widget like any other, any number of them. Each has a session per project
-    (folder, draft, transcript, history) and follows the selected project or is pinned to one. On the mock it is a simulated
-    shell. On mlcd it runs `$SHELL -lc <line>` in the project root, one line at a time, without a PTY, in its own process group,
-    registered with sub-zero (Bounded, 30 minutes) under one owner per session. Stop is SIGINT → SIGTERM → SIGKILL. Closing the
-    tab, "End session", removing the project and quitting end what runs; a hidden tab goes on (`keep_alive`). A missing or
-    blocked folder refuses the command instead of running elsewhere. It is a person's terminal, so `mlc-policy` does not apply.
+  * Terminal (`app/terminal`, kind `terminal`): a widget like any other, any number of them. Each has a session per project and
+    follows the selected project or is pinned to one. On the mock it is a simulated shell. On mlcd it is a live shell per project on
+    a pseudoconsole (`pty`, over `alacritty_terminal`), started when the project is shown; `screen` draws its grid as wide as the
+    panel, `wire` turns keys and the mouse into what programs expect, `palette` has the colours, `live` ties them together. It is
+    registered with sub-zero (Unbounded, one owner per shell; not on Windows). Closing the tab, "New session", removing the project
+    and quitting close the pseudoconsole and release the owner; a hidden tab goes on (`keep_alive`). A missing or blocked folder is
+    said, and no shell starts elsewhere. It is a person's terminal, so `mlc-policy` does not apply. On Windows our Bash reads
+    `bashrc.sh`, which says in the window title where the shell is and whether it runs something (DECISIONS 460–463).
   * App kinds: `files` (explorer over `ListFiles` / `ReadFile` / `Outline` and a quiet `Grep`, `main` or a branch;
     "Open in terminal", copy contents up to 8 MiB), `terminal`, `skills` (an agent's shelf, drawn by `mlc_ui_kit::shelf`),
     `orchestration` (delegates only through the delivery queue), `approvals` and `outbox` (cross-project inboxes). Default layout

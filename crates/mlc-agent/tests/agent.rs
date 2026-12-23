@@ -70,6 +70,31 @@ async fn plain_reply() {
     assert!(h.env.events.lock().iter().any(|e| matches!(e, Event::AgentUpserted(a) if a.state == AgentState::Stopped)));
 }
 
+/// A bug that ends the agent's task: its state says so instead of "thinking" for good, and nobody waits for it.
+#[tokio::test]
+async fn an_agent_whose_task_panics_reads_as_failed() {
+    struct Breaks;
+    #[async_trait::async_trait]
+    impl ChatBackend for Breaks {
+        fn provider(&self) -> ProviderId { ProviderId::OpenAi }
+        async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(vec![]) }
+        async fn stream(&self, _: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> { panic!("a bug (this test)") }
+    }
+    let mut h = harness();
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(Arc::new(Breaks)), h.env.clone());
+    agent.user_message("hi");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Cancelled, "its message does not stay streaming");
+    tokio::time::timeout(std::time::Duration::from_secs(5), agent.stop()).await.expect("stop does not wait for a dead task");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !matches!(agent.info().state, AgentState::Failed { .. }) {
+        assert!(std::time::Instant::now() < end, "{:?}", agent.info().state);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!agent.is_alive() && !agent.has_pending_input() && agent.at_rest() && !agent.is_resident());
+    assert!(!agent.user_message("still there?"));
+    assert!(h.env.events.lock().iter().any(|e| matches!(e, Event::AgentUpserted(a) if matches!(a.state, AgentState::Failed { .. }))));
+}
+
 #[tokio::test]
 async fn multi_step_tool_loop_write_then_commit() {
     let mut h = harness();

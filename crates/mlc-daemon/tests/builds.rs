@@ -483,7 +483,7 @@ async fn scenario(dir: &Path) {
     r.set(COMPRESS_AFTER_SETTING, json!(60)).await;
     r.bash("sh build.sh").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(target.join("debug/deps/lib.rlib").exists(), "between two turns nothing is deleted");
+    assert!(target.join("debug/deps/lib.rlib").exists(), "between two turns nothing is deleted: {:?}", r.ask(BuildsRequest::Status).await);
     r.turn(&[("finish_task", json!({"summary": "Built it."}))]).await;
     wait_until("the build is deleted", || !target.join("debug/deps").exists() && !packages.exists()).await;
     assert!(target.join("debug/app").exists());
@@ -528,8 +528,8 @@ async fn scenario(dir: &Path) {
     r.bash("sh kc.sh").await;
     r.ask(BuildsRequest::Compress { agent: None }).await;
     r.ask(BuildsRequest::Restore { agent: Some(r.agent.id), folder: None }).await;
-    r.ask(delete.clone()).await;
-    assert!(!kout.join("big.kx").exists() && kout.join("app").exists());
+    let st = r.ask(delete.clone()).await;
+    assert!(!kout.join("big.kx").exists() && kout.join("app").exists(), "{st:?}");
     r.bash("sh kc.sh").await;
     // A file Claude Code writes counts too, though it runs its tools itself.
     let may = |name: &str, input: Value| r.c.call(Request::AuthorizeTool { agent: r.agent.id, name: name.into(), input });

@@ -492,7 +492,9 @@ fn the_row_of_controls_gives_up_what_matters_least_first(cx: &mut TestAppContext
         let width = |rig: &mut Rig, part: &str| rig.region(part).map_or(0., |r| r.width());
         let icon_alone = 50.;
         rig.resize(1000., 700.);
-        assert!(width(&mut rig, part) > 60. && width(&mut rig, "chat-mode") > icon_alone, "{look:?}: a pane with room for all of it");
+        assert!(width(&mut rig, part) > 60., "{look:?}: a pane with room for it");
+        // The mode is named too, but where "Not connected" and the slider of the effort take its place.
+        assert!(look.offline || width(&mut rig, "chat-mode") > icon_alone, "{look:?}: a pane with room for all of it");
         assert_eq!(rig.region("chat-effort").is_some(), look.offline, "{look:?}: the slider, where the model's levels are known");
         rig.resize(COMPACT_WIDTH - 1., 700.);
         let whole = width(&mut rig, part);

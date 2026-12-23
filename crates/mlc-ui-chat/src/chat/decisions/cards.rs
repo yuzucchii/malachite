@@ -151,7 +151,7 @@ fn steps_view(id: DecisionId, plan: &PlanInput, cx: &App) -> AnyElement {
                         .size(px(20.))
                         .rounded_full()
                         .bg(c.accent_subtle)
-                        .text_color(c.accent)
+                        .text_color(c.text)
                         .text_size(t.metrics.text_xs)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child((i + 1).to_string()),

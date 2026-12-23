@@ -130,8 +130,8 @@ async fn a_merge_that_is_clean_by_lines_but_red_goes_back_to_its_agent() {
     let lib = b"top\n1\n2\n3\n4\n5\n6\n7\n8\nend\n";
     let team = Team::new(
         vec![
-            ("one", vec![bash("sed -i '' 's/^top$/NEW/' lib.txt"), finish("Renamed top.")]),
-            ("two", vec![bash("sed -i '' 's/^end$/uses top/' lib.txt"), finish("Uses top.").after("two"), bash("sed -i '' 's/^uses top$/uses NEW/' lib.txt"), finish("Uses NEW.")]),
+            ("one", vec![edit("s/^top$/NEW/"), finish("Renamed top.")]),
+            ("two", vec![edit("s/^end$/uses top/"), finish("Uses top.").after("two"), edit("s/^uses top$/uses NEW/"), finish("Uses NEW.")]),
         ],
         vec![],
     );
@@ -150,12 +150,15 @@ async fn a_merge_that_is_clean_by_lines_but_red_goes_back_to_its_agent() {
     fx.daemon.shutdown().await;
 }
 
+/// The `sed` of macOS wants a word after `-i`, the one of Linux none.
+fn edit(how: &str) -> Step { bash(&format!("sed -i{} '{how}' lib.txt", if cfg!(target_os = "macos") { " ''" } else { "" })) }
+
 /// mlcd dies just after the newest state came into the branch of `two`, and before that was written down: both together are
 /// checked all the same before they are merged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kill_after_two_changes_came_together_does_not_spare_the_check() {
     let lib = b"top\n1\n2\n3\n4\n5\n6\n7\n8\nend\n";
-    let team = Team::new(vec![("one", vec![bash("sed -i '' 's/^top$/NEW/' lib.txt"), finish("Renamed top.")]), ("two", vec![bash("sed -i '' 's/^end$/END/' lib.txt"), finish("Renamed end.").after("two")])], vec![]);
+    let team = Team::new(vec![("one", vec![edit("s/^top$/NEW/"), finish("Renamed top.")]), ("two", vec![edit("s/^end$/END/"), finish("Renamed end.").after("two")])], vec![]);
     let runs = tempfile::NamedTempFile::new().unwrap();
     let count = || std::fs::read_to_string(runs.path()).unwrap().lines().filter(|l| *l == "both").count();
     let check = format!("if grep -q NEW lib.txt; then echo both >> {}; sleep 2; fi; grep -q END lib.txt", runs.path().display());

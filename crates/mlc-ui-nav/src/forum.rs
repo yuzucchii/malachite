@@ -362,7 +362,7 @@ impl ForumWidget {
     fn render_swarm(&self, id: &str, label: &str, open: bool, unread: u32, cursor: bool, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let c = &theme.colors;
-        let (hover, accent) = (c.hover, c.accent);
+        let (hover, accent) = (c.hover, c.focus);
         let (key, id) = (format!("forum-swarm-{id}"), id.to_string());
         div()
             .id(SharedString::from(key.clone()))
@@ -478,7 +478,7 @@ impl ForumWidget {
         let agent = row.agent;
         // Metadata only: thread histories are not loaded for the cards.
         let last_text = s.room_preview(room).map(str::to_string);
-        let border = if cursor { c.accent } else { gpui::transparent_black() };
+        let border = if cursor { c.focus } else { gpui::transparent_black() };
         let store = self.store.clone();
         let scroll = self.page.scroll.clone();
         div()
@@ -488,7 +488,7 @@ impl ForumWidget {
             .aria_label(t.title.clone())
             .focusable()
             .tab_stop(true)
-            .focus_visible(|st| st.border_color(c.accent))
+            .focus_visible(|st| st.border_color(c.focus))
             .on_drag(
                 mlc_ui_workspace::WidgetDrag::View {
                     snapshot: mlc_ui_workspace::WidgetSnapshot::new("chat", serde_json::json!({"room":room})),
@@ -509,7 +509,7 @@ impl ForumWidget {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .p(px(12.))
+            .p(px(16.))
             .rounded(theme.metrics.radius)
             .border_1()
             .border_color(border)

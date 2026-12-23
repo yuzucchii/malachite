@@ -17,9 +17,12 @@ pub enum PaletteAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PaletteGroup {
+    /// A text channel of a project.
     Room = 0,
-    Agent = 1,
-    Command = 2,
+    /// A post of a forum.
+    Thread = 1,
+    Agent = 2,
+    Command = 3,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +31,10 @@ pub struct PaletteItem {
     pub label: String,
     /// Context: category / forum / provider. Also searched.
     pub detail: String,
+    /// Name of the project it belongs to (empty for a command).
+    pub project: String,
+    /// Several projects have a room or agent of this name, so the project is the label and the name the detail.
+    pub by_project: bool,
     pub icon: &'static str,
     /// The color name a person gave a text channel's icon (`None` = the default tone).
     pub icon_color: Option<String>,
@@ -65,6 +72,8 @@ pub fn palette_items(state: &StoreState) -> Vec<PaletteItem> {
                     items.push(PaletteItem {
                         label: format!("#{}", ch.name),
                         detail: cat.name.clone(),
+                        project: cat.name.clone(),
+                        by_project: false,
                         icon: icons::channel_icon(ch.icon.as_deref()),
                         icon_color: ch.icon_color.clone(),
                         action: PaletteAction::OpenRoom(room),
@@ -80,10 +89,12 @@ pub fn palette_items(state: &StoreState) -> Vec<PaletteItem> {
                         items.push(PaletteItem {
                             label: t.title.clone(),
                             detail: format!("{} › {}", cat.name, ch.name),
+                            project: cat.name.clone(),
+                            by_project: false,
                             icon: icons::THREAD,
                             icon_color: None,
                             action: PaletteAction::OpenRoom(room),
-                            group: PaletteGroup::Room,
+                            group: PaletteGroup::Thread,
                             attention: state.room_needs_attention(room),
                             unread: state.unread.get(&room).copied().unwrap_or(0),
                             recency: room_recency(state, room, t.updated_ms),
@@ -94,11 +105,13 @@ pub fn palette_items(state: &StoreState) -> Vec<PaletteItem> {
         }
     }
     for a in state.agents_sorted(None) {
-        let room_title = state.room_title(a.room);
         let cat = state.category(a.category).map(|c| c.name.as_str()).unwrap_or("");
+        let provider = provider_label(&a.spec.provider);
         items.push(PaletteItem {
             label: a.spec.name.clone(),
-            detail: format!("{} · {} · {}", provider_label(&a.spec.provider), cat, room_title),
+            detail: if a.spec.model == "mock" { cat.to_owned() } else { format!("{cat} · {provider}") },
+            project: cat.to_owned(),
+            by_project: false,
             icon: icons::AGENT,
             icon_color: None,
             action: PaletteAction::OpenRoom(a.room),
@@ -108,10 +121,13 @@ pub fn palette_items(state: &StoreState) -> Vec<PaletteItem> {
             recency: a.created_ms,
         });
     }
+    lead_with_project(&mut items);
     // Commands.
     let cmd = |label: String, detail: String, icon: &'static str, req: DialogRequest| PaletteItem {
         label,
         detail,
+        project: String::new(),
+        by_project: false,
         icon,
         icon_color: None,
         action: PaletteAction::Dialog(req),
@@ -180,16 +196,18 @@ pub fn palette_items(state: &StoreState) -> Vec<PaletteItem> {
         ("agents", "Show agents", "", icons::AGENT),
         ("orchestration", "Orchestrate agents", "", icons::PROCESS_TREE),
         ("approvals", "Review permissions", "", icons::SHIELD),
-        ("outbox", "Delivery queue", "", icons::REPLY),
+        ("outbox", "Delivery queue", "", icons::OUTBOX),
         ("diff", "Review changes", "Diff", icons::DIFF),
         ("symbols", "Find symbols", "", icons::SYMBOL),
         ("gallery", "Review generated images", "Gallery", icons::IMAGE),
-        ("processes", "Show processes", "", icons::PROCESS_TREE),
-        ("daemons", "Show daemons", "", icons::GEAR),
+        ("processes", "Show processes", "", icons::PROCESSES),
+        ("daemons", "Show daemons", "", icons::DAEMON),
     ] {
         items.push(PaletteItem {
             label: label.into(),
             detail: detail.into(),
+            project: String::new(),
+            by_project: false,
             icon,
             icon_color: None,
             action: PaletteAction::Panel(kind),
@@ -202,6 +220,85 @@ pub fn palette_items(state: &StoreState) -> Vec<PaletteItem> {
     items
 }
 
+/// Every project has its own `#coordinator`: a list of twenty equal names says nothing. Rooms (and agents) that share
+/// their name with another one are listed by their project, and the name becomes the detail.
+fn lead_with_project(items: &mut [PaletteItem]) {
+    let mut seen: std::collections::HashMap<(PaletteGroup, String), usize> = Default::default();
+    let named = |i: &PaletteItem| matches!(i.group, PaletteGroup::Room | PaletteGroup::Agent) && !i.project.is_empty();
+    for item in items.iter().filter(|i| named(i)) {
+        *seen.entry((item.group, item.label.to_lowercase())).or_default() += 1;
+    }
+    for item in items.iter_mut().filter(|i| named(i)) {
+        if seen[&(item.group, item.label.to_lowercase())] > 1 {
+            item.detail = std::mem::replace(&mut item.label, item.project.clone());
+            item.by_project = true;
+            if item.group == PaletteGroup::Room {
+                item.icon = icons::FOLDER;
+            }
+        }
+    }
+}
+
+/// One line of the result list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteLine {
+    /// A section: its name and how many results it has.
+    Header(String, usize),
+    /// Position in the ranked results.
+    Result(usize),
+}
+
+/// Rooms and threads under "Recent", before anything is typed.
+const RECENT: usize = 6;
+
+/// Put the ranked results in sections and say where the headers go. Everything (`scope` "") is split by kind: what
+/// needs the person first, then what they last used; once something is typed, the section with the best match leads.
+/// Threads are split by project. The other scopes hold one kind and get no headers.
+pub(super) fn sections(scope: &str, query: &str, items: &[PaletteItem], ranked: Vec<Ranked>) -> (Vec<Ranked>, Vec<PaletteLine>) {
+    let typed = !query.trim().is_empty();
+    if !matches!(scope, "" | "/") {
+        let lines = (0..ranked.len()).map(PaletteLine::Result).collect();
+        return (ranked, lines);
+    }
+    let mut recent = 0;
+    let mut groups: Vec<(u8, String, Vec<Ranked>)> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = Default::default();
+    for r in ranked {
+        let item = &items[r.index];
+        let place = matches!(item.group, PaletteGroup::Room | PaletteGroup::Thread);
+        let (order, name) = if scope == "/" {
+            (0, item.project.as_str())
+        } else if item.attention {
+            (0, "Needs you")
+        } else if !typed && place && recent < RECENT {
+            recent += 1;
+            (1, "Recent")
+        } else {
+            match item.group {
+                PaletteGroup::Room => (2, "Rooms"),
+                PaletteGroup::Agent => (3, "Agents"),
+                PaletteGroup::Command => (4, "Commands"),
+                PaletteGroup::Thread => (5, "Threads"),
+            }
+        };
+        let ix = *at.entry(name.to_owned()).or_insert_with(|| {
+            groups.push((if typed { 0 } else { order }, name.to_owned(), Vec::new()));
+            groups.len() - 1
+        });
+        groups[ix].2.push(r);
+    }
+    groups.sort_by_key(|g| g.0);
+    let (mut out, mut lines) = (Vec::new(), Vec::new());
+    for (_, name, list) in groups {
+        lines.push(PaletteLine::Header(name, list.len()));
+        for r in list {
+            lines.push(PaletteLine::Result(out.len()));
+            out.push(r);
+        }
+    }
+    (out, lines)
+}
+
 /// Score boosts on top of the fuzzy score.
 const LABEL_BONUS: i64 = 100;
 const ATTENTION_BONUS: i64 = 40;
@@ -210,7 +307,7 @@ const SELECTED_PENALTY: i64 = 30;
 const COMMAND_PENALTY: i64 = 10;
 
 fn is_selected(item: &PaletteItem, selected: Option<Room>) -> bool {
-    matches!(item.action, PaletteAction::OpenRoom(r) if Some(r) == selected) && item.group == PaletteGroup::Room
+    matches!(item.action, PaletteAction::OpenRoom(r) if Some(r) == selected) && matches!(item.group, PaletteGroup::Room | PaletteGroup::Thread)
 }
 
 /// Match `query` against an item: label first (positions usable for
@@ -220,6 +317,10 @@ pub fn match_item(query: &str, item: &PaletteItem) -> Option<FuzzyMatch> {
     if let Some(mut m) = fuzzy_match(query, &item.label) {
         m.score += LABEL_BONUS;
         return Some(m);
+    }
+    // Its own name, shown as the detail: as good a match, just not one to highlight in the label.
+    if item.by_project && let Some(m) = fuzzy_match(query, &item.detail) {
+        return Some(FuzzyMatch { score: m.score + LABEL_BONUS, positions: Vec::new() });
     }
     if item.detail.is_empty() {
         return None;
@@ -254,13 +355,13 @@ pub(super) fn rank_matching(
             ia.group == PaletteGroup::Command,
             !ia.attention,
             is_selected(ia, selected),
-            ia.group,
+            ia.group == PaletteGroup::Agent,
         );
         let kb = (
             ib.group == PaletteGroup::Command,
             !ib.attention,
             is_selected(ib, selected),
-            ib.group,
+            ib.group == PaletteGroup::Agent,
         );
         ka.cmp(&kb).then(ib.recency.cmp(&ia.recency))
     });
@@ -374,6 +475,55 @@ mod tests {
                 1
             );
         }
+    }
+
+    /// Twenty projects with a `#coordinator` each are told apart by their project, and still found by the name.
+    #[test]
+    fn rooms_with_the_same_name_are_listed_by_project() {
+        let mut f = fixture();
+        let mut other = f.state.categories[0].clone();
+        other.id = CategoryId::new();
+        other.name = "beta".into();
+        let mut room = f.state.channel(f.general).unwrap().clone();
+        room.id = ChannelId::new();
+        room.category = other.id;
+        f.state.upsert_category(other);
+        f.state.upsert_channel(room);
+        let items = palette_items(&f.state);
+        let rooms: Vec<_> = items.iter().filter(|i| i.group == PaletteGroup::Room).collect();
+        for project in ["alpha", "beta"] {
+            assert!(rooms.iter().any(|i| i.label == project && i.detail == "#general" && i.by_project), "{rooms:?}");
+        }
+        assert!(rooms.iter().any(|i| i.label == "#random" && !i.by_project), "a name of its own stays the label");
+        let found = labels(&items, &rank_items("general", &items, None));
+        assert!(found[..2].iter().all(|l| l == "alpha" || l == "beta"), "{found:?}");
+        assert_eq!(labels(&items, &rank_items("beta", &items, None))[0], "beta");
+    }
+
+    #[test]
+    fn results_come_in_sections() {
+        let f = fixture();
+        let items = palette_items(&f.state);
+        let split = |scope: &str, query: &str, include: &dyn Fn(&PaletteItem) -> bool| {
+            sections(scope, query, &items, rank_matching(query, &items, None, include))
+        };
+        let headers = |lines: &[PaletteLine]| {
+            lines.iter().filter_map(|l| if let PaletteLine::Header(name, n) = l { Some((name.clone(), *n)) } else { None }).collect::<Vec<_>>()
+        };
+        let (ranked, lines) = split("", "", &|_| true);
+        let names: Vec<_> = headers(&lines).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names[0], "Recent");
+        assert!(names.contains(&"Commands".to_string()));
+        assert_eq!((ranked.len(), headers(&lines).iter().map(|h| h.1).sum::<usize>()), (items.len(), items.len()));
+        // Every result is on exactly one line, in order.
+        let shown: Vec<_> = lines.iter().filter_map(|l| if let PaletteLine::Result(ix) = l { Some(*ix) } else { None }).collect();
+        assert_eq!(shown, (0..ranked.len()).collect::<Vec<_>>());
+        // The best match leads whatever its kind, and threads are split by project.
+        let (ranked, lines) = split("", "gen", &|_| true);
+        assert_eq!((items[ranked[0].index].label.as_str(), headers(&lines)[0].0.as_str()), ("#general", "Rooms"));
+        let (_, lines) = split("/", "", &|i| i.group == PaletteGroup::Thread);
+        assert_eq!(headers(&lines), [("alpha".to_string(), f.threads.len())]);
+        assert!(headers(&split("#", "", &|i| i.group == PaletteGroup::Room).1).is_empty());
     }
 
     #[test]

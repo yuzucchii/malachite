@@ -40,6 +40,8 @@ clap.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
 blake3.workspace = true
+rusqlite.workspace = true
+ulid.workspace = true
 libc.workspace = true
 # Disk space (src/storage): the index between two looks, and what a project ignores.
 rmp-serde.workspace = true
@@ -53,11 +55,13 @@ objc2-core-services = { version = "0.3", default-features = false, features = ["
 [dev-dependencies]
 mlc-release = { workspace = true, features = ["fetch", "sign"] }
 mlc-client.workspace = true
-# In-process sub-zero for the schedule tests (tests/schedules*.rs) only.
-mlc-subzero.workspace = true
 # A trigger in the daemon's database makes one write fail (tests/workflow_failures.rs).
 rusqlite.workspace = true
 tempfile.workspace = true
+
+# In-process sub-zero for the schedule tests (tests/schedules*.rs) only; it exists on macOS only.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+mlc-subzero.workspace = true
 
 [[bin]]
 name = "mlcd"

@@ -1,6 +1,6 @@
 //! The settings dialog: Usage, Providers & subscriptions, Layout &
 //! appearance (with the font licenses), Storage (`settings/storage.rs`) and Updates & About (`updates.rs`,
-//! cmd-4: versions, signed releases, the update controls).
+//! cmd-9: versions, signed releases, the update controls).
 //!
 //! Entry points (wired from `app.rs` / `chrome.rs` / `titlebar.rs`):
 //! * [`Page`] — which page to show; re-exported as `crate::SettingsPage`.
@@ -31,7 +31,7 @@
 //! watches the store's `meta_revision` (auth, agents, prefs, models) and the
 //! account book; nothing is watched while it is closed.
 //!
-//! Models (cmd-7, `capabilities_settings.rs`) is its own entity: the helpers, web search and every model's
+//! Models (cmd-4, `capabilities_settings.rs`) is its own entity: the helpers, web search and every model's
 //! capabilities; it watches the store itself.
 #[path = "capabilities_settings.rs"]
 mod capabilities_settings;
@@ -46,14 +46,14 @@ use std::time::{Duration, Instant};
 
 use gpui::{prelude::*, *};
 use mlc_protocol::{AuthState, AuthStatus, ProviderId, Request};
-use mlc_ui_kit::{InputEvent, ScrollExt as _, TextInput, Tooltip, icons as ic};
+use mlc_ui_kit::{InputEvent, ScrollExt as _, Select, SelectEvent, SelectOption, TextInput, Tooltip, icons as ic};
 use mlc_ui_nav::provider_label;
 use mlc_ui_state::{AppStore, Surface};
-use mlc_ui_theme::{ActiveTheme as _, Colors, keys};
+use mlc_ui_theme::{Accent, ActiveTheme as _, Colors, ReadingWidth, keys};
 
 use super::MalachiteRoot;
 use super::accounts::{self, Accounts, ENVIRONMENTS, demo_providers};
-use super::appearance::ZOOM_RANGE;
+use super::appearance::{Appearance, ZOOM_RANGE};
 use super::chrome::Command;
 use super::updates;
 
@@ -81,48 +81,97 @@ pub enum Page {
 /// The tabs in order: (page, name, icon, selector slug `settings-tab:<slug>`).
 const PAGES: [(Page, &str, &str, &str); 9] = [
     (Page::Usage, "Usage", ic::USAGE, "usage"),
-    (Page::Providers, "Providers & subscriptions", ic::PLUG, "providers"),
-    (Page::Keys, "API keys & search", ic::KEY, "keys"),
+    (Page::Providers, "Providers", ic::PLUG, "providers"),
+    (Page::Keys, "API keys", ic::KEY, "keys"),
     (Page::Models, "Models", ic::CAPABILITY, "models"),
-    (Page::Layout, "Layout & appearance", ic::LAYOUT, "layout"),
-    (Page::Updates, "Updates & About", ic::DOWNLOAD, "updates"),
-    (Page::Agents, "Agents & context", ic::COMPACT, "agents"),
+    (Page::Agents, "Context", ic::CONTEXT, "agents"),
     (Page::Permissions, "Permissions", ic::SHIELD, "permissions"),
+    (Page::Layout, "Appearance", ic::PALETTE, "layout"),
     (Page::Storage, "Storage", ic::DISK, "storage"),
+    (Page::Updates, "Updates", ic::DOWNLOAD, "updates"),
 ];
+
+/// Names pages had before, which a daemon or an older message may still send.
+const FORMER_NAMES: [(&str, Page); 6] = [
+    ("API keys & search", Page::Keys),
+    ("Providers & subscriptions", Page::Providers),
+    ("Agents & context", Page::Agents),
+    ("Layout & appearance", Page::Layout),
+    ("Updates & About", Page::Updates),
+    ("Agents", Page::Agents),
+];
+
+/// The groups of the list: the page each one starts at, and its name.
+const GROUPS: [(Page, &str); 3] = [(Page::Usage, "Models and accounts"), (Page::Agents, "Agents"), (Page::Layout, "Application")];
 
 impl Page {
     /// The page whose tab slug or name is `page`, any case ("models", "Keys", "API keys & search"); else the first
     /// tab's page (`Surface::Settings` from chat and nav, which cannot name the app's pages).
     pub fn named(page: &str) -> Page {
         let page = page.trim();
-        PAGES.iter().find(|(_, name, _, slug)| slug.eq_ignore_ascii_case(page) || name.eq_ignore_ascii_case(page)).map_or(PAGES[0].0, |p| p.0)
+        PAGES
+            .iter()
+            .find(|(_, name, _, slug)| slug.eq_ignore_ascii_case(page) || name.eq_ignore_ascii_case(page))
+            .map(|p| p.0)
+            .or_else(|| FORMER_NAMES.iter().find(|(name, _)| name.eq_ignore_ascii_case(page)).map(|p| p.1))
+            .unwrap_or(PAGES[0].0)
     }
 }
 
-/// The widest the dialog gets.
-const DIALOG_MAX_WIDTH: f32 = 1540.;
-/// From this dialog width (plus [`NAMED_PER_ZOOM`] per zoom step) every tab shows its name; below it the tabs you
-/// are not on show only their icon (the name is in the tooltip). The nine names with their icons, the gaps, the
-/// "Local preview" note and the two buttons need about 1,510 px at the default text size and about 55 px more per
-/// step; `tests/capabilities_settings.rs` measures the header with the embedded fonts.
-const NAMED_FROM: f32 = 1520.;
-const NAMED_PER_ZOOM: f32 = 60.;
+/// The dialog's largest size. Its parts: a title bar, the pages at the left, the open page at the right.
+const DIALOG_MAX_WIDTH: f32 = 1180.;
+const DIALOG_MAX_HEIGHT: f32 = 780.;
+const TITLE_BAR: f32 = 54.;
+/// The list of pages with names, plus this much per zoom step; and with icons only (the name is in the tooltip).
+const SIDEBAR: f32 = 244.;
+const SIDEBAR_PER_ZOOM: f32 = 14.;
+const SIDEBAR_ICONS: f32 = 56.;
+/// From this dialog width (plus [`NAMED_PER_ZOOM`] per zoom step) the list shows the names.
+const NAMED_FROM: f32 = 820.;
+const NAMED_PER_ZOOM: f32 = 40.;
 
-/// The digit of a page's shortcut (`secondary-<digit>`), as the key handler maps it: the pages keep the order of
-/// the shortcuts they got, which is not the order of the tabs.
-fn page_shortcut(page: Page) -> u8 {
-    match page {
-        Page::Usage => 1,
-        Page::Providers => 2,
-        Page::Layout => 3,
-        Page::Updates => 4,
-        Page::Keys => 5,
-        Page::Agents => 6,
-        Page::Models => 7,
-        Page::Permissions => 8,
-        Page::Storage => 9,
+/// How the dialog divides a window: every page takes its inset from here, so all of them line up.
+#[derive(Clone, Copy)]
+struct Frame {
+    width: Pixels,
+    height: Pixels,
+    sidebar: Pixels,
+    named: bool,
+    /// The page has little room: smaller insets, narrower controls.
+    compact: bool,
+    inset: f32,
+}
+
+impl Frame {
+    fn of(viewport: Size<Pixels>, zoom: f32) -> Self {
+        let zoom = zoom.max(0.);
+        let width = (viewport.width - px(64.)).min(px(DIALOG_MAX_WIDTH));
+        let height = (viewport.height - px(64.)).min(px(DIALOG_MAX_HEIGHT));
+        let named = width >= px(NAMED_FROM + zoom * NAMED_PER_ZOOM);
+        let sidebar = px(if named { SIDEBAR + zoom * SIDEBAR_PER_ZOOM } else { SIDEBAR_ICONS });
+        let compact = width - sidebar < px(780. + zoom * 40.);
+        Self { width, height, sidebar, named, compact, inset: if compact { 18. } else { PAGE_INSET } }
     }
+}
+
+/// The scroller of a settings page: the same inset, spacing and visible scrollbar on every page.
+pub(super) fn page_scroll(id: &'static str, inset: f32, cx: &App) -> mlc_ui_kit::ScrollArea {
+    stack()
+        .flex_1()
+        .min_h_0()
+        .scroll_y(id)
+        .scrollbar(cx.theme().colors.scrollbar)
+        .px(px(inset))
+        .py(px(PAGE_VERTICAL))
+        .gap(px(SECTION_GAP))
+}
+
+/// The digit of a page's shortcut (`secondary-<digit>`): its place in the list.
+fn page_shortcut(page: Page) -> usize { PAGES.iter().position(|p| p.0 == page).map_or(0, |n| n + 1) }
+
+fn page_of_digit(digit: &str) -> Option<Page> {
+    let n: usize = digit.parse().ok()?;
+    PAGES.get(n.checked_sub(1)?).map(|p| p.0)
 }
 
 /// What the Usage page measures (Cost and Limits are demo only).
@@ -150,6 +199,13 @@ struct Editor {
     _submit: Subscription,
 }
 
+/// The select that adds a favorite model of one provider.
+struct FavoriteSelect {
+    provider: ProviderId,
+    select: Entity<Select>,
+    _changed: Subscription,
+}
+
 /// The open settings dialog.
 pub(super) struct Settings {
     pub(super) page: Page,
@@ -163,6 +219,8 @@ pub(super) struct Settings {
     licenses: bool,
     /// Daemon sign-in waiting for the browser.
     pending: Option<ProviderId>,
+    /// The "Add a favorite" select of each provider on the Providers page.
+    favorites: Vec<FavoriteSelect>,
     cancel_remove: FocusHandle,
     pub(super) focus: FocusHandle,
     previous: Option<FocusHandle>,
@@ -209,6 +267,9 @@ enum Act {
     Zoom(i8),
     Contrast,
     ReduceTransparency,
+    Light(bool),
+    Accent(Accent),
+    Reading(ReadingWidth),
     Licenses,
 }
 
@@ -232,6 +293,7 @@ impl MalachiteRoot {
             remove: None,
             licenses: false,
             pending: None,
+            favorites: Vec::new(),
             cancel_remove: cx.focus_handle().tab_stop(true),
             focus: focus.clone(),
             previous: w.focused(cx),
@@ -248,6 +310,7 @@ impl MalachiteRoot {
         });
         w.focus(&focus, cx);
         self.chrome_changed(cx);
+        self.sync_favorites(cx);
         if page == Page::Updates {
             self.updates_opened(cx);
         }
@@ -324,6 +387,7 @@ impl MalachiteRoot {
             {
                 d.pending = None;
             }
+            this.sync_favorites(cx);
             cx.notify();
         });
         let book = accounts::book(cx);
@@ -333,6 +397,46 @@ impl MalachiteRoot {
             }
         });
         [store, accounts]
+    }
+
+    /// One select per provider with models, holding those that are not favorites yet.
+    fn sync_favorites(&mut self, cx: &mut Context<Self>) {
+        let s = self.store.read(cx);
+        let mut wanted: Vec<(ProviderId, Vec<SelectOption>)> = Vec::new();
+        for m in s.models.iter() {
+            let at = wanted.iter().position(|(p, _)| *p == m.provider).unwrap_or_else(|| {
+                wanted.push((m.provider.clone(), Vec::new()));
+                wanted.len() - 1
+            });
+            if !s.prefs.favorite_models.contains(&m.id) {
+                let option = SelectOption::new(m.id.clone(), m.display_name.clone());
+                wanted[at].1.push(if m.id == m.display_name { option } else { option.detail(m.id.clone()) });
+            }
+        }
+        let Some(d) = self.settings.as_mut() else { return };
+        let mut old = std::mem::take(&mut d.favorites);
+        let mut favorites = Vec::with_capacity(wanted.len());
+        for (provider, options) in wanted {
+            if let Some(i) = old.iter().position(|f| f.provider == provider) {
+                let kept = old.swap_remove(i);
+                kept.select.update(cx, |select, cx| select.set_options(options, cx));
+                favorites.push(kept);
+                continue;
+            }
+            let name = format!("Add a favorite model of {}", provider_label(&provider));
+            let select = cx.new(|cx| Select::new(options, cx).field(name).placeholder("Add a favorite…").width(px(260.)));
+            let _changed = cx.subscribe(&select, |root, select, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(_, id) = ev;
+                let id = id.to_string();
+                // The model leaves the list; the select offers the next one.
+                select.update(cx, |select, cx| select.set_selected(None, cx));
+                root.store.update(cx, |s, cx| s.toggle_favorite_model(&id, cx));
+            });
+            favorites.push(FavoriteSelect { provider, select, _changed });
+        }
+        if let Some(d) = self.settings.as_mut() {
+            d.favorites = favorites;
+        }
     }
 
     fn settings_action(&mut self, action: Act, w: &mut Window, cx: &mut Context<Self>) {
@@ -471,6 +575,9 @@ impl MalachiteRoot {
             Act::Zoom(step) => self.zoom(step, w, cx),
             Act::Contrast => self.toggle_contrast(w, cx),
             Act::ReduceTransparency => self.toggle_reduce_transparency(w, cx),
+            Act::Light(light) => self.set_appearance(Appearance { light, ..self.appearance }, w, cx),
+            Act::Accent(accent) => self.set_appearance(Appearance { accent, ..self.appearance }, w, cx),
+            Act::Reading(width) => self.set_appearance(Appearance { width, ..self.appearance }, w, cx),
         }
         cx.notify();
     }
@@ -576,15 +683,7 @@ impl MalachiteRoot {
                 cx.stop_propagation();
                 return;
             }
-            "1" if secondary => Act::Page(Page::Usage),
-            "2" if secondary => Act::Page(Page::Providers),
-            "3" if secondary => Act::Page(Page::Layout),
-            "4" if secondary => Act::Page(Page::Updates),
-            "5" if secondary => Act::Page(Page::Keys),
-            "6" if secondary => Act::Page(Page::Agents),
-            "7" if secondary => Act::Page(Page::Models),
-            "8" if secondary => Act::Page(Page::Permissions),
-            "9" if secondary => Act::Page(Page::Storage),
+            digit if secondary && let Some(page) = page_of_digit(digit) => Act::Page(page),
             _ => return,
         };
         self.settings_action(action, w, cx);
@@ -634,12 +733,12 @@ fn browser_sign_in(p: &ProviderId) -> Option<&'static str> {
     }
 }
 
-const PAGE_INSET: f32 = 28.;
-pub(super) const PAGE_VERTICAL: f32 = 24.;
-pub(super) const SECTION_GAP: f32 = 20.;
-pub(super) const SECTION_INNER: f32 = 8.;
-pub(super) const ROW_HEIGHT: f32 = 64.;
-pub(super) const ROW_INSET: f32 = 16.;
+const PAGE_INSET: f32 = 40.;
+pub(super) const PAGE_VERTICAL: f32 = 32.;
+pub(super) const SECTION_GAP: f32 = 32.;
+pub(super) const SECTION_INNER: f32 = 12.;
+pub(super) const ROW_HEIGHT: f32 = 60.;
+pub(super) const ROW_INSET: f32 = 20.;
 
 pub(super) fn page_heading(title: impl Into<SharedString>, description: impl Into<SharedString>, cx: &App) -> Div {
     let t = cx.theme();
@@ -647,7 +746,7 @@ pub(super) fn page_heading(title: impl Into<SharedString>, description: impl Int
         stack()
             .flex_1()
             .min_w_0()
-            .gap(px(3.))
+            .gap(px(6.))
             .child(div().text_size(t.metrics.text_xl).font_weight(FontWeight::SEMIBOLD).child(title.into()))
             .child(div().text_size(t.metrics.text_sm).text_color(t.colors.text_muted).child(description.into())),
     )
@@ -661,16 +760,16 @@ fn provider_heading(p: &ProviderId, cx: &Context<MalachiteRoot>) -> Div {
         .min_h(px(32.))
         .gap(px(9.))
         .child(mark)
-        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(provider_label(p)))
+        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.prose_size()).child(provider_label(p)))
         .child(spacer())
 }
 
 pub(super) fn table(c: &Colors) -> Div {
-    stack().flex_none().rounded(px(15.)).border_1().border_color(c.border).bg(c.surface).overflow_hidden()
+    stack().flex_none().rounded(px(10.)).border_1().border_color(c.border).bg(c.surface).overflow_hidden()
 }
 
 pub(super) fn cell() -> Div {
-    stack().flex_1().min_w_0().gap(px(3.))
+    stack().flex_1().min_w_0().gap(px(4.))
 }
 
 fn subscription(name: &str, env: usize, pinned: bool, cx: &Context<MalachiteRoot>) -> Div {
@@ -754,7 +853,7 @@ fn control(id: impl Into<ElementId>, label: SharedString, selected: bool, select
     let t = cx.theme();
     let c = &t.colors;
     let hover = if selected { c.selected } else { c.hover };
-    let (ink, accent, focus_bg) = (c.text, c.accent, c.selected);
+    let (ink, focus) = (c.text, c.focus);
     line()
         .id(id)
         .role(Role::Button)
@@ -764,18 +863,18 @@ fn control(id: impl Into<ElementId>, label: SharedString, selected: bool, select
         .tab_stop(true)
         .cursor_pointer()
         .flex_none()
-        .h(t.metrics.row_height.max(px(32.)))
-        .gap(px(7.))
-        .px(px(10.))
-        .rounded(px(6.))
+        .h(t.metrics.control_height() + px(2.))
+        .gap(px(8.))
+        .px(px(12.))
+        .rounded(t.metrics.radius_sm)
         .border_1()
         .border_color(transparent_black())
         .whitespace_nowrap()
         .text_color(if selected { c.text } else { c.text_muted })
         .font_weight(FontWeight::MEDIUM)
-        .when(selected, |d| d.bg(c.accent_subtle).border_color(c.border_strong).text_color(c.accent).font_weight(FontWeight::SEMIBOLD))
+        .when(selected, |d| d.bg(c.selected))
         .hover(move |s| s.bg(hover).text_color(ink))
-        .focus_visible(move |s| s.bg(focus_bg).border_color(accent).text_color(ink))
+        .focus_visible(move |s| s.border_color(focus).text_color(ink))
 }
 
 fn button(
@@ -789,7 +888,7 @@ fn button(
     let label = label.into();
     let selectable = matches!(
         &action,
-        Act::Page(_) | Act::Metric(_) | Act::Env(_) | Act::Pin(_) | Act::DefaultProvider(_) | Act::Contrast | Act::ReduceTransparency
+        Act::Page(_) | Act::Metric(_) | Act::Env(_) | Act::Pin(_) | Act::DefaultProvider(_) | Act::Contrast | Act::ReduceTransparency | Act::Light(_) | Act::Reading(_)
     );
     control(id, label.clone(), selected, selectable, cx)
         .when(!icon.is_empty(), |d| d.child(glyph(icon)))
@@ -826,31 +925,67 @@ impl MalachiteRoot {
             }
         };
         let demo = book.is_demo();
-        let zoom = self.appearance.zoom;
         let t = cx.theme();
         let c = &t.colors;
         let viewport = w.viewport_size();
-        let width = (viewport.width - px(64.)).min(px(DIALOG_MAX_WIDTH));
-        let named = width >= px(NAMED_FROM + zoom.max(0) as f32 * NAMED_PER_ZOOM);
-        let compact = width < px(1020. + zoom.max(0) as f32 * 40.);
-        let inset = if compact { 18. } else { PAGE_INSET };
-        let height = (viewport.height - px(64.)).min(px(704.));
-        let mut header = line().flex_none().gap(px(4.)).h(px(68.)).px(px(inset - 10.));
+        let Frame { width, height, sidebar, named, compact, inset } = Frame::of(viewport, self.appearance.zoom as f32);
+        let mut pages = stack()
+            .flex_none()
+            .w(sidebar)
+            .scroll_y("settings-pages")
+            .gap(px(2.))
+            .p(px(12.))
+            .bg(c.sidebar.alpha(1.))
+            .border_r_1()
+            .border_color(c.border);
         for (i, (page, label, icon, slug)) in PAGES.into_iter().enumerate() {
+            // A name above each group; a rule in its place when the list shows icons only.
+            if let Some((_, group)) = GROUPS.iter().find(|(first, _)| *first == page) {
+                if i > 0 {
+                    pages = pages.child(div().flex_none().h(px(1.)).mx(px(if named { 10. } else { 4. })).my(px(10.)).bg(c.border));
+                }
+                if named {
+                    pages = pages.child(
+                        line()
+                            .flex_none()
+                            .h(px(28.))
+                            .px(px(12.))
+                            .text_size(t.metrics.text_xs)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_faint)
+                            .child(*group),
+                    );
+                }
+            }
             let selected = d.page == page;
-            let tab = if named || selected {
-                button(("section", i), label, icon, selected, Act::Page(page), cx)
-            } else {
-                button(("section", i), "", icon, false, Act::Page(page), cx).aria_label(label).px(px(9.)).gap_0()
-            };
-            let tab = tab.debug_selector(move || format!("settings-tab:{slug}"));
-            header = header.child(tab.tooltip(Tooltip::with_meta(label, keys::label(&format!("secondary-{}", page_shortcut(page))))));
+            let tab = control(("section", i), label.into(), selected, true, cx)
+                .debug_selector(move || format!("settings-tab:{slug}"))
+                .w_full()
+                .h(px(36.))
+                .gap(px(12.))
+                .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                .child(glyph(icon).w(px(18.)).text_color(if selected { c.text } else { c.text_faint }))
+                .map(|tab| if named { tab.child(div().min_w_0().truncate().child(label)) } else { tab.px_0().justify_center() })
+                .tooltip(Tooltip::with_meta(label, keys::label(&format!("secondary-{}", page_shortcut(page)))))
+                .on_click(cx.listener(move |root, _, w, cx| {
+                    cx.stop_propagation();
+                    root.settings_action(Act::Page(page), w, cx)
+                }));
+            pages = pages.child(tab);
         }
         let recent = d.refreshed.is_some_and(|start| start.elapsed() < REFRESHED_FOR);
         let note = if recent { Some("Refreshed") } else { demo.then_some("Local preview") };
-        header = header
+        let header = line()
+            .flex_none()
+            .gap(px(4.))
+            .h(px(TITLE_BAR))
+            .pl(px(20.))
+            .pr(px(10.))
+            .border_b_1()
+            .border_color(c.border)
+            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child("Settings"))
             .child(spacer())
-            .when_some(note.filter(|_| !compact || zoom < 2), |h, note| {
+            .when_some(note, |h, note| {
                 h.child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).mr(px(6.)).child(note))
             })
             .when(!matches!(d.page, Page::Layout | Page::Updates), |h| {
@@ -888,23 +1023,24 @@ impl MalachiteRoot {
             .w(width)
             .h(height)
             .overflow_hidden()
-            .bg(c.background)
+            // Opaque, whatever the window's translucency: nothing behind a dialog shows through it.
+            .bg(c.surface.alpha(1.))
             .border_1()
             .border_color(c.border_strong)
-            .rounded(t.metrics.radius_lg + px(4.))
+            .rounded(t.metrics.radius_lg)
             .shadow_lg()
             .text_size(t.metrics.text_base)
             .text_color(c.text)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
-            .child(content);
+            .child(line().flex_1().min_h_0().items_stretch().child(pages).child(stack().flex_1().min_w_0().min_h_0().child(content)));
         let backdrop = line()
             .id("settings-backdrop")
             .occlude()
             .w(viewport.width)
             .h(viewport.height)
             .justify_center()
-            .bg(black().opacity(0.12))
+            .bg(black().opacity(0.45))
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
@@ -933,14 +1069,7 @@ impl MalachiteRoot {
         let demo = book.is_demo();
         let active_id = book.active(s, self.active_room(cx)).map(|p| p.id);
         let preferred = preferred_provider(s);
-        let mut body = stack()
-            .debug_selector(|| "settings-page:providers".into())
-            .flex_1()
-            .min_h_0()
-            .scroll_y("providers-body")
-            .px(px(inset))
-            .py(px(PAGE_VERTICAL))
-            .gap(px(SECTION_GAP));
+        let mut body = page_scroll("providers-body", inset, cx).debug_selector(|| "settings-page:providers".into());
         body = body.child(if demo {
             page_heading("Subscriptions", "Choose a default provider and manage demo subscriptions.", cx).child(
                 button(
@@ -1001,7 +1130,7 @@ impl MalachiteRoot {
             } else {
                 list = list.child(account_row(p, auth, book, d.pending.as_ref() == Some(p), s, cx));
             }
-            list = list.children(favorite_models(p, s, cx));
+            list = list.children(favorite_models(p, d, s, cx));
             body = body.child(stack().flex_none().gap(px(SECTION_INNER)).child(heading).child(list));
         }
         body.into_any_element()
@@ -1203,8 +1332,26 @@ impl MalachiteRoot {
                             .tooltip(Tooltip::with_meta("Larger text", keys::label("secondary-="))),
                     ),
             );
+        let theme = preference_row("Theme", "The colours of the window.", false, cx).child(
+            line().gap(px(4.)).children([false, true].map(|light| {
+                let (label, icon) = if light { ("Light", ic::SUN) } else { ("Dark", ic::MOON) };
+                button(("theme", light as usize), label, icon, a.light == light, Act::Light(light), cx)
+                    .debug_selector(move || format!("settings:theme:{}", label.to_lowercase()))
+            })),
+        );
+        let accent = preference_row("Accent", "Buttons, links and what is running.", true, cx)
+            .child(line().gap(px(6.)).children(Accent::ALL.map(|accent| accent_swatch(accent, a.accent == accent, cx))));
+        let reading = preference_row("Reading width", "How long the lines of a conversation get.", true, cx).child(
+            line().gap(px(4.)).children(ReadingWidth::ALL.map(|width| {
+                button(("reading-width", width as usize), width.label(), "", a.width == width, Act::Reading(width), cx)
+                    .debug_selector(move || format!("settings:reading-width:{}", width.id()))
+            })),
+        );
         let appearance = table(c)
-            .child(size)
+            .child(theme)
+            .child(accent)
+            .child(size.border_t_1().border_color(c.border))
+            .child(reading)
             .child(preference_switch(
                 "reduce-transparency",
                 "Reduce transparency",
@@ -1273,18 +1420,12 @@ impl MalachiteRoot {
                 .child(content)
         };
         let header = self.dock.read(cx).header_prefs().clone();
-        stack()
+        page_scroll("layout-options", inset, cx)
             .debug_selector(|| "settings-page:layout".into())
-            .flex_1()
-            .min_h_0()
-            .scroll_y("layout-options")
-            .px(px(inset))
-            .py(px(PAGE_VERTICAL))
-            .gap(px(SECTION_GAP))
-            .child(page_heading("Layout", "Drag tabs between panes to rearrange your workspace.", cx))
-            .child(actions)
-            .child(section("Appearance", appearance))
+            .child(page_heading("Appearance", "Colours, text and how the workspace is laid out.", cx))
+            .child(appearance)
             .child(super::chrome::blur_settings::section(cx))
+            .child(section("Workspace", actions))
             .child(super::placement_settings::section(self.dock.read(cx).placement(), cx))
             .child(super::header_settings::section(&header, cx))
             .child(section("About", about))
@@ -1332,12 +1473,14 @@ fn account_row(p: &ProviderId, auth: Option<&AuthStatus>, book: &Accounts, pendi
         }))
 }
 
-/// "API key: manage it under API keys & search", a link to that page, for a provider that has no sign-in.
+/// "Uses an API key. Manage it under API keys", a link to that page, for a provider that has no sign-in.
 fn api_key_line(p: &ProviderId, cx: &Context<MalachiteRoot>) -> Div {
     let t = cx.theme();
     let c = &t.colors;
     line().min_h(px(ROW_HEIGHT)).px(px(ROW_INSET)).py(px(10.)).child(
-        control(ElementId::Name(format!("api-key-line:{p}").into()), "API key: manage it under API keys & search".into(), false, false, cx)
+        control(ElementId::Name(format!("api-key-line:{p}").into()), "Uses an API key. Manage it under API keys".into(), false, false, cx)
+            // Its text starts where the other rows' does.
+            .ml(px(-13.))
             .debug_selector({
                 let key = p.to_string();
                 move || format!("settings:api-key-line:{key}")
@@ -1345,7 +1488,7 @@ fn api_key_line(p: &ProviderId, cx: &Context<MalachiteRoot>) -> Div {
             .text_size(t.metrics.text_sm)
             .text_color(c.text_muted)
             .child(glyph(ic::KEY).text_size(px(15.)))
-            .child("API key: manage it under API keys & search")
+            .child("Uses an API key. Manage it under API keys")
             .on_click(cx.listener(|root, _, w, cx| {
                 cx.stop_propagation();
                 root.settings_action(Act::Page(Page::Keys), w, cx)
@@ -1353,45 +1496,111 @@ fn api_key_line(p: &ProviderId, cx: &Context<MalachiteRoot>) -> Div {
     )
 }
 
-/// The models of `p` with favorite toggles (favorites lead the chat's model
-/// picker; the first nine get ⌘1…⌘9 there).
-fn favorite_models(p: &ProviderId, s: &AppStore, cx: &Context<MalachiteRoot>) -> Option<Div> {
+/// The favorite models of `p` (they lead the chat's model picker; the first nine get ⌘1…⌘9 there): what it is at the
+/// left; at the right the select that adds one, and under both the chosen ones, a click away from being removed.
+fn favorite_models(p: &ProviderId, d: &Settings, s: &AppStore, cx: &Context<MalachiteRoot>) -> Option<Div> {
     let t = cx.theme();
     let c = &t.colors;
-    let models: Vec<_> = s.models.iter().filter(|m| m.provider == *p).collect();
-    if models.is_empty() {
-        return None;
-    }
-    let favorites = &s.prefs.favorite_models;
-    let mut row = line()
-        .flex_wrap()
-        .gap(px(6.))
-        .px(px(ROW_INSET))
-        .py(px(10.))
-        .border_t_1()
-        .border_color(c.border)
-        .child(div().mr(px(4.)).text_size(t.metrics.text_sm).text_color(c.text_muted).child("Favorite models"));
-    for m in models {
-        let favorite = favorites.iter().position(|id| *id == m.id);
-        let id = m.id.clone();
+    let select = &d.favorites.iter().find(|f| f.provider == *p)?.select;
+    let chosen: Vec<_> = s
+        .prefs
+        .favorite_models
+        .iter()
+        .enumerate()
+        .filter_map(|(n, id)| s.models.iter().find(|m| m.provider == *p && m.id == *id).map(|m| (n, m)))
+        .collect();
+    let left = !select.read(cx).options().is_empty();
+    let mut chips = line().flex_wrap().gap(px(6.));
+    for (n, m) in &chosen {
+        let (n, id) = (*n, m.id.clone());
         let selector = format!("settings:favorite:{id}");
-        row = row.child(
-            control(ElementId::Name(format!("favorite:{p}:{id}").into()), format!("{} {}", if favorite.is_some() { "Remove favorite" } else { "Favorite" }, m.display_name).into(), favorite.is_some(), true, cx)
+        chips = chips.child(
+            control(ElementId::Name(format!("favorite:{p}:{id}").into()), format!("Remove favorite {}", m.display_name).into(), false, false, cx)
                 .h(px(28.))
+                .gap(px(6.))
+                .pl(px(9.))
+                .pr(px(7.))
+                .bg(c.hover)
+                .text_color(c.text)
+                .text_size(t.metrics.text_sm)
                 .debug_selector(move || selector)
-                .tooltip(Tooltip::with_meta(if favorite.is_some() { "Remove from favorites" } else { "Add to favorites" }, m.id.clone()))
-                .child(glyph(ic::STAR).text_size(px(14.)).text_color(if favorite.is_some() { c.warning } else { c.text_faint }))
+                .tooltip(Tooltip::with_meta("Remove from favorites", m.id.clone()))
                 .child(m.display_name.clone())
-                .when_some(favorite.filter(|n| *n < 9), |v, n| {
-                    v.child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child(keys::label(&format!("secondary-{}", n + 1))))
-                })
+                .when(n < 9, |v| v.child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(keys::label(&format!("secondary-{}", n + 1)))))
+                .child(glyph(ic::CLOSE).text_size(px(12.)).text_color(c.text_muted))
                 .on_click(cx.listener(move |root, _, w, cx| {
                     cx.stop_propagation();
                     root.settings_action(Act::Favorite(id.clone()), w, cx)
                 })),
         );
     }
-    Some(row)
+    Some(
+        stack()
+            .gap(px(10.))
+            .px(px(ROW_INSET))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(c.border)
+            .child(
+                line()
+                    .gap(px(16.))
+                    .child(
+                        cell()
+                            .child(div().font_weight(FontWeight::MEDIUM).child("Favorite models"))
+                            .child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child("First in the chat's model picker.")),
+                    )
+                    .when(left, |v| {
+                        let key = p.to_string();
+                        v.child(div().flex_none().debug_selector(move || format!("settings:favorite-add:{key}")).child(select.clone()))
+                    }),
+            )
+            .when(!chosen.is_empty(), |v| v.child(chips)),
+    )
+}
+
+fn preference_row(title: &'static str, description: &'static str, divided: bool, cx: &App) -> Div {
+    let t = cx.theme();
+    line()
+        .min_h(px(ROW_HEIGHT + 10.))
+        .gap(px(16.))
+        .py(px(12.))
+        .px(px(ROW_INSET))
+        .when(divided, |d| d.border_t_1().border_color(t.colors.border))
+        .child(
+            stack()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().text_size(t.metrics.text_sm).text_color(t.colors.text_muted).child(description)),
+        )
+}
+
+/// One accent to choose: its colour in a ring when it is the one in use.
+fn accent_swatch(accent: Accent, selected: bool, cx: &Context<MalachiteRoot>) -> Stateful<Div> {
+    let t = cx.theme();
+    let c = &t.colors;
+    let (hover, focus) = (c.border_strong, c.focus);
+    line()
+        .id(("accent", accent as usize))
+        .role(Role::RadioButton)
+        .aria_label(format!("{} accent", accent.label()))
+        .aria_selected(selected)
+        .debug_selector(move || format!("settings:accent:{}", accent.id()))
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .flex_none()
+        .justify_center()
+        .size(px(30.))
+        .rounded_full()
+        .border_2()
+        .border_color(if selected { c.text } else { transparent_black() })
+        .when(!selected, |d| d.hover(move |s| s.border_color(hover)))
+        .focus_visible(move |s| s.border_color(focus))
+        .tooltip(Tooltip::text(accent.label()))
+        .child(div().size(px(18.)).rounded_full().bg(accent.color(t.appearance)))
+        .on_click(cx.listener(move |this, _, w, cx| this.settings_action(Act::Accent(accent), w, cx)))
 }
 
 fn preference_switch(
@@ -1403,22 +1612,7 @@ fn preference_switch(
     act: Act,
     cx: &Context<MalachiteRoot>,
 ) -> Div {
-    let t = cx.theme();
-    line()
-        .min_h(px(ROW_HEIGHT + 10.))
-        .gap(px(16.))
-        .py(px(12.))
-        .px(px(ROW_INSET))
-        .border_t_1()
-        .border_color(t.colors.border)
-        .child(
-            stack()
-                .flex_1()
-                .min_w_0()
-                .gap(px(3.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                .child(div().text_size(t.metrics.text_sm).text_color(t.colors.text_muted).child(description)),
-        )
+    preference_row(title, description, true, cx)
         .child(
             div().debug_selector(move || format!("settings:switch:{id}")).child(
                 mlc_ui_kit::Switch::new(id, on)
@@ -1453,7 +1647,7 @@ fn edit_form(e: &Editor, cx: &Context<MalachiteRoot>) -> Div {
                 button("save-edit", if busy { "Saving…" } else { "Save" }, ic::CHECK, false, Act::Save, cx)
                     .debug_selector(|| "settings:save".into())
                     .bg(c.accent_subtle)
-                    .text_color(c.accent),
+                    .text_color(c.text),
             ),
         )
         .when_some(e.error.clone(), |v, msg| {

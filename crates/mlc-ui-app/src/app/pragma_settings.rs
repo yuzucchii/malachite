@@ -1,4 +1,4 @@
-//! Settings → *Agents & context* → "Pragma" (docs/specs/pragma.md §2, docs/specs/pragma-engine.md §10.1): the model a
+//! Settings → *Context* → "Pragma" (docs/specs/pragma.md §2, docs/specs/pragma-engine.md §10.1): the model a
 //! swarm's agents run on (`agents.pragma.model`: "Same as the agent", or a model that can call tools), how many run at once
 //! (`max_parallel`) and in one workflow (`max_agents`), what a workflow may cost on API keys (`budget_usd`), the looks of a
 //! review (`review_rounds`), the builds at once (`builds`) and whether turning Pragma on asks first (`ui.pragma.ask`).
@@ -20,7 +20,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, Role, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Subscription, UniformListScrollHandle, Window, div, px, relative, uniform_list,
 };
 use mlc_protocol::capability::HelperModel;
@@ -31,7 +31,8 @@ use mlc_protocol::workflow::MAX_ROUNDS;
 use mlc_protocol::reasoning::ModelPrice;
 use mlc_protocol::{AuthState, ModelInfo, ProviderId};
 use mlc_ui_kit::{
-    Button, ButtonSize, InputEvent, ListScrollbar, Slider, Switch, TextInput, Tooltip, UniformListScrollExt as _, icons as ic,
+    Button, ButtonSize, DropdownPlace, InputEvent, ListScrollbar, Slider, Switch, TextInput, Tooltip, UniformListScrollExt as _, dropdown, icons as ic,
+    select_button, select_height, select_option, select_panel,
 };
 use mlc_ui_nav::provider_label;
 use mlc_ui_state::AppStore;
@@ -44,6 +45,9 @@ use super::{ROW_INSET, Settings, glyph, line, stack, table};
 const OPTION: f32 = 36.;
 const LIST_ROWS: usize = 8;
 const TRIGGER_W: f32 = 340.;
+/// Width of the list over the page, and its height without the options (search, gaps, border).
+const LIST_W: f32 = 460.;
+const LIST_CHROME: f32 = 52.;
 /// How long after the last key on the slider the value is saved.
 const SAVE_AFTER: Duration = Duration::from_millis(300);
 /// How long after the last key in the budget field the amount is saved: "1", "12", "120" is one amount.
@@ -144,7 +148,7 @@ impl Entry {
     }
 }
 
-/// Settings → Agents & context → Pragma.
+/// Settings → Context → Pragma.
 pub(super) struct PragmaSection {
     store: Entity<AppStore>,
     load: Load,
@@ -169,6 +173,7 @@ pub(super) struct PragmaSection {
     /// The highlighted entry of the open list.
     cursor: usize,
     trigger: FocusHandle,
+    place: DropdownPlace,
     search: Entity<TextInput>,
     entries: Rc<Vec<Entry>>,
     entries_key: Option<(String, u64)>,
@@ -181,7 +186,7 @@ pub(super) struct PragmaSection {
 }
 
 impl MalachiteRoot {
-    /// The Agents & context page was opened (or switched to): make the section, or ask the daemon again.
+    /// The Context page was opened (or switched to): make the section, or ask the daemon again.
     pub(super) fn pragma_opened(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.settings.as_ref() else { return };
         if let Some(section) = d.pragma.clone() {
@@ -253,6 +258,7 @@ impl PragmaSection {
             open: false,
             cursor: 0,
             trigger: cx.focus_handle().tab_stop(true),
+            place: DropdownPlace::default(),
             search,
             entries: Rc::default(),
             entries_key: None,
@@ -562,8 +568,7 @@ impl Render for PragmaSection {
         let t = cx.theme();
         let c = &t.colors;
         let card = table(c)
-            .child(self.model_row(cx))
-            .when(self.open, |card| card.child(self.model_list(w, cx)))
+            .child(self.model_row(w, cx))
             .children(self.dials().into_iter().map(|d| self.dial_row(d, cx)))
             .child(self.budget_row(cx))
             .child(self.ask_row(cx))
@@ -603,7 +608,7 @@ impl Render for PragmaSection {
 }
 
 impl PragmaSection {
-    fn model_row(&self, cx: &Context<Self>) -> Div {
+    fn model_row(&self, w: &Window, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let c = &t.colors;
         let (disabled, open) = (self.disabled(), self.open);
@@ -612,34 +617,15 @@ impl PragmaSection {
             None => SAME.into(),
             Some(m) => model_name(&self.store.read(cx).models, m).into(),
         };
-        let (hover_border, accent) = (c.text_muted, c.accent);
-        let trigger = div()
-            .id("pragma-model")
+        let trigger = select_button("pragma-model", label.clone(), false, open, disabled, cx)
             .debug_selector(|| "pragma:model".into())
-            .role(Role::ComboBox)
             .aria_label("Agents' model")
             .aria_value(label.clone())
-            .aria_expanded(open)
-            .aria_disabled(disabled)
             .track_focus(&self.trigger)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .w(px(TRIGGER_W))
-            .max_w(relative(0.5))
-            .h(px(34.))
-            .px(px(11.))
-            .rounded(t.metrics.radius)
-            .border_1()
-            .border_color(if open { c.accent } else { c.border })
-            .bg(c.hover)
-            .focus_visible(move |s| s.border_color(accent))
-            .when(disabled, |d| d.opacity(0.55).cursor_not_allowed())
+            .w_full()
+            .h(select_height(cx))
             .when(!disabled, |d| {
-                d.cursor_pointer()
-                    .when(!open, |d| d.hover(move |s| s.border_color(hover_border)))
-                    .on_click(cx.listener(|p, _, w, cx| {
+                d.on_click(cx.listener(|p, _, w, cx| {
                         cx.stop_propagation();
                         p.toggle_list(w, cx)
                     }))
@@ -650,9 +636,7 @@ impl PragmaSection {
                         }
                     }))
             })
-            .tooltip(Tooltip::text(label.clone()))
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(glyph(if open { ic::CARET_UP } else { ic::CHEVRON_DOWN }).text_size(px(14.)).text_color(c.text_muted));
+            .tooltip(Tooltip::text(label.clone()));
         let warning = self.model_warning(cx).map(|text| {
             line()
                 .id("pragma-model-warning")
@@ -665,10 +649,14 @@ impl PragmaSection {
                 .child(glyph(ic::WARNING).text_size(px(14.)))
                 .child(div().flex_1().min_w_0().child(text))
         });
-        row(false, ic::AGENT, cx).child(words("Agents' model", "The model every agent of a swarm runs on.", cx).children(warning)).child(trigger)
+        let (above, height) = self.place.room(px(OPTION * self.entries.len().clamp(1, LIST_ROWS) as f32 + LIST_CHROME), w);
+        let list = open.then(|| self.model_list(height - px(LIST_CHROME), w, cx).into_any_element());
+        row(false, ic::AGENT, cx)
+            .child(words("Agents' model", "The model every agent of a swarm runs on.", cx).children(warning))
+            .child(dropdown(&self.place, trigger, above, list).flex_none().w(px(TRIGGER_W)).max_w(relative(0.5)))
     }
 
-    fn model_list(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    fn model_list(&self, height: Pixels, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let t = cx.theme();
         let c = &t.colors;
         let count = self.entries.len();
@@ -690,62 +678,42 @@ impl PragmaSection {
             )
             .guard_scroll(&self.list_scroll)
             .with_decoration(ListScrollbar::new(cx.entity_id(), &self.list_scroll))
-            .h(px(OPTION * count.min(LIST_ROWS) as f32))
+            .h(height.max(px(OPTION)))
             .w_full()
             .into_any_element()
         };
-        stack()
-            .id("pragma-list")
+        select_panel("pragma-list", cx)
             .debug_selector(|| "pragma:model:list".into())
-            .role(Role::ListBox)
             .aria_label("Agents' model")
             .capture_key_down(cx.listener(Self::list_keys))
-            .mx(px(ROW_INSET))
-            .mb(px(12.))
-            .p(px(4.))
-            .gap(px(4.))
-            .rounded(t.metrics.radius)
-            .border_1()
-            .border_color(c.border_strong)
-            .bg(c.surface)
+            .on_mouse_down_out(cx.listener(|p, ev: &MouseDownEvent, w, cx| {
+                if !p.place.contains(ev.position) {
+                    p.close_list(w, cx);
+                }
+            }))
+            .w(px(LIST_W).min(w.viewport_size().width - px(16.)))
             .child(mlc_ui_kit::panel::search(&self.search, w, cx))
             .child(list)
     }
 
     fn option_row(&self, ix: usize, cx: &Context<Self>) -> Option<AnyElement> {
         let entry = self.entries.get(ix)?;
-        let t = cx.theme();
-        let c = &t.colors;
         let selected = entry.is(self.shown.model.as_ref());
         let (label, detail, selector): (SharedString, SharedString, String) = match entry {
             Entry::Same => (SAME.into(), "Copies of the model of the agent that is on Pragma".into(), "pragma:model:same".into()),
             Entry::Model { provider, id, name, detail } => (name.clone(), detail.clone(), format!("pragma:model:{provider}/{id}")),
         };
-        let hover = c.hover;
         Some(
-            div()
-                .id(("pragma-option", ix))
+            select_option(("pragma-option", ix), label, Some(detail), Some(selected), self.cursor == ix, false, cx)
                 .debug_selector(move || selector)
-                .role(Role::ListBoxOption)
-                .aria_label(label.clone())
-                .aria_selected(selected)
                 .aria_position_in_set(ix + 1)
                 .aria_size_of_set(self.entries.len())
-                .aria_description(detail.clone())
-                .flex()
-                .flex_none()
-                .w_full()
-                .items_center()
-                .gap(px(8.))
-                .h(px(OPTION))
-                .px(px(8.))
-                .rounded(t.metrics.radius_sm + px(2.))
-                .cursor_pointer()
-                .when(self.cursor == ix, |d| d.bg(c.accent_subtle))
-                .hover(move |s| s.bg(hover))
-                .child(div().flex_none().w(px(16.)).child(glyph(if selected { ic::CHECK } else { "" }).text_size(px(15.)).text_color(c.accent)))
-                .child(div().flex_1().min_w_0().truncate().child(label))
-                .child(div().flex_shrink(1.).min_w_0().max_w(relative(0.55)).truncate().text_size(t.metrics.text_xs).text_color(c.text_muted).child(detail))
+                .on_mouse_move(cx.listener(move |p, _, _, cx| {
+                    if p.cursor != ix {
+                        p.cursor = ix;
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |p, _, w, cx| {
                     cx.stop_propagation();
                     p.choose_at(ix, w, cx)
@@ -758,7 +726,7 @@ impl PragmaSection {
         let v = &self.shown;
         let builds = match (v.builds, self.automatic_builds) {
             (Some(n), _) => n.to_string(),
-            (None, Some(n)) => format!("Automatic: {n} on this Mac"),
+            (None, Some(n)) => format!("Automatic: {n} on this computer"),
             (None, None) => "Automatic".into(),
         };
         [
@@ -767,7 +735,7 @@ impl PragmaSection {
                 key: "pragma",
                 icon: ic::PROCESS_TREE,
                 title: "Agents at once",
-                detail: "At most. Fewer run when this Mac has no memory for more, and the workflow says so.".into(),
+                detail: "At most. Fewer run when this computer has no memory for more, and the workflow says so.".into(),
                 value: f32::from(v.max_parallel),
                 range: (f32::from(MIN_MAX_PARALLEL), f32::from(MAX_MAX_PARALLEL)),
                 step: 1.,

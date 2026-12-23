@@ -78,9 +78,9 @@ impl RenderOnce for Chip {
         let t = cx.theme();
         let c = &t.colors;
         let (bg, fg, border) = match (self.color, self.selected) {
-            (Some(col), _) => (col.opacity(0.14), col, col.opacity(0.35)),
-            (None, true) => (c.accent_subtle, c.text, c.accent),
-            (None, false) => (c.elevated, c.text_muted, c.border),
+            (Some(col), _) => (col.opacity(0.12), col, gpui::transparent_black()),
+            (None, true) => (c.selected, c.text, c.border_strong),
+            (None, false) => (c.hover, c.text_muted, gpui::transparent_black()),
         };
         let hover = c.hover;
         let base = div()
@@ -703,7 +703,7 @@ impl RenderOnce for HighlightedLabel {
 
 // ── SectionHeader / Label ───────────────────────────────────────────────────
 
-/// Uppercase, small, faint section title with an optional trailing slot.
+/// Small, faint section title with an optional trailing slot.
 #[derive(IntoElement)]
 pub struct SectionHeader {
     title: SharedString,
@@ -731,11 +731,11 @@ impl RenderOnce for SectionHeader {
             .items_center()
             .justify_between()
             .gap(t.metrics.gap)
-            .h(px(24.))
+            .h(px(28.))
             .text_size(t.metrics.text_xs)
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(t.colors.text_faint)
-            .child(div().min_w_0().truncate().child(self.title.to_uppercase()))
+            .child(div().min_w_0().truncate().child(self.title))
             .children(self.end)
     }
 }

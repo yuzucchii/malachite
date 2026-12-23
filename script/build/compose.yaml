@@ -1,0 +1,21 @@
+# mlcd in a container, for the Windows app (it connects with `docker exec -i malachite socat …`).
+#   script/build.sh linux && docker compose -f script/build/compose.yaml up -d
+name: malachite
+services:
+  mlcd:
+    build: { context: ., target: runtime }
+    container_name: malachite
+    init: true
+    restart: unless-stopped
+    volumes:
+      - ../../dist/linux:/app:ro
+      - data:/data
+      # The folder with your projects; agents see it as /projects.
+      - ${MLC_PROJECTS:?set MLC_PROJECTS to the folder with your projects}:/projects
+    healthcheck:
+      test: ["CMD", "test", "-S", "/data/mlcd.sock"]
+      interval: 30s
+      start_interval: 1s
+      start_period: 15s
+volumes:
+  data:

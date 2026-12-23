@@ -15,6 +15,11 @@ use mlc_ui_state::{AppStore, BoxFuture, ConnectionState, DataSource, ManageActio
 use mlc_ui_workspace::{DockEvent, LayoutSnapshot};
 use serde_json::{Value, json};
 
+/// The delivery queue, back and forward: the bindings that are not the same key with another modifier.
+const QUEUE: &str = if cfg!(target_os = "macos") { "cmd-shift-o" } else { "ctrl-shift-q" };
+const BACK: &str = if cfg!(target_os = "macos") { "cmd-[" } else { "alt-left" };
+const FORWARD: &str = if cfg!(target_os = "macos") { "cmd-]" } else { "alt-right" };
+
 /// Point `MLC_HOME` at a temporary directory, once per test binary (tests
 /// run on several threads; the variable is set before any of them reaches
 /// `init`). A temporary `MLC_HOME` given by the caller is kept.
@@ -119,14 +124,14 @@ fn starts_with_default_layout_and_renders(cx: &mut TestAppContext) {
 fn keybindings_open_palette_and_spawn_dialog(cx: &mut TestAppContext) {
     init(cx);
     let (_root, cx) = open_root(cx);
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     assert!(cx.update(|_, cx| mlc_ui_nav::is_palette_open(cx)));
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     assert!(!cx.update(|_, cx| mlc_ui_nav::is_palette_open(cx)));
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes("secondary-n");
     assert!(matches!(cx.update(|_, cx| mlc_ui_nav::active_dialog(cx)), Some(mlc_ui_nav::ActiveDialog::Spawn(_))));
     cx.update(|_, cx| mlc_ui_nav::close_dialog(cx));
-    cx.simulate_keystrokes("cmd-shift-n");
+    cx.simulate_keystrokes("secondary-shift-n");
     assert!(matches!(cx.update(|_, cx| mlc_ui_nav::active_dialog(cx)), Some(mlc_ui_nav::ActiveDialog::Category(_))));
 }
 
@@ -482,7 +487,7 @@ fn appearance_is_applied_and_persisted(cx: &mut TestAppContext) {
     init(cx);
     let (root, vcx) = open_root(cx);
     let base = vcx.update(|_, cx| mlc_ui_theme::ActiveTheme::theme(cx).metrics.text_base);
-    vcx.simulate_keystrokes("cmd-=");
+    vcx.simulate_keystrokes("secondary-=");
     vcx.run_until_parked();
     assert_eq!(root.read_with(vcx, |r, _| r.appearance().zoom), 1);
     assert!(vcx.update(|_, cx| mlc_ui_theme::ActiveTheme::theme(cx).metrics.text_base) > base);
@@ -501,10 +506,10 @@ fn appearance_is_applied_and_persisted(cx: &mut TestAppContext) {
     assert!(Appearance::from_value(&get_setting(vcx, APPEARANCE_SETTING).unwrap()).contrast);
 
     let (root2, vcx2) = open_root(cx);
-    assert_eq!(root2.read_with(vcx2, |r, _| r.appearance()), Appearance { zoom: 1, contrast: true, reduce_transparency: false });
+    assert_eq!(root2.read_with(vcx2, |r, _| r.appearance()), Appearance { zoom: 1, contrast: true, ..Default::default() });
     // App actions go to the active window.
     vcx2.update(|window, _| window.activate_window());
-    vcx2.simulate_keystrokes("cmd-0");
+    vcx2.simulate_keystrokes("secondary-0");
     vcx2.run_until_parked();
     assert_eq!(root2.read_with(vcx2, |r, _| r.appearance().zoom), 0);
 }
@@ -514,17 +519,17 @@ fn appearance_is_applied_and_persisted(cx: &mut TestAppContext) {
 fn view_shortcuts_reveal_panels(cx: &mut TestAppContext) {
     init(cx);
     let (root, vcx) = open_root(cx);
-    vcx.simulate_keystrokes("cmd-shift-e");
+    vcx.simulate_keystrokes("secondary-shift-e");
     vcx.run_until_parked();
     assert!(visible(&root, vcx).contains(&"files".to_string()), "{:?}", visible(&root, vcx));
-    vcx.simulate_keystrokes("cmd-shift-a");
+    vcx.simulate_keystrokes("secondary-shift-a");
     vcx.run_until_parked();
     assert!(visible(&root, vcx).contains(&"approvals".to_string()), "{:?}", visible(&root, vcx));
-    vcx.simulate_keystrokes("cmd-shift-o");
+    vcx.simulate_keystrokes(QUEUE);
     vcx.run_until_parked();
     assert!(visible(&root, vcx).contains(&"outbox".to_string()), "{:?}", visible(&root, vcx));
     // Not while a dialog is open.
-    vcx.simulate_keystrokes("cmd-n");
+    vcx.simulate_keystrokes("secondary-n");
     vcx.dispatch_action(mlc_ui_app::ShowProcesses);
     vcx.run_until_parked();
     assert!(!kinds(&root, vcx).contains(&"processes".to_string()));
@@ -534,7 +539,7 @@ fn view_shortcuts_reveal_panels(cx: &mut TestAppContext) {
     assert!(visible(&root, vcx).contains(&"processes".to_string()));
     // The palette shows the live bindings of panel commands.
     let label = vcx.update(|_, cx| cx.global::<mlc_ui_nav::PanelShortcuts>().label("files", cx));
-    assert_eq!(label.as_deref(), Some(mlc_ui_theme::keys::label("cmd-shift-e").as_str()));
+    assert_eq!(label.as_deref(), Some(mlc_ui_theme::keys::label("secondary-shift-e").as_str()));
 }
 
 /// The terminal is a dock widget: the toggle opens or focuses one and never closes it; Reset Layout closes them.
@@ -542,10 +547,10 @@ fn view_shortcuts_reveal_panels(cx: &mut TestAppContext) {
 fn terminal_widget_toggles(cx: &mut TestAppContext) {
     init(cx);
     let (root, vcx) = open_root(cx);
-    vcx.simulate_keystrokes("cmd-shift-t");
+    vcx.simulate_keystrokes("secondary-shift-t");
     vcx.run_until_parked();
     assert!(root.read_with(vcx, |r, _| r.is_terminal_open()));
-    vcx.simulate_keystrokes("cmd-shift-t");
+    vcx.simulate_keystrokes("secondary-shift-t");
     vcx.run_until_parked();
     assert!(root.read_with(vcx, |r, _| r.is_terminal_open()));
     vcx.dispatch_action(ResetLayout);
@@ -569,10 +574,10 @@ fn history_navigates_between_rooms(cx: &mut TestAppContext) {
     vcx.update(|window, cx| root.update(cx, |r, cx| r.navigate(false, window, cx)));
     vcx.run_until_parked();
     assert_eq!(store.read_with(vcx, |s, _| s.selected_room), Some(a));
-    vcx.simulate_keystrokes("cmd-]");
+    vcx.simulate_keystrokes(FORWARD);
     vcx.run_until_parked();
     assert_eq!(store.read_with(vcx, |s, _| s.selected_room), Some(b));
-    vcx.simulate_keystrokes("cmd-[");
+    vcx.simulate_keystrokes(BACK);
     vcx.run_until_parked();
     assert_eq!(store.read_with(vcx, |s, _| s.selected_room), Some(a));
 }
@@ -582,10 +587,10 @@ fn history_navigates_between_rooms(cx: &mut TestAppContext) {
 fn settings_and_clone_project_dialogs(cx: &mut TestAppContext) {
     let store = init(cx);
     let (root, vcx) = open_root(cx);
-    vcx.simulate_keystrokes("cmd-,");
+    vcx.simulate_keystrokes("secondary-,");
     vcx.run_until_parked();
     assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(mlc_ui_app::SettingsPage::Layout));
-    vcx.simulate_keystrokes("cmd-,");
+    vcx.simulate_keystrokes("secondary-,");
     vcx.run_until_parked();
     assert!(!root.read_with(vcx, |r, _| r.is_settings_open()));
 
@@ -622,9 +627,9 @@ type Trigger = (&'static str, Box<dyn Fn(&mut VisualTestContext)>);
 /// bar (which dispatches the action to the focused element).
 fn nav_triggers() -> Vec<Trigger> {
     vec![
-        ("cmd-k", Box::new(|cx: &mut VisualTestContext| cx.simulate_keystrokes("cmd-k"))),
-        ("cmd-n", Box::new(|cx: &mut VisualTestContext| cx.simulate_keystrokes("cmd-n"))),
-        ("cmd-shift-n", Box::new(|cx: &mut VisualTestContext| cx.simulate_keystrokes("cmd-shift-n"))),
+        ("secondary-k", Box::new(|cx: &mut VisualTestContext| cx.simulate_keystrokes("secondary-k"))),
+        ("secondary-n", Box::new(|cx: &mut VisualTestContext| cx.simulate_keystrokes("secondary-n"))),
+        ("secondary-shift-n", Box::new(|cx: &mut VisualTestContext| cx.simulate_keystrokes("secondary-shift-n"))),
         ("Go to…", Box::new(|cx: &mut VisualTestContext| cx.dispatch_action(mlc_ui_nav::ToggleCommandPalette))),
         ("New Agent…", Box::new(|cx: &mut VisualTestContext| cx.dispatch_action(mlc_ui_nav::NewAgent))),
         ("New Project…", Box::new(|cx: &mut VisualTestContext| cx.dispatch_action(mlc_ui_nav::NewProject))),
@@ -639,7 +644,7 @@ fn nav_triggers() -> Vec<Trigger> {
 fn nav_shortcuts_do_nothing_under_settings(cx: &mut TestAppContext) {
     init(cx);
     let (root, vcx) = open_root(cx);
-    vcx.simulate_keystrokes("cmd-,");
+    vcx.simulate_keystrokes("secondary-,");
     assert!(root.read_with(vcx, |r, _| r.is_settings_open()));
     let inside = focused(vcx);
     assert!(inside.is_some());
@@ -665,7 +670,7 @@ fn nav_shortcuts_do_nothing_under_settings(cx: &mut TestAppContext) {
     vcx.simulate_keystrokes("escape");
     assert!(!root.read_with(vcx, |r, _| r.is_settings_open()));
     // Once Settings is closed the shortcuts work again.
-    vcx.simulate_keystrokes("cmd-k");
+    vcx.simulate_keystrokes("secondary-k");
     assert!(vcx.update(|_, cx| mlc_ui_nav::is_palette_open(cx)));
 }
 
@@ -703,7 +708,7 @@ fn nav_shortcuts_close_a_context_menu_first(cx: &mut TestAppContext) {
     let before = focused(vcx);
     assert!(before.is_some());
 
-    for keys in ["cmd-k", "cmd-n", "cmd-shift-n"] {
+    for keys in ["secondary-k", "secondary-n", "secondary-shift-n"] {
         open_menu(&root, Surface::Workspace, vcx);
         assert!(root.read_with(vcx, |r, _| r.is_menu_open()));
         vcx.simulate_keystrokes(keys);
@@ -723,7 +728,7 @@ fn nav_shortcuts_close_a_context_menu_first(cx: &mut TestAppContext) {
     vcx.dispatch_action(mlc_ui_nav::ToggleCommandPalette);
     assert!(!root.read_with(vcx, |r, _| r.is_menu_open()));
     assert!(vcx.update(|_, cx| mlc_ui_nav::is_palette_open(cx)));
-    vcx.simulate_keystrokes("cmd-k");
+    vcx.simulate_keystrokes("secondary-k");
     assert!(!vcx.update(|_, cx| mlc_ui_nav::is_palette_open(cx)));
     assert_eq!(focused(vcx), before);
 }
@@ -788,7 +793,7 @@ fn mock_only_commands_hidden_on_daemon_like_source(cx: &mut TestAppContext) {
     let (root, vcx) = open_root(cx);
 
     // Every app panel renders on this source.
-    for (keys, kind) in [("cmd-shift-e", "files"), ("cmd-shift-a", "approvals"), ("cmd-shift-o", "outbox")] {
+    for (keys, kind) in [("secondary-shift-e", "files"), ("secondary-shift-a", "approvals"), (QUEUE, "outbox")] {
         vcx.simulate_keystrokes(keys);
         vcx.run_until_parked();
         assert!(visible(&root, vcx).contains(&kind.to_string()), "{kind}: {:?}", visible(&root, vcx));

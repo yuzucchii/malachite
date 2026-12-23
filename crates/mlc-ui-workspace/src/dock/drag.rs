@@ -165,9 +165,9 @@ impl Render for WidgetGhost {
 
 /// Six dots in two columns: the "you can grab this" mark at the left of a header.
 pub(super) fn grip(color: gpui::Hsla) -> gpui::Div {
-    let dot = move || div().size(px(3.)).rounded_full().bg(color);
+    let dot = move || div().size(px(2.)).rounded_full().bg(color);
     let column = move || div().flex().flex_col().gap(px(3.)).child(dot()).child(dot()).child(dot());
-    div().flex().flex_none().items_center().gap(px(3.)).px(px(2.)).child(column()).child(column())
+    div().flex().flex_none().items_center().gap(px(3.)).child(column()).child(column())
 }
 
 impl Dock {

@@ -1,4 +1,4 @@
-//! Settings → *Models* (cmd-7): what every model can do and who does it (docs/specs/capabilities.md §1, §6).
+//! Settings → *Models* (cmd-4): what every model can do and who does it (docs/specs/capabilities.md §1, §6).
 //!
 //! * **Helpers**: the vision helper, the image maker and the audio helper (Automatic, which says what it picked; Off;
 //!   or one of the models that see, make images or hear natively on their own route, cheapest first, searchable
@@ -22,7 +22,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role, ScrollStrategy, SharedString, Stateful,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle, Window, div, px, relative,
     uniform_list,
 };
@@ -30,13 +30,13 @@ use mlc_protocol::capability::{Capability, HelperChoice, HelperModel, ResolvedCa
 use mlc_protocol::reasoning::ModelPrice;
 use mlc_protocol::tuning::settings::IMAGE_MAKER;
 use mlc_protocol::{ModelInfo, ProviderId, Request, Response};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, CapBadge, CapLegend, InputEvent, ListScrollbar, ScrollExt as _, TabItem, Tabs, TabsVariant, TextInput, Tooltip, UniformListScrollExt as _, cap_glyph, icons as ic};
+use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, CapBadge, CapLegend, DropdownPlace, InputEvent, ListScrollbar, TabItem, Tabs, TabsVariant, TextInput, Tooltip, UniformListScrollExt as _, cap_glyph, dropdown, icons as ic, select_button, select_height, select_option, select_panel};
 use mlc_ui_nav::provider_label;
 use mlc_ui_state::{AppStore, CapChip, CapFilter, CapabilitySettings, StoreEvent, matches_capability_word};
 use mlc_ui_theme::ActiveTheme as _;
 
 use super::super::MalachiteRoot;
-use super::{Act, PAGE_VERTICAL, Page, ROW_INSET, SECTION_GAP, Settings, glyph, line, page_heading, stack, table};
+use super::{Act, Page, ROW_INSET, SECTION_GAP, Settings, glyph, line, page_heading, page_scroll, stack, table};
 
 /// A model row of the table.
 const ROW: f32 = 46.;
@@ -48,6 +48,9 @@ const OPTION: f32 = 36.;
 const LIST_ROWS: usize = 8;
 /// Width of a helper's button.
 const TRIGGER_W: f32 = 340.;
+/// Width of the list over the page, and its height without the options (search, gaps, border).
+const LIST_W: f32 = 460.;
+const LIST_CHROME: f32 = 52.;
 /// Space between two capability columns.
 const BADGE_GAP: f32 = 4.;
 
@@ -237,7 +240,7 @@ pub(super) struct Models {
 
 /// What the page asks of the dialog.
 pub(super) enum ModelsEvent {
-    /// Show Settings → API keys & search.
+    /// Show Settings → API keys.
     OpenKeys,
 }
 
@@ -264,6 +267,7 @@ pub(super) struct ModelsPage {
     /// The highlighted entry of the open list.
     cursor: usize,
     triggers: [FocusHandle; 3],
+    places: [DropdownPlace; 3],
     /// The open list's search.
     search: Entity<TextInput>,
     entries: Rc<Vec<Entry>>,
@@ -302,14 +306,8 @@ impl MalachiteRoot {
     }
 
     pub(super) fn models_view(&self, d: &Settings, inset: f32, cx: &Context<Self>) -> AnyElement {
-        stack()
+        page_scroll("models-body", inset, cx)
             .debug_selector(|| "settings-page:models".into())
-            .flex_1()
-            .min_h_0()
-            .scroll_y("models-body")
-            .px(px(inset))
-            .py(px(PAGE_VERTICAL))
-            .gap(px(SECTION_GAP))
             .child(page_heading("Models", "What each model does itself, and what Malachite does for the models that cannot.", cx))
             .children(d.models.as_ref().map(|m| m.page.clone()))
             .into_any_element()
@@ -368,6 +366,7 @@ impl ModelsPage {
             open: None,
             cursor: 0,
             triggers: [cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true)],
+            places: Default::default(),
             search,
             entries: Rc::default(),
             entries_key: None,
@@ -777,10 +776,7 @@ impl ModelsPage {
             );
         }
         for (i, h) in Helper::ALL.into_iter().enumerate() {
-            card = card.child(self.helper_row(h, i > 0, cx));
-            if self.open == Some(h) {
-                card = card.child(self.helper_list(h, w, cx));
-            }
+            card = card.child(self.helper_row(h, i > 0, w, cx));
         }
         card.child(self.file_text_row(cx))
     }
@@ -823,7 +819,7 @@ impl ModelsPage {
         let services = s.harness_services()?;
         match choice {
             HelperChoice::Auto if self.auto_pick_of(h, cx).is_none() && !self.auto_pending_of(h, cx) => {
-                Some(format!("No model you can use now can {} itself. Add a key for one under API keys & search, or choose Off.", h.can()))
+                Some(format!("No model you can use now can {} itself. Add a key for one under API keys, or choose Off.", h.can()))
             }
             HelperChoice::Model(m) if h.in_use(services).is_none() => {
                 Some(format!("{} cannot be used now: sign in or add a key for {}.", helper_name(&s.models, m), provider_label(&m.provider)))
@@ -832,42 +828,22 @@ impl ModelsPage {
         }
     }
 
-    fn helper_row(&self, h: Helper, border: bool, cx: &Context<Self>) -> Div {
+    fn helper_row(&self, h: Helper, border: bool, w: &Window, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let c = &t.colors;
         let disabled = self.disabled(cx);
         let open = self.open == Some(h);
         let label = if self.load == Load::Loading { "Loading…".to_string() } else { self.choice_label(h, cx) };
         let slug = h.slug();
-        let hover_border = c.text_muted;
-        let accent = c.accent;
-        let trigger = div()
-            .id(("models-helper", h.index()))
+        let trigger = select_button(("models-helper", h.index()), label.clone().into(), false, open, disabled, cx)
             .debug_selector(move || format!("models:{slug}"))
-            .role(Role::ComboBox)
             .aria_label(h.title())
             .aria_value(label.clone())
-            .aria_expanded(open)
-            .aria_disabled(disabled)
             .track_focus(&self.triggers[h.index()])
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .w(px(TRIGGER_W))
-            .max_w(relative(0.5))
-            .h(px(34.))
-            .px(px(11.))
-            .rounded(t.metrics.radius)
-            .border_1()
-            .border_color(if open { c.accent } else { c.border })
-            .bg(c.hover)
-            .focus_visible(move |s| s.border_color(accent))
-            .when(disabled, |d| d.opacity(0.55).cursor_not_allowed())
+            .w_full()
+            .h(select_height(cx))
             .when(!disabled, |d| {
-                d.cursor_pointer()
-                    .when(!open, |d| d.hover(move |s| s.border_color(hover_border)))
-                    .on_click(cx.listener(move |p, _, w, cx| {
+                d.on_click(cx.listener(move |p, _, w, cx| {
                         cx.stop_propagation();
                         p.toggle_list(h, w, cx)
                     }))
@@ -878,9 +854,7 @@ impl ModelsPage {
                         }
                     }))
             })
-            .tooltip(Tooltip::text(label.clone()))
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(glyph(if open { ic::CARET_UP } else { ic::CHEVRON_DOWN }).text_size(px(14.)).text_color(c.text_muted));
+            .tooltip(Tooltip::text(label.clone()));
         let warning = self.helper_warning(h, cx).map(|text| {
             line()
                 .id(("models-helper-warning", h.index()))
@@ -909,10 +883,18 @@ impl ModelsPage {
                     .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(h.sentence()))
                     .children(warning),
             )
-            .child(trigger)
+            .child(self.with_list(h, trigger, w, cx).flex_none().w(px(TRIGGER_W)).max_w(relative(0.5)))
     }
 
-    fn helper_list(&self, h: Helper, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    /// The button, with its list over the page while it is open.
+    fn with_list(&self, h: Helper, trigger: impl IntoElement, w: &Window, cx: &Context<Self>) -> Div {
+        let place = &self.places[h.index()];
+        let (above, height) = place.room(px(OPTION * self.entries.len().clamp(1, LIST_ROWS) as f32 + LIST_CHROME), w);
+        let list = (self.open == Some(h)).then(|| self.helper_list(h, height - px(LIST_CHROME), w, cx).into_any_element());
+        dropdown(place, trigger, above, list)
+    }
+
+    fn helper_list(&self, h: Helper, height: Pixels, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let t = cx.theme();
         let c = &t.colors;
         let slug = h.slug();
@@ -937,32 +919,26 @@ impl ModelsPage {
             )
             .guard_scroll(&self.list_scroll)
             .with_decoration(ListScrollbar::new(cx.entity_id(), &self.list_scroll))
-            .h(px(OPTION * count.min(LIST_ROWS) as f32))
+            .h(height.max(px(OPTION)))
             .w_full()
             .into_any_element()
         };
-        stack()
-            .id(("models-list", h.index()))
+        select_panel(("models-list", h.index()), cx)
             .debug_selector(move || format!("models:{slug}:list"))
-            .role(Role::ListBox)
             .aria_label(format!("{}: {models} models can {}", h.title(), h.can()))
             .capture_key_down(cx.listener(Self::list_keys))
-            .mx(px(ROW_INSET))
-            .mb(px(12.))
-            .p(px(4.))
-            .gap(px(4.))
-            .rounded(t.metrics.radius)
-            .border_1()
-            .border_color(c.border_strong)
-            .bg(c.surface)
+            .on_mouse_down_out(cx.listener(move |p, ev: &MouseDownEvent, w, cx| {
+                if !p.places[h.index()].contains(ev.position) {
+                    p.close_list(w, cx);
+                }
+            }))
+            .w(px(LIST_W).min(w.viewport_size().width - px(16.)))
             .child(search)
             .child(list)
     }
 
     fn option_row(&self, h: Helper, ix: usize, cx: &Context<Self>) -> Option<AnyElement> {
         let entry = self.entries.get(ix)?;
-        let t = cx.theme();
-        let c = &t.colors;
         let selected = entry.is(self.shown_choice(h));
         let (label, detail): (SharedString, Option<SharedString>) = match entry {
             Entry::Auto => {
@@ -973,33 +949,17 @@ impl ModelsPage {
             Entry::Model { name, detail, .. } => (name.clone(), Some(detail.clone())),
         };
         let selector = format!("models:{}:{}", h.slug(), entry.key());
-        let hover = c.hover;
         Some(
-            div()
-                .id(("models-option", ix))
+            select_option(("models-option", ix), label, detail, Some(selected), self.cursor == ix, false, cx)
                 .debug_selector(move || selector)
-                .role(Role::ListBoxOption)
-                .aria_label(label.clone())
-                .aria_selected(selected)
                 .aria_position_in_set(ix + 1)
                 .aria_size_of_set(self.entries.len())
-                .when_some(detail.clone(), |d, detail| d.aria_description(detail))
-                .flex()
-                .flex_none()
-                .w_full()
-                .items_center()
-                .gap(px(8.))
-                .h(px(OPTION))
-                .px(px(8.))
-                .rounded(t.metrics.radius_sm + px(2.))
-                .cursor_pointer()
-                .when(self.cursor == ix, |d| d.bg(c.accent_subtle))
-                .hover(move |s| s.bg(hover))
-                .child(div().flex_none().w(px(16.)).child(glyph(if selected { ic::CHECK } else { "" }).text_size(px(15.)).text_color(c.accent)))
-                .child(div().flex_1().min_w_0().truncate().child(label))
-                .when_some(detail, |d, detail| {
-                    d.child(div().flex_shrink(1.).min_w_0().max_w(relative(0.55)).truncate().text_size(t.metrics.text_xs).text_color(c.text_muted).child(detail))
-                })
+                .on_mouse_move(cx.listener(move |p, _, _, cx| {
+                    if p.cursor != ix {
+                        p.cursor = ix;
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |p, _, w, cx| {
                     cx.stop_propagation();
                     p.choose_at(ix, w, cx)
@@ -1036,7 +996,7 @@ impl ModelsPage {
                     .gap(px(3.))
                     .child(div().font_weight(FontWeight::MEDIUM).child("PDF text"))
                     .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(if on {
-                        "Turns PDFs and office documents into text on this Mac for agents whose model cannot read them. Nothing is uploaded for it."
+                        "Turns PDFs and office documents into text on this computer for agents whose model cannot read them. Nothing is uploaded for it."
                     } else {
                         "Off: agents whose model cannot read PDFs are told nobody can. Nothing is uploaded for it."
                     })),
@@ -1096,7 +1056,7 @@ impl ModelsPage {
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
                         .icon(ic::KEY)
-                        .tooltip("Open API keys & search")
+                        .tooltip("Open API keys")
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ModelsEvent::OpenKeys))),
                 ),
             );
@@ -1117,7 +1077,7 @@ impl ModelsPage {
             let on = self.filters.contains(&f);
             let slug = f.slug();
             let hover = c.hover;
-            let accent = c.accent;
+            let accent = c.focus;
             div()
                 .id(("models-filter", i))
                 .debug_selector(move || format!("models:filter:{slug}"))
@@ -1135,7 +1095,7 @@ impl ModelsPage {
                 .px(px(9.))
                 .rounded(t.metrics.radius_sm)
                 .border_1()
-                .border_color(if on { c.accent } else { c.border })
+                .border_color(if on { c.focus } else { c.border })
                 .bg(if on { c.accent_subtle } else { c.elevated })
                 .text_color(if on { c.text } else { c.text_muted })
                 .text_size(t.metrics.text_xs)

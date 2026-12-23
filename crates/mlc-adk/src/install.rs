@@ -10,7 +10,7 @@ use mlc_protocol::subzero::{report_spawn, tag_env_here, LifetimeKind, ProcOwner,
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Explicit `uv` binary (tests point it at a fake script).
 pub const UV_BIN_ENV: &str = "MLC_UV_BIN";
@@ -121,37 +121,63 @@ pub async fn run_step(step: &InstallStep, owner: &ProcOwner, timeout: Duration) 
             signature: Some("adk-install".into()),
         });
     }
-    let mut out = child.stdout.take();
-    let mut err = child.stderr.take();
-    let read_all = async {
-        let (mut a, mut b) = (Vec::new(), Vec::new());
-        let ra = async {
-            if let Some(o) = out.as_mut() {
-                let _ = o.read_to_end(&mut a).await;
-            }
+    // Also when this future is dropped (the install was cancelled): `kill_on_drop` reaches `uv` only, not its children.
+    let group = GroupGuard(pid);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let read = read_tail(child.stdout.take(), &mut out);
+    let read_err = read_tail(child.stderr.take(), &mut err);
+    let (status, timed_out) = {
+        let mut reads = std::pin::pin!(async { tokio::join!(read, read_err) });
+        let run = async {
+            // The step ends when its program does; a process it left behind may hold the pipes open for longer.
+            let status = tokio::select! {
+                s = child.wait() => s,
+                _ = &mut reads => return child.wait().await,
+            };
+            let _ = tokio::time::timeout(PIPE_GRACE, &mut reads).await;
+            status
         };
-        let rb = async {
-            if let Some(e) = err.as_mut() {
-                let _ = e.read_to_end(&mut b).await;
-            }
-        };
-        tokio::join!(ra, rb);
-        let status = child.wait().await;
-        (a, b, status)
-    };
-    match tokio::time::timeout(timeout, read_all).await {
-        Ok((a, b, status)) => {
-            let status = status?;
-            let mut all = a;
-            all.extend_from_slice(&b);
-            Ok(StepOutput { success: status.success(), code: status.code(), timed_out: false, tail: tail(&all) })
+        match tokio::time::timeout(timeout, run).await {
+            Ok(status) => (Some(status?), false),
+            Err(_) => (None, true),
         }
-        Err(_) => {
-            if pid > 1 {
-                // SAFETY: killpg(2) on the group we created for this child.
-                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-            }
-            Ok(StepOutput { success: false, code: None, timed_out: true, tail: String::new() })
+    };
+    drop(group);
+    if timed_out {
+        let _ = child.wait().await;
+    }
+    out.append(&mut err);
+    Ok(StepOutput {
+        success: status.is_some_and(|s| s.success()),
+        code: status.and_then(|s| s.code()),
+        timed_out,
+        tail: tail(&out),
+    })
+}
+
+/// How long the output of a finished step is still waited for.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+/// Kills the process group of a step when it goes out of scope.
+struct GroupGuard(u32);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.0 > 1 {
+            // SAFETY: killpg(2) on the group we created for this child.
+            unsafe { libc::killpg(self.0 as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Reads to the end and keeps the last [`TAIL_BYTES`] or a little more.
+async fn read_tail(from: Option<impl AsyncRead + Unpin>, into: &mut Vec<u8>) {
+    let Some(mut from) = from else { return };
+    let mut chunk = [0u8; 8 * 1024];
+    while let Ok(n @ 1..) = from.read(&mut chunk).await {
+        into.extend_from_slice(&chunk[..n]);
+        if into.len() > 2 * TAIL_BYTES {
+            into.drain(..into.len() - TAIL_BYTES);
         }
     }
 }
@@ -235,6 +261,56 @@ mod tests {
         .into_iter()
         .map(|v| v.into_iter().map(String::from).collect::<Vec<_>>())
         .collect::<Vec<_>>());
+    }
+
+    fn step(script: &str) -> InstallStep {
+        InstallStep { what: "test".into(), argv: vec!["/bin/sh".into(), "-c".into(), script.into()] }
+    }
+
+    fn group_lives(pgid: &str) -> bool {
+        let out = std::process::Command::new("ps").args(["-eo", "pgid=,stat="]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().any(|l| {
+            let mut w = l.split_whitespace();
+            w.next() == Some(pgid) && w.next().is_some_and(|s| !s.starts_with('Z'))
+        })
+    }
+
+    async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_ends_with_its_program_and_keeps_only_the_end_of_its_output() {
+        let owner = ProcOwner::Other("test".into());
+        let long = step("head -c 3000000 /dev/zero | tr '\\0' x; echo; echo the end; sleep 300 & exit 3");
+        let r = tokio::time::timeout(Duration::from_secs(20), run_step(&long, &owner, Duration::from_secs(60))).await.unwrap().unwrap();
+        assert_eq!((r.success, r.code, r.timed_out), (false, Some(3), false));
+        assert!(r.tail.ends_with("the end") && r.tail.len() <= TAIL_BYTES, "{} bytes", r.tail.len());
+
+        let r = run_step(&step("echo so far; sleep 300 & sleep 300"), &owner, Duration::from_millis(700)).await.unwrap();
+        assert_eq!((r.success, r.code, r.timed_out), (false, None, true));
+        assert_eq!(r.tail, "so far");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_step_leaves_no_process_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let s = step(&format!("echo $$ > '{}'; sleep 300 & sleep 300", file.display()));
+        let run = tokio::spawn(async move { run_step(&s, &ProcOwner::Other("test".into()), Duration::from_secs(60)).await.map(|_| ()) });
+        let mut pgid = String::new();
+        wait_until("the step started", || {
+            pgid = std::fs::read_to_string(&file).unwrap_or_default().trim().to_string();
+            !pgid.is_empty()
+        })
+        .await;
+        run.abort();
+        let _ = run.await;
+        wait_until("its group is gone", || !group_lives(&pgid)).await;
     }
 
     #[test]

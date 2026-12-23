@@ -30,7 +30,7 @@ pub(super) fn section(prefs: &PaneHeaderPrefs, cx: &Context<MalachiteRoot>) -> D
         .debug_selector(|| "settings:header".to_string())
         .child(line().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child("Widget header"))
         .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(
-            "Choose the buttons in the header of every widget, and their order. \"Customize header…\" in a header's right-click menu opens the same editor.",
+            "The buttons in the header of every widget, and their order. A right-click on a header opens this too.",
         ))
         .child(
             table(c)
@@ -46,12 +46,12 @@ pub(super) fn section(prefs: &PaneHeaderPrefs, cx: &Context<MalachiteRoot>) -> D
                         .border_color(c.border)
                         .child(
                             cell()
-                                .child(div().font_weight(FontWeight::MEDIUM).child("Double-click the header to toggle fullscreen"))
+                                .child(div().font_weight(FontWeight::MEDIUM).child("Double-click the header for full screen"))
                                 .child(
                                     div()
                                         .text_size(t.metrics.text_sm)
                                         .text_color(c.text_muted)
-                                        .child("On the empty part of the header. Off by default: the fullscreen button does it."),
+                                        .child("On the empty part of the header."),
                                 ),
                         )
                         .child(

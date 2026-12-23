@@ -58,7 +58,7 @@ fn a_selection_runs_across_messages_and_tool_output(cx: &mut TestAppContext) {
     assert_eq!(copied(cx), around("I ran it:\n\n"));
     let (_, call) = part_row(&chat, cx, turn_id.unwrap(), is_call);
     set_open(&chat, cx, turn_id.unwrap(), call, true);
-    assert_eq!(copied(cx), around("I ran it:\n\nls\n\na.rs\n\tb.rs\n\n").replace("\n\nls\n\n", &format!("\n\n{}\n\n", serde_json::to_string_pretty(&json!({ "command": "ls" })).unwrap())));
+    assert_eq!(copied(cx), around("I ran it:\n\nls\n\na.rs\n\tb.rs\n\n"));
     // In the output alone.
     let (from, to) = (before(cx, "a.rs"), behind(cx, "b.rs"));
     drag(cx, from, to);

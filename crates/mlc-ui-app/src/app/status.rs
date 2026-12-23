@@ -333,7 +333,7 @@ impl Render for Telemetry {
             .when(!compact, |d| {
                 d.child(
                     item("processes", format!("Processes · {processes} total · {children} direct children"), tight, true, t)
-                        .child(glyph(icons::PROCESS_TREE))
+                        .child(glyph(icons::PROCESSES))
                         .child(match children.as_str() {
                             "0" | "—" => processes.clone(),
                             "1" => format!("{processes} · 1 child"),
@@ -786,7 +786,7 @@ impl MalachiteRoot {
         bar.when(s.queued > 0, |d| {
             d.child(
                 clickable("queue", format!("Delivery queue · {} queued · {queue_keys}", s.queued), tight, tips, t)
-                    .child(glyph(icons::PROCESS_TREE).text_color(c.accent))
+                    .child(glyph(icons::OUTBOX).text_color(c.accent))
                     .child(count(s.queued, "queued"))
                     .on_click(cx.listener(|this, _, w, cx| this.reveal_kind("outbox", w, cx))),
             )
@@ -844,7 +844,7 @@ impl MalachiteRoot {
         .child(
             // Open or focus a terminal widget; accent while one has focus.
             clickable("terminal", format!("Open terminal · {}", keys::label("secondary-shift-t")), tight, tips, t)
-                .when(self.terminal_has_focus(window, cx), |d| d.text_color(c.accent).bg(c.accent_subtle))
+                .when(self.terminal_has_focus(window, cx), |d| d.text_color(c.text).bg(c.accent_subtle))
                 .child(glyph(icons::TERMINAL))
                 .when(!tight, |d| d.child("Terminal"))
                 .on_click(cx.listener(|this, _, w, cx| this.show_terminal(w, cx))),

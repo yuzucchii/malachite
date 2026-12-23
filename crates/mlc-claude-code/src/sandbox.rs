@@ -272,15 +272,8 @@ pub fn is_withheld_env(name: &str) -> bool {
     if n.starts_with("MLC_SOCKET") || n == "SSH_AUTH_SOCK" {
         return true;
     }
-    let secretish = n.ends_with("_API_KEY")
-        || n.ends_with("_TOKEN")
-        || n.ends_with("_SECRET")
-        || n.ends_with("_SECRET_KEY")
-        || n.ends_with("_ACCESS_KEY")
-        || n.ends_with("_ACCESS_KEY_ID")
-        || n.ends_with("_PASSWORD");
     // Claude Code's own (API key, Bedrock/Vertex) credentials stay.
-    secretish
+    mlc_protocol::keys::is_credential_env(&n)
         && !["ANTHROPIC_", "CLAUDE_", "AWS_", "GOOGLE_", "VERTEX_", "CLOUD_ML_", "AZURE_"].iter().any(|p| n.starts_with(p))
 }
 
@@ -326,6 +319,8 @@ mod tests {
     fn withheld_env() {
         assert!(is_withheld_env("OPENAI_API_KEY"));
         assert!(is_withheld_env("GITHUB_TOKEN"));
+        assert!(is_withheld_env("TOKEN") && is_withheld_env("GITLAB_PAT") && is_withheld_env("PGPASSWORD"));
+        assert!(!is_withheld_env("GOOGLE_APPLICATION_CREDENTIALS"), "Claude Code on Vertex reads it");
         assert!(is_withheld_env("MLC_SOCKET"));
         assert!(!is_withheld_env("ANTHROPIC_API_KEY"));
         assert!(!is_withheld_env("CLAUDE_CODE_OAUTH_TOKEN"));

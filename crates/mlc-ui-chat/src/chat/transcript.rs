@@ -71,7 +71,7 @@ impl ChatWidget {
             }
             RowKind::Header { msg_ix, author, created_ms } => {
                 if matches!(author, Author::Human) {
-                    return div().h(px(10.)).into_any_element();
+                    return div().h(px(20.)).into_any_element();
                 }
                 // A nudge is one compact row that names its author itself (autonomy.md §3.7).
                 {
@@ -87,7 +87,8 @@ impl ChatWidget {
                 let model = if let Author::Agent(id) = author
                     && n == 0
                 {
-                    store.agents.get(&id).map(|a| {
+                    // The echo provider of the demo and of imported chats is no model.
+                    store.agents.get(&id).filter(|a| a.spec.model != "mock").map(|a| {
                         store
                             .models
                             .iter()

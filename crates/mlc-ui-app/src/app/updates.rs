@@ -1,11 +1,11 @@
-//! Updates in the app (docs/specs/updates.md §9): Settings → *Updates & About* and the status-bar chip.
+//! Updates in the app (docs/specs/updates.md §9): Settings → *Updates* and the status-bar chip.
 //!
 //! * [`Chip`] is the status-bar indicator: "Updating…" (a release is being switched in, which can take the whole
 //!   drain of busy agents), "Update ready" (a verified release waits to be applied), "Update
 //!   available" (a newer release was found, not downloaded yet) or "mlcd needs restart" (the running daemon
 //!   was started from a binary that has been replaced). It opens the page. The root renders it from its
 //!   `StatusSnapshot`, so deriving it must stay cheap ([`Chip::of`] reads flags and clones one version string).
-//! * The page (`MalachiteRoot::updates_view`, hooked into `settings.rs` as `Page::Updates`, cmd-4) shows what
+//! * The page (`MalachiteRoot::updates_view`, hooked into `settings.rs` as `Page::Updates`, cmd-9) shows what
 //!   runs (the app, mlcd, sub-zero, whether they fit each other), the active release and whether it is signed,
 //!   the feed and the last check, the release notes of what is available or staged, the controls (Check now,
 //!   Download, Apply now / when idle, Roll back, Cancel), progress while downloading, how the last activation
@@ -34,7 +34,7 @@ use mlc_ui_state::{AppStore, StoreState};
 use mlc_ui_theme::{ActiveTheme as _, Colors};
 
 use super::MalachiteRoot;
-use super::settings::{PAGE_VERTICAL, ROW_HEIGHT, ROW_INSET, SECTION_GAP, SECTION_INNER, Settings, cell, glyph, line, page_heading, stack, table};
+use super::settings::{ROW_HEIGHT, ROW_INSET, SECTION_INNER, Settings, cell, glyph, line, page_heading, stack, table};
 
 /// Release notes longer than this are cut (characters, before parsing).
 pub(super) const NOTES_LIMIT: usize = 16_000;
@@ -99,11 +99,11 @@ impl Chip {
     /// Tooltip and accessible label.
     pub(super) fn tip(&self) -> String {
         match self {
-            Chip::Applying(v) if v.is_empty() => "A release is being applied · mlcd restarts and the app may reload · Open Updates & About".into(),
-            Chip::Applying(v) => format!("Applying {v} · mlcd restarts and the app may reload · Open Updates & About"),
-            Chip::Ready(v) => format!("Update ready · {v} is downloaded and verified · Open Updates & About"),
-            Chip::Available(v) => format!("Update available · {v} · Open Updates & About"),
-            Chip::DaemonStale => "mlcd is running an older build than the one installed · Open Updates & About to restart it".into(),
+            Chip::Applying(v) if v.is_empty() => "A release is being applied · mlcd restarts and the app may reload · Open Updates".into(),
+            Chip::Applying(v) => format!("Applying {v} · mlcd restarts and the app may reload · Open Updates"),
+            Chip::Ready(v) => format!("Update ready · {v} is downloaded and verified · Open Updates"),
+            Chip::Available(v) => format!("Update available · {v} · Open Updates"),
+            Chip::DaemonStale => "mlcd is running an older build than the one installed · Open Updates to restart it".into(),
         }
     }
 }
@@ -617,16 +617,10 @@ impl MalachiteRoot {
         let ctl = controls(connected, can_update, st);
         let drain = st.settings.as_ref().map(|x| x.drain_minutes).unwrap_or(10);
 
-        let mut body = stack()
+        let mut body = super::settings::page_scroll("updates-body", inset, cx)
             .debug_selector(|| "settings-page:updates".into())
-            .flex_1()
-            .min_h_0()
-            .scroll_y("updates-body")
-            .px(px(inset))
-            .py(px(PAGE_VERTICAL))
-            .gap(px(SECTION_GAP))
             .child(page_heading(
-                "Updates & About",
+                "Updates",
                 "What is running, whether it is signed, and the releases waiting for you.",
                 cx,
             ));
@@ -819,7 +813,7 @@ impl MalachiteRoot {
                     line().child(self.update_button(Btn::new("updates:rollback", "Roll back", ic::UNDO, Do::AskRollback, "Go back to the previous release").enabled(rollback_ok), cx))
                 }),
         );
-        body = body.child(section("Updates", service, cx));
+        body = body.child(section("This version", service, cx));
 
         // ── what is new ──
         if let Some(release) = st.staged.as_ref().or(st.available.as_ref()) {

@@ -3,8 +3,8 @@
 use gpui::{App, Div, Entity, Focusable, FontWeight, SharedString, Window, div, prelude::*, px};
 use mlc_ui_theme::ActiveTheme;
 
-pub const INSET: f32 = 16.;
-pub const GAP: f32 = 12.;
+pub const INSET: f32 = 18.;
+pub const GAP: f32 = 14.;
 
 pub fn body(cx: &App) -> Div {
     let t = cx.theme();
@@ -15,7 +15,7 @@ pub fn body(cx: &App) -> Div {
         .min_h_0()
         .min_w_0()
         .px(px(INSET))
-        .pt(px(4.))
+        .pt(px(8.))
         .pb(px(INSET))
         .gap(px(GAP))
         .font_family(t.fonts.ui.clone())
@@ -56,19 +56,19 @@ pub fn search(input: &Entity<crate::TextInput>, window: &Window, cx: &App) -> Di
         .items_center()
         .gap(px(8.))
         .h(t.metrics.control_height().max(px(38.)))
-        .pl(px(10.))
+        .pl(px(12.))
         .pr(px(4.))
         .rounded(t.metrics.radius)
         .bg(c.background.opacity(0.45))
         .border_1()
-        .border_color(if focused { c.accent } else { c.border_strong })
+        .border_color(if focused { c.focus } else { c.border })
         .on_mouse_down(gpui::MouseButton::Left, move |_, w, cx| w.focus(&focus, cx))
         .child(
             div()
                 .flex_none()
                 .font_family(mlc_ui_theme::icons::FONT)
                 .text_size(px(16.))
-                .text_color(c.text_muted)
+                .text_color(c.text_faint)
                 .child(crate::icons::SEARCH),
         )
         .child(div().flex_1().min_w_0().overflow_hidden().child(input.clone()))

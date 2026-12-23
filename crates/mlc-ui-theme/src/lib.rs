@@ -1,6 +1,6 @@
 //! # mlc-ui-theme — design tokens
 //!
-//! Charcoal surfaces, a malachite accent and embedded Geist / Geist Mono / Phosphor fonts shared
+//! Warm grey surfaces, one blue accent and embedded Geist / Geist Mono / Phosphor fonts shared
 //! across all widgets. Every UI crate reads colors and sizes only from here: `cx.theme().colors.text`.
 //!
 //! ```ignore
@@ -135,6 +135,150 @@ pub fn set_corner_style(style: CornerStyle, cx: &mut App) {
     }
 }
 
+/// The one colour of the interface: the primary action, links, progress and the mark. Everything else is grey, and a
+/// colour otherwise only says a state (done, waiting, failed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Accent {
+    /// Malachite's own colour.
+    #[default]
+    Blue,
+    Violet,
+    Teal,
+    Green,
+    Orange,
+    Pink,
+    /// No colour at all.
+    Graphite,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 7] =
+        [Accent::Blue, Accent::Violet, Accent::Teal, Accent::Green, Accent::Orange, Accent::Pink, Accent::Graphite];
+
+    /// Stable id used when persisting the choice.
+    pub fn id(self) -> &'static str {
+        match self {
+            Accent::Blue => "blue",
+            Accent::Violet => "violet",
+            Accent::Teal => "teal",
+            Accent::Green => "green",
+            Accent::Orange => "orange",
+            Accent::Pink => "pink",
+            Accent::Graphite => "graphite",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Accent::Blue => "Blue",
+            Accent::Violet => "Violet",
+            Accent::Teal => "Teal",
+            Accent::Green => "Green",
+            Accent::Orange => "Orange",
+            Accent::Pink => "Pink",
+            Accent::Graphite => "Graphite",
+        }
+    }
+
+    /// Lenient inverse of [`Accent::id`]; anything unknown is `None` (callers keep the default).
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    /// The fill, the fill under the pointer, and the text on it.
+    fn shades(self, appearance: Appearance) -> [Hsla; 3] {
+        let dark = appearance == Appearance::Dark;
+        match self {
+            Accent::Blue if dark => [0x74aaff, 0x93bdff, 0x0b1a30],
+            Accent::Blue => [0x2b62d9, 0x2352bb, 0xffffff],
+            Accent::Violet if dark => [0xb9a2f7, 0xcab8fa, 0x1c1333],
+            Accent::Violet => [0x6d4bd0, 0x5b3cb5, 0xffffff],
+            Accent::Teal if dark => [0x6fcfc0, 0x8edbcf, 0x08241f],
+            Accent::Teal => [0x0f766e, 0x0b625b, 0xffffff],
+            Accent::Green if dark => [0x82cf95, 0x9cdaab, 0x0d2413],
+            Accent::Green => [0x267337, 0x1e5f2c, 0xffffff],
+            Accent::Orange if dark => [0xeda565, 0xf2b985, 0x2b1705],
+            Accent::Orange => [0xa8490c, 0x8f3d08, 0xffffff],
+            Accent::Pink if dark => [0xee9bb8, 0xf3b3c9, 0x30101c],
+            Accent::Pink => [0xb8326e, 0x9d285c, 0xffffff],
+            Accent::Graphite if dark => [0xd3d1c8, 0xe3e1da, 0x1b1b19],
+            Accent::Graphite => [0x3d3c37, 0x2b2a26, 0xffffff],
+        }
+        .map(c)
+    }
+
+    /// The fill in `appearance`, for a swatch of the choice.
+    pub fn color(self, appearance: Appearance) -> Hsla {
+        self.shades(appearance)[0]
+    }
+}
+
+/// How long a line of a conversation gets before it wraps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReadingWidth {
+    Narrow,
+    #[default]
+    Normal,
+    Wide,
+}
+
+impl ReadingWidth {
+    pub const ALL: [ReadingWidth; 3] = [ReadingWidth::Narrow, ReadingWidth::Normal, ReadingWidth::Wide];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ReadingWidth::Narrow => "narrow",
+            ReadingWidth::Normal => "normal",
+            ReadingWidth::Wide => "wide",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReadingWidth::Narrow => "Narrow",
+            ReadingWidth::Normal => "Normal",
+            ReadingWidth::Wide => "Wide",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|w| w.id() == id)
+    }
+
+    /// Characters to a line.
+    fn characters(self) -> f32 {
+        match self {
+            ReadingWidth::Narrow => 62.,
+            ReadingWidth::Normal => 72.,
+            ReadingWidth::Wide => 96.,
+        }
+    }
+}
+
+/// The person's accent and reading width: process-wide for the same reason as [`CORNER_STYLE`]. Every theme built
+/// after [`set_accent`] and [`set_reading_width`] has them.
+static ACCENT: AtomicU8 = AtomicU8::new(0);
+static READING_WIDTH: AtomicU8 = AtomicU8::new(1);
+
+/// The accent new themes are built with.
+pub fn accent() -> Accent {
+    Accent::ALL[ACCENT.load(Ordering::Relaxed) as usize % Accent::ALL.len()]
+}
+
+/// Remember the accent for the themes built from now on; the caller installs one ([`Theme::desktop_for`]).
+pub fn set_accent(accent: Accent) {
+    ACCENT.store(Accent::ALL.iter().position(|a| *a == accent).unwrap_or(0) as u8, Ordering::Relaxed);
+}
+
+pub fn reading_width() -> ReadingWidth {
+    ReadingWidth::ALL[READING_WIDTH.load(Ordering::Relaxed) as usize % ReadingWidth::ALL.len()]
+}
+
+/// Like [`set_accent`], for the length of a line.
+pub fn set_reading_width(width: ReadingWidth) {
+    READING_WIDTH.store(ReadingWidth::ALL.iter().position(|w| *w == width).unwrap_or(1) as u8, Ordering::Relaxed);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Appearance {
     Dark,
@@ -163,7 +307,10 @@ pub struct Colors {
     pub accent: Hsla,
     pub accent_hover: Hsla,
     pub accent_text: Hsla,
+    /// Fill of a chosen option. Neutral: colour is for state and for the one primary action.
     pub accent_subtle: Hsla,
+    /// Ring and border of what has the keyboard focus.
+    pub focus: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
@@ -278,20 +425,20 @@ impl Theme {
             match appearance {
                 Appearance::Dark => {
                     k.text = c(0xffffff);
-                    k.text_muted = c(0xe8e8ec);
-                    k.text_faint = c(0xc6c6ca);
-                    k.border = c(0x68686a);
-                    k.border_strong = c(0x909095);
-                    k.selected = c(0x434946);
+                    k.text_muted = c(0xebe9e2);
+                    k.text_faint = c(0xcfcdc5);
+                    k.border = c(0x6d6c66);
+                    k.border_strong = c(0x969489);
+                    k.selected = c(0x474641);
                 }
                 // Darker text tiers (faint ≥ 7:1 on every light surface), borders ≥ 3:1.
                 Appearance::Light => {
                     k.text = c(0x000000);
-                    k.text_muted = c(0x2b2f36);
-                    k.text_faint = c(0x454b54);
-                    k.border = c(0x80868f);
-                    k.border_strong = c(0x5c636e);
-                    k.selected = c(0xdde3fb);
+                    k.text_muted = c(0x302f2a);
+                    k.text_faint = c(0x4a4841);
+                    k.border = c(0x85837a);
+                    k.border_strong = c(0x625f56);
+                    k.selected = c(0xe2e0d8);
                 }
             }
         }
@@ -312,39 +459,41 @@ impl Theme {
         gpui::Font { fallbacks: Some(icon_fallbacks()), ..gpui::font(self.fonts.mono.clone()) }
     }
     pub fn dark() -> Self {
+        let [accent, accent_hover, accent_text] = accent().shades(Appearance::Dark);
         Self {
             appearance: Appearance::Dark,
             colors: Colors {
-                background: c(0x141416),
-                sidebar: c(0x202127),
-                surface: c(0x232428),
-                elevated: c(0x303136),
-                hover: ca(0xffffff12),
-                selected: ca(0xffffff19),
-                border: c(0x313135),
-                border_strong: c(0x48484e),
-                text: c(0xf3f4f6),
-                text_muted: c(0xd0d0d6),
-                text_faint: c(0xb7b7bf),
-                accent: c(0x78e2b9),
-                accent_hover: c(0x93e5bf),
-                accent_text: c(0x092c21),
-                accent_subtle: ca(0x82dfbc20),
-                success: c(0x65d6a3),
-                warning: c(0xf1be68),
-                danger: c(0xf38485),
-                info: c(0x90bbeb),
-                code_bg: c(0x1b1b1f),
-                code_text: c(0xe1e4ec),
+                background: c(0x1b1b19),
+                sidebar: c(0x21211f),
+                surface: c(0x262624),
+                elevated: c(0x2f2f2d),
+                hover: ca(0xffffff0d),
+                selected: ca(0xffffff17),
+                border: c(0x343431),
+                border_strong: c(0x4a4a46),
+                text: c(0xf5f4ef),
+                text_muted: c(0xcfcdc5),
+                text_faint: c(0xb5b3aa),
+                accent,
+                accent_hover,
+                accent_text,
+                accent_subtle: ca(0xffffff17),
+                focus: c(0x98968c),
+                success: c(0x74d3a0),
+                warning: c(0xefbf6a),
+                danger: c(0xf58b86),
+                info: c(0x8fc3f5),
+                code_bg: c(0x20201e),
+                code_text: c(0xe6e4dc),
                 diff_added_bg: ca(0x48bd8621),
                 diff_added_text: c(0x8edab4),
                 diff_removed_bg: ca(0xde656526),
                 diff_removed_text: c(0xf29c98),
-                scrollbar: ca(0xffffff38),
-                status_idle: c(0xa5a9b1),
-                status_busy: c(0x77e1b5),
-                status_waiting: c(0xf1be68),
-                status_error: c(0xf38485),
+                scrollbar: ca(0xffffff30),
+                status_idle: c(0xa8a69c),
+                status_busy: accent,
+                status_waiting: c(0xefbf6a),
+                status_error: c(0xf58b86),
             },
             metrics: Metrics::default().for_corner(corner_style()),
             fonts: Fonts::default(),
@@ -354,39 +503,41 @@ impl Theme {
     }
 
     pub fn light() -> Self {
+        let [accent, accent_hover, accent_text] = accent().shades(Appearance::Light);
         Self {
             appearance: Appearance::Light,
             colors: Colors {
                 background: c(0xffffff),
-                sidebar: c(0xf5f6f8),
-                surface: c(0xf7f8fa),
+                sidebar: c(0xf4f3ee),
+                surface: c(0xfaf9f5),
                 elevated: c(0xffffff),
                 hover: ca(0x0000000a),
-                selected: ca(0x4d6bfe1f),
-                border: c(0xe3e5e8),
-                border_strong: c(0xcfd3d8),
-                text: c(0x1b1e23),
-                text_muted: c(0x5c636e),
-                text_faint: c(0x9aa0a9),
-                accent: c(0x4d6bfe),
-                accent_hover: c(0x3a58ea),
-                accent_text: c(0xffffff),
-                accent_subtle: ca(0x4d6bfe14),
+                selected: ca(0x00000012),
+                border: c(0xe6e4db),
+                border_strong: c(0xd0cdc2),
+                text: c(0x1f1e1b),
+                text_muted: c(0x55534b),
+                text_faint: c(0x625f57),
+                accent,
+                accent_hover,
+                accent_text,
+                accent_subtle: ca(0x0000000f),
+                focus: c(0x77756b),
                 success: c(0x1a7f37),
-                warning: c(0x9a6700),
-                danger: c(0xcf222e),
+                warning: c(0x8a5a00),
+                danger: c(0xc22a30),
                 info: c(0x0969da),
-                code_bg: c(0xf3f4f6),
-                code_text: c(0x1b1e23),
+                code_bg: c(0xf5f4ef),
+                code_text: c(0x1f1e1b),
                 diff_added_bg: ca(0x1a7f371f),
                 diff_added_text: c(0x1a7f37),
                 diff_removed_bg: ca(0xcf222e1f),
                 diff_removed_text: c(0xcf222e),
                 scrollbar: ca(0x00000026),
-                status_idle: c(0x9aa0a9),
-                status_busy: c(0x4d6bfe),
-                status_waiting: c(0x9a6700),
-                status_error: c(0xcf222e),
+                status_idle: c(0x8f8d83),
+                status_busy: accent,
+                status_waiting: c(0x8a5a00),
+                status_error: c(0xc22a30),
             },
             metrics: Metrics::default().for_corner(corner_style()),
             fonts: Fonts::default(),
@@ -403,7 +554,7 @@ impl Metrics {
     }
     /// Geist Regular zero advances by 663/1000 em in the bundled font.
     pub fn prose_measure(&self) -> Pixels {
-        (self.prose_size() * (80. * 0.663)).round()
+        (self.prose_size() * (reading_width().characters() * 0.663)).round()
     }
 }
 
@@ -429,11 +580,11 @@ impl Default for Metrics {
         Self {
             sidebar_width: px(264.),
             right_panel_width: px(380.),
-            row_height: px(38.),
+            row_height: px(40.),
             header_height: px(56.),
-            radius_sm: px(9.),
-            radius: px(11.),
-            radius_lg: px(18.),
+            radius_sm: px(7.),
+            radius: px(10.),
+            radius_lg: px(14.),
             gap_xs: px(2.),
             gap_sm: px(4.),
             gap: px(8.),
@@ -493,10 +644,10 @@ pub fn set_appearance(appearance: Appearance, cx: &mut App) {
 /// Deterministic color for avatars/agents from a string (e.g. agent name).
 pub fn color_for(key: &str) -> Hsla {
     match key {
-        "Atlas" => return c(0x77e1b5),
+        "Atlas" => return c(0x74aaff),
         "Quill" => return c(0xed936f),
         "Bolt" => return c(0xb9a4f5),
-        "Iris" => return c(0x84b8ff),
+        "Iris" => return c(0x85d5c9),
         _ => {}
     }
     let mut h: u32 = 2166136261;
@@ -680,6 +831,30 @@ mod tests {
             }
         }
         assert!((luminance(t.accent) + 0.05) / (luminance(t.accent_text) + 0.05) >= 4.5);
+    }
+
+    #[test]
+    fn every_accent_reads_as_text_and_under_text() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let c = match appearance {
+                Appearance::Dark => Theme::dark().colors,
+                Appearance::Light => Theme::light().colors,
+            };
+            for accent in Accent::ALL {
+                assert_eq!(Accent::from_id(accent.id()), Some(accent));
+                let [fill, hover, ink] = accent.shades(appearance);
+                assert_eq!(accent.color(appearance), fill);
+                for bg in [c.background, c.sidebar, c.surface, c.elevated, c.code_bg] {
+                    assert!(contrast(fill, bg) >= 4.5, "{accent:?} on {bg:?} in {appearance:?}: {}", contrast(fill, bg));
+                }
+                assert!(contrast(ink, fill) >= 4.5 && contrast(ink, hover) >= 4.5, "{accent:?} in {appearance:?}");
+            }
+        }
+        assert_eq!(Accent::from_id("mint"), None);
+        for width in ReadingWidth::ALL {
+            assert_eq!(ReadingWidth::from_id(width.id()), Some(width));
+        }
+        assert_eq!((Accent::default(), ReadingWidth::default()), (Accent::Blue, ReadingWidth::Normal));
     }
 
     /// WCAG contrast ratio regardless of which color is lighter.

@@ -248,6 +248,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
             Ok(0)
         }
         Cmd::Keys { cmd } => crate::keys::run(ctx, c, cmd).await,
+        Cmd::Import { cmd } => crate::import::run(ctx, c, cmd).await,
         Cmd::Providers { cmd } => crate::providers::run(ctx, c, cmd).await,
         Cmd::Workflow { cmd } => crate::workflow::run(ctx, c, cmd).await,
         Cmd::Models { provider, search, detail } => {

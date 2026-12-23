@@ -126,6 +126,24 @@ pub enum Request {
     /// Write `branch` (default "main") to the category root's git repo as a git commit
     /// on `malachite/<branch>`. Answers [`Response::Exported`].
     ExportGit { category: CategoryId, branch: Option<String> },
+
+    // ── history import ──
+    /// Copy the projects, threads and turns of a T3 Code database (`statev2.sqlite`, read only) into Malachite
+    /// (`crate::history`). Answers [`Response::T3Imported`]. Capability `import.t3`.
+    ImportT3 {
+        source: PathBuf,
+        #[serde(default)]
+        path_map: Vec<crate::history::PathMap>,
+        /// Create a project for a T3 root that no project has yet (when the directory exists).
+        #[serde(default)]
+        create_projects: bool,
+        /// Only these T3 projects (by title, case-insensitive); empty = all.
+        #[serde(default)]
+        only: Vec<String>,
+        /// Report what would be imported without writing anything.
+        #[serde(default)]
+        dry_run: bool,
+    },
     /// Undo the last change on `branch` (default "main"). Answers [`Response::Undone`].
     /// Storage upkeep is automatic and has no request (docs/VCS_GC_PLAN.md §0).
     VcsUndo { category: CategoryId, branch: Option<String> },
@@ -707,6 +725,8 @@ pub enum Response {
     /// Answer to `ExportGit`: the git commit sha and the ref it was written to
     /// (e.g. `refs/heads/malachite/main`).
     Exported { sha: String, git_ref: String },
+    /// Answer to `ImportT3`.
+    T3Imported(crate::history::T3ImportReport),
     AuthStatus(Vec<AuthStatus>),
     AuthUrl { url: String },
     Models(Vec<ModelInfo>),

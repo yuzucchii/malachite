@@ -9,7 +9,8 @@ use gpui::{
 };
 use mlc_ui_theme::ActiveTheme;
 
-use crate::Tooltip;
+use crate::dropdown::{OPTION_HEIGHT, select_button, select_height, select_option, select_panel};
+use crate::{ListScrollbar, Tooltip};
 use crate::button::focus_ring;
 use crate::scroll::UniformListScrollExt;
 
@@ -206,7 +207,7 @@ impl RenderOnce for Checkbox {
                     .min_h(px(32.))
                     .px(px(4.))
                     .cursor_pointer()
-                    .focus_visible(|s| s.shadow(focus_ring(c.accent)))
+                    .focus_visible(|s| s.shadow(focus_ring(c.focus)))
                     .hover(move |s| s.bg(hover))
             })
             .child(
@@ -308,7 +309,7 @@ impl RenderOnce for Switch {
                     .min_h(px(32.))
                     .px(px(4.))
                     .cursor_pointer()
-                    .focus_visible(|s| s.shadow(focus_ring(c.accent)))
+                    .focus_visible(|s| s.shadow(focus_ring(c.focus)))
                     .hover(move |s| s.bg(hover))
             })
             .child(
@@ -465,11 +466,11 @@ impl RenderOnce for ListRow {
         } else {
             c.text_muted
         };
-        let focus = c.accent;
+        let focus = c.focus;
         let glyph_color = if self.attention {
             c.warning
         } else if self.selected {
-            c.accent
+            c.text
         } else {
             c.text_muted
         };
@@ -783,7 +784,7 @@ impl Select {
 
 // Leave 8 px at the window edge, 4 px at the trigger and 8 px for menu chrome.
 fn list_placement(top: Pixels, bottom: Pixels, height: Pixels, count: usize) -> (bool, Pixels) {
-    let desired = px(36.) * count.min(8) as f32;
+    let desired = OPTION_HEIGHT * count.min(8) as f32;
     let below = height - bottom - px(20.);
     let above = top - px(20.);
     let flip = below < desired && above > below;
@@ -793,29 +794,18 @@ fn list_placement(top: Pixels, bottom: Pixels, height: Pixels, count: usize) -> 
 
 impl Render for Select {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme();
-        let c = &t.colors;
-        let hover = c.hover;
-        let label = self
-            .selected_option()
-            .map(|o| (o.label.clone(), c.text))
-            .unwrap_or((self.placeholder.clone(), c.text_muted));
+        let label = self.selected_option().map_or_else(|| self.placeholder.clone(), |o| o.label.clone());
         let empty = self.options.is_empty();
         let field = self.field_label.clone().unwrap_or_else(|| "Select".into());
         let active = self.options.get(self.cursor).filter(|_| self.open);
-        let value = active.map(|o| o.label.clone()).unwrap_or_else(|| label.0.clone());
-        let hover_border = c.text_muted;
+        let value = active.map(|o| o.label.clone()).unwrap_or_else(|| label.clone());
         let open = self.open;
         let bounds = self.trigger_bounds.clone();
         let me = cx.entity_id();
-        let trigger_height = if self.field_label.is_some() { (t.metrics.text_base * 1.45).round() + px(20.) } else { px(32.) };
-        let trigger = div()
-            .id("select-trigger")
-            .role(gpui::Role::ComboBox)
+        let trigger_height = if self.field_label.is_some() { select_height(cx) } else { px(32.) };
+        let trigger = select_button("select-trigger", label.clone(), self.selected_option().is_none(), open, empty, cx)
             .aria_label(field.clone())
             .aria_value(value)
-            .aria_expanded(open)
-            .aria_disabled(empty)
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::keys))
             .on_action(cx.listener(|this, _: &crate::Cancel, _, cx| {
@@ -827,45 +817,16 @@ impl Render for Select {
                     cx.propagate();
                 }
             }))
-            .focus_visible(|s| s.shadow(focus_ring(c.accent)))
-            .flex()
-            .min_w_0()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
             .h(trigger_height)
-            .px(px(11.))
             .when_some(self.width, |d, w| d.w(w))
             .when(self.width.is_none(), |d| d.w_full())
-            .rounded(t.metrics.radius)
-            .border_1()
-            .border_color(if open { c.accent } else { c.border })
-            .bg(c.hover)
-            .when(empty, |d| d.cursor_not_allowed())
             .when(!empty, |d| {
-                d.cursor_pointer()
-                    .when(!open, |d| d.hover(move |s| s.border_color(hover_border)))
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        w.focus(&this.focus_handle, cx);
-                        this.toggle(cx);
-                    }))
+                d.on_click(cx.listener(|this, _, w, cx| {
+                    w.focus(&this.focus_handle, cx);
+                    this.toggle(cx);
+                }))
             })
-            .when(!open, |d| d.tooltip(Tooltip::text(label.0.clone())))
-            .text_size(t.metrics.text_base)
-            .line_height(px(20.))
-            .child(div().flex_1().min_w_0().truncate().text_color(label.1).child(label.0))
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(mlc_ui_theme::icons::FONT)
-                    .text_size(px(14.))
-                    .text_color(c.text_muted)
-                    .child(if open {
-                        crate::icons::CARET_UP
-                    } else {
-                        crate::icons::CHEVRON_DOWN
-                    }),
-            );
+            .when(!open, |d| d.tooltip(Tooltip::text(label)));
 
         let menu = open.then(|| {
             let rect = self.trigger_bounds.get().unwrap_or_default();
@@ -876,57 +837,23 @@ impl Render for Select {
                 "select-options",
                 self.options.len(),
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                    let t = cx.theme();
-                    let c = &t.colors;
                     range
                         .filter_map(|ix| {
                             let o = this.options.get(ix)?;
-                            let selected = Some(ix) == this.selected;
+                            let chosen = this.selected.map(|selected| selected == ix);
                             Some(
-                                div()
-                                    .id(("select-opt", ix))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .h(px(36.))
-                                    .px(px(8.))
-                                    .rounded(t.metrics.radius_sm + px(2.))
-                                    .map(|d| if o.disabled { d.cursor_not_allowed().text_color(c.text_faint) } else { d.cursor_pointer().text_color(c.text) })
-                                    .role(gpui::Role::ListBoxOption)
-                                    .aria_disabled(o.disabled)
-                                    .aria_label(o.label.clone())
-                                    .aria_selected(selected)
+                                select_option(("select-opt", ix), o.label.clone(), o.detail.clone(), chosen, this.cursor == ix, o.disabled, cx)
                                     .aria_position_in_set(ix + 1)
-                                    .when_some(o.detail.clone(), |d, detail| d.aria_description(detail))
-                                    .tooltip(Tooltip::text(match &o.detail {
-                                        Some(detail) => format!("{} · {detail}", o.label),
-                                        None => o.label.to_string(),
-                                    }))
-                                    .when(this.cursor == ix, |d| d.bg(c.accent_subtle).shadow(focus_ring(c.accent)))
-                                    .when(!o.disabled, |d| d.hover(move |s| s.bg(hover)))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(16.))
-                                            .font_family(mlc_ui_theme::icons::FONT)
-                                            .text_size(px(16.))
-                                            .text_color(if o.disabled { c.text_faint } else { c.accent })
-                                            .when(selected, |d| d.child(crate::icons::CHECK)),
-                                    )
-                                    .child(div().flex_1().min_w_0().truncate().child(o.label.clone()))
-                                    .when_some(o.detail.clone(), |d, det| {
-                                        d.child(
-                                            div()
-                                                .min_w_0()
-                                                .max_w(width * 0.44)
-                                                .truncate()
-                                                .text_ellipsis_middle()
-                                                .text_size(t.metrics.text_xs)
-                                                .text_color(c.text_muted)
-                                                .child(det),
-                                        )
+                                    // The row says it all unless it is cut off, which a long name or detail may be.
+                                    .when_some(o.detail.as_ref().filter(|detail| o.label.len() + detail.len() > 28), |d, detail| {
+                                        d.tooltip(Tooltip::text(format!("{} · {detail}", o.label)))
                                     })
+                                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                        if this.cursor != ix {
+                                            this.cursor = ix;
+                                            cx.notify();
+                                        }
+                                    }))
                                     .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)))
                                     .into_any_element(),
                             )
@@ -935,6 +862,7 @@ impl Render for Select {
                 }),
             )
             .guard_scroll(&self.scroll)
+            .with_decoration(ListScrollbar::new(me, &self.scroll))
             .h(height)
             .w_full();
             // The list is placed where this element sits in the frame being drawn (an absolute child, so its
@@ -952,23 +880,10 @@ impl Render for Select {
                         .offset(offset)
                         .snap_to_window_with_margin(px(8.))
                         .child(
-                            div()
-                                .id("select-menu")
-                                .role(gpui::Role::ListBox)
+                            select_panel("select-menu", cx)
                                 .aria_label(field)
                                 .aria_size_of_set(self.options.len())
-                                .occlude()
-                                .flex()
-                                .flex_col()
                                 .w(width)
-                                .overflow_hidden()
-                                .p(px(3.))
-                                .bg(c.surface)
-                                .border_1()
-                                .border_color(c.border_strong)
-                                .rounded(t.metrics.radius)
-                                .shadow_lg()
-                                .text_size(t.metrics.text_base)
                                 .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     if trigger_now.get().is_some_and(|trigger| trigger.contains(&ev.position)) {
                                         return;

@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -93,6 +94,7 @@ impl Client {
 
     /// [`Client::connect`], announcing this client's own build (`mlc_protocol::build::current(..)`) so the
     /// daemon knows who it talks to.
+    #[cfg(unix)]
     pub async fn connect_as(path: &Path, client_name: &str, build: Option<BuildInfo>) -> Result<Client> {
         let stream = UnixStream::connect(path)
             .await
@@ -100,6 +102,62 @@ impl Client {
         Self::from_stream_as(stream, client_name, build).await
     }
 
+    /// On Windows mlcd runs in a container, and this reaches its socket there: `docker exec -i <container> socat`. The
+    /// path is not used; `MLC_DOCKER_CONTAINER` and `MLC_DOCKER_SOCKET` name others than `malachite` and
+    /// `/data/mlcd.sock`. The container does not start with the computer: the first time nothing answers, it is started,
+    /// and never again, so one that is stopped later stays stopped.
+    #[cfg(windows)]
+    pub async fn connect_as(_path: &Path, client_name: &str, build: Option<BuildInfo>) -> Result<Client> {
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let container = std::env::var("MLC_DOCKER_CONTAINER").unwrap_or_else(|_| "malachite".into());
+        let first = Self::connect_container(&container, client_name, build.clone()).await;
+        if first.is_ok() {
+            STARTED.store(true, Ordering::Relaxed);
+            return first;
+        }
+        if STARTED.load(Ordering::Relaxed) {
+            return first;
+        }
+        let started = tokio::process::Command::new("docker.exe")
+            .args(["start", &container])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+        // Docker itself may still be starting: then the next attempt asks again.
+        if !started.is_ok_and(|s| s.success()) {
+            return first;
+        }
+        STARTED.store(true, Ordering::Relaxed);
+        Self::connect_container(&container, client_name, build).await
+    }
+
+    #[cfg(windows)]
+    async fn connect_container(container: &str, client_name: &str, build: Option<BuildInfo>) -> Result<Client> {
+        use std::process::Stdio;
+        let socket = std::env::var("MLC_DOCKER_SOCKET").unwrap_or_else(|_| "/data/mlcd.sock".into());
+        let path = PathBuf::from(format!("docker://{container}{socket}"));
+        let mut child = tokio::process::Command::new("docker.exe")
+            .args(["exec", "-i", container, "socat", "STDIO"])
+            .arg(format!("UNIX-CONNECT:{socket}"))
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|source| ClientError::Connect { path: path.clone(), source })?;
+        let rd = child.stdout.take().expect("piped");
+        let wr = child.stdin.take().expect("piped");
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        Self::from_io_as(rd, wr, client_name, build).await
+    }
+
+    #[cfg(unix)]
     pub async fn from_stream(stream: UnixStream, client_name: &str) -> Result<Client> {
         Self::from_stream_as(stream, client_name, None).await
     }
@@ -109,8 +167,18 @@ impl Client {
         self.inner.daemon_build.lock().clone()
     }
 
+    #[cfg(unix)]
     pub async fn from_stream_as(stream: UnixStream, client_name: &str, build: Option<BuildInfo>) -> Result<Client> {
-        let (mut rd, mut wr) = stream.into_split();
+        let (rd, wr) = stream.into_split();
+        Self::from_io_as(rd, wr, client_name, build).await
+    }
+
+    pub async fn from_io_as(
+        mut rd: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        mut wr: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+        client_name: &str,
+        build: Option<BuildInfo>,
+    ) -> Result<Client> {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientFrame>();
         let (ev_tx, _) = broadcast::channel(4096);
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));

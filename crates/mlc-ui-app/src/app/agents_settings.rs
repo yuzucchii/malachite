@@ -1,4 +1,4 @@
-//! Settings → *Agents & context* (cmd-6): when agents summarize their earlier turns.
+//! Settings → *Context* (cmd-5): when agents summarize their earlier turns.
 //!
 //! One card, "Auto-compaction": a switch (`agents.compaction.enabled`) and a slider for the share of the model's
 //! window at which the older turns are summarized (`agents.compaction.threshold`, 10..=95 percent). While the
@@ -20,13 +20,13 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, div, px};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, ScrollExt as _, Slider, Switch, icons as ic};
+use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Slider, Switch, icons as ic};
 use mlc_protocol::tuning::settings::{COMPACT_ENABLED, COMPACT_THRESHOLD};
 use mlc_ui_state::{COMPACT_THRESHOLD_RANGE, CompactionSettings, is_unsupported};
 use mlc_ui_theme::ActiveTheme as _;
 
 use super::MalachiteRoot;
-use super::settings::{PAGE_VERTICAL, ROW_INSET, SECTION_GAP, Settings, glyph, line, page_heading, stack, table};
+use super::settings::{ROW_INSET, Settings, glyph, line, page_heading, stack, table};
 
 /// How long after the last keyboard step the value is saved.
 const SAVE_AFTER: Duration = Duration::from_millis(300);
@@ -351,7 +351,7 @@ impl MalachiteRoot {
             .text_size(t.metrics.text_sm)
             .font_weight(FontWeight::SEMIBOLD)
             .bg(if custom { c.warning.opacity(0.16) } else { c.accent_subtle })
-            .text_color(if custom { c.warning } else { c.accent })
+            .text_color(if custom { c.warning } else { c.text })
             .child(if custom { format!("Custom: {percent}%") } else { "Automatic".into() });
         let mode_text = if custom {
             "Every agent that has no setting of its own summarizes at this share.".to_string()
@@ -401,15 +401,9 @@ impl MalachiteRoot {
                 .child(div().flex_1().min_w_0().child(text))
         });
 
-        stack()
+        super::settings::page_scroll("agents-body", inset, cx)
             .debug_selector(|| "settings-page:agents".into())
-            .flex_1()
-            .min_h_0()
-            .scroll_y("agents-body")
-            .px(px(inset))
-            .py(px(PAGE_VERTICAL))
-            .gap(px(SECTION_GAP))
-            .child(page_heading("Agents & context", "How agents keep long conversations within what the model can read.", cx))
+            .child(page_heading("Context", "How agents keep long conversations within what the model can read.", cx))
             .child(section("Auto-compaction", card, cx))
             .children(note)
             .children(self.pragma_section(d, cx))

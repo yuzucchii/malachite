@@ -39,7 +39,8 @@ pub struct ProvidersState {
 }
 
 impl StoreState {
-    pub fn set_providers(&mut self, list: Vec<ProviderState>) -> bool {
+    pub fn set_providers(&mut self, mut list: Vec<ProviderState>) -> bool {
+        list.retain(|p| !self.hides(&p.id));
         let was_unsupported = std::mem::replace(&mut self.providers.unsupported, false);
         if self.providers.loaded && self.providers.list == list {
             if was_unsupported {

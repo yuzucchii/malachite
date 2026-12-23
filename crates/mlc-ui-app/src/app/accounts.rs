@@ -476,7 +476,10 @@ pub(super) fn local_minutes() -> Option<u16> {
         u16::try_from(tm.tm_hour * 60 + tm.tm_min).ok()
     }
     #[cfg(not(unix))]
-    None
+    {
+        let now = mlc_protocol::when::jiff::Zoned::now();
+        u16::try_from(i32::from(now.hour()) * 60 + i32::from(now.minute())).ok()
+    }
 }
 
 #[cfg(test)]

@@ -7,31 +7,11 @@ use super::*;
 use crate::app::explorer::tests::{TestSource, init_store, project};
 
 #[test]
-fn builtins_quoting_and_folders() {
-    assert_eq!(builtin("clear"), Some(Builtin::Clear));
-    assert_eq!(builtin("history"), Some(Builtin::History));
-    assert_eq!(builtin("cd"), Some(Builtin::Cd(String::new())));
-    assert_eq!(builtin("cd 'my folder'"), Some(Builtin::Cd("my folder".into())));
-    assert_eq!(builtin(r"cd my\ folder"), Some(Builtin::Cd("my folder".into())));
-    assert_eq!(builtin("cd \"a b\""), Some(Builtin::Cd("a b".into())));
-    // Anything the shell would expand runs in the shell.
-    assert_eq!(builtin("cd $HOME"), None);
-    assert_eq!(builtin("cd src && ls"), None);
-    assert_eq!(builtin("cd \"$X\""), None);
-    assert_eq!(builtin("cdrom"), None);
-    assert_eq!(unquote("a\\"), None);
-
-    let temp = TempDir::new("mlc-terminal-cd");
-    let root = temp.0.clone();
-    std::fs::create_dir_all(root.join("src/app")).unwrap();
-    let cwd = root.join("src").display().to_string();
-    assert_eq!(change_dir(&cwd, "app", &root), Ok(root.join("src/app").display().to_string()));
-    assert_eq!(change_dir(&cwd, "./app/../..", &root), Ok(root.display().to_string()));
-    assert_eq!(change_dir(&cwd, "", &root), Ok(root.display().to_string()), "bare cd goes to the project root");
-    assert_eq!(change_dir(&cwd, "nope", &root), Err("cd: no such folder: nope".into()));
-    assert_eq!(display_dir(&root.display().to_string(), &root, "demo"), "demo");
-    assert_eq!(display_dir(&root.join("src/app").display().to_string(), &root, "demo"), "demo/src/app");
-    assert_eq!(display_dir("/", &root, "demo"), "/");
+fn folders_and_owners_have_names() {
+    let root = Path::new("/work/demo");
+    assert_eq!(display_dir("/work/demo", root, "demo"), "demo");
+    assert_eq!(display_dir("/work/demo/src/app", root, "demo"), "demo/src/app");
+    assert_eq!(display_dir("/", root, "demo"), "/");
     assert!(matches!(new_owner("my app/2"), ProcOwner::Other(o) if o.starts_with("terminal:my-app-2:")));
 }
 
@@ -65,6 +45,8 @@ fn pump(cx: &mut VisualTestContext, what: &str, mut done: impl FnMut(&mut Visual
         if done(cx) {
             return;
         }
+        // A shell waits a moment on the simulated clock, for a switch that only passes by.
+        cx.executor().advance_clock(Duration::from_millis(10));
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("{what}: not reached");
@@ -126,96 +108,62 @@ fn the_mock_runs_the_simulated_shell_over_its_files(cx: &mut TestAppContext) {
     assert_eq!(transcript(&terminal, id, cx), "/crates $ pwd\n/crates");
 }
 
-fn group_gone(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the group exists.
-    unsafe { libc::killpg(pid as i32, 0) != 0 }
+fn gone(pid: u32) -> bool {
+    // A zombie of this process is gone too: its parent collects it when it gets to it.
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')),
+        Err(_) => !pid_alive(pid),
+    }
 }
 
-/// The pids registered with sub-zero so far, with their owner and signature.
-fn registered(source: &TestSource) -> Vec<(u32, String, Option<String>)> {
+/// The shells registered with sub-zero so far: pid and owner.
+fn registered(source: &TestSource) -> Vec<(u32, ProcOwner)> {
     source
         .requests(|r| matches!(r, Request::Subzero { request: SzRequest::Register { .. } }))
         .into_iter()
         .map(|r| match r {
-            Request::Subzero {
-                request: SzRequest::Register { pid, owner: ProcOwner::Other(owner), lifetime: LifetimeKind::Bounded, deadline_ms: Some(deadline), signature },
-            } => {
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-                assert!(deadline > now + 25 * 60_000 && deadline <= now + 31 * 60_000, "a 30-minute deadline");
-                (pid, owner, signature)
-            }
+            Request::Subzero { request: SzRequest::Register { pid, owner, lifetime: LifetimeKind::Unbounded, deadline_ms: None, .. } } => (pid, owner),
             other => panic!("unexpected registration {other:?}"),
         })
         .collect()
 }
 
-#[gpui::test]
-fn the_daemon_runs_real_commands_registered_with_sub_zero(cx: &mut TestAppContext) {
-    // Real processes: their pipe threads wake the executor from outside.
-    cx.executor().allow_parking();
-    let source = TestSource::new("daemon", |r| matches!(r, Request::Subzero { .. }).then(|| Ok(Response::Subzero(SzResponse::Ok))));
-    let temp = TempDir::new("mlc-terminal-run");
-    let root = temp.0.join("scratch");
-    std::fs::create_dir_all(root.join("sub")).unwrap();
-    let root = root.canonicalize().unwrap();
-    source.mock.handle(Request::CreateCategory { name: "scratch".into(), root: root.clone() }).unwrap();
-    let store = init_store(source.clone(), cx);
-    let id = project(&store, "scratch", cx);
-    let (terminal, cx) = open(&store, id, cx);
-    terminal.update(cx, |t, _| {
-        assert!(matches!(t.mode, Mode::Process { .. }));
-        // A plain shell: the test must not depend on the user's login shell setup.
-        t.mode = Mode::Process { shell: "/bin/sh".into() };
+fn released(source: &TestSource) -> Vec<ProcOwner> {
+    source
+        .requests(|r| matches!(r, Request::Subzero { request: SzRequest::ReleaseOwner { .. } }))
+        .into_iter()
+        .map(|r| match r {
+            Request::Subzero { request: SzRequest::ReleaseOwner { owner } } => owner,
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+/// Everything on the screen and above it.
+fn screen_text(terminal: &Entity<Terminal>, id: CategoryId, cx: &mut VisualTestContext) -> String {
+    terminal.read_with(cx, |t, _| t.shells.get(&id).and_then(|s| s.live.as_ref()).map(|live| live.text()).unwrap_or_default())
+}
+
+fn shell_is_up(terminal: &Entity<Terminal>, id: CategoryId, cx: &mut VisualTestContext) {
+    pump(cx, "a shell", |cx| {
+        assert_eq!(ended(terminal, id, cx), None);
+        terminal.read_with(cx, |t, _| t.shells.get(&id).is_some_and(|s| s.live.is_some()))
     });
-    let cwd = terminal.read_with(cx, |t, _| t.shells[&id].session.cwd.clone());
-    assert_eq!(cwd, root.display().to_string(), "sessions start in the project root");
+}
 
-    run(&terminal, "echo hi", cx);
-    pump(cx, "echo", |cx| terminal.read_with(cx, |t, _| !t.running() && t.shells[&id].procs.is_empty()));
-    let text = transcript(&terminal, id, cx);
-    assert_eq!(text, "scratch $ echo hi\nhi", "{text}");
-    let first = registered(&source);
-    let [(pid, owner, signature)] = &first[..] else { panic!("{first:?}") };
-    assert!(owner.starts_with("terminal:scratch:") && signature.as_deref() == Some("echo hi"), "{owner} {signature:?}");
-    assert!(group_gone(*pid));
+/// Type a line as a person does: the text through the input handler, Enter as a key.
+fn enter(line: &str, cx: &mut VisualTestContext) {
+    cx.simulate_input(line);
+    cx.simulate_keystrokes("enter");
+}
 
-    // `cd` is tracked by the session; failures and exit codes are shown.
-    run(&terminal, "cd sub", cx);
-    run(&terminal, "pwd -P; exit 3", cx);
-    pump(cx, "pwd", |cx| terminal.read_with(cx, |t, _| !t.running()));
-    let text = transcript(&terminal, id, cx);
-    assert!(text.ends_with(&format!("scratch/sub $ pwd -P; exit 3\n{}\nexit 3", root.join("sub").display())), "{text}");
-    run(&terminal, "cd missing", cx);
-    assert!(transcript(&terminal, id, cx).ends_with("cd: no such folder: missing"));
-
-    // Stop interrupts a long command (SIGINT to its group).
-    run(&terminal, "sleep 30", cx);
-    assert!(terminal.read_with(cx, |t, _| t.running()));
-    let sleep = registered(&source).last().unwrap().0;
-    let started = Instant::now();
-    terminal.update(cx, |t, cx| t.stop(cx));
-    pump(cx, "stop", |cx| terminal.read_with(cx, |t, _| !t.running()));
-    assert!(started.elapsed() < Duration::from_secs(4));
-    assert!(transcript(&terminal, id, cx).ends_with("^C\nStopped."), "{}", transcript(&terminal, id, cx));
-    pump(cx, "sleep gone", |_| group_gone(sleep));
-
-    // A background process outlives its line until the session ends.
-    run(&terminal, "sleep 30 & echo started", cx);
-    pump(cx, "background", |cx| transcript(&terminal, id, cx).contains("keep running until this session ends"));
-    let background = registered(&source).last().unwrap().0;
-    assert!(!group_gone(background) && !terminal.read_with(cx, |t, _| t.running()), "a new command can run");
-    assert!(source.requests(|r| matches!(r, Request::Subzero { request: SzRequest::ReleaseOwner { .. } })).is_empty());
-
-    // Quitting kills it and releases the session's owner.
-    terminal.update(cx, |t, cx| t.shutdown(cx));
-    cx.run_until_parked();
-    pump(cx, "background gone", |_| group_gone(background));
-    let released = source.requests(|r| matches!(r, Request::Subzero { request: SzRequest::ReleaseOwner { .. } }));
-    assert!(
-        matches!(&released[..], [Request::Subzero { request: SzRequest::ReleaseOwner { owner: ProcOwner::Other(o) } }] if o == owner),
-        "{released:?}"
-    );
-    assert!(registered(&source).iter().all(|(_, o, _)| o == owner), "one owner per session");
+fn wait_for(terminal: &Entity<Terminal>, id: CategoryId, text: &str, cx: &mut VisualTestContext) {
+    let start = Instant::now();
+    while !screen_text(terminal, id, cx).contains(text) {
+        assert!(start.elapsed() < Duration::from_secs(10), "no {text:?} in:\n{}", screen_text(terminal, id, cx));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// A daemon-mode terminal on a new project `name` at `root` (a plain
@@ -235,154 +183,197 @@ fn daemon_terminal<'a>(
     let store = init_store(source.clone(), cx);
     let id = project(&store, name, cx);
     let (terminal, cx) = open(&store, id, cx);
-    terminal.update(cx, |t, _| t.mode = Mode::Process { shell: "/bin/sh".into() });
+    assert!(terminal.read_with(cx, |t, _| matches!(&t.mode, Mode::Process { shell } if shell == Path::new("/bin/sh"))));
     (source, store, id, terminal, cx)
 }
 
-fn input_text(terminal: &Entity<Terminal>, cx: &mut VisualTestContext) -> String { terminal.read_with(cx, |t, cx| t.input.read(cx).text().to_owned()) }
+fn cwd(terminal: &Entity<Terminal>, id: CategoryId, cx: &mut VisualTestContext) -> String { terminal.read_with(cx, |t, _| t.shells[&id].folder()) }
 
-fn cwd(terminal: &Entity<Terminal>, id: CategoryId, cx: &mut VisualTestContext) -> String { terminal.read_with(cx, |t, _| t.shells[&id].session.cwd.clone()) }
+fn ended(terminal: &Entity<Terminal>, id: CategoryId, cx: &mut VisualTestContext) -> Option<String> {
+    terminal.read_with(cx, |t, _| t.shells.get(&id).and_then(|s| s.ended.clone()))
+}
 
-/// A command is never moved to another folder: a missing or unreadable
-/// folder refuses it (the line stays in the input), and a new session starts
-/// in the root even when it is missing, without touching it.
+/// Keys go to a real shell on a real terminal, what it prints is on the screen, and it is sub-zero's while it lives.
 #[gpui::test]
-fn a_missing_or_unreadable_folder_refuses_the_command(cx: &mut TestAppContext) {
-    let temp = TempDir::new("mlc-terminal-gone");
-    let root = temp.0.join("proj");
-    std::fs::create_dir_all(root.join("web")).unwrap();
+fn the_daemon_mode_is_a_real_terminal(cx: &mut TestAppContext) {
+    let temp = TempDir::new("mlc-terminal-live");
+    let root = temp.0.join("scratch");
+    std::fs::create_dir_all(root.join("sub dir")).unwrap();
     let root = root.canonicalize().unwrap();
-    let (source, store, id, terminal, cx) = daemon_terminal("proj", &root, |_| None, cx);
-    let spawned = |source: &TestSource| source.requests(|r| matches!(r, Request::Subzero { request: SzRequest::Register { .. } })).len();
+    let (source, _store, id, terminal, cx) = daemon_terminal("scratch", &root, |_| None, cx);
+    shell_is_up(&terminal, id, cx);
+    assert_eq!(cwd(&terminal, id, cx), root.display().to_string(), "it starts in the project's folder");
+    let shells = registered(&source);
+    let [(pid, owner)] = &shells[..] else { panic!("{shells:?}") };
+    assert!(matches!(owner, ProcOwner::Other(o) if o.starts_with("terminal:scratch:")), "{owner}");
 
-    // The folder disappears under the session (a checkout, `rm -rf ../web`).
-    run(&terminal, "cd web", cx);
-    std::fs::remove_dir_all(root.join("web")).unwrap();
-    run(&terminal, "touch marker", cx);
-    let text = transcript(&terminal, id, cx);
-    assert!(text.ends_with("proj/web no longer exists. Use cd to pick a folder (bare cd = project root)."), "{text}");
-    assert_eq!(input_text(&terminal, cx), "touch marker", "the line stays in the input");
-    assert_eq!(cwd(&terminal, id, cx), root.join("web").display().to_string(), "the session stays where it was");
-    assert_eq!(spawned(&source), 0, "nothing ran");
-    assert!(!root.join("marker").exists(), "not in the project root either");
-    // A bare `cd` goes back to the root, where the line runs.
-    run(&terminal, "cd", cx);
-    run(&terminal, "touch marker", cx);
-    pump(cx, "touch", |cx| terminal.read_with(cx, |t, _| !t.running() && t.shells[&id].procs.is_empty()));
-    assert!(root.join("marker").exists() && spawned(&source) == 1);
+    enter("test -t 0 && test -t 1 && echo yes-$((40+2)) $TERM", cx);
+    wait_for(&terminal, id, "yes-42 xterm-256color", cx);
+    // As wide as the panel, and told so when that changes.
+    let columns = terminal.read_with(cx, |t, _| t.shells[&id].live.as_ref().unwrap().size().columns);
+    enter("echo w=$(stty size | cut -d' ' -f2)", cx);
+    wait_for(&terminal, id, &format!("w={columns}"), cx);
+    cx.simulate_resize(gpui::size(px(420.), px(300.)));
+    cx.run_until_parked();
+    let narrow = terminal.read_with(cx, |t, _| t.shells[&id].live.as_ref().unwrap().size().columns);
+    assert!(narrow < columns && narrow > 20, "{narrow} of {columns}");
+    enter("echo n=$(stty size | cut -d' ' -f2)", cx);
+    wait_for(&terminal, id, &format!("n={narrow}"), cx);
 
-    // No permission (macOS privacy settings report EPERM, chmod 000 EACCES).
-    std::fs::create_dir_all(root.join("locked/inner")).unwrap();
-    let mode = |m| std::fs::set_permissions(root.join("locked"), std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
-    mode(0o000);
-    run(&terminal, "cd locked/inner", cx);
-    let cd_text = transcript(&terminal, id, cx);
-    terminal.update(cx, |t, _| t.shells.get_mut(&id).unwrap().session.cwd = root.join("locked/inner").display().to_string());
-    run(&terminal, "echo hi", cx);
-    let text = transcript(&terminal, id, cx);
-    // Unlocked before asserting, so the temp folder can always be removed.
-    mode(0o755);
-    assert!(cd_text.ends_with(&format!("cd: no permission to open {} (macOS privacy settings)", root.join("locked/inner").display())), "{cd_text}");
-    assert!(text.ends_with(&format!("No permission to open {} (macOS privacy settings).", root.join("locked/inner").display())), "{text}");
-    assert_eq!(input_text(&terminal, cx), "echo hi");
-    assert_eq!(spawned(&source), 1);
+    // Ctrl+C is the shell's: it ends what runs, not the shell.
+    // The program says that it runs: until it has the terminal, Ctrl+C would only reach the shell, which then waits for it.
+    enter("sh -c 'echo up-$((40+2)); exec sleep 60'; echo not-this", cx);
+    wait_for(&terminal, id, "up-42", cx);
+    enter("echo typed-ahead", cx);
+    cx.simulate_keystrokes("ctrl-c");
+    enter("echo aft''er", cx);
+    wait_for(&terminal, id, "after", cx);
 
-    // A project whose root is missing: its session starts there anyway (no
-    // home-folder fallback, no note), and commands are refused.
-    let missing = temp.0.join("unmounted");
-    source.mock.handle(Request::CreateCategory { name: "unmounted".into(), root: missing.clone() }).unwrap();
-    let gone = loop {
-        cx.run_until_parked();
-        if let Some(id) = store.read_with(cx, |s, _| s.categories.iter().find(|c| c.name == "unmounted").map(|c| c.id)) {
-            break id;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    cx.update(|window, cx| terminal.update(cx, |t, cx| t.show(Some((gone, String::new())), window, cx)));
-    assert_eq!(cwd(&terminal, gone, cx), missing.display().to_string());
-    assert_eq!(transcript(&terminal, gone, cx), "");
-    run(&terminal, "echo hi", cx);
-    let text = transcript(&terminal, gone, cx);
-    assert_eq!(text, format!("The project folder {} is missing. Use cd to pick another folder.", missing.display()));
-    run(&terminal, "cd", cx);
-    assert!(transcript(&terminal, gone, cx).ends_with(&format!("cd: the project folder {} is missing", missing.display())));
-    assert_eq!(cwd(&terminal, gone, cx), missing.display().to_string(), "a bare cd never goes elsewhere");
-    assert_eq!(spawned(&source), 1);
-}
+    // "Open in terminal" types a cd, also for a name with a space.
+    cx.update(|window, cx| terminal.update(cx, |t, cx| t.show(Some((id, "sub dir".into())), window, cx)));
+    let sub = root.join("sub dir").display().to_string();
+    pump(cx, "cd", |cx| cwd(&terminal, id, cx) == sub);
 
-/// A background job that does not hold the pipes: once it ends, its job is
-/// dropped (a new command may reuse the pid; the old one must not linger).
-#[gpui::test]
-fn a_finished_background_group_is_dropped(cx: &mut TestAppContext) {
-    let temp = TempDir::new("mlc-terminal-bg");
-    let root = temp.0.canonicalize().unwrap();
-    let (_source, _store, id, terminal, cx) = daemon_terminal("bg", &root, |_| None, cx);
-    run(&terminal, "sleep 30 >/dev/null 2>&1 &", cx);
-    pump(cx, "background", |cx| transcript(&terminal, id, cx).contains("keep running until this session ends"));
-    let pid = terminal.read_with(cx, |t, _| {
-        let procs = &t.shells[&id].procs;
-        assert!(procs.len() == 1 && procs[0].exit.is_some());
-        procs[0].job.pid
-    });
-    assert!(!group_gone(pid));
-    // The job ends on its own (here: killed from outside, as from the Processes widget).
-    // SAFETY: the test's own background group.
-    unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
-    pump(cx, "dropped", |cx| terminal.read_with(cx, |t, _| t.shells[&id].procs.is_empty()));
-}
+    // The shell ends: said, released, and Enter starts another one where it was.
+    enter("exit 3", cx);
+    pump(cx, "the end", |cx| ended(&terminal, id, cx).is_some());
+    assert_eq!(ended(&terminal, id, cx).unwrap(), "The shell ended with code 3.");
+    pump(cx, "release", |_| released(&source) == [owner.clone()]);
+    pump(cx, "gone", |_| gone(*pid));
+    cx.simulate_keystrokes("enter");
+    pump(cx, "another shell", |cx| ended(&terminal, id, cx).is_none() && registered(&source).len() == 2);
+    assert_eq!(cwd(&terminal, id, cx), sub);
 
-/// Output and exits reach the job they belong to even when a pid comes back
-/// for a later command of the same session.
-#[gpui::test]
-fn drains_follow_the_job_not_the_pid(cx: &mut TestAppContext) {
-    let temp = TempDir::new("mlc-terminal-reuse");
-    let root = temp.0.canonicalize().unwrap();
-    let (_source, _store, id, terminal, cx) = daemon_terminal("reuse", &root, |_| None, cx);
-    run(&terminal, "sleep 30 >/dev/null 2>&1 &", cx);
-    pump(cx, "background", |cx| transcript(&terminal, id, cx).contains("keep running until this session ends"));
-    // A second job that ends at once, given the first job's pid as if reused.
-    let spec_owner = ProcOwner::Other("terminal:reuse:test".into());
-    let mut second = runner::Job::spawn(&runner::Spec { shell: Path::new("/bin/sh"), line: "echo second", cwd: &root, owner: &spec_owner }).unwrap();
-    let start = Instant::now();
-    while !second.group_gone() && start.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let first = terminal.read_with(cx, |t, _| t.shells[&id].procs[0].job.pid);
-    second.pid = first;
-    let job = second.id;
-    terminal.update(cx, |t, _| {
-        t.shells.get_mut(&id).unwrap().procs.push(Proc { job: second, exit: None, _drain: Task::ready(()) });
-    });
-    let keep = terminal.update(cx, |t, cx| t.drain(id, job, cx));
-    assert!(!keep, "the second job is done");
-    terminal.read_with(cx, |t, _| {
-        let procs = &t.shells[&id].procs;
-        assert!(procs.len() == 1 && procs[0].job.id != job, "the second job was drained and dropped, the first kept");
-    });
-    assert!(transcript(&terminal, id, cx).ends_with("second"), "{}", transcript(&terminal, id, cx));
+    // Quitting ends it.
+    let last = registered(&source)[1].0;
     terminal.update(cx, |t, cx| t.shutdown(cx));
-    pump(cx, "first gone", |_| group_gone(first));
+    pump(cx, "quit", |_| gone(last) && released(&source).len() == 2);
 }
 
-/// Removing the last project ends its session: its commands are killed and
-/// its sub-zero owner released.
+/// Colours, a selection with the mouse, and the clipboard: Ctrl+C copies what is selected, Ctrl+V types what was copied.
+#[gpui::test]
+fn output_is_selected_copied_and_pasted(cx: &mut TestAppContext) {
+    let temp = TempDir::new("mlc-terminal-copy");
+    let root = temp.0.canonicalize().unwrap();
+    let (_source, _store, id, terminal, cx) = daemon_terminal("copy", &root, |_| None, cx);
+    shell_is_up(&terminal, id, cx);
+    enter("PS1='> '; clear; printf '\\033[31mred\\033[0m plain\\n'", cx);
+    wait_for(&terminal, id, "red plain\n>", cx);
+    cx.run_until_parked();
+    let view = terminal.read_with(cx, |t, _| t.view.unwrap());
+    let text = screen_text(&terminal, id, cx);
+    let row = text.lines().position(|l| l.starts_with("red plain")).unwrap() as f32;
+    let at = |column: f32| view.bounds.origin + gpui::point(view.cell.width * column, view.cell.height * (row + 0.5));
+    cx.simulate_mouse_down(at(4.2), gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(at(8.9), gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(at(8.9), gpui::MouseButton::Left, Default::default());
+    cx.simulate_keystrokes("ctrl-c");
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some("plain"));
+    cx.simulate_input("echo x");
+    cx.simulate_keystrokes("ctrl-v enter");
+    wait_for(&terminal, id, "xplain", cx);
+    // Nothing selected and nothing runs: Ctrl+C is a new prompt, and the clipboard stays.
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("plain"));
+}
+
+/// The screen follows what is printed. Scrolled up it stays, says so, and one click or a key goes back to the end.
+#[gpui::test]
+fn the_screen_follows_the_output_until_it_is_scrolled_up(cx: &mut TestAppContext) {
+    let temp = TempDir::new("mlc-terminal-follow");
+    let root = temp.0.canonicalize().unwrap();
+    let (_source, _store, id, terminal, cx) = daemon_terminal("follow", &root, |_| None, cx);
+    shell_is_up(&terminal, id, cx);
+    let back = |cx: &mut VisualTestContext| terminal.read_with(cx, |t, _| t.scrolled_back());
+    let up = |cx: &mut VisualTestContext| {
+        let position = terminal.read_with(cx, |t, _| t.view.unwrap().bounds.center());
+        cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Lines(gpui::point(0., 5.)), ..Default::default() });
+        cx.run_until_parked();
+    };
+    enter("i=0; while [ $i -lt 200 ]; do i=$((i+1)); echo row-$i; done", cx);
+    wait_for(&terminal, id, "row-200", cx);
+    assert!(!back(cx) && cx.debug_bounds("terminal-end").is_none());
+    up(cx);
+    assert!(back(cx));
+    let button = cx.debug_bounds("terminal-end").expect("a way back to the end");
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+    assert!(!back(cx) && cx.debug_bounds("terminal-end").is_none());
+    up(cx);
+    cx.simulate_input("e");
+    cx.run_until_parked();
+    assert!(!back(cx), "typing shows what is typed");
+}
+
+/// A shell never starts somewhere else than its project: a missing or closed folder is said.
+#[gpui::test]
+fn a_missing_or_closed_folder_is_said(cx: &mut TestAppContext) {
+    let temp = TempDir::new("mlc-terminal-gone");
+    let missing = temp.0.canonicalize().unwrap().join("unmounted");
+    let (source, _store, id, terminal, cx) = daemon_terminal("unmounted", &missing, |_| None, cx);
+    pump(cx, "said", |cx| ended(&terminal, id, cx).is_some());
+    assert_eq!(ended(&terminal, id, cx).unwrap(), format!("The folder {} is missing.", missing.display()));
+    assert!(registered(&source).is_empty());
+    // It is there now, but closed.
+    std::fs::create_dir_all(missing.join("inner")).unwrap();
+    let mode = |m| std::fs::set_permissions(&missing, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+    mode(0o000);
+    let closed = live::cannot_open(&missing.join("inner"));
+    mode(0o755);
+    assert!(closed.unwrap().starts_with("No permission to open "));
+    cx.simulate_keystrokes("enter");
+    shell_is_up(&terminal, id, cx);
+    assert_eq!(cwd(&terminal, id, cx), missing.display().to_string());
+}
+
+/// Looking at a project does not leave a shell behind; one that was used goes on.
+#[gpui::test]
+fn only_a_used_shell_outlives_a_change_of_project(cx: &mut TestAppContext) {
+    let temp = TempDir::new("mlc-terminal-switch");
+    let root = temp.0.canonicalize().unwrap();
+    for name in ["one", "two"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let (source, store, one, terminal, cx) = daemon_terminal("one", &root.join("one"), |_| None, cx);
+    source.mock.handle(Request::CreateCategory { name: "two".into(), root: root.join("two") }).unwrap();
+    pump(cx, "two", |cx| store.read_with(cx, |s, _| s.categories.iter().any(|c| c.name == "two")));
+    let two = store.read_with(cx, |s, _| s.categories.iter().find(|c| c.name == "two").unwrap().id);
+    let show = |id: CategoryId, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| terminal.update(cx, |t, cx| t.show(Some((id, String::new())), window, cx)));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        shell_is_up(&terminal, id, cx);
+    };
+    shell_is_up(&terminal, one, cx);
+    enter("X=kept", cx);
+    show(two, cx);
+    let unused = registered(&source)[1].0;
+    show(one, cx);
+    pump(cx, "the unused one is gone", |_| gone(unused));
+    assert!(!gone(registered(&source)[0].0));
+    enter("echo it-$X", cx);
+    wait_for(&terminal, one, "it-kept", cx);
+}
+
+/// Removing the last project ends its shell and what runs in it.
 #[gpui::test]
 fn removing_the_last_project_ends_its_session(cx: &mut TestAppContext) {
     let temp = TempDir::new("mlc-terminal-last");
     let root = temp.0.canonicalize().unwrap();
     let (source, store, id, terminal, cx) = daemon_terminal("last", &root, |_| None, cx);
-    run(&terminal, "sleep 30 >/dev/null 2>&1 &", cx);
-    pump(cx, "background", |cx| transcript(&terminal, id, cx).contains("keep running until this session ends"));
-    let pid = registered(&source).last().unwrap().0;
+    shell_is_up(&terminal, id, cx);
+    let pid = registered(&source)[0].0;
     let others: Vec<CategoryId> = store.read_with(cx, |s, _| s.categories.iter().map(|c| c.id).filter(|c| *c != id).collect());
     for other in others.into_iter().chain([id]) {
         store.update(cx, |s, cx| s.delete_category(other, cx)).detach();
         cx.run_until_parked();
     }
     assert!(store.read_with(cx, |s, _| s.categories.is_empty()));
-    pump(cx, "killed", |_| group_gone(pid));
-    let released = source.requests(|r| matches!(r, Request::Subzero { request: SzRequest::ReleaseOwner { .. } }));
-    assert_eq!(released.len(), 1, "{released:?}");
+    // While the others went it may have been left and shown again, with another shell.
+    let shells = registered(&source);
+    pump(cx, "ended", |_| gone(pid) && shells.iter().all(|s| gone(s.0)));
+    assert_eq!(released(&source), shells.into_iter().map(|s| s.1).collect::<Vec<_>>());
     assert!(terminal.read_with(cx, |t, _| t.shells.is_empty()));
 }
 
@@ -458,26 +449,26 @@ fn sessions_of_a_dead_app_process_are_released_at_start(cx: &mut TestAppContext)
     assert_eq!(releases(&source).len(), 1);
 }
 
-/// "Open in terminal" on a folder that is only in Malachite's copy says so
-/// and keeps the current folder.
+/// "Open in terminal" on a folder that is only in Malachite's copy says so, and nothing is typed into a running program.
 #[gpui::test]
-fn opening_a_folder_missing_from_the_checkout_says_so(cx: &mut TestAppContext) {
+fn opening_a_folder_that_is_not_there_or_while_busy_says_so(cx: &mut TestAppContext) {
     let temp = TempDir::new("mlc-terminal-open");
     let root = temp.0.join("proj");
     std::fs::create_dir_all(root.join("src")).unwrap();
     let root = root.canonicalize().unwrap();
     let (_source, _store, id, terminal, cx) = daemon_terminal("proj", &root, |_| None, cx);
-    cx.update(|window, cx| terminal.update(cx, |t, cx| t.show(Some((id, "src".into())), window, cx)));
-    assert_eq!(cwd(&terminal, id, cx), root.join("src").display().to_string());
-    cx.update(|window, cx| terminal.update(cx, |t, cx| t.show(Some((id, "crates/new-thing".into())), window, cx)));
-    assert_eq!(cwd(&terminal, id, cx), root.join("src").display().to_string(), "stays");
-    let text = transcript(&terminal, id, cx);
-    assert_eq!(
-        text,
-        format!("crates/new-thing is not in {}: only Malachite's copy of the project has it. Staying in proj/src.", root.display())
-    );
-    // The project itself never needs a check.
-    cx.update(|window, cx| terminal.update(cx, |t, cx| t.show(Some((id, String::new())), window, cx)));
+    shell_is_up(&terminal, id, cx);
+    let notice = |folder: &str, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| terminal.update(cx, |t, cx| t.show(Some((id, folder.into())), window, cx)));
+        terminal.read_with(cx, |t, _| t.shells[&id].notice.clone())
+    };
+    let text = notice("crates/new-thing", cx).unwrap();
+    assert_eq!(text, format!("crates/new-thing is not in {}: only Malachite's copy of the project has it.", root.display()));
+    assert_eq!(cwd(&terminal, id, cx), root.display().to_string(), "stays");
+    // A full-screen program.
+    enter("printf '\\033[?1049h'; cat", cx);
+    pump(cx, "busy", |cx| terminal.read_with(cx, |t, _| t.shells[&id].busy()));
+    assert_eq!(notice("src", cx).as_deref(), Some("A program is running here. Open another terminal for src."));
     assert_eq!(cwd(&terminal, id, cx), root.display().to_string());
 }
 
@@ -510,9 +501,7 @@ fn a_hidden_terminal_tab_keeps_its_running_command_until_it_is_closed(cx: &mut T
         let tab = dock.find_tab_by_kind(KIND).expect("terminal tab");
         (tab, dock.find_widget_by_kind(KIND, cx).and_then(|w| w.downcast::<Terminal>()).expect("live terminal"))
     });
-    terminal.update(cx, |t, _| t.mode = Mode::Process { shell: "/bin/sh".into() });
-    run(&terminal, "sleep 30", cx);
-    assert!(terminal.read_with(cx, |t, _| t.running()));
+    shell_is_up(&terminal, id, cx);
     let sleep = registered(&source).last().unwrap().0;
     drop(terminal);
 
@@ -529,51 +518,52 @@ fn a_hidden_terminal_tab_keeps_its_running_command_until_it_is_closed(cx: &mut T
     assert!(cx.update(|_, cx| dock.read(cx).tab(tab).unwrap().is_live()), "but alive");
     std::thread::sleep(Duration::from_millis(300));
     cx.run_until_parked();
-    assert!(!group_gone(sleep), "the hidden terminal's command keeps running");
+    assert!(!gone(sleep), "the hidden terminal's command keeps running");
     assert!(source.requests(|r| matches!(r, Request::Subzero { request: SzRequest::ReleaseOwner { .. } })).is_empty());
 
     // Closing the tab releases the widget, which ends its commands and releases the owner.
     cx.update(|window, cx| dock.update(cx, |dock, cx| dock.close_tab(tab, window, cx)));
     cx.run_until_parked();
-    pump(cx, "the command is ended", |_| group_gone(sleep));
+    pump(cx, "the command is ended", |_| gone(sleep));
     assert_eq!(source.requests(|r| matches!(r, Request::Subzero { request: SzRequest::ReleaseOwner { .. } })).len(), 1);
 }
 
-/// A restored terminal brings back its history, draft and folder, says that the scrollback is
-/// gone, and does not touch the file system before the person submits something.
+/// A restored terminal starts in the folder it was in, or in the project's when that one is gone.
 #[gpui::test]
-fn a_restored_terminal_has_its_history_and_touches_nothing_until_submit(cx: &mut TestAppContext) {
+fn a_restored_terminal_is_where_it_was(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let source = TestSource::new("daemon", |r| matches!(r, Request::Subzero { .. }).then(|| Ok(Response::Subzero(SzResponse::Ok))));
     let temp = TempDir::new("mlc-terminal-restore");
     let root = temp.0.join("proj");
-    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
     let root = root.canonicalize().unwrap();
     source.mock.handle(Request::CreateCategory { name: "proj".into(), root: root.clone() }).unwrap();
     let store = init_store(source.clone(), cx);
     let id = project(&store, "proj", cx);
-    let gone = root.join("deleted-since");
-    let saved = json!({ "v": 1, "category": id.to_string(), "sessions": [
-        { "category": id.to_string(), "cwd": gone.display().to_string(), "history": ["cargo test", "ls"], "draft": "git sta" } ] });
-    let (terminal, cx) = {
+    for (saved, folder) in [(root.join("src"), root.join("src")), (root.join("deleted-since"), root.clone())] {
+        let state = json!({ "v": 1, "category": id.to_string(), "sessions": [{ "category": id.to_string(), "cwd": saved.display().to_string() }] });
         let store = store.clone();
-        cx.add_window_view(move |_, cx| Terminal::from_state(store, &saved, cx))
-    };
-    cx.run_until_parked();
-    terminal.update(cx, |t, _| t.mode = Mode::Process { shell: "/bin/sh".into() });
-    assert_eq!(input_text(&terminal, cx), "git sta");
-    assert_eq!(transcript(&terminal, id, cx), "Restored in proj/deleted-since");
-    assert_eq!(cwd(&terminal, id, cx), gone.display().to_string(), "no probe: the missing folder is accepted as saved");
-    terminal.update(cx, |t, cx| t.recall(true, cx));
-    assert_eq!(input_text(&terminal, cx), "ls");
-    // The first submit finds the folder missing: refused, the line stays.
-    terminal.update(cx, |t, cx| t.submit("echo hi", cx));
-    assert!(transcript(&terminal, id, cx).ends_with("no longer exists. Use cd to pick a folder (bare cd = project root)."), "{}", transcript(&terminal, id, cx));
-    assert!(registered(&source).is_empty(), "nothing ran");
-    // Saved again: the folder and history survive, the draft is what is in the input.
-    let now = cx.update(|_, cx| terminal.read(cx).save_state(cx));
-    assert_eq!(now["sessions"][0]["history"], json!(["cargo test", "ls"]));
-    assert_eq!(now["sessions"][0]["cwd"], json!(gone.display().to_string()));
+        let (terminal, cx) = cx.add_window_view(move |_, cx| Terminal::from_state(store, &state, cx));
+        shell_is_up(&terminal, id, cx);
+        assert_eq!(cwd(&terminal, id, cx), folder.display().to_string());
+        let now = cx.update(|_, cx| terminal.read(cx).save_state(cx));
+        assert_eq!(now["sessions"][0]["cwd"], json!(folder.display().to_string()));
+    }
+}
+
+/// What our Bash says in its title is where it is; other programs only set a title.
+#[test]
+fn titles_say_where_the_shell_is() {
+    let mut shell = Shell::default();
+    shell.titled("malachite:run");
+    assert!(shell.running());
+    shell.titled("vim  README.md\u{7}");
+    assert_eq!(shell.title.as_deref(), Some("vim  README.md"));
+    shell.titled("malachite:cwd:/d/projects/x y");
+    assert!(!shell.running() && shell.title.is_none());
+    assert_eq!(shell.session.cwd, r"D:\projects\x y");
+    shell.titled("malachite:cwd://server/share");
+    assert_eq!(shell.session.cwd, r"D:\projects\x y", "never a folder on the network");
 }
 
 /// Output is selected and copied; the selection stays on its lines while more come in and old ones go.
@@ -584,21 +574,19 @@ fn output_can_be_copied(cx: &mut TestAppContext) {
     let store = init_store(source, cx);
     let id = project(&store, "malachite", cx);
     let (terminal, cx) = open(&store, id, cx);
-    let stream = |cx: &mut VisualTestContext, text: String| {
+    let print = |cx: &mut VisualTestContext, text: String| {
         terminal.update(cx, |t, cx| {
-            t.shells.get_mut(&id).unwrap().session.stream(&text, false);
+            t.shells.get_mut(&id).unwrap().session.push(session::Kind::Out, &text);
             cx.notify();
         });
         cx.run_until_parked();
     };
-    stream(cx, "first line\n\n  third li".into());
+    print(cx, "first line\n\n  third line".into());
     let (from, to) = (before(cx, "line"), behind(cx, "third li"));
     drag(cx, from, to);
     assert_eq!(copied(cx), "line\n\n  third li");
-    stream(cx, "ne\n".into());
-    assert_eq!(copied(cx), "line\n\n  third li", "the open line goes on");
-    stream(cx, (0..session::LINE_LIMIT - 4).map(|i| format!("more {i}\n")).collect());
+    print(cx, (3..session::LINE_LIMIT).map(|i| format!("more {i}")).collect::<Vec<_>>().join("\n"));
     assert_eq!(copied(cx), "line\n\n  third li");
-    stream(cx, "x\ny\nz\n".into());
+    print(cx, "x\ny".into());
     assert_eq!(copied(cx), "", "its first line is gone");
 }

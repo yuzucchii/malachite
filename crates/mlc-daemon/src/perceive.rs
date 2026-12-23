@@ -551,7 +551,8 @@ mod tests {
         let e = run.run("sleep", Path::new("/bin/sleep"), &["5".into()], &dir).await.err().unwrap();
         assert_eq!(e.to_string(), "`sleep` failed: it did not finish within 200 ms and was stopped");
         let e = run.run("ls", Path::new("/bin/ls"), &["/nonexistent/x".into()], &dir).await.err().unwrap();
-        assert!(e.to_string().starts_with("`ls` failed: it exited with code 1: ls: /nonexistent/x"), "{e}");
+        // Its code and its words differ between macOS and Linux.
+        assert!(e.to_string().starts_with("`ls` failed: it exited with code ") && e.to_string().contains("/nonexistent/x"), "{e}");
     }
 
     #[test]

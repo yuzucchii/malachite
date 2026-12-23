@@ -132,7 +132,7 @@ fn small_window(h: &Harness) -> AgentOptions { window_for(h, 4) }
 fn window_for(h: &Harness, rounds: u32) -> AgentOptions {
     let ctx = AgentCtx::from_info(&h.info);
     let tools = agent_tool_defs_for(&*h.env, &ctx, false);
-    let fixed = estimate_tokens(&prompt::harness_system_prompt(&ctx)) + estimate_tokens(&serde_json::to_string(&tools).unwrap());
+    let fixed = estimate_tokens(&mlc_agent::preset::system_prompt(GuardrailPreset::Basic, &ctx, &Default::default())) + estimate_tokens(&serde_json::to_string(&tools).unwrap());
     let share = CompactionPolicy::for_preset(GuardrailPreset::Basic).threshold_pct as u32;
     let window = ((fixed + rounds * estimate_tokens(&big())) * 100).div_ceil(share);
     AgentOptions { context_window: Some(window), repo_map_budget: Some(0), ..Default::default() }

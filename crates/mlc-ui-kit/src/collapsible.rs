@@ -77,7 +77,7 @@ impl Collapsible {
         self.bordered = bordered;
         self
     }
-    /// Fill an existing surface with a full-width hit target and flush sections.
+    /// A compact row of an existing surface: the hover is an inset pill, so it stays inside the surface's round corners.
     pub fn embedded(mut self) -> Self {
         self.embedded = true;
         self
@@ -132,7 +132,7 @@ impl RenderOnce for Collapsible {
             }
         };
         let key_toggle = toggle.clone();
-        let accent = t.colors.accent;
+        let accent = t.colors.focus;
         let hover = t.colors.hover;
         let header = div()
             .id(self.id.clone())
@@ -149,12 +149,12 @@ impl RenderOnce for Collapsible {
             .focus_visible(move |s| s.border_1().border_color(accent))
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
             .min_w_0()
-            .min_h(px(28.))
+            .min_h(px(30.))
             .when(self.bordered, |d| d.px(t.metrics.gap))
             .when(self.embedded, |d| {
-                d.min_h(t.metrics.row_height).px(px(12.)).gap(t.metrics.gap)
+                d.min_h(t.metrics.row_height - px(10.)).mx(px(3.)).my(px(2.)).px(px(8.)).gap(px(7.)).rounded(t.metrics.radius_sm)
             })
             .cursor_pointer()
             .text_color(text_color)
@@ -164,7 +164,8 @@ impl RenderOnce for Collapsible {
                     .flex_none()
                     .w(px(14.))
                     .font_family(mlc_ui_theme::icons::FONT)
-                    .text_size(px(14.))
+                    .text_size(px(if self.embedded { 12. } else { 14. }))
+                    .when(self.embedded, |d| d.text_color(t.colors.text_faint.opacity(0.7)))
                     .child(if is_open {
                         crate::icons::CHEVRON_DOWN
                     } else {

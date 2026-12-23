@@ -79,7 +79,7 @@ async fn agents_show_and_convert_files_and_the_chat_gets_them() {
     let Response::MediaTools(tools) = call(&c, Request::MediaTools).await else { panic!("media tools") };
     let sips = std::path::Path::new("/usr/bin/sips").exists();
     assert_eq!(tools.find(MediaEngine::Sips).is_some(), sips, "{}", tools.summary());
-    assert_eq!(tools.find(MediaEngine::Magick).is_some(), std::path::Path::new("/opt/homebrew/bin/magick").exists() || std::path::Path::new("/usr/local/bin/magick").exists());
+    assert_eq!(tools.find(MediaEngine::Magick).is_some(), ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].iter().any(|d| std::path::Path::new(d).join("magick").exists()));
 
     let Response::Category(cat) = call(&c, Request::CreateCategory { name: "media".into(), root: project.clone() }).await else { panic!("category") };
     let spec = AgentSpec {

@@ -151,7 +151,7 @@ fn the_budget_is_an_amount_or_no_limit(cx: &mut TestAppContext) {
 
     // "1", "12", "120" is one amount, not three budgets.
     click(vcx, "pragma:budget:amount");
-    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_keystrokes("secondary-a");
     vcx.simulate_input("120");
     wait(vcx, 500);
     assert!(daemon.written(PRAGMA_BUDGET_USD).is_empty(), "still typing");
@@ -159,7 +159,7 @@ fn the_budget_is_an_amount_or_no_limit(cx: &mut TestAppContext) {
     assert_eq!((daemon.written(PRAGMA_BUDGET_USD), held(vcx)), (vec![json!(120.0)], Some(120_000_000)));
 
     // What is no amount is said and never written; leaving the field shows what holds.
-    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_keystrokes("secondary-a");
     vcx.simulate_input("lots");
     wait(vcx, 1_200);
     assert!(shown(vcx, "pragma:budget:hint"));

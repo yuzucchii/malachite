@@ -27,7 +27,8 @@ tokio.workspace = true
 libc.workspace = true
 # Where a line of the file preview is after a commit.
 imara-diff.workspace = true
-# Terminal drawer (A3): the runner's output wake channel.
+# The terminal: a real one, and the events of its shells.
+alacritty_terminal.workspace = true
 futures.workspace = true
 
 # The Simulator widget exists on macOS only (docs/specs/simulator.md §0.1).

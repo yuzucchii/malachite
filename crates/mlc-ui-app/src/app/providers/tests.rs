@@ -167,7 +167,7 @@ fn click(cx: &mut VisualTestContext, selector: &str) {
 /// Type into the search field.
 fn search(cx: &mut VisualTestContext, text: &str) {
     click(cx, "keys:search");
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     cx.simulate_input(text);
     cx.run_until_parked();
 }
@@ -616,7 +616,7 @@ fn firecrawl_has_an_address_field_and_a_provider_that_has_no_api_says_how_it_is_
     wait_store(vcx, &store, "address stored", |s| s.provider(&firecrawl).is_some_and(|p| p.keys.base_url.as_deref() == Some("https://crawl.example.com")));
     // A refused address says so next to the field and the old one stays.
     click(vcx, &url);
-    vcx.simulate_keystrokes("cmd-a backspace");
+    vcx.simulate_keystrokes("secondary-a backspace");
     vcx.simulate_input("http://insecure.example.com");
     vcx.simulate_keystrokes("enter");
     wait(vcx, "the refusal", |cx| opened.page.read_with(cx, |p, _| p.msgs.get(&firecrawl).is_some_and(|m| !m.ok)));

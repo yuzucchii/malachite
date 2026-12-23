@@ -125,7 +125,7 @@ fn the_page_shows_the_disk_the_types_and_the_projects(cx: &mut TestAppContext) {
     let daemon = Daemon::new(false);
     let (_root, store, vcx) = open(cx, &daemon, SettingsPage::Usage);
     assert_eq!(daemon.count(|r| matches!(r, Request::Storage { .. })), 0, "nothing is counted for the other pages");
-    vcx.simulate_keystrokes("secondary-9");
+    vcx.simulate_keystrokes("secondary-8");
     assert!(shown(vcx, "settings-page:storage") && shown(vcx, "storage:disk") && shown(vcx, "storage:caption"));
     assert_eq!(daemon.count(|r| matches!(r, Request::Storage { refresh: false })), 1);
     assert!(KINDS.iter().all(|k| shown(vcx, k)));
@@ -133,7 +133,7 @@ fn the_page_shows_the_disk_the_types_and_the_projects(cx: &mut TestAppContext) {
     for k in &status(&store, vcx).kinds {
         assert_eq!(vcx.debug_bounds(Box::leak(format!("segment:{}", k.kind.label()).into_boxed_str())).is_some(), k.bytes > 0, "{:?}", k.kind);
     }
-    let (others, rest) = (vcx.debug_bounds("segment:Everything else on this Mac").unwrap(), vcx.debug_bounds("segment:rest").unwrap());
+    let (others, rest) = (vcx.debug_bounds("segment:Everything else on this computer").unwrap(), vcx.debug_bounds("segment:rest").unwrap());
     assert!(others.right() <= rest.left() && rest.size.height == px(40.));
 
     let at = vcx.debug_bounds("settings:refresh").unwrap().center();
@@ -288,7 +288,7 @@ fn the_keyboard_goes_from_row_to_row_and_returns(cx: &mut TestAppContext) {
         vcx.run_until_parked();
         let info = vcx.debug_bounds(Box::leak(KINDS[*kind as usize].replace("row", "info").into_boxed_str())).unwrap();
         let dialog = vcx.debug_bounds("settings-dialog").unwrap();
-        assert!(info.bottom() <= dialog.bottom() && info.top() >= dialog.top() + px(68.), "{kind:?} is in view");
+        assert!(info.bottom() <= dialog.bottom() && info.top() >= dialog.top() + px(52.), "{kind:?} is in view");
         press_return(vcx);
         assert!(shown(vcx, "storage:list"), "{kind:?}");
         vcx.simulate_keystrokes("escape");
@@ -316,8 +316,8 @@ fn the_space_of_builds_is_chosen_on_the_page(cx: &mut TestAppContext) {
     vcx.simulate_keystrokes("escape");
     assert!(shown(vcx, "builds:row"));
     let before = asked("Status");
+    vcx.simulate_keystrokes("secondary-6");
     vcx.simulate_keystrokes("secondary-8");
-    vcx.simulate_keystrokes("secondary-9");
     assert!(shown(vcx, "builds:row") && asked("Status") > before);
 }
 
@@ -339,7 +339,7 @@ fn the_keyboard_reaches_the_choices_about_builds(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     let in_view = |vcx: &mut VisualTestContext, name: &'static str| {
         let (control, dialog) = (vcx.debug_bounds(name).unwrap(), vcx.debug_bounds("settings-dialog").unwrap());
-        control.bottom() <= dialog.bottom() && control.top() >= dialog.top() + px(68.)
+        control.bottom() <= dialog.bottom() && control.top() >= dialog.top() + px(52.)
     };
     let mut seen = Vec::new();
     for _ in 0..12 {
@@ -392,7 +392,7 @@ fn no_part_is_cut_off_at_any_size(cx: &mut TestAppContext) {
                 across(&mut found, &disk, &dialog);
                 let legend = rig.region("storage:legend").unwrap();
                 found.inside(&case, &legend, &disk);
-                let names: Vec<String> = StorageKind::ALL.iter().map(|k| format!("segment:{}", k.label())).chain(["segment:Everything else on this Mac".into(), "segment:rest".into()]).collect();
+                let names: Vec<String> = StorageKind::ALL.iter().map(|k| format!("segment:{}", k.label())).chain(["segment:Everything else on this computer".into(), "segment:rest".into()]).collect();
                 let bar = rig.regions(&names.iter().map(String::as_str).collect::<Vec<_>>());
                 found.beside(&case, &bar);
                 bar.iter().for_each(|s| found.inside(&case, s, &disk));

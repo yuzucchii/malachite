@@ -1189,7 +1189,7 @@ impl Dock {
 
     fn close_button(&self, tab: TabId, title: &str, t: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let c = &t.colors;
-        let (selected, accent, text) = (c.selected, c.accent, c.text);
+        let (selected, accent, text) = (c.selected, c.focus, c.text);
         let tip = SharedString::from(format!("Close view · {}", self.labels.close));
         div()
             .id(("tab-close", tab.0))
@@ -1242,7 +1242,7 @@ impl Dock {
         let active = focus.is_some();
         let dock = cx.entity_id();
         let c = &t.colors;
-        let (hover, text, accent, selected) = (c.hover, c.text, c.accent, c.selected);
+        let (hover, text, accent, selected) = (c.hover, c.text, c.focus, c.selected);
         let highlight = active && pane_active;
         // Even the narrowest supported widget can show the start of its
         // title and its close button together, without scrolling sideways.

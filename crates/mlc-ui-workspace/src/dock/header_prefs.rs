@@ -106,9 +106,9 @@ impl HeaderButton {
         }
     }
 
-    /// Everything shows by default, so nobody loses a button by updating.
+    /// Everything shows by default but the four arrows: dragging the header and the shortcuts already move a widget.
     pub fn default_visible(self) -> bool {
-        true
+        !self.is_arrow()
     }
 
     /// The grip sits at the left edge of the header; every other button belongs to the right-hand group.
@@ -362,17 +362,17 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_show_everything_in_todays_order_and_leave_double_click_off() {
+    fn the_defaults_show_all_but_the_arrows_and_leave_double_click_off() {
         let d = PaneHeaderPrefs::default();
         assert_eq!(
             keys(&d),
             ["drag_grip", "move_left", "move_up", "move_down", "move_right", "widget_tools", "open_view", "fullscreen", "close"]
         );
-        assert!(d.buttons.iter().all(|(_, visible)| *visible), "nobody loses a button by updating");
+        assert!(d.buttons.iter().all(|(b, visible)| *visible != b.is_arrow()), "a header is dragged; the arrows are there to turn on");
         assert!(!d.double_click_fullscreen, "a double-click no longer fills the dock by default");
         assert!(d.is_default());
-        assert_eq!(d.visible_right().len(), 8);
-        assert_eq!(d.visible_right()[0], HeaderButton::MoveLeft, "the grip is not part of the right-hand group");
+        assert_eq!(d.visible_right().len(), 4);
+        assert_eq!(d.visible_right()[0], HeaderButton::WidgetTools, "the grip is not part of the right-hand group");
     }
 
     #[test]
@@ -498,7 +498,7 @@ mod tests {
         let mut p = PaneHeaderPrefs::default();
         assert!(p.set_visible(HeaderButton::WidgetTools, false));
         assert!(!p.set_visible(HeaderButton::WidgetTools, false), "no change");
-        assert_eq!(p.visible_right().len(), 7);
+        assert_eq!(p.visible_right().len(), 3);
         assert!(!p.visible_right().contains(&HeaderButton::WidgetTools));
         assert_eq!(p.right().count(), 8, "it is still listed, hidden");
         assert!(p.toggle(HeaderButton::WidgetTools), "shown again");

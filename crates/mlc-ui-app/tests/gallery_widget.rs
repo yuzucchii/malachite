@@ -211,6 +211,7 @@ fn show_images_of_a_parent_lists_what_its_image_child_made(cx: &mut TestAppConte
 
 #[gpui::test]
 fn the_first_image_offers_open_gallery_once(cx: &mut TestAppContext) {
+    cx.executor().allow_parking(); // the agent that answers the image is a real thread
     let (root, store, src, cx) = open_root(cx);
     let cat = store.read_with(cx, |s, _| s.categories[0].id);
     assert_eq!(cx.update(|_, cx| root.read(cx).gallery_offer(cx)), None, "no images, no offer");

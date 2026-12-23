@@ -148,7 +148,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
             "List a directory of your workspace (non-recursive). Directories end with '/'. Use repo_map for a project overview.",
             obj(json!({ "path": {"type": "string", "description": "Directory relative to the workspace root. Default '.'."} }), &[])),
         def("bash",
-            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Scripts go through run_code: inline code (`python -c`, here-docs), `eval` and a program the policy cannot name (`\"$X\"`, with `X` not set in the same command) may wait for approval here. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command, or stop it later with stop_process.",
+            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands wait for the user's approval; blocked ones (rm, sudo, kill, …) are always refused, with what to do instead. Scripts go through run_code: here, inline code (`python -c`, here-docs), `eval` and a program the policy cannot name (`\"$X\"`, with `X` not set in the same command) may wait for approval. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command, or stop it later with stop_process.",
             obj(json!({
                 "command": {"type": "string", "description": "The command line."},
                 "cwd": {"type": "string", "description": "Working directory relative to the workspace root. Default '.'."},
@@ -181,7 +181,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
             "List the channels and forum posts of your category (project) and which agent lives in each. Use this to find sibling agents and coordinate.",
             obj(json!({}), &[])),
         def("read_channel",
-            "Read recent messages of a channel or forum post in your category. Read sibling channels to see what other agents are doing before touching shared code.",
+            "Read recent messages of a channel or forum post in your category, for example to see what other agents are doing before you touch shared code.",
             obj(json!({
                 "channel": {"type": "string", "description": "Channel name (with or without '#') or id. Omit for your own room."},
                 "thread": {"type": "string", "description": "Forum post title or id (forum channels only)."},
@@ -189,7 +189,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "ids": {"type": "boolean", "description": "Show message ids (e.g. to point a memory_write at them). Default false."}
             }), &[])),
         def("post_message",
-            "Post a message to a channel or forum post of your category (e.g. to announce a change, ask a sibling agent, or report progress).",
+            "Post a message to a channel or forum post of your category: announce a change, ask a sibling agent something concrete, hand off a result.",
             obj(json!({
                 "channel": {"type": "string", "description": "Channel name or id. Omit for your own room."},
                 "thread": {"type": "string", "description": "Forum post title or id (forum channels only)."},
@@ -231,7 +231,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
             }), &["task"])),
         // ── memory (docs/specs/memory-retrieval.md) ──
         def("memory_search",
-            "Search the project's memory (decisions, constraints, session summaries) plus the global tier. Fuzzy, ranked, at most 10 hits per query, each with a short snippet, where it came from, and whether the files it was pinned to changed since (stale). Batch: pass several specific queries in `queries` in one call rather than calling repeatedly. Records you already received this session come back as ids only. Use memory_get for a full record.",
+            "Search the project's memory (decisions, constraints, session summaries) plus the global tier. Fuzzy, ranked, at most 10 hits per query, each with a short snippet, where it came from, and whether the files it was pinned to changed since (stale). Pass several specific queries at once in `queries`. Records you already received this session come back as ids only; memory_get shows one in full.",
             obj(json!({
                 "query": {"type": "string", "description": "What you are looking for: a few words, a tag or a path."},
                 "queries": {"type": "array", "items": {"type": "string"}, "maxItems": 8, "description": "Several queries at once; results are grouped per query."},
@@ -239,7 +239,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "current": {"type": "string", "description": "Id of the record you are working from (records linked to it rank higher). Default: the one you last fetched or wrote."}
             }), &[])),
         def("memory_get",
-            "Fetch one memory record in full (body, pins, links, provenance, and the room messages it points at). Call it after memory_search, for the hits you need.",
+            "Read one memory record in full (body, pins, links, provenance, and the room messages it points at), for the hits of memory_search you need.",
             obj(json!({ "id": {"type": "string", "description": "Record id (mem_…)."} }), &["id"])),
         def("memory_write",
             "Record a decision, constraint or one-line session summary for later agents. Keep it short: a title and a few lines. It is saved with where it came from (you, this room, your current change, and the versions of the `paths` it is about, so readers can tell when it goes stale), and a human reviews it. For longer material use tier `unindexed`: a title plus the ids of existing room messages (`messages`; read_channel with ids=true shows them). It is never searched, only reached by id or through links, and needs no review.",

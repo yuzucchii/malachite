@@ -510,7 +510,7 @@ impl ChatBackend for OpenAiChat {
         if !status.is_success() {
             let retry = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).map(str::to_string);
             let headers = resp.headers().clone();
-            let text = resp.text().await.unwrap_or_default();
+            let text = crate::hosted::read_capped(resp, crate::hosted::ERROR_BODY_CAP, &cred.token).await.unwrap_or_default();
             let mut err = errors::from_http(status.as_u16(), retry.as_deref(), &text);
             if let LlmError::RateLimited { retry_after_ms, .. } = &mut err {
                 *retry_after_ms = limits::codex_retry_after_ms(*retry_after_ms, &text, &headers, mlc_protocol::now_ms());

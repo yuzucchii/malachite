@@ -14,6 +14,38 @@
 pub mod app;
 pub mod layout;
 
+/// The Unix process control the app uses, on Windows (the players of the chat's media): there are no groups, so nothing
+/// is signalled, and a program opens no console window.
+#[cfg(windows)]
+#[allow(non_camel_case_types, dead_code, clippy::missing_safety_doc)]
+pub(crate) mod winshim {
+    pub type c_int = i32;
+    pub type pid_t = i32;
+    pub const SIGHUP: c_int = 1;
+    pub const SIGINT: c_int = 2;
+    pub const SIGKILL: c_int = 9;
+    pub const SIGTERM: c_int = 15;
+    pub const ESRCH: c_int = 3;
+
+    pub unsafe fn killpg(_: pid_t, _: c_int) -> c_int { -1 }
+    pub unsafe fn kill(_: pid_t, _: c_int) -> c_int { -1 }
+    pub trait CommandExt {
+        fn process_group(&mut self, _: i32) -> &mut Self;
+    }
+    impl CommandExt for std::process::Command {
+        fn process_group(&mut self, _: i32) -> &mut Self {
+            // CREATE_NO_WINDOW
+            std::os::windows::process::CommandExt::creation_flags(self, 0x0800_0000)
+        }
+    }
+    pub trait ExitStatusExt {
+        fn signal(&self) -> Option<i32>;
+    }
+    impl ExitStatusExt for std::process::ExitStatus {
+        fn signal(&self) -> Option<i32> { None }
+    }
+}
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -210,6 +242,7 @@ fn bind_keys(cx: &mut App) {
         ]);
     }
     cx.bind_keys(bindings);
+    app::terminal_keys(cx);
 }
 
 /// SIGTERM and SIGHUP quit the app the way Quit (cmd-q) does, so the
@@ -218,10 +251,14 @@ fn bind_keys(cx: &mut App) {
 /// sub-zero owners). sub-zero restarts the UI with SIGTERM and waits 5 s
 /// before SIGKILL; the quit takes a fraction of that. A second signal ends the
 /// process at once (in case the quit hangs). Real app only, after [`init`].
+#[cfg(unix)]
 pub fn quit_on_termination_signals(cx: &mut App) { termination::on_signal(cx, |cx| cx.quit()); }
+#[cfg(windows)]
+pub fn quit_on_termination_signals(cx: &mut App) { let _ = cx; }
 
 /// The self-pipe behind [`quit_on_termination_signals`]: the handler only
 /// writes the signal number to a pipe; a thread forwards it to the app.
+#[cfg(unix)]
 mod termination {
     use std::io::Read as _;
     use std::os::fd::FromRawFd as _;

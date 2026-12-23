@@ -11,7 +11,12 @@
 //!
 //! [`stop`]: MediaBackend::stop
 
+#[cfg(windows)]
+use crate::winshim as libc;
+#[cfg(windows)]
+use crate::winshim::CommandExt as _;
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

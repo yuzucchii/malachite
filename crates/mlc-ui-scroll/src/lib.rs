@@ -149,6 +149,7 @@
 //!   offset reads as "did not move"; the momentum tail of a gesture is covered by the latch.
 
 mod area;
+mod bar;
 mod guard;
 mod keep;
 mod latch;
@@ -159,6 +160,7 @@ mod lists;
 pub mod scene;
 
 pub use area::{ScrollArea, ScrollExt};
+pub use bar::{RAIL, ThumbDrag, list_scrollbar};
 pub use guard::{ScrollGuard, ScrollProbe};
 pub use keep::{AtStart, Edits, keep_top_row};
 pub use latch::{GestureAxis, GesturePhase, LATCH_GAP, POINTER_SLACK, Pointer, ScrollLatch, Travel, Verdict};

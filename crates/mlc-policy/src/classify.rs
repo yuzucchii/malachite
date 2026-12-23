@@ -214,7 +214,7 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
                 ["--use-compress-program", "--to-command", "--checkpoint-action", "--info-script", "--new-volume-script", "--rsh-command", "--rmt-command"]
                     .iter()
                     .any(|o| a.starts_with(o))
-            }) || has("-I") || has("-F")
+            }) || has("-I") || has("-F") || !grouped(cmd, 'I', TAR_VALUES).is_empty()
             {
                 return Class::Ask("tar option runs an external program".into());
             }
@@ -225,8 +225,16 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
         "zip" if has("-TT") || has_prefix("--unzip-command") || has_prefix("-TT=") => {
             return Class::Ask("zip runs a custom test command".into());
         }
-        "fd" | "fdfind" if has("-x") || has("-X") || has_prefix("--exec") => {
+        "fd" | "fdfind" if has_prefix("--exec") || ['x', 'X'].iter().any(|&x| !grouped(cmd, x, "dteESocjC").is_empty()) => {
             return Class::Ask(format!("`{name} --exec` runs a command for each match"));
+        }
+        "rg" if has_prefix("--hostname-bin") => return Class::Ask("`rg --hostname-bin` runs a program".into()),
+        // `-C` runs its command, and the words of `-W` are expanded like any other text of the shell.
+        "compgen"
+            if !grouped(cmd, 'C', "oAGWFXPS").is_empty()
+                || grouped(cmd, 'W', "oAGCFXPS").iter().any(|w| w.dynamic || w.path.contains(['$', '`'])) =>
+        {
+            return Class::Ask("`compgen` runs a command".into());
         }
         "rg" if has_prefix("--pre") => return Class::Ask("`rg --pre` runs a preprocessor command".into()),
         "less" | "more" if args.iter().any(|a| a.starts_with('+') && (a.contains('!') || a.contains('|'))) => {
@@ -243,7 +251,7 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
         "fzf" if args.iter().any(|a| ["--preview", "--bind", "--listen", "--with-shell"].iter().any(|o| a.starts_with(o))) => {
             return Class::Ask("`fzf` preview/bind runs commands".into());
         }
-        "bat" | "batcat" | "delta" if has_prefix("--pager") => return Class::Ask(format!("`{name} --pager` runs a command")),
+        "bat" | "batcat" | "delta" | "ag" | "ack" if has_prefix("--pager") => return Class::Ask(format!("`{name} --pager` runs a command")),
         "sqlite3" if args.iter().any(|a| {
             let t = a.trim_start();
             [".shell", ".system", ".output", ".once", ".save", ".backup", ".load", ".excel", ".import", ".clone"].iter().any(|d| t.contains(d))
@@ -252,12 +260,15 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
             return Class::Ask("sqlite3 dot-command can run programs or write files".into());
         }
         "history" if has_prefix("-w") || has_prefix("-a") || has("-c") => return Class::Ask("`history` writes a history file".into()),
-        "sdiff" | "iconv" | "tree" if has("-o") || has_prefix("--output") => return Class::Dev,
+        "sdiff" | "iconv" | "tree" | "xmllint" | "scc" if has_prefix("--output") || !grouped(cmd, 'o', SHORT_VALUES).is_empty() => return Class::Dev,
+        "cloc" if has_prefix("--out") || has_prefix("--report-file") => return Class::Dev,
         "xxd" if positionals(cmd, &["-c", "-g", "-l", "-o", "-s", "-n", "-C", "-cols", "-len", "-seek", "-name"]).len() >= 2 => {
             return Class::Dev;
         }
-        "yq" if has("-i") || has_prefix("--inplace") => return Class::Dev,
-        "sort" | "base64" | "uniq" | "xxd" if has_prefix("-o") || has_prefix("--output") || (has("-r") && name == "xxd") => {
+        "yq" if yq_in_place(cmd) => return Class::Dev,
+        "sort" | "base64" | "uniq" | "xxd"
+            if has_prefix("-o") || has_prefix("--output") || (has("-r") && name == "xxd") || name != "xxd" && !grouped(cmd, 'o', SHORT_VALUES).is_empty() =>
+        {
             return Class::Dev;
         }
         "uniq" if positionals(cmd, &["-f", "-s"]).len() >= 2 => return Class::Dev,
@@ -1136,6 +1147,42 @@ fn option_values(cmd: &SimpleCommand, short: &[&str], long: &[&str]) -> Vec<Targ
     out
 }
 
+/// Short options of `sort`, `base64`, `tree`, `iconv`, … that take a value (what follows one in its word is that value).
+const SHORT_VALUES: &str = "ktSTLPIHfw";
+/// The same for `tar`.
+const TAR_VALUES: &str = "fbCTXFgHKLNV";
+
+/// Values of the short option `opt` wherever it stands in a word of short flags: `sort -uo FILE`, `fd -Hx CMD`, `-oFILE`.
+/// `takes_value`: the other options of the program that take one, so the rest of their word is not read as flags.
+fn grouped(cmd: &SimpleCommand, opt: char, takes_value: &str) -> Vec<Target> {
+    let mut out = Vec::new();
+    for (i, a) in cmd.argv.iter().enumerate().skip(1) {
+        if a == "--" {
+            break;
+        }
+        let Some(flags) = a.strip_prefix('-').filter(|f| !f.starts_with('-')) else { continue };
+        for (at, c) in flags.char_indices() {
+            if c == opt {
+                let rest = &flags[at + c.len_utf8()..];
+                match (rest.is_empty(), cmd.argv.get(i + 1)) {
+                    (false, _) => out.push(Target { path: rest.to_string(), dynamic: cmd.arg_is_dynamic(i) }),
+                    (true, Some(v)) => out.push(Target { path: v.clone(), dynamic: cmd.arg_is_dynamic(i + 1) }),
+                    (true, None) => {}
+                }
+                break;
+            }
+            if takes_value.contains(c) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn yq_in_place(cmd: &SimpleCommand) -> bool {
+    cmd.args().iter().any(|a| a.starts_with("--inplace")) || !grouped(cmd, 'i', "opI").is_empty()
+}
+
 fn sips_only_reads(args: &[String]) -> bool {
     args.iter().all(|a| !a.starts_with('-') || matches!(a.as_str(), "-g" | "--getProperty" | "-1" | "--oneLine" | "--help" | "-h" | "--version" | "-v"))
 }
@@ -1175,7 +1222,10 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
     let name = cmd.name();
     match name {
         "cp" | "ln" | "install" | "ditto" => {
-            let t = option_values(cmd, &["-t"], &["--target-directory"]);
+            let mut t = option_values(cmd, &["-t"], &["--target-directory"]);
+            if name != "ditto" {
+                t.extend(grouped(cmd, 't', "Smog")); // `cp -rt DIR`
+            }
             if !t.is_empty() {
                 out.extend(t);
             } else {
@@ -1217,14 +1267,18 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
             }
         }
         "less" | "more" => out.extend(option_values(cmd, &["-o", "-O"], &["--log-file", "--LOG-FILE"])),
-        "sdiff" | "iconv" | "tree" => out.extend(option_values(cmd, &["-o"], &["--output"])),
+        "sdiff" | "iconv" | "tree" | "xmllint" | "scc" => {
+            out.extend(option_values(cmd, &["-o"], &["--output"]));
+            out.extend(grouped(cmd, 'o', SHORT_VALUES));
+        }
+        "cloc" => out.extend(option_values(cmd, &[], &["--out", "--report-file"])),
         "xxd" => {
             let p = positionals(cmd, &["-c", "-g", "-l", "-o", "-s", "-n", "-C", "-cols", "-len", "-seek", "-name"]);
             if let Some((i, a)) = p.get(1) {
                 out.push(Target { path: a.to_string(), dynamic: cmd.arg_is_dynamic(*i) });
             }
         }
-        "yq" if cmd.args().iter().any(|a| a == "-i" || a.starts_with("--inplace")) => {
+        "yq" if yq_in_place(cmd) => {
             out.extend(pos_targets(&["-o", "--output-format", "-p", "--input-format", "--from-file", "--indent", "-I"], true));
         }
         "sed" | "gsed" => {
@@ -1253,6 +1307,12 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
         }
         "sort" | "base64" | "patch" | "rustc" | "swiftc" | "cc" | "gcc" | "g++" | "c++" | "clang" | "clang++" | "ld" | "go" | "curl" => {
             out.extend(option_values(cmd, &["-o"], &["--output", "--out-dir"]));
+            // Compilers have long options with one dash (`-pthread -o x`): only the others group their flags.
+            match name {
+                "sort" | "base64" => out.extend(grouped(cmd, 'o', SHORT_VALUES)),
+                "curl" => out.extend(grouped(cmd, 'o', "AbcCdDeEFhHKmPQrtTuUwxXyYz")),
+                _ => {}
+            }
         }
         "uniq" => {
             let p = pos_targets(&["-f", "-s"], false);
@@ -1262,6 +1322,7 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
         }
         "wget" => {
             out.extend(option_values(cmd, &["-O", "-P"], &["--output-document", "--directory-prefix"]));
+            out.extend(grouped(cmd, 'O', "aeiotTwQPUlADIRXBn"));
         }
         "unzip" => out.extend(option_values(cmd, &["-d"], &[])),
         "cwebp" | "dwebp" | "ffprobe" => out.extend(option_values(cmd, &["-o"], &[])),
@@ -1275,6 +1336,7 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
         "ffmpeg" | "afconvert" => out.extend(places(cmd, &["-i"])),
         "tar" | "bsdtar" | "gtar" => {
             out.extend(option_values(cmd, &["-C"], &["--directory"]));
+            out.extend(grouped(cmd, 'C', TAR_VALUES));
             // Creating an archive: `tar -czf out.tgz …` / `tar cf out.tar …`.
             let first = cmd.argv.get(1).map(String::as_str).unwrap_or("");
             let cluster = first.trim_start_matches('-');
@@ -1282,6 +1344,14 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
                 && let Some(v) = cmd.argv.get(2) {
                     out.push(Target { path: v.clone(), dynamic: cmd.arg_is_dynamic(2) });
                 }
+            // The same with the name apart: `tar -cz -f out.tgz …`, `tar -c --file=out.tar …`.
+            let creates = cmd.args().iter().any(|a| matches!(a.as_str(), "--create" | "--append" | "--update"))
+                || ['c', 'r', 'u'].iter().any(|&c| !grouped(cmd, c, TAR_VALUES).is_empty())
+                || !first.starts_with('-') && cluster.contains(['c', 'r', 'u']);
+            if creates {
+                out.extend(option_values(cmd, &[], &["--file"]));
+                out.extend(grouped(cmd, 'f', "bCTXFgHKLNV"));
+            }
         }
         "zip" => {
             if let Some(t) = pos_targets(&["-x", "-i", "-b", "-n", "-t", "-tt"], false).into_iter().next() {
@@ -1340,7 +1410,14 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
         }
         _ => {}
     }
-    out
+    // `-o x` is found as a word of its own and as a group of one.
+    let mut once: Vec<Target> = Vec::with_capacity(out.len());
+    for t in out {
+        if !once.contains(&t) {
+            once.push(t);
+        }
+    }
+    once
 }
 
 #[cfg(test)]

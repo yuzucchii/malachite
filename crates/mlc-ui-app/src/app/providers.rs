@@ -1,4 +1,4 @@
-//! The "API keys & search" page of Settings (docs/specs/providers.md §6, §10, §12), cmd-5.
+//! The "API keys" page of Settings (docs/specs/providers.md §6, §10, §12), cmd-3.
 //!
 //! Every provider of the catalog in one searchable list. OpenRouter leads as a prominent card, then the search
 //! providers (Brave Search, Firecrawl), then the providers that already have a key, then every other provider. Each
@@ -186,6 +186,7 @@ pub(super) struct KeysPage {
     seen: Seen,
     search: Entity<TextInput>,
     list: ListState,
+    thumb: mlc_ui_kit::scroll::ThumbDrag,
     items: Vec<Item>,
     query: String,
     open: HashSet<ProviderId>,
@@ -243,6 +244,7 @@ impl KeysPage {
             seen,
             search,
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            thumb: Default::default(),
             items: Vec::new(),
             query: String::new(),
             open: HashSet::new(),
@@ -962,6 +964,9 @@ fn reach_color(r: Reach, c: &Colors) -> Option<Hsla> {
 }
 
 /// The right-hand count of a row: its keys, or for a Google sign-in row whether it is signed in.
+/// A note up to this long fits the header of its provider.
+const HEADER_NOTE: usize = 80;
+
 fn count_text(p: &ProviderState) -> String {
     match signin_line(p) {
         Some((true, _)) => "Signed in".into(),
@@ -1137,8 +1142,8 @@ impl Render for KeysPage {
             .child(
                 stack()
                     .flex_none()
-                    .gap(px(3.))
-                    .child(div().text_size(t.metrics.text_xl).font_weight(FontWeight::SEMIBOLD).child("API keys & search"))
+                    .gap(px(6.))
+                    .child(div().text_size(t.metrics.text_xl).font_weight(FontWeight::SEMIBOLD).child("API keys"))
                     .child(
                         div()
                             .text_size(t.metrics.text_sm)
@@ -1164,10 +1169,12 @@ impl Render for KeysPage {
                 div()
                     .id("keys-list")
                     .debug_selector(|| "keys:list".into())
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(list(self.list.clone(), cx.processor(|page, ix, window, cx| page.item(ix, window, cx))).guard_scroll(&self.list, ("providers-list", cx.entity_id())).size_full()),
+                    .child(list(self.list.clone(), cx.processor(|page, ix, window, cx| page.item(ix, window, cx))).guard_scroll(&self.list, ("providers-list", cx.entity_id())).size_full())
+                    .child(div().absolute().top_0().bottom_0().left_0().right(px(-self.inset)).child(mlc_ui_kit::scroll::list_scrollbar(&self.list, c.scrollbar, &self.thumb))),
             )
     }
 }
@@ -1284,10 +1291,11 @@ impl KeysPage {
                     )
                     .child(div().min_w_0().truncate().text_size(t.metrics.text_xs).text_color(c.text_muted).child(sub)),
             )
-            .child(chip)
-            .child(div().flex_none().w(px(58.)).text_size(t.metrics.text_sm).text_color(c.text_muted).child(count_text(p)));
+            // "No key" next to "Not configured" says the same twice.
+            .when(count_text(p) != key_count(0), |h| h.child(div().flex_none().text_size(t.metrics.text_sm).text_color(c.text_muted).child(count_text(p))))
+            .child(chip);
         let label = format!("{}, {}, {}", p.name, reach_chip(p), count_text(p));
-        let (accent, selected) = (c.accent, c.selected);
+        let (accent, selected) = (c.focus, c.selected);
         let header: AnyElement = if card {
             div()
                 .id(id_of(&["keys-card", &slug]))
@@ -1366,7 +1374,7 @@ impl KeysPage {
             let text = p.note.clone().unwrap_or_default();
             return body
                 .child(muted(text.into()))
-                .child(muted("This one signs in or runs on your machine. It has no API key; sign-in is managed under Providers & subscriptions.".into()));
+                .child(muted("This one signs in or runs on your machine. It has no API key; sign-in is managed under Providers.".into()));
         }
         if gateway_only(p) {
             body = body
@@ -1379,7 +1387,8 @@ impl KeysPage {
                         .child(format!("{} has no API of its own that Malachite knows. To use your own account with it, add its key as BYOK (bring your own key) on ", p.name))
                         .child(div().text_color(c.accent).child(BYOK_URL)),
                 );
-        } else if let Some(note) = p.note.clone().filter(|_| !prominent) {
+        } else if let Some(note) = p.note.clone().filter(|n| !prominent && (signin_line(p).is_some() || n.chars().count() > HEADER_NOTE)) {
+            // A short one is whole in the header already.
             body = body.child(muted(note.into()));
         }
         if prominent && let Some((ok, text)) = credit_line(p, now) {
@@ -1411,7 +1420,6 @@ impl KeysPage {
             let provider = id.clone();
             let add = line()
                 .gap(px(8.))
-                .items_start()
                 .child(tagged(format!("keys:label-input:{slug}"), form.label.clone()).w(px(160.)))
                 .child(tagged(format!("keys:key-input:{slug}"), form.key.clone()).flex_1().min_w(px(120.)))
                 .child(tagged(
@@ -1501,9 +1509,9 @@ impl KeysPage {
         let mut buttons = line().flex_wrap().gap(px(8.));
         for command in copy_commands(p) {
             let (label, tip) = if command == GOOGLE_SIGNIN_COMMAND {
-                ("Copy sign-in command", "Copies `agents-cli login -i`. Run it in a terminal; this page updates when the sign-in is there.")
+                ("Copy sign-in command", "Copies the command. Run it in a terminal; this page updates when the sign-in is there.")
             } else {
-                ("Copy install command", "Copies `mlc adk install`. Run it in a terminal to install Google's ADK for these agents.")
+                ("Copy install command", "Copies the command. Run it in a terminal to install Google's ADK for these agents.")
             };
             let provider = p.id.clone();
             let what = if command == GOOGLE_SIGNIN_COMMAND { "signin" } else { "install" };

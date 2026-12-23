@@ -289,7 +289,7 @@ impl Orchestration {
             format!("{name} · {status} · {title}")
         };
         let key = |action: &str| SharedString::from(format!("route-{action}-{id}"));
-        let (hover, accent) = (c.hover, c.accent);
+        let (hover, accent) = (c.hover, c.focus);
         // The toggle's bounds (this frame's): Shift+F10 opens the agent menu under it.
         let anchor: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
         row()
@@ -352,7 +352,7 @@ impl Orchestration {
                             .flex_none()
                             .font_family(icons::FONT)
                             .text_size(px(19.))
-                            .text_color(if selected { c.accent } else { c.text_faint })
+                            .text_color(if selected { c.text } else { c.text_faint })
                             .child(if selected { icons::CHECK_BOX } else { icons::BOX }),
                     ),
             )

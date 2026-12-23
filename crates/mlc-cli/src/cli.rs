@@ -259,6 +259,11 @@ pub enum Cmd {
         #[arg(short, long)]
         focus: Option<String>,
     },
+    /// Bring in history from another harness: `mlc import t3 <statev2.sqlite>`.
+    Import {
+        #[command(subcommand)]
+        cmd: ImportCmd,
+    },
     /// Code index stats (or --refresh to reindex).
     Index {
         project: String,
@@ -1260,4 +1265,28 @@ mod tests {
             }
         ));
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ImportCmd {
+    /// Copy T3 Code's projects, threads and turns into a #t3 forum per project (its database is only read).
+    #[command(after_help = "Run it with --dry-run first. A second run skips the threads it already imported.\n\
+                            Example (T3 on Windows, mlcd on Linux):\n\
+                            \x20 mlc import t3 /t3/statev2.sqlite --map 'D:\\projects=/projects' --create-projects --for 2h")]
+    T3 {
+        /// T3's database (`statev2.sqlite`), at a path mlcd can open.
+        db: PathBuf,
+        /// Rewrite the start of T3's project roots, e.g. 'D:\projects=/projects' (repeatable).
+        #[arg(long = "map", value_name = "FROM=TO", value_parser = mlc_protocol::history::PathMap::parse)]
+        map: Vec<mlc_protocol::history::PathMap>,
+        /// Create a project for a T3 root that exists here and no project has yet.
+        #[arg(long)]
+        create_projects: bool,
+        /// Only this T3 project, by title (repeatable).
+        #[arg(long = "only", value_name = "TITLE")]
+        only: Vec<String>,
+        /// Show what would be imported without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }

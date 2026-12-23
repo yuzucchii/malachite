@@ -14,6 +14,7 @@ use std::time::Duration;
 use gpui::{Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
 use mlc_protocol::{AuthState, ProviderId, Request, Response};
 use mlc_ui_app::{MalachiteRoot, SettingsPage};
+use mlc_ui_theme::ActiveTheme as _;
 use mlc_ui_state::{
     AppStore, BoxFuture, ConnectionState, DataSource, FAVORITE_MODELS_SETTING, MockOptions, MockSource, PREFERRED_PROVIDER_SETTING,
     SourceEvent,
@@ -131,6 +132,20 @@ fn scroll(cx: &mut VisualTestContext, selector: &str, dy: f32) {
     cx.run_until_parked();
 }
 
+/// Scroll the settings page until `selector` is well inside it.
+fn bring(cx: &mut VisualTestContext, page: &str, selector: &str) {
+    scroll(cx, page, 9000.);
+    for _ in 0..60 {
+        let view = cx.debug_bounds(Box::leak(page.to_string().into_boxed_str())).unwrap_or_else(|| panic!("`{page}` not rendered"));
+        let row = cx.debug_bounds(Box::leak(selector.to_string().into_boxed_str()));
+        if row.is_some_and(|b| b.top() > view.top() && b.bottom() + px(20.) < view.bottom()) {
+            return;
+        }
+        scroll(cx, page, -80.);
+    }
+    panic!("`{selector}` is not on the page");
+}
+
 fn get_setting(cx: &mut VisualTestContext, key: &str) -> Option<Value> {
     let task = cx.update(|_, cx| AppStore::global(cx).update(cx, |s, cx| s.get_setting(key.into(), cx)));
     cx.run_until_parked();
@@ -149,7 +164,7 @@ fn every_page_opens_from_its_shortcut(cx: &mut TestAppContext) {
     assert!(shown(vcx, "settings-page:usage"));
     for (keys, page, selector) in [
         ("secondary-2", SettingsPage::Providers, "settings-page:providers"),
-        ("secondary-3", SettingsPage::Layout, "settings-page:layout"),
+        ("secondary-7", SettingsPage::Layout, "settings-page:layout"),
         ("secondary-1", SettingsPage::Usage, "settings-page:usage"),
     ] {
         vcx.simulate_keystrokes(keys);
@@ -177,7 +192,9 @@ fn a_fix_opens_settings_on_the_page_it_names(cx: &mut TestAppContext) {
         ("Models", SettingsPage::Models),
         ("Keys", SettingsPage::Keys),
         ("agents", SettingsPage::Agents),
+        ("API keys", SettingsPage::Keys),
         ("API keys & search", SettingsPage::Keys),
+        ("Providers & subscriptions", SettingsPage::Providers),
         ("Nowhere", SettingsPage::Usage),
     ] {
         vcx.update(|w, cx| mlc_ui_state::show_menu(mlc_ui_state::Surface::Settings(named.into()), point(px(10.), px(10.)), w, cx));
@@ -230,7 +247,11 @@ fn default_provider_and_favorites_persist(cx: &mut TestAppContext) {
     assert_eq!(get_setting(vcx, PREFERRED_PROVIDER_SETTING), Some(json!(ProviderId::OpenAi)));
 
     let model = store.read_with(vcx, |s, _| s.models.iter().find(|m| m.provider == ProviderId::OpenAi).unwrap().id.clone());
-    click(vcx, &format!("settings:favorite:{model}"));
+    assert!(!shown(vcx, &format!("settings:favorite:{model}")), "no chip before it is chosen");
+    // The select offers the provider's models in the store's order.
+    click(vcx, "settings:favorite-add:openai");
+    vcx.simulate_keystrokes("home enter");
+    vcx.run_until_parked();
     assert_eq!(store.read_with(vcx, |s, _| s.prefs.favorite_models.clone()), vec![model.clone()]);
     assert_eq!(get_setting(vcx, FAVORITE_MODELS_SETTING), Some(json!([model])));
     click(vcx, &format!("settings:favorite:{model}"));
@@ -253,7 +274,7 @@ fn mock_only_items_stay_off_the_daemon(cx: &mut TestAppContext) {
     assert!(shown(vcx, "settings:subscription-cost"), "Claude Code is marked as a subscription");
     // Model accounts come from the auth state, one per signed-in or delegated provider.
     let accounts = store.read_with(vcx, |s, _| s.prefs.model_accounts.iter().map(|a| (a.provider.clone(), a.label.clone())).collect::<Vec<_>>());
-    assert_eq!(accounts, [(ProviderId::ClaudeCode, "claude CLI login".to_string()), (ProviderId::Custom("mock".into()), "demo".to_string())]);
+    assert_eq!(accounts, [(ProviderId::ClaudeCode, "claude CLI login".to_string())], "and none for the test provider");
 }
 
 #[gpui::test]
@@ -287,17 +308,32 @@ fn appearance_controls_apply_and_keep_the_dialog_open(cx: &mut TestAppContext) {
     assert_eq!(root.read_with(vcx, |r, _| r.appearance().zoom), 1);
     click(vcx, "settings:zoom-out");
     assert_eq!(root.read_with(vcx, |r, _| r.appearance().zoom), 0);
+    let pick = |vcx: &mut VisualTestContext, selector: &str| {
+        bring(vcx, "settings-page:layout", selector);
+        click(vcx, selector);
+        root.read_with(vcx, |r, _| r.appearance())
+    };
+    assert!(pick(vcx, "settings:theme:light").light);
+    assert_eq!(vcx.update(|_, cx| cx.theme().appearance), mlc_ui_theme::Appearance::Light);
+    assert!(!pick(vcx, "settings:theme:dark").light);
+    assert_eq!(pick(vcx, "settings:accent:teal").accent, mlc_ui_theme::Accent::Teal);
+    let teal = mlc_ui_theme::Accent::Teal.color(mlc_ui_theme::Appearance::Dark);
+    assert_eq!(vcx.update(|_, cx| cx.theme().colors.accent), teal, "the theme has the chosen accent");
+    pick(vcx, "settings:accent:blue");
+    assert_eq!(pick(vcx, "settings:reading-width:wide").width, mlc_ui_theme::ReadingWidth::Wide);
+    pick(vcx, "settings:reading-width:normal");
+    bring(vcx, "settings-page:layout", "settings:switch:contrast");
     let before = root.read_with(vcx, |r, _| r.appearance().contrast);
     click(vcx, "settings:switch:contrast");
     assert_eq!(root.read_with(vcx, |r, _| r.appearance().contrast), !before);
     assert!(root.read_with(vcx, |r, _| r.is_settings_open()));
 
-    scroll(vcx, "settings-page:layout", -2000.);
+    bring(vcx, "settings-page:layout", "settings:licenses");
     click(vcx, "settings:licenses");
     assert!(shown(vcx, "settings:license-texts"));
 
     // Layout commands close the dialog.
-    scroll(vcx, "settings-page:layout", 4000.);
+    bring(vcx, "settings-page:layout", "settings:layout:0");
     click(vcx, "settings:layout:0");
     assert!(!root.read_with(vcx, |r, _| r.is_settings_open()));
 }
@@ -308,8 +344,8 @@ fn the_placement_style_is_chosen_in_layout_settings_and_reaches_the_dock(cx: &mu
     let (root, vcx) = open(cx, SettingsPage::Layout);
     let dock = root.read_with(vcx, |r, _| r.dock().clone());
     assert_eq!(dock.read_with(vcx, |d, _| d.placement()), mlc_ui_workspace::PlacementStyle::Split, "today's behaviour until chosen");
-    scroll(vcx, "settings-page:layout", -900.);
     for (key, style) in [("tabbed", mlc_ui_workspace::PlacementStyle::Tabbed), ("fibonacci", mlc_ui_workspace::PlacementStyle::Fibonacci)] {
+        bring(vcx, "settings-page:layout", &format!("settings:placement:{key}"));
         click(vcx, &format!("settings:placement:{key}"));
         assert_eq!(dock.read_with(vcx, |d, _| d.placement()), style);
     }

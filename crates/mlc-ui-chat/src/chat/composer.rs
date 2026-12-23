@@ -119,7 +119,7 @@ const THUMBNAIL_PX: f32 = 66.;
 
 /// The composer hint, shown when no popover is open: as many of its parts as are not wider than `room` together.
 fn hint(room: Pixels, width: impl Fn(&str) -> Pixels) -> String {
-    let parts = [format!("{} to send", keys::label("enter")), format!("{} for newline", keys::label("shift-enter")), "/ for commands".into(), "@ to mention".into()];
+    let parts = ["/ for commands", "@ to mention"];
     (0..=parts.len()).rev().map(|n| parts[..n].join(" · ")).find(|text| text.is_empty() || width(text) <= room).unwrap_or_default()
 }
 
@@ -837,7 +837,7 @@ fn provider_icon(p: &ProviderId, size: f32, cx: &App) -> AnyElement {
 /// debug selector (`"queue-delete-0"` for `("queue-delete", 0)`; tests only).
 fn control(id: impl Into<ElementId>, name: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
     let c = &cx.theme().colors;
-    let (hover, ink, border) = (c.hover, c.text, c.accent);
+    let (hover, ink, border) = (c.hover, c.text, c.focus);
     let id = id.into();
     row()
         .debug_selector(|| id.to_string())
@@ -2344,7 +2344,7 @@ impl ChatWidget {
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_popover(assist::Panel::Queue, w, cx))),
             );
         } else if has_room {
-            controls = controls.child(Label::faint("No agent in this room").small().truncate()).child(
+            controls = controls.child(
                 control("add-agent", "New agent", cx)
                     .child(icon(ic::PLUS))
                     .when(!compact, |d| d.child("New agent"))
@@ -2406,7 +2406,7 @@ impl ChatWidget {
             .pb(px(m.bottom))
             .rounded(t.metrics.radius_lg)
             .border_1()
-            .border_color(if focused { c.accent.opacity(0.68) } else { c.border })
+            .border_color(if focused { c.focus.opacity(0.7) } else { c.border_strong })
             .bg(c.surface)
             .children(suggestions)
             .children(attachments.map(|chips| {
@@ -2514,9 +2514,9 @@ impl ChatWidget {
             } else if enqueue {
                 ic::PLUS
             } else {
-                ic::REPLY
+                ic::SEND
             })
-            .text_size(px(19.)))
+            .text_size(px(18.)))
             .when(active, |d| {
                 d.cursor_pointer()
                     .focusable()
@@ -2582,7 +2582,7 @@ impl ChatWidget {
                 .when(ix == selected, |d| d.bg(c.accent_subtle))
                 .hover(|d| d.bg(c.hover))
         };
-        let glyph = |g: &'static str, ix: usize| icon(g).text_color(if ix == selected { c.accent } else { c.text_muted });
+        let glyph = |g: &'static str, ix: usize| icon(g).text_color(if ix == selected { c.text } else { c.text_muted });
         let (title, head_glyph) = match &s {
             Suggestions::Slash(_) => ("Commands", ic::TERMINAL),
             Suggestions::Mention { .. } => ("Mention an agent", ic::AGENT),

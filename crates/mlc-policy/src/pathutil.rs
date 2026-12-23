@@ -264,6 +264,21 @@ pub const HOME_SECRETS: &[&str] = &[
     "Library/Application Support/com.apple.TCC",
     "Library/Containers/com.apple.mail",
     "Library/Group Containers/2BUA8C4S2C.com.1password",
+    // the same on Linux
+    ".mozilla",
+    ".thunderbird",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/vivaldi",
+    ".config/Slack",
+    ".config/discord",
+    ".config/Signal",
+    ".config/1Password",
+    ".local/share/TelegramDesktop",
+    ".local/share/keyrings",
+    ".local/share/kwalletd",
 ];
 
 /// The [`HOME_SECRETS`] that the sandbox of a `claude` process leaves readable, because Claude Code reads them itself
@@ -325,10 +340,19 @@ pub(crate) fn is_secret_path_lexical(p: &Path) -> bool {
     is_within_secrets(p, &secret_dirs().iter().map(|d| small(d)).collect::<Vec<_>>())
 }
 
+/// Secrets of the system rather than of a home: password hashes, the secrets mounted into a container, and the
+/// environment and memory of processes (the daemon's, or an agent's own, hold tokens). `p` in small letters.
+fn is_system_secret(p: &Path) -> bool {
+    if ["/etc/shadow", "/etc/gshadow", "/run/secrets", "/var/run/secrets"].iter().any(|s| p.starts_with(s)) {
+        return true;
+    }
+    p.starts_with("/proc") && p.components().count() > 3 && p.file_name().is_some_and(|n| n == "environ" || n == "mem")
+}
+
 /// Is `p` in one of `secrets` (in small letters), or the database of the daemon?
 pub(crate) fn is_within_secrets(p: &Path, secrets: &[PathBuf]) -> bool {
     let vs: Vec<PathBuf> = variants(p).iter().map(|v| small(v)).collect();
-    if secrets.iter().any(|d| vs.iter().any(|v| v.starts_with(d))) {
+    if secrets.iter().any(|d| vs.iter().any(|v| v.starts_with(d))) || vs.iter().any(|v| is_system_secret(v)) {
         return true;
     }
     let db = small(&mlc_protocol::paths::db_path());
@@ -363,7 +387,7 @@ pub(crate) fn is_harmless_device(s: &str) -> bool {
 /// System locations and persistence vectors: writing there is never auto-allowed.
 pub(crate) fn is_protected_path(p: &Path) -> bool {
     let s = p.to_string_lossy();
-    for pre in ["/System", "/bin", "/sbin", "/usr", "/etc", "/private/etc", "/Library", "/Applications", "/opt", "/cores"] {
+    for pre in ["/System", "/bin", "/sbin", "/usr", "/etc", "/private/etc", "/Library", "/Applications", "/opt", "/cores", "/lib", "/lib32", "/lib64", "/boot", "/run", "/sys", "/proc"] {
         if s == pre || s.starts_with(&format!("{pre}/")) {
             return true;
         }
@@ -432,6 +456,26 @@ pub(crate) fn is_protected_path(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_keeps_its_secrets_too() {
+        for p in [
+            "/etc/shadow", "/etc/gshadow", "/run/secrets/db", "/proc/1/environ", "/proc/self/environ", "/proc/42/task/43/environ", "/proc/42/mem",
+        ] {
+            assert!(is_secret_path_lexical(Path::new(p)), "{p}");
+        }
+        for p in ["/etc/passwd", "/proc/meminfo", "/proc/cpuinfo", "/proc/self/status", "/w/proc/1/environ", "/run/lock"] {
+            assert!(!is_secret_path_lexical(Path::new(p)), "{p}");
+        }
+        for p in ["/lib/x86_64-linux-gnu/libc.so.6", "/boot/vmlinuz", "/run/x", "/sys/kernel", "/proc/sys/kernel/core_pattern"] {
+            assert!(is_protected_path(Path::new(p)), "{p}");
+        }
+        assert!(!is_protected_path(Path::new("/library/x")) && !is_protected_path(Path::new("/srv/x")));
+        if let Some(h) = home() {
+            assert!(is_secret_path_lexical(&h.join(".mozilla/firefox/x/logins.json")));
+            assert!(is_secret_path_lexical(&h.join(".local/share/keyrings/login.keyring")));
+        }
+    }
 
     #[test]
     fn normalize_paths() {

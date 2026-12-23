@@ -4,19 +4,17 @@
 //! on the data source (G9):
 //! * mock → the simulated shell ([`shell`]) over the project's files as the
 //!   store lists them; nothing reaches the host OS.
-//! * daemon → real commands, one line at a time ([`runner`]): `$SHELL -lc`,
-//!   starting in the project root, `cd` tracked per session, each command in
-//!   its own process group, tagged for and registered with sub-zero (Bounded,
-//!   30 minutes). Stop sends SIGINT → SIGTERM → SIGKILL to the group; ending a
-//!   session (its project removed, "End session", its tab closed or the app
-//!   quitting) kills what is left and sends `ReleaseOwner`. No PTY.
-//!   Sessions owned by an app process that died without ending them are
-//!   released once, when a terminal first sees the daemon connected.
+//! * daemon → a live shell per project ([`live`]): the person's own (`$SHELL`; on Windows the Bash of Git, else
+//!   PowerShell) on a pseudoconsole ([`pty`]), so programs find a real terminal: colours, Tab, an editor, another
+//!   agent. [`screen`] draws it as wide as the panel, [`wire`] and [`palette`] say what a key and a colour are.
+//!   A shell starts when the terminal shows its project, and goes on while another one is shown, unless nothing was
+//!   ever typed in it. It is registered with sub-zero (not on Windows, where that is in mlcd's container); ending a
+//!   session (its project removed, "New session", its tab closed or the app quitting) closes the pseudoconsole and
+//!   sends `ReleaseOwner`. Sessions owned by an app process that died without ending them are released once, when a
+//!   terminal first sees the daemon connected.
 //!
-//! The project root is touched only when the user acts: a submitted command
-//! checks its folder first and is refused (the line stays in the input) when
-//! the folder is missing or not readable. A command is never moved to another
-//! folder. Following the selection, rendering and restoring never touch the file system.
+//! A shell starts in the project's folder or the one it was in before, and nowhere else: a missing or blocked one is
+//! said instead.
 //!
 //! Lifetime: the kind is `keep_alive`, so the dock keeps a hidden terminal tab's widget (and
 //! the commands it runs); the widget is released when its tab closes or the layout is replaced,
@@ -30,12 +28,17 @@
 //!   `None` keeps the current session; it focuses the command input.
 //! * [`Terminal::shutdown`] — `MalachiteRoot::shutdown` (app quit) calls it.
 //! * `MalachiteRoot::{open_terminal, new_terminal, toggle_terminal}` below.
-mod runner;
+mod host;
+mod live;
+mod palette;
+mod pty;
+mod screen;
 mod select;
 mod session;
 mod shell;
 mod state;
 mod toolbar;
+mod wire;
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -44,11 +47,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt as _;
 use gpui::{
-    AnyElement, AnyView, App, Entity, FocusHandle, Focusable, KeyDownEvent, ListHorizontalSizingBehavior, Role, SharedString, Subscription,
+    AnyElement, AnyView, App, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, ListHorizontalSizingBehavior, NoAction, Role, SharedString, Subscription,
     Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use mlc_protocol::files::FileEntry;
-use mlc_protocol::subzero::{LifetimeKind, ProcInfo, ProcOwner, ProcState, SzRequest, SzResponse};
+use mlc_protocol::subzero::{LifetimeKind, ProcInfo, ProcOwner, ProcState, SzRequest, SzResponse, tag_env_here};
 use mlc_protocol::{CategoryId, ChangesetId, Request, Response};
 use mlc_ui_chat::effective_category;
 use mlc_ui_kit::{ButtonSize, InputEvent, TextInput, UniformListScrollExt as _, icons};
@@ -59,6 +62,24 @@ use serde_json::{Value, json};
 
 use super::{MalachiteRoot, ToggleTerminal};
 use session::{Kind, Session};
+
+pub(super) use host::local as local_path;
+
+/// Sub-zero can see the commands of this terminal: it runs on the same computer. On Windows it is in mlcd's container,
+/// where the same pid is another process.
+const TRACKED: bool = cfg!(unix);
+
+/// The key context of a live shell: its keys go to it, also where the app has a shortcut ([`bind_keys`]).
+const SCREEN_CONTEXT: &str = "TerminalScreen";
+
+/// The shortcuts of the app that a shell needs itself: Ctrl and a letter edit its line.
+pub(crate) fn bind_keys(cx: &mut App) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let own = ["ctrl-a", "ctrl-c", "ctrl-k", "ctrl-n", "ctrl-t", "ctrl-w", "ctrl-\\", "alt-left", "alt-right"];
+    cx.bind_keys(own.map(|key| KeyBinding::new(key, NoAction {}, Some(SCREEN_CONTEXT))));
+}
 
 /// The widget kind.
 pub(super) const KIND: &str = "terminal";
@@ -79,16 +100,8 @@ pub(super) fn register(cx: &mut App) {
 enum Mode {
     /// Mock source: the simulated shell.
     Simulated,
-    /// Daemon source: real commands through this shell.
+    /// Daemon source: this shell, live.
     Process { shell: PathBuf },
-}
-
-/// A spawned command line (and, after the shell exits, any background
-/// processes it left in its group).
-struct Proc {
-    job: runner::Job,
-    exit: Option<runner::Exit>,
-    _drain: Task<()>,
 }
 
 /// One project's session plus what its backend keeps.
@@ -103,13 +116,29 @@ struct Shell {
     listing: Option<Task<()>>,
     /// Simulated: the `cat` / `grep` in flight.
     busy: Option<Task<()>>,
-    /// Process: the sub-zero owner of this session's commands, once one ran.
+    /// Process: the shell, and the task that starts it and then hears it.
+    live: Option<pty::Pty>,
+    starting: Option<Task<()>>,
+    /// Why there is no shell any more. Enter starts another one.
+    ended: Option<String>,
+    /// Something to say until the next key.
+    notice: Option<String>,
+    /// The title a program set.
+    title: Option<String>,
+    /// The shell is running a command (only our Bash tells).
+    busy_command: bool,
+    /// Something was typed: the shell is kept when another project is shown.
+    used: bool,
+    /// Typed before the shell was there.
+    queued: Vec<u8>,
+    /// What an input method is composing.
+    composing: String,
+    /// The sub-zero owner of the shell.
     owner: Option<ProcOwner>,
-    procs: Vec<Proc>,
 }
 
 impl Shell {
-    fn running(&self) -> bool { self.busy.is_some() || self.procs.iter().any(|p| p.exit.is_none()) }
+    fn running(&self) -> bool { self.busy.is_some() || self.busy_command }
 }
 
 pub(super) struct Terminal {
@@ -133,7 +162,18 @@ pub(super) struct Terminal {
     project: String,
     root: PathBuf,
     shells: HashMap<CategoryId, Shell>,
+    /// Simulated: the command line.
     input: Entity<TextInput>,
+    /// Process: the screen has the keyboard.
+    focus: FocusHandle,
+    /// Where the screen was drawn, what the pointer drags on it, and the part of a line the wheel has turned.
+    view: Option<screen::View>,
+    drag: Option<live::Drag>,
+    wheeled: f32,
+    /// Another project was shown before this one.
+    switched: bool,
+    /// Where the projects are on this computer is known (on Windows, Docker says it).
+    settled: bool,
     list: UniformListScrollHandle,
     /// Widest transcript row of the shown session, for horizontal scrolling:
     /// (project, session revision, row).
@@ -141,6 +181,9 @@ pub(super) struct Terminal {
     copied: bool,
     /// Process mode: the sessions of dead app processes were released.
     swept: bool,
+    /// Docker was asked where the projects are ([`host`]).
+    #[cfg(windows)]
+    located: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -150,11 +193,8 @@ impl Terminal {
 
     /// A terminal from its saved state (`null` for a fresh one).
     pub(super) fn from_state(store: Entity<AppStore>, saved: &Value, cx: &mut Context<Self>) -> Self {
-        let mode = if store.read(cx).source_name() == "mock" { Mode::Simulated } else { Mode::Process { shell: runner::default_shell() } };
-        let (field, placeholder) = match &mode {
-            Mode::Simulated => ("Simulated terminal command", "Type a command or help"),
-            Mode::Process { .. } => ("Terminal command", "Type a shell command"),
-        };
+        let mode = if store.read(cx).source_name() == "mock" { Mode::Simulated } else { Mode::Process { shell: pty::default_shell() } };
+        let (field, placeholder) = ("Simulated terminal command", "Type a command or help");
         let input = cx.new(|cx| TextInput::single_line(cx).field(field).mono(true).placeholder(placeholder).bordered(false).clear_on_submit(false));
         let subscriptions = vec![
             cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
@@ -181,10 +221,18 @@ impl Terminal {
             root: PathBuf::new(),
             shells: HashMap::new(),
             input,
+            focus: cx.focus_handle(),
+            view: None,
+            drag: None,
+            wheeled: 0.,
+            switched: false,
+            settled: !cfg!(windows),
             list: UniformListScrollHandle::new(),
             widest: None,
             copied: false,
             swept: false,
+            #[cfg(windows)]
+            located: false,
             _subscriptions: subscriptions,
         };
         terminal.sync(cx);
@@ -198,14 +246,22 @@ impl Terminal {
             self.target = Some((effective_category(self.store.read(cx), None), id));
             self.sync(cx);
             if self.active == Some(id) {
-                self.enter_folder(id, &folder);
+                self.enter_folder(id, &folder, cx);
             }
         } else {
             self.sync(cx);
         }
         self.list.scroll_to_bottom();
-        window.focus(&self.input.focus_handle(cx), cx);
+        window.focus(&self.target(cx), cx);
         cx.notify();
+    }
+
+    /// What has the keyboard: the shell's screen, or the simulated one's command line.
+    fn target(&self, cx: &App) -> FocusHandle {
+        match self.mode {
+            Mode::Simulated => self.input.focus_handle(cx),
+            Mode::Process { .. } => self.focus.clone(),
+        }
     }
 
     /// The app quits: end every command and release sub-zero ownership.
@@ -238,14 +294,19 @@ impl Terminal {
             (
                 next,
                 project.map(|p| p.name.clone()).unwrap_or_default(),
-                project.map(|p| p.root.clone()).unwrap_or_default(),
+                project.map(|p| host::local(&p.root)).unwrap_or_default(),
                 next.and_then(|id| main_head(state, id)),
                 gone,
                 store.source().clone(),
                 connected,
             )
         };
-        if connected && !self.swept && matches!(self.mode, Mode::Process { .. }) {
+        #[cfg(windows)]
+        if connected && !self.located && matches!(self.mode, Mode::Process { .. }) {
+            self.located = true;
+            self.locate(cx);
+        }
+        if TRACKED && connected && !self.swept && matches!(self.mode, Mode::Process { .. }) {
             self.swept = true;
             sweep_orphans(&source, cx);
         }
@@ -262,7 +323,14 @@ impl Terminal {
         }
         if let Some(shell) = self.active.and_then(|id| self.shells.get_mut(&id)) {
             shell.session.draft = self.input.read(cx).text().to_owned();
+            // A shell nobody used is not kept for later.
+            if self.active != next && !shell.used && matches!(self.mode, Mode::Process { .. }) {
+                release(shell, &source, cx);
+                *shell = Shell { session: std::mem::take(&mut shell.session), ..Default::default() };
+            }
+            self.switched = self.active != next;
         }
+        self.drag = None;
         self.active = next;
         self.project = name;
         self.root = root;
@@ -289,9 +357,26 @@ impl Terminal {
         cx.notify();
     }
 
-    /// The session of `id`, created in the project root. No file-system
-    /// access: a missing or unreadable root is reported when a command is
-    /// submitted.
+    /// Learn where the projects are on this computer, and say so in the sessions there are.
+    #[cfg(windows)]
+    fn locate(&mut self, cx: &mut Context<Self>) {
+        let learned = cx.background_spawn(async { host::learn() });
+        cx.spawn(async move |this, cx| {
+            learned.await;
+            let _ = this.update(cx, |this, cx| {
+                this.settled = true;
+                this.root = host::local(&this.root);
+                let folders = this.shells.values_mut().map(|s| &mut s.session.cwd).chain(this.saved.iter_mut().map(|s| &mut s.cwd));
+                for cwd in folders {
+                    *cwd = host::local(Path::new(cwd)).display().to_string();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The session of `id`, created in the project root. No file-system access: the shell that starts there looks.
     fn shell(&mut self, id: CategoryId) -> &mut Shell {
         let root = self.root.clone();
         let project = self.project.clone();
@@ -303,7 +388,7 @@ impl Terminal {
                 shell.session.cwd = root.display().to_string();
             }
             if let Some(saved) = saved {
-                restore(&mut shell, saved, process, &root, &project);
+                restore(&mut shell, saved, process, &project);
             }
             shell
         })
@@ -326,7 +411,7 @@ impl Terminal {
             };
             Some(state::Saved {
                 category: Some(*id),
-                cwd: shell.session.cwd.clone(),
+                cwd: shell.folder(),
                 history: shell.session.history_entries().cloned().collect(),
                 draft,
             })
@@ -340,7 +425,7 @@ impl Terminal {
         Some(match self.mode {
             Mode::Simulated if shell.session.cwd.is_empty() => self.project.clone(),
             Mode::Simulated => format!("{}/{}", self.project, shell.session.cwd),
-            Mode::Process { .. } => display_dir(&shell.session.cwd, &self.root, &self.project),
+            Mode::Process { .. } => display_dir(&shell.folder(), &self.root, &self.project),
         })
     }
 
@@ -348,42 +433,19 @@ impl Terminal {
     fn badge(&self) -> SharedString {
         match &self.mode {
             Mode::Simulated => "Simulated".into(),
-            Mode::Process { shell } => shell.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
+            Mode::Process { shell } => shell.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
         }
     }
 
-    /// "Open in terminal" on a project-relative folder. Process mode: a folder
-    /// that is not in the project folder on disk (Malachite's files can have
-    /// folders the user's checkout does not) keeps the current folder and
-    /// says so.
-    fn enter_folder(&mut self, id: CategoryId, folder: &str) {
-        let (root, project) = (self.root.clone(), self.project.clone());
-        let process = matches!(self.mode, Mode::Process { .. });
+    /// "Open in terminal" on a project-relative folder.
+    fn enter_folder(&mut self, id: CategoryId, folder: &str, cx: &mut Context<Self>) {
+        if matches!(self.mode, Mode::Process { .. }) {
+            return self.go_to(id, folder, cx);
+        }
         let shell = self.shell(id);
-        if process {
-            let session = &mut shell.session;
-            if folder.is_empty() {
-                session.cwd = root.display().to_string();
-                return;
-            }
-            let path = normalize(&root.join(folder));
-            let staying = display_dir(&session.cwd, &root, &project);
-            match probe(&path) {
-                Probe::Dir => session.cwd = path.display().to_string(),
-                Probe::Missing => session.push(
-                    Kind::Note,
-                    &format!("{folder} is not in {}: only Malachite's copy of the project has it. Staying in {staying}.", root.display()),
-                ),
-                Probe::Denied => {
-                    session.push(Kind::Note, &format!("No permission to open {} (macOS privacy settings). Staying in {staying}.", path.display()))
-                }
-                Probe::Failed(e) => session.push(Kind::Note, &format!("Cannot open {}: {e}. Staying in {staying}.", path.display())),
-            }
-        } else {
-            match &shell.files {
-                Some(files) => shell::restore_folder(&mut shell.session, folder, files),
-                None => shell.pending_folder = Some(folder.to_owned()),
-            }
+        match &shell.files {
+            Some(files) => shell::restore_folder(&mut shell.session, folder, files),
+            None => shell.pending_folder = Some(folder.to_owned()),
         }
     }
 
@@ -426,25 +488,12 @@ impl Terminal {
         if line.is_empty() {
             return;
         }
-        let process = matches!(self.mode, Mode::Process { .. });
-        let (root, project) = (self.root.clone(), self.project.clone());
         let shell = self.shell(id);
         if shell.running() {
-            let note = if process {
-                format!("A command is still running. Stop it first ({}).", keys::label("ctrl-c"))
-            } else {
-                "Still working on the previous command.".to_owned()
-            };
-            shell.session.push(Kind::Note, &note);
-        } else if process
-            && builtin(&line).is_none()
-            && let Some(problem) = cannot_run_in(&shell.session.cwd, &root, &project)
-        {
-            // Never run it somewhere else: the line stays in the input.
-            shell.session.push(Kind::Err, &problem);
+            shell.session.push(Kind::Note, "Still working on the previous command.");
         } else {
             self.input.update(cx, |input, cx| input.clear(cx));
-            if process { self.run_process(id, &line, cx) } else { self.run_simulated(id, &line, cx) }
+            self.run_simulated(id, &line, cx);
         }
         self.copied = false;
         self.list.scroll_to_bottom();
@@ -494,148 +543,19 @@ impl Terminal {
         }
     }
 
-    fn run_process(&mut self, id: CategoryId, line: &str, cx: &mut Context<Self>) {
-        let Mode::Process { shell: program } = &self.mode else { return };
-        let program = program.clone();
-        let (root, project) = (self.root.clone(), self.project.clone());
-        let source = self.store.read(cx).source().clone();
-        let shell = self.shell(id);
-        let session = &mut shell.session;
-        session.remember(line);
-        let prompt = format!("{} $ {line}", display_dir(&session.cwd, &root, &project));
-        match builtin(line) {
-            Some(Builtin::Clear) => return session.clear(),
-            Some(Builtin::History) => {
-                session.push(Kind::Prompt, &prompt);
-                let history = session.history_text();
-                return session.push(Kind::Out, &history);
-            }
-            Some(Builtin::Cd(arg)) => {
-                session.push(Kind::Prompt, &prompt);
-                match change_dir(&session.cwd, &arg, &root) {
-                    Ok(dir) => session.cwd = dir,
-                    Err(message) => session.push(Kind::Err, &message),
-                }
-                return;
-            }
-            None => session.push(Kind::Prompt, &prompt),
-        }
-        // `submit` checked the folder; it is never replaced by another one.
-        let cwd = PathBuf::from(&session.cwd);
-        let owner = shell.owner.get_or_insert_with(|| new_owner(&project)).clone();
-        match runner::Job::spawn(&runner::Spec { shell: &program, line, cwd: &cwd, owner: &owner }) {
-            Ok(mut job) => {
-                // Registered right away: macOS hides a platform shell's environment from sub-zero's scan.
-                let pid = job.pid;
-                let register = source.call(Request::Subzero {
-                    request: SzRequest::Register {
-                        pid,
-                        owner,
-                        lifetime: LifetimeKind::Bounded,
-                        deadline_ms: Some(job.deadline_ms),
-                        signature: Some(job.signature.clone()),
-                    },
-                });
-                cx.background_spawn(async move {
-                    if let Err(e) = register.await {
-                        tracing::warn!("terminal: sub-zero did not register pid {pid}: {e}");
-                    }
-                })
-                .detach();
-                let (wake, job_id) = (job.take_wake(), job.id);
-                let drain = cx.spawn(async move |this, cx| {
-                    let Some(mut wake) = wake else { return };
-                    while wake.next().await.is_some() {
-                        if !this.update(cx, |this, cx| this.drain(id, job_id, cx)).unwrap_or(false) {
-                            break;
-                        }
-                    }
-                });
-                shell.procs.push(Proc { job, exit: None, _drain: drain });
-            }
-            Err(e) => shell.session.push(Kind::Err, &format!("Could not start {}: {e}", program.display())),
-        }
-    }
-
-    /// Move a command's new output into its session. Returns whether to keep
-    /// draining (false once the command and its group are gone). `job` is the
-    /// job's unique id: a pid can come back for a later command.
-    fn drain(&mut self, id: CategoryId, job: u64, cx: &mut Context<Self>) -> bool {
-        let follow = self.following(id);
-        let Some(shell) = self.shells.get_mut(&id) else { return false };
-        let Some(ix) = shell.procs.iter().position(|p| p.job.id == job) else { return false };
-        let proc = &mut shell.procs[ix];
-        let drained = proc.job.drain();
-        let session = &mut shell.session;
-        let mut changed = !drained.chunks.is_empty();
-        for (text, stderr) in &drained.chunks {
-            session.stream(text, *stderr);
-        }
-        if drained.dropped > 0 {
-            session.end_stream();
-            session.push(Kind::Note, &format!("… {} KiB of output skipped.", drained.dropped.div_ceil(1024)));
-            changed = true;
-        }
-        if let Some(exit) = drained.exit {
-            session.end_stream();
-            proc.exit = Some(exit);
-            if proc.job.stopping() {
-                session.push(Kind::Note, "Stopped.");
-            } else {
-                match exit {
-                    runner::Exit::Code(0) => {}
-                    runner::Exit::Code(code) => session.push(Kind::Err, &format!("exit {code}")),
-                    runner::Exit::Signal(sig) => session.push(Kind::Err, &format!("Ended by signal {sig}.")),
-                }
-            }
-            if proc.job.group_alive() {
-                session.push(Kind::Note, "Background processes keep running until this session ends.");
-            }
-            changed = true;
-        }
-        let keep = proc.exit.is_none() || proc.job.group_alive();
-        if !keep {
-            shell.procs.remove(ix);
-        }
-        if changed && self.active == Some(id) {
-            if follow {
-                self.list.scroll_to_bottom();
-            }
-            cx.notify();
-        }
-        keep
-    }
-
     /// Whether the shown session is scrolled to its end (new output keeps it there).
     fn following(&self, id: CategoryId) -> bool { self.active == Some(id) && self.list.is_scrolled_to_end().unwrap_or(true) }
 
     fn running(&self) -> bool { self.active.and_then(|id| self.shells.get(&id)).is_some_and(Shell::running) }
 
-    /// Stop the shown session's command (a second Stop kills it).
+    /// Stop the shown session's command.
     fn stop(&mut self, cx: &mut Context<Self>) {
         let Some(shell) = self.active.and_then(|id| self.shells.get_mut(&id)) else { return };
-        if let Some(proc) = shell.procs.iter().find(|p| p.exit.is_none()) {
-            let again = proc.job.stopping();
-            proc.job.stop();
-            shell.session.end_stream();
-            shell.session.push(Kind::Note, if again { "Killing…" } else { "^C" });
+        if let Some(live) = shell.live.as_ref().filter(|_| shell.ended.is_none()) {
+            live.send(&b"\x03"[..]);
         } else if shell.busy.take().is_some() {
             shell.session.push(Kind::Note, "Cancelled.");
         }
-        cx.notify();
-    }
-
-    /// "End session": end its commands, release them and start over in the root.
-    fn end_session(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.active else { return };
-        let source = self.store.read(cx).source().clone();
-        if let Some(mut shell) = self.shells.remove(&id) {
-            end_shells([&mut shell], &source, cx);
-            let draft = std::mem::take(&mut shell.session.draft);
-            let new = self.shell(id);
-            new.session.draft = draft;
-        }
-        self.copied = false;
         cx.notify();
     }
 
@@ -656,6 +576,9 @@ impl Terminal {
     }
 
     fn clear_output(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.mode, Mode::Process { .. }) {
+            return self.clear_screen(cx);
+        }
         if let Some(shell) = self.active.and_then(|id| self.shells.get_mut(&id)) {
             shell.session.clear();
             self.copied = false;
@@ -687,23 +610,26 @@ impl Terminal {
     }
 }
 
-/// Kill the sessions' process groups (one shared grace period) and release
-/// their sub-zero owners.
+/// Close the sessions' shells and release their sub-zero owners.
 fn end_shells<'a>(shells: impl IntoIterator<Item = &'a mut Shell>, source: &Arc<dyn DataSource>, cx: &mut App) {
-    let shells: Vec<&mut Shell> = shells.into_iter().collect();
-    runner::kill_all(shells.iter().flat_map(|s| s.procs.iter().map(|p| &p.job)));
     for shell in shells {
-        shell.procs.clear();
+        shell.starting = None;
+        shell.live = None;
         shell.busy = None;
-        if let Some(owner) = shell.owner.take() {
-            let release = source.call(Request::Subzero { request: SzRequest::ReleaseOwner { owner } });
-            cx.background_spawn(async move {
-                if let Err(e) = release.await {
-                    tracing::warn!("terminal: sub-zero did not release a session: {e}");
-                }
-            })
-            .detach();
-        }
+        release(shell, source, cx);
+    }
+}
+
+/// The shell is over: whatever it left running is sub-zero's to end.
+fn release(shell: &mut Shell, source: &Arc<dyn DataSource>, cx: &mut App) {
+    if let Some(owner) = shell.owner.take().filter(|_| TRACKED) {
+        let release = source.call(Request::Subzero { request: SzRequest::ReleaseOwner { owner } });
+        cx.background_spawn(async move {
+            if let Err(e) = release.await {
+                tracing::warn!("terminal: sub-zero did not release a session: {e}");
+            }
+        })
+        .detach();
     }
 }
 
@@ -759,11 +685,15 @@ fn owner_pid(owner: &str) -> Option<u32> {
 }
 
 /// Whether a process with this pid exists (whoever owns it).
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
     // SAFETY: signal 0 sends nothing; pid > 0 names one process, never a group.
     pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
 }
+
+#[cfg(windows)]
+fn pid_alive(_: u32) -> bool { true }
 
 /// A sub-zero owner unique to one session of this app process:
 /// `other:terminal:<project>:<pid>-<n>`.
@@ -773,70 +703,7 @@ fn new_owner(project: &str) -> ProcOwner {
     ProcOwner::Other(format!("terminal:{name}:{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
-fn home_dir() -> PathBuf { std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/")) }
-
-/// Commands the terminal answers itself in process mode.
-#[derive(Debug, PartialEq)]
-enum Builtin {
-    Clear,
-    History,
-    /// `cd` with one plain (or quoted) argument; anything fancier goes to the shell.
-    Cd(String),
-}
-
-fn builtin(line: &str) -> Option<Builtin> {
-    match line {
-        "clear" => Some(Builtin::Clear),
-        "history" => Some(Builtin::History),
-        "cd" => Some(Builtin::Cd(String::new())),
-        _ => unquote(line.strip_prefix("cd ")?.trim()).map(Builtin::Cd),
-    }
-}
-
-/// One shell word without expansions: plain, `'quoted'`, `"quoted"` (no `$`,
-/// backquote or backslash inside) or with backslash-escaped characters.
-fn unquote(word: &str) -> Option<String> {
-    const SPECIAL: &str = " \t;&|<>()$`*?[]{}!#'\"\\";
-    if let Some(inner) = word.strip_prefix('\'').and_then(|w| w.strip_suffix('\'')) {
-        return (!inner.contains('\'')).then(|| inner.to_owned());
-    }
-    if let Some(inner) = word.strip_prefix('"').and_then(|w| w.strip_suffix('"')) {
-        return (!inner.contains(['"', '$', '`', '\\'])).then(|| inner.to_owned());
-    }
-    let mut out = String::new();
-    let mut chars = word.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => out.push(chars.next()?),
-            c if SPECIAL.contains(c) => return None,
-            c => out.push(c),
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-/// The folder `cd arg` goes to from `cwd`: bare `cd` is the project root
-/// (never another folder), `~` the home folder. Paths are resolved lexically
-/// (like the shell's `cd`).
-fn change_dir(cwd: &str, arg: &str, root: &Path) -> Result<String, String> {
-    let target = if arg.is_empty() {
-        root.to_path_buf()
-    } else if arg == "~" {
-        home_dir()
-    } else if let Some(rest) = arg.strip_prefix("~/") {
-        home_dir().join(rest)
-    } else {
-        Path::new(cwd).join(arg)
-    };
-    let target = normalize(&target);
-    match probe(&target) {
-        Probe::Dir => Ok(target.display().to_string()),
-        Probe::Missing if arg.is_empty() => Err(format!("cd: the project folder {} is missing", root.display())),
-        Probe::Missing => Err(format!("cd: no such folder: {arg}")),
-        Probe::Denied => Err(format!("cd: no permission to open {} (macOS privacy settings)", target.display())),
-        Probe::Failed(e) => Err(format!("cd: cannot open {}: {e}", target.display())),
-    }
-}
+fn home_dir() -> PathBuf { std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/")) }
 
 /// What a folder is to the terminal.
 enum Probe {
@@ -848,7 +715,7 @@ enum Probe {
     Failed(String),
 }
 
-/// One `stat` of `path`; only ever called when the user acts.
+/// One `stat` of `path`.
 fn probe(path: &Path) -> Probe {
     use std::io::ErrorKind;
     match std::fs::metadata(path) {
@@ -857,21 +724,6 @@ fn probe(path: &Path) -> Probe {
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Probe::Missing,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => Probe::Denied,
         Err(e) => Probe::Failed(e.to_string()),
-    }
-}
-
-/// Why a command cannot run in `cwd` (`None`: it can). The command is then
-/// refused, never moved to another folder.
-fn cannot_run_in(cwd: &str, root: &Path, project: &str) -> Option<String> {
-    let path = Path::new(cwd);
-    match probe(path) {
-        Probe::Dir => None,
-        Probe::Missing if path == root => Some(format!("The project folder {} is missing. Use cd to pick another folder.", root.display())),
-        Probe::Missing => {
-            Some(format!("{} no longer exists. Use cd to pick a folder (bare cd = project root).", display_dir(cwd, root, project)))
-        }
-        Probe::Denied => Some(format!("No permission to open {cwd} (macOS privacy settings).")),
-        Probe::Failed(e) => Some(format!("Cannot open {cwd}: {e}")),
     }
 }
 
@@ -890,6 +742,12 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// A folder below another one, written alike on every system.
+fn slashes(rel: &Path) -> String {
+    let rel = rel.display().to_string();
+    if cfg!(windows) { rel.replace('\\', "/") } else { rel }
+}
+
 /// How the prompt and header name a folder: inside the project as
 /// `project/rel`, under the home folder as `~/rel`, else absolute.
 fn display_dir(cwd: &str, root: &Path, project: &str) -> String {
@@ -897,34 +755,32 @@ fn display_dir(cwd: &str, root: &Path, project: &str) -> String {
     if !root.as_os_str().is_empty()
         && let Ok(rel) = path.strip_prefix(root)
     {
-        return if rel.as_os_str().is_empty() { project.to_owned() } else { format!("{project}/{}", rel.display()) };
+        return if rel.as_os_str().is_empty() { project.to_owned() } else { format!("{project}/{}", slashes(rel)) };
     }
     if let Ok(rel) = path.strip_prefix(home_dir())
         && home_dir().as_path() != Path::new("/")
     {
-        return if rel.as_os_str().is_empty() { "~".to_owned() } else { format!("~/{}", rel.display()) };
+        return if rel.as_os_str().is_empty() { "~".to_owned() } else { format!("~/{}", slashes(rel)) };
     }
     cwd.to_owned()
 }
 
-/// Apply a saved session to a new one: its history and draft, and its folder (process mode: used
-/// as saved, probed only when a command is submitted; simulated: entered once the listing arrives).
-fn restore(shell: &mut Shell, saved: state::Saved, process: bool, root: &Path, project: &str) {
+/// Apply a saved session to a new one: its folder and, simulated, its history and draft (a live shell keeps its own
+/// history). A simulated folder is entered once the listing arrives.
+fn restore(shell: &mut Shell, saved: state::Saved, process: bool, project: &str) {
+    if process {
+        if !saved.cwd.is_empty() {
+            shell.session.cwd = host::local(Path::new(&saved.cwd)).display().to_string();
+        }
+        return;
+    }
     let worth = !saved.cwd.is_empty() || !saved.history.is_empty() || !saved.draft.is_empty();
     shell.session.load_history(saved.history);
     shell.session.draft = saved.draft;
-    let place = if process {
-        if !saved.cwd.is_empty() {
-            shell.session.cwd = saved.cwd;
-        }
-        display_dir(&shell.session.cwd, root, project)
-    } else {
-        let place = if saved.cwd.is_empty() { project.to_owned() } else { format!("{project}/{}", saved.cwd) };
-        if !saved.cwd.is_empty() {
-            shell.pending_folder = Some(saved.cwd);
-        }
-        place
-    };
+    let place = if saved.cwd.is_empty() { project.to_owned() } else { format!("{project}/{}", saved.cwd) };
+    if !saved.cwd.is_empty() {
+        shell.pending_folder = Some(saved.cwd);
+    }
     if worth {
         // The scrollback is not saved: say so instead of showing an empty terminal.
         shell.session.push(Kind::Note, &format!("Restored in {place}"));
@@ -932,7 +788,7 @@ fn restore(shell: &mut Shell, saved: state::Saved, process: bool, root: &Path, p
 }
 
 impl Focusable for Terminal {
-    fn focus_handle(&self, cx: &App) -> FocusHandle { self.input.focus_handle(cx) }
+    fn focus_handle(&self, cx: &App) -> FocusHandle { self.target(cx) }
 }
 
 impl Widget for Terminal {
@@ -951,7 +807,7 @@ impl Widget for Terminal {
 
     fn save_state(&self, cx: &App) -> Value { state::encode(self.pinned, &self.saved_sessions(cx)) }
 
-    fn focus_handle(&self, cx: &App) -> Option<FocusHandle> { Some(self.input.focus_handle(cx)) }
+    fn focus_handle(&self, cx: &App) -> Option<FocusHandle> { Some(self.target(cx)) }
 
     fn toolbar(&self) -> Option<AnyView> { Some(self.toolbar.clone().into()) }
 }
@@ -981,8 +837,9 @@ impl Render for Terminal {
             .text_color(c.text)
             .text_size(t.metrics.text_sm)
             .font_family(t.fonts.ui.clone())
-            .on_click(cx.listener(|this, _, window, cx| window.focus(&this.input.focus_handle(cx), cx)))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            .on_click(cx.listener(|this, _, window, cx| window.focus(&this.target(cx), cx)));
+        let live = matches!(self.mode, Mode::Process { .. });
+        let panel = if live { panel } else { panel.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 let m = ev.keystroke.modifiers;
                 let ctrl_only = m.control && !m.shift && !m.alt && !m.platform;
@@ -1005,10 +862,11 @@ impl Render for Terminal {
                     _ => return,
                 }
                 cx.stop_propagation();
-            }));
+            }))
+        };
         let Some(shell) = shell else {
             // The input is not mounted: keep Escape and focus reachable through its handle.
-            return panel.track_focus(&self.input.focus_handle(cx)).child(
+            return panel.track_focus(&self.target(cx)).child(
                 div()
                     .flex()
                     .items_center()
@@ -1022,6 +880,41 @@ impl Render for Terminal {
                     })),
             );
         };
+        if live {
+            return panel
+                .key_context(SCREEN_CONTEXT)
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_down(ev, cx)))
+                .child(div().relative().flex_1().min_h_0().min_w_0().child(screen::ScreenElement(cx.entity())).when(self.scrolled_back(), |screen| {
+                    screen.child(mlc_ui_kit::jump_row().child(
+                        mlc_ui_kit::jump_button("terminal-end", "Go to the end; typing does too", cx).debug_selector(|| "terminal-end".into()).on_click(cx.listener(|this, _, window, cx| {
+                            this.to_end(cx);
+                            window.focus(&this.focus, cx);
+                        })),
+                    ))
+                }))
+                .when_some(shell.ended.clone().or(shell.notice.clone()), |panel, text| {
+                    let over = shell.ended.is_some();
+                    panel.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(12.))
+                            .py(px(6.))
+                            .border_t_1()
+                            .border_color(c.border)
+                            .text_color(c.text_muted)
+                            .child(div().min_w_0().truncate().child(text))
+                            .when(over, |row| {
+                                row.child(mlc_ui_kit::Button::subtle("terminal-start", "Start again · Enter").size(ButtonSize::Sm).on_click(cx.listener(|this, _, window, cx| {
+                                    this.restart(cx);
+                                    window.focus(&this.focus, cx);
+                                })))
+                            }),
+                    )
+                });
+        }
         let rows = shell.session.rows();
         let widest = self.widest.and_then(|(_, _, widest)| widest);
         let output = div().flex_1().min_h_0().min_w_0().font_family(t.fonts.mono.clone()).child(self.selectable_output(
@@ -1074,7 +967,7 @@ impl MalachiteRoot {
             .widgets()
             .into_iter()
             .filter_map(|w| w.downcast::<Terminal>())
-            .find(|t| t.read(cx).input.focus_handle(cx).contains_focused(window, cx))
+            .find(|t| t.read(cx).target(cx).contains_focused(window, cx))
     }
 
     pub(super) fn terminal_has_focus(&self, window: &Window, cx: &App) -> bool { self.focused_terminal(window, cx).is_some() }

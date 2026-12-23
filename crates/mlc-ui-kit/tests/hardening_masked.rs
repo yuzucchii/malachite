@@ -44,9 +44,9 @@ fn masked_input_exposes_no_text_to_input_methods(cx: &mut TestAppContext) {
         });
     });
     // Copy and cut stay disabled: the clipboard never receives the key.
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes("secondary-c");
     assert!(cx.read_from_clipboard().and_then(|c| c.text()).is_none_or(|t| !t.contains("sk-live")));
-    cx.simulate_keystrokes("cmd-x");
+    cx.simulate_keystrokes("secondary-x");
     assert_eq!(input.read_with(cx, |i, _| i.text().to_string()), SECRET);
     assert!(cx.read_from_clipboard().and_then(|c| c.text()).is_none_or(|t| !t.contains("sk-live")));
 }

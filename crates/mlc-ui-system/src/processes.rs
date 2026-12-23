@@ -148,7 +148,7 @@ fn key_id(prefix: &str, key: ProcKey) -> SharedString { SharedString::from(forma
 fn owner_glyph(owner: &ProcOwner) -> &'static str {
     match owner {
         ProcOwner::Agent(_) => icons::AGENT,
-        ProcOwner::Daemon(_) => icons::GEAR,
+        ProcOwner::Daemon(_) => icons::DAEMON,
         ProcOwner::SubZero => icons::SHIELD,
         ProcOwner::Ui => icons::LAYOUT,
         ProcOwner::Cli => icons::TERMINAL,
@@ -178,7 +178,7 @@ const MIN_COMMAND: f32 = 140.;
 const TINY_COMMAND: f32 = 64.;
 const COL_GAP: f32 = 8.;
 /// Left inset of the list rows (the right one is the scrollbar's [`INSET`]).
-const LIST_LEFT: f32 = 10.;
+const LIST_LEFT: f32 = 12.;
 /// Inner padding of a row (its hover background).
 const ROW_PAD: f32 = 6.;
 
@@ -826,7 +826,7 @@ impl ProcessesWidget {
             .gap(px(8.))
             .py(px(32.))
             .px(px(INSET))
-            .child(glyph(icons::PROCESS_TREE, px(20.)).text_color(c.text_muted))
+            .child(glyph(icons::PROCESSES, px(20.)).text_color(c.text_muted))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("No supervised processes"))
             .child(
                 div()
@@ -1167,7 +1167,7 @@ impl Widget for ProcessesWidget {
             n => format!("Processes ({n} need you)").into(),
         }
     }
-    fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::PROCESS_TREE.into()) }
+    fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::PROCESSES.into()) }
     fn save_state(&self, _cx: &App) -> Value { json!({ "collapsed": self.collapsed.iter().collect::<Vec<_>>() }) }
     fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> { Some(self.focus.clone()) }
 }
@@ -1195,14 +1195,14 @@ mod tests {
     #[test]
     fn columns_drop_lifetime_first_and_cpu_last() {
         assert_eq!(Columns::fit(900., 12.), Columns::ALL);
-        assert_eq!(Columns::fit(620., 12.), Columns::ALL);
-        let c = Columns::fit(619., 12.);
+        assert_eq!(Columns::fit(624., 12.), Columns::ALL);
+        let c = Columns::fit(623., 12.);
         assert!(!c.lifetime && c.state && c.mem && c.cpu);
-        let c = Columns::fit(539., 12.);
+        let c = Columns::fit(543., 12.);
         assert!(!c.lifetime && !c.state && c.mem && c.cpu);
-        let c = Columns::fit(455., 12.);
+        let c = Columns::fit(459., 12.);
         assert!(!c.lifetime && !c.state && !c.mem && c.cpu);
-        let c = Columns::fit(383., 12.);
+        let c = Columns::fit(387., 12.);
         assert!(!c.lifetime && !c.state && !c.mem && !c.cpu && c.time);
         // Whatever is shown fits beside the minimum command width.
         for w in [300., 400., 500., 600., 700.] {

@@ -1,4 +1,4 @@
-//! Settings → Models on the real `init` + `MalachiteRoot` (headless): cmd-7 opens it, the vision and audio helpers
+//! Settings → Models on the real `init` + `MalachiteRoot` (headless): cmd-4 opens it, the vision and audio helpers
 //! list only the models that see or hear on their own route, choosing one (or Off, or Automatic) writes the setting
 //! the daemon reads, a refused write says why and puts the control back, PDF text writes "extract"/"off", the
 //! filters narrow the model table, favorites come first, an mlcd without helpers gets the controls switched off, and
@@ -156,7 +156,7 @@ fn cmd_7_opens_the_models_page(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
     let (root, _store, vcx) = open(cx, &daemon, SettingsPage::Usage);
     assert!(shown(vcx, "settings-page:usage") && shown(vcx, "settings-tab:models"));
-    vcx.simulate_keystrokes("secondary-7");
+    vcx.simulate_keystrokes("secondary-4");
     vcx.run_until_parked();
     assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(SettingsPage::Models));
     assert!(shown(vcx, "settings-page:models") && !shown(vcx, "settings-page:usage"));
@@ -168,7 +168,7 @@ fn cmd_7_opens_the_models_page(cx: &mut TestAppContext) {
     assert!(shown(vcx, "settings-page:usage"));
     click(vcx, "settings-tab:models");
     assert!(shown(vcx, "settings-page:models"));
-    vcx.simulate_keystrokes("secondary-5");
+    vcx.simulate_keystrokes("secondary-3");
     vcx.run_until_parked();
     assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(SettingsPage::Keys));
 }
@@ -177,8 +177,14 @@ fn cmd_7_opens_the_models_page(cx: &mut TestAppContext) {
 fn the_helper_lists_offer_only_models_that_see_or_hear(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
     let (_root, _store, vcx) = open(cx, &daemon, SettingsPage::Models);
+    reveal(vcx, "models:vision");
+    let next = vcx.debug_bounds("models:image-maker").unwrap();
     click(vcx, "models:vision");
     assert!(shown(vcx, "models:vision:list"));
+    assert_eq!(vcx.debug_bounds("models:image-maker").unwrap(), next, "the list opens over the page, which does not move");
+    let (button, list) = (vcx.debug_bounds("models:vision").unwrap(), vcx.debug_bounds("models:vision:list").unwrap());
+    assert_eq!(list.right(), button.right());
+    assert_eq!(list.top(), button.bottom() + px(4.));
     assert!(shown(vcx, "models:vision:auto") && shown(vcx, "models:vision:off"));
     // Cheapest first: the priced Gemini Flash leads the models.
     assert!(shown(vcx, "models:vision:hosted:google-vertex/gemini-3.5-flash"));
@@ -390,8 +396,8 @@ fn an_older_mlcd_gets_the_helpers_switched_off(cx: &mut TestAppContext) {
     assert!(shown(vcx, "models:row:openai/gpt-5"));
 }
 
-/// The dialog's width where every tab shows its name (`NAMED_FROM` in `settings.rs`, zoom 0).
-const NAMED_FROM: f32 = 1520.;
+/// The dialog's width from which the list of pages shows their names (`NAMED_FROM` in `settings.rs`, zoom 0).
+const NAMED_FROM: f32 = 820.;
 /// The window is the dialog plus 32 px on each side.
 const MARGIN: f32 = 64.;
 
@@ -400,69 +406,63 @@ const TABS: [&str; 9] = [
     "settings-tab:providers",
     "settings-tab:keys",
     "settings-tab:models",
-    "settings-tab:layout",
-    "settings-tab:updates",
     "settings-tab:agents",
     "settings-tab:permissions",
+    "settings-tab:layout",
     "settings-tab:storage",
+    "settings-tab:updates",
 ];
 
-/// The header's tabs, refresh and close in a row, all inside the dialog; returns the tabs' widths.
-fn header_fits(cx: &mut VisualTestContext, what: &str) -> Vec<f32> {
+/// The pages one under the other at the left of the open page, the buttons of the title bar above both, everything
+/// inside the dialog; returns the pages' widths.
+fn pages_fit(cx: &mut VisualTestContext, page: &'static str, what: &str) -> Vec<f32> {
     cx.run_until_parked();
     let dialog = cx.debug_bounds("settings-dialog").expect("the dialog is open");
     let close = cx.debug_bounds("settings:close").expect("close");
-    let refresh = cx.debug_bounds("settings:refresh").expect("refresh (the Models page has it)");
+    let refresh = cx.debug_bounds("settings:refresh").expect("refresh (these pages have it)");
+    let page = cx.debug_bounds(page).unwrap_or_else(|| panic!("{what}: `{page}` not rendered"));
     let mut widths = Vec::new();
-    let mut right = dialog.left();
+    let mut bottom = close.bottom();
     for tab in TABS {
         let b = cx.debug_bounds(tab).unwrap_or_else(|| panic!("{what}: `{tab}` not rendered"));
-        assert!(b.left() >= right, "{what}: `{tab}` overlaps the tab before it");
-        right = b.right();
+        assert!(b.top() >= bottom, "{what}: `{tab}` overlaps what is above it");
+        assert!(b.left() >= dialog.left() && b.right() <= page.left(), "{what}: `{tab}` leaves its column: {b:?}");
+        bottom = b.bottom();
         widths.push(f32::from(b.size.width));
     }
-    assert!(right <= refresh.left(), "{what}: the last tab runs into the refresh button ({right:?} > {:?})", refresh.left());
     assert!(refresh.right() <= close.left(), "{what}: refresh and close overlap");
-    assert!(close.right() <= dialog.right(), "{what}: the close button is cut off ({:?} > {:?})", close.right(), dialog.right());
+    assert!(close.right() <= dialog.right() && page.right() <= dialog.right(), "{what}: cut off at the right");
     widths
 }
 
 #[gpui::test]
-fn the_header_fits_nine_pages(cx: &mut TestAppContext) {
+fn nine_pages_are_listed_beside_the_open_one(cx: &mut TestAppContext) {
     // Real glyph widths: a second app on the same dispatcher, with the embedded fonts' advances.
     let mut cx = TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, Arc::new(geist::Fonts::new()));
     let daemon = Daemon::new();
     {
         let (root, _store, vcx) = open(&mut cx, &daemon, SettingsPage::Models);
-        // Widest: every name shows (the demo's "Local preview" note is there too, the longest note).
+        let models = "settings-page:models";
+        let named = |w: &[f32]| w.iter().all(|w| *w > 120.);
+        let icons = |w: &[f32]| w.iter().all(|w| *w < 60.);
         vcx.simulate_resize(size(px(1600.), px(900.)));
-        let named = header_fits(vcx, "widest dialog");
-        assert!(named.iter().all(|w| *w > 60.), "every tab shows its name: {named:?}");
+        assert!(named(&pages_fit(vcx, models, "widest dialog")));
 
-        // Exactly where names start to show: still fits.
+        // Exactly where names start to show, and one pixel narrower.
         vcx.simulate_resize(size(px(NAMED_FROM + MARGIN), px(900.)));
-        let named = header_fits(vcx, "narrowest named dialog");
-        assert!(named.iter().all(|w| *w > 60.), "named from {NAMED_FROM}: {named:?}");
-
-        // One pixel narrower: only the open page keeps its name; the others are icons.
+        assert!(named(&pages_fit(vcx, models, "narrowest named dialog")));
         vcx.simulate_resize(size(px(NAMED_FROM + MARGIN - 1.), px(900.)));
-        let icons = header_fits(vcx, "icons");
-        assert!(icons[3] > 60., "the open page (Models) keeps its name: {icons:?}");
-        assert_eq!(icons.iter().filter(|w| **w < 45.).count(), 8, "the others are icons: {icons:?}");
+        assert!(icons(&pages_fit(vcx, models, "icons")));
 
-        // The longest name open in a small window.
         root.update_in(vcx, |r, w, cx| r.open_settings(SettingsPage::Providers, w, cx));
-        vcx.simulate_resize(size(px(900.), px(700.)));
-        header_fits(vcx, "small window");
+        vcx.simulate_resize(size(px(700.), px(700.)));
+        assert!(icons(&pages_fit(vcx, "settings-page:providers", "small window")));
 
-        // The largest text: names need more room than the widest dialog has, so only the open page keeps its name.
+        // The largest text.
         root.update_in(vcx, |r, w, cx| r.zoom(4, w, cx));
         assert_eq!(root.read_with(vcx, |r, _| r.appearance().zoom), 4);
         vcx.simulate_resize(size(px(1600.), px(900.)));
-        let icons = header_fits(vcx, "largest text, widest dialog");
-        assert_eq!(icons.iter().filter(|w| **w < 45.).count(), 8, "{icons:?}");
-        vcx.simulate_resize(size(px(900.), px(700.)));
-        header_fits(vcx, "largest text, small window");
+        assert!(named(&pages_fit(vcx, "settings-page:providers", "largest text, widest dialog")));
         root.update_in(vcx, |r, w, cx| r.zoom(0, w, cx));
     }
     cx.quit();

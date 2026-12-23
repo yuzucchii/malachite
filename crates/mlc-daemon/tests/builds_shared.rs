@@ -52,6 +52,18 @@ async fn start(dir: &Path, chat: &Arc<Script>) -> (DaemonHandle, Client) {
     cfg.claude_binary = Some(dir.join("no-claude-here"));
     let d = Daemon::start(cfg).await.expect("daemon starts");
     let c = Client::connect(d.socket_path(), "builds").await.expect("client connects");
+    // Without a sandbox a command that makes a link is a question; it is not what this is about.
+    if !mlc_policy::sandbox::sandbox_available() {
+        let owner = Client::connect(d.socket_path(), "owner").await.expect("client connects");
+        let mut events = d.subscribe();
+        tokio::spawn(async move {
+            while let Ok(e) = events.recv().await {
+                if let Event::PermissionRequested(p) = e {
+                    _ = owner.call(Request::ResolvePermission { id: p.id, allow: true, scope: PermissionScope::Once, reason: None }).await;
+                }
+            }
+        });
+    }
     (d, c)
 }
 

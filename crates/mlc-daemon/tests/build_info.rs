@@ -7,6 +7,7 @@
 //!   and the control requests keep working; `Resume` undoes it; a new daemon starts un-quiesced.
 //! * A fired schedule run is held back (not posted, not acknowledged) while quiesced.
 
+#[cfg(target_os = "macos")] // an in-process sub-zero
 mod schedules_common;
 
 use mlc_client::{Client, ClientError};
@@ -15,7 +16,6 @@ use mlc_llm::Backend;
 use mlc_llm::mock::ScriptedChat;
 use mlc_protocol::build::{self, caps};
 use mlc_protocol::lifecycle::Lifecycle;
-use mlc_protocol::schedule::*;
 use mlc_protocol::*;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -465,8 +465,10 @@ async fn agents_do_not_wake_each_other_while_quiesced() {
 
 /// A fired schedule run is neither posted nor acknowledged while quiesced; after `Resume` the next
 /// connection (or drain) delivers it, so nothing is lost.
+#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fired_runs_wait_in_the_outbox_while_quiesced() {
+    use mlc_protocol::schedule::*;
     use schedules_common::*;
     let mut env = Env::new(home()).await;
     let (d, c, _events) = env.start_daemon().await;

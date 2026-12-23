@@ -9,6 +9,7 @@ they stay when a text changes.
 |---|---|
 | [GUIDE.md](GUIDE.md) | How to use Malachite: the app and the command `mlc`, step by step |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The programs, the crates, how they fit together, and the limits of today |
+| [BUILDING.md](BUILDING.md) | How to build for Linux, Windows and macOS, and the daemon of the Windows app |
 | [ROADMAP.md](ROADMAP.md) | One line per piece of work: built or not |
 | [DECISIONS.md](DECISIONS.md) | The log of decisions with their reasons; other texts cite the numbers |
 

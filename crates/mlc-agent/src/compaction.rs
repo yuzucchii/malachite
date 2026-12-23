@@ -348,6 +348,17 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
     format!("{}… [{} bytes clipped]", &s[..cut], s.len() - cut)
 }
 
+/// Cut the middle out of a conversation that is too long to summarize whole: its start holds the owner's request (or the
+/// summary before this one), and its end is what the agent goes on from, so that gets the larger share.
+fn clip_middle(s: &str, max: usize) -> String {
+    if s.len() <= max { return s.to_string(); }
+    let mut head = max / 3;
+    while !s.is_char_boundary(head) { head -= 1; }
+    let mut tail = s.len() - (max - max / 3);
+    while !s.is_char_boundary(tail) { tail += 1; }
+    format!("{}\n\n… [{} bytes of the conversation left out] …\n\n{}", &s[..head], tail - head, &s[tail..])
+}
+
 /// Where to cut: everything before the returned index is summarized, the rest stays. Never inside a tool call and
 /// its results (a result turn is never first), at least `min_older` estimated tokens before the cut, and the last
 /// `keep_recent` exchanges stay whole. When that leaves nothing to summarize while the prompt is over the threshold
@@ -393,9 +404,8 @@ pub(crate) async fn compact(core: &Core, st: &mut ChatState, w: &mut MessageWrit
     let Some(split) = choose_split(&st.transcript, eff.compaction.keep_recent_turns, min_older) else { return Ok(false) };
     let replaced = estimate_turns(&st.transcript[..split]);
 
-    let rendered = crate::tools::truncate(render_turns(&st.transcript[..split]));
+    let rendered = render_turns(&st.transcript[..split]);
     let max_bytes = (window as usize).saturating_mul(2).max(4000);
-    let rendered = clip(&rendered, max_bytes);
     // The summarizing model: `compaction.model` names another provider and model, but only the agent's own backend
     // is reachable from here, so that is the one used (the daemon resolves a separate model when it can).
     if let Some(m) = &eff.compaction.model {
@@ -403,10 +413,10 @@ pub(crate) async fn compact(core: &Core, st: &mut ChatState, w: &mut MessageWrit
     }
     let model = core.shared.info.lock().spec.model.clone();
     let max_output = if eff.preset == GuardrailPreset::Moderate { MODERATE_SUMMARY_TOKENS } else { SUMMARY_TOKENS };
-    let req = ChatRequest {
-        model,
+    let request = |max_bytes: usize| ChatRequest {
+        model: model.clone(),
         system: summary_prompt(eff),
-        turns: vec![Turn::user(format!("Summarize this conversation so far:\n\n{rendered}"))],
+        turns: vec![Turn::user(format!("Summarize this conversation so far:\n\n{}", clip_middle(&rendered, max_bytes)))],
         tools: vec![],
         reasoning_effort: None,
         max_output_tokens: Some(max_output),
@@ -414,7 +424,13 @@ pub(crate) async fn compact(core: &Core, st: &mut ChatState, w: &mut MessageWrit
         extras: Default::default(),
     };
     let summary = tokio::select! {
-        r = summarize(&*st.backend, &mut st.limits, req, core) => r,
+        r = async {
+            match summarize(&*st.backend, &mut st.limits, request(max_bytes), core).await {
+                // The estimate was too low for this text or this model: a shorter look beats losing all of it.
+                Err(LlmError::ContextOverflow(_)) => summarize(&*st.backend, &mut st.limits, request(max_bytes / 4), core).await,
+                r => r,
+            }
+        } => r,
         _ = cancel.cancelled() => return Err(()),
     };
     let (summary, real) = match summary {
@@ -506,6 +522,16 @@ mod tests {
             Content::ToolResult { call_id, output, .. } => Some((call_id.clone(), output.clone())),
             _ => None,
         }).collect()
+    }
+
+    /// The conversation used to be cut to the 30,000 bytes of a tool result before it was summarized, whatever the window.
+    #[test]
+    fn a_long_conversation_is_cut_in_the_middle_at_the_size_asked_for() {
+        assert_eq!(clip_middle("short", 100), "short");
+        let long = format!("REQUEST {} LATEST", "é".repeat(200_000));
+        let cut = clip_middle(&long, 90_000);
+        assert!(cut.starts_with("REQUEST ") && cut.ends_with(" LATEST") && cut.contains("left out"), "{}", &cut[..40]);
+        assert!((89_900..90_200).contains(&cut.len()), "{}", cut.len());
     }
 
     #[test]

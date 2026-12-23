@@ -89,6 +89,8 @@ gpui_platform = { path = "gpui/crates/gpui_platform", features = ["runtime_shade
 # async / runtime
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
+# the terminal: screen emulation and the pseudoconsole of each system (Apache-2.0, from the Alacritty project)
+alacritty_terminal = { version = "0.26", default-features = false }
 async-trait = "0.1"
 
 # plain-English times (docs/specs/autonomy.md §1): only mlc-when uses these three
@@ -123,7 +125,7 @@ libc = "0.2"
 unicode-width = "0.2"
 
 # storage
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 # http / auth
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
@@ -156,7 +158,7 @@ memchr = "2"
 # vcs
 imara-diff = "0.1"
 diffy = "0.4"
-gix = { version = "0.73", default-features = false, features = ["max-performance-safe", "index", "worktree-mutation", "revision"] }
+gix = { version = "0.90", default-features = false, features = ["sha1", "max-performance"] }
 
 # cli / misc
 clap = { version = "4", features = ["derive", "env"] }

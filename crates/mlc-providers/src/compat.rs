@@ -5,6 +5,7 @@
 //! string body it always was.
 
 use crate::errors;
+use crate::hosted::{ERROR_BODY_CAP, MODELS_BODY_CAP, read_capped};
 use crate::media_out::{MediaCollector, sniff_image};
 use crate::models;
 use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
@@ -17,6 +18,9 @@ use mlc_protocol::{ModelInfo, ProviderId, ReasoningCaps};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
+
+/// An answer that comes in one piece (images in base64).
+const WHOLE_ANSWER_CAP: usize = 128 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct OpenAiCompatChat {
@@ -228,9 +232,9 @@ impl OpenAiCompatChat {
             .await
             .map_err(|e| LlmError::Transport(e.to_string()))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| LlmError::Transport(e.to_string()))?;
+        let text = read_capped(resp, MODELS_BODY_CAP, &cred.token).await?;
         if !status.is_success() {
-            return Err(errors::from_http(status.as_u16(), None, &crate::hosted::scrub(&text, &cred.token)));
+            return Err(errors::from_http(status.as_u16(), None, &text));
         }
         let v: Value = serde_json::from_str(&text).map_err(|e| LlmError::Protocol(e.to_string()))?;
         let mut out: Vec<ModelInfo> = v
@@ -779,7 +783,7 @@ impl ChatBackend for OpenAiCompatChat {
         if !status.is_success() {
             let retry = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).map(str::to_string);
             // Some providers echo the key they rejected; the error ends up in the room and its history.
-            let text = crate::hosted::scrub(&resp.text().await.unwrap_or_default(), &cred.token);
+            let text = read_capped(resp, ERROR_BODY_CAP, &cred.token).await.unwrap_or_default();
             if let Some(plain) = gateway_refusal(&text) {
                 return Err(LlmError::Http { status: status.as_u16(), body: plain });
             }
@@ -788,7 +792,7 @@ impl ChatBackend for OpenAiCompatChat {
         let sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("event-stream"));
         if whole && !sse {
             // One JSON answer: read it as a stream of one event (the mapper takes a whole `message` and its images).
-            let text = resp.text().await.map_err(|e| LlmError::Transport(e.to_string()))?;
+            let text = read_capped(resp, WHOLE_ANSWER_CAP, &cred.token).await?;
             let one: Value = serde_json::from_str(&text).map_err(|e| LlmError::Protocol(format!("the answer is not JSON: {e}")))?;
             let framed = format!("data: {}\n\ndata: [DONE]\n\n", one);
             let bytes = futures::stream::once(async move { Ok::<_, std::convert::Infallible>(bytes::Bytes::from(framed)) });

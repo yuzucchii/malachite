@@ -1,4 +1,4 @@
-//! Settings > Layout & appearance > Transparency: the window and widget see-through sliders and the blur switch.
+//! Settings > Appearance > Transparency: the window and widget see-through sliders and the blur switch.
 //!
 //! The choice lives in the theme crate's [`Translucency`] global (the theme derives the pane colors and the
 //! frame tint from it, clamped to a floor that keeps text readable) and is persisted under its own setting,
@@ -140,7 +140,7 @@ fn row(title: &'static str, description: String, control: impl gpui::IntoElement
         )
 }
 
-/// The "Transparency" block of the Layout & appearance page.
+/// The "Transparency" block of the Appearance page.
 pub(in crate::app) fn section(cx: &Context<MalachiteRoot>) -> Div {
     let t = cx.theme();
     let c = &t.colors;

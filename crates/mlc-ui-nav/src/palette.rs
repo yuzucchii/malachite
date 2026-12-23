@@ -9,6 +9,7 @@ use crate::overlay::{close_palette, open_dialog};
 use crate::palette_model::*;
 use crate::{SelectNext, SelectPrev};
 use crate::keys;
+use crate::time::format_relative;
 use gpui::prelude::*;
 use gpui::{
     Action, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Global, ScrollStrategy, SharedString,
@@ -82,11 +83,12 @@ fn available(item: &PaletteItem, cx: &App) -> bool {
     }
 }
 
-const RESULT_GAP: f32 = 6.;
+const RESULT_GAP: f32 = 2.;
 
-const SCOPES: [(&str, &str); 5] = [
+const SCOPES: [(&str, &str); 6] = [
     ("", "All"),
     ("#", "Rooms"),
+    ("/", "Threads"),
     ("@", "Agents"),
     (">", "Commands"),
     ("!", "Needs you"),
@@ -105,6 +107,7 @@ fn split_scope(query: &str) -> (&str, &str) {
 fn in_scope(prefix: &str, item: &PaletteItem) -> bool {
     match prefix {
         "#" => item.group == PaletteGroup::Room,
+        "/" => item.group == PaletteGroup::Thread,
         "@" => item.group == PaletteGroup::Agent,
         ">" => item.group == PaletteGroup::Command,
         "!" => item.attention,
@@ -121,7 +124,7 @@ pub struct CommandPalette {
     scroll: UniformListScrollHandle,
     // Keep the catalog through query edits, and both caches through cursor movement.
     catalog: OnceCell<Vec<PaletteItem>>,
-    ranking: OnceCell<Vec<Ranked>>,
+    ranking: OnceCell<(Vec<Ranked>, Vec<PaletteLine>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -138,7 +141,7 @@ impl CommandPalette {
         let input = cx.new(|cx| {
             TextInput::single_line(cx)
                 .field("Search workspace")
-                .placeholder("Search workspace…")
+                .placeholder("Search projects, threads, agents and commands…")
                 .bordered(false)
         });
         let subs = vec![
@@ -191,13 +194,20 @@ impl CommandPalette {
     }
 
     fn matches(&self, cx: &App) -> (&[PaletteItem], &[Ranked]) {
+        let (items, ranked, _) = self.found(cx);
+        (items, ranked)
+    }
+
+    /// The catalog, the results in the order they are listed, and the lines of that list.
+    fn found(&self, cx: &App) -> (&[PaletteItem], &[Ranked], &[PaletteLine]) {
         let s = self.store.read(cx);
         let items = self.catalog.get_or_init(|| catalog(s, cx));
         let ranked = self.ranking.get_or_init(|| {
             let (scope, query) = split_scope(self.input.read(cx).text());
-            rank_matching(query, items, s.selected_room, |item| in_scope(scope, item) && available(item, cx))
+            let ranked = rank_matching(query, items, s.selected_room, |item| in_scope(scope, item) && available(item, cx));
+            sections(scope, query, items, ranked)
         });
-        (items, ranked)
+        (items, &ranked.0, &ranked.1)
     }
 
     /// Snapshot for callers that need owned data. Navigation borrows the cache.
@@ -216,21 +226,15 @@ impl CommandPalette {
 
     fn select(&mut self, selected: usize, cx: &mut Context<Self>) {
         self.selected = selected;
-        self.scroll.scroll_to_item(selected, ScrollStrategy::Nearest);
+        // The first result brings the header above it.
+        let line = if selected == 0 { 0 } else { self.found(cx).2.iter().position(|l| *l == PaletteLine::Result(selected)).unwrap_or(selected) };
+        self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
         cx.notify();
     }
 
-    // Page navigation uses the same stride as the virtual list. Commands
-    // fit on one line, leaving room for more entries at large type sizes.
+    /// Every line is as tall as the next, headers too: page navigation uses the stride of the virtual list.
     fn result_height(&self, cx: &App) -> gpui::Pixels {
-        let m = &cx.theme().metrics;
-        let commands = split_scope(self.input.read(cx).text()).0 == ">";
-        match (commands, m.text_base > px(14.)) {
-            (true, false) => px(43.5),
-            (true, true) => px(48.),
-            (false, false) => px(58.5),
-            (false, true) => px(67.),
-        }
+        cx.theme().metrics.text_base + px(28.)
     }
 
     fn keyboard(&mut self, ev: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -313,11 +317,12 @@ impl CommandPalette {
                 )
                 .into_any_element();
         }
+        let lines = self.found(cx).2.len();
         uniform_list(
             "palette-results",
-            len,
+            lines,
             cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                range.map(|ix| this.result_row(ix, cx)).collect::<Vec<_>>()
+                range.map(|line| this.line(line, cx)).collect::<Vec<_>>()
             }),
         )
         .guard_scroll(&self.scroll)
@@ -325,7 +330,31 @@ impl CommandPalette {
         .flex_1()
         .min_h_0()
         .w_full()
+        .py(px(6.))
         .into_any_element()
+    }
+
+    fn line(&self, line: usize, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        match self.found(cx).2.get(line) {
+            Some(PaletteLine::Result(ix)) => self.result_row(*ix, cx),
+            Some(PaletteLine::Header(name, count)) => div()
+                .flex_none()
+                .w_full()
+                .h(self.result_height(cx))
+                .px(px(panel::INSET))
+                .pb(px(6.))
+                .flex()
+                .items_end()
+                .gap(px(8.))
+                .text_size(t.metrics.text_xs)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.colors.text_faint)
+                .child(div().min_w_0().truncate().child(name.clone()))
+                .child(div().flex_none().font_weight(FontWeight::NORMAL).opacity(0.75).child(count.to_string()))
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
     }
 
     fn result_row(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
@@ -340,54 +369,58 @@ impl CommandPalette {
         let (name, highlights) = result_label(item, r);
         let command = item.group == PaletteGroup::Command;
         let shortcut = command && keys::is_shortcut(&item.detail);
+        let place = matches!(item.group, PaletteGroup::Room | PaletteGroup::Thread);
+        // Under its project's header a thread only has to say its forum.
+        let detail = if split_scope(self.input.read(cx).text()).0 == "/" {
+            item.detail.rsplit(" › ").next().unwrap_or_default().to_owned()
+        } else {
+            item.detail.clone()
+        };
         let label = div()
             .id(("palette-name", ix))
             .tooltip(Tooltip::with_meta(name.to_owned(), item.detail.clone()))
             .min_w_0()
             .flex_1()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
+            .truncate()
             .font_weight(FontWeight::MEDIUM)
-            .child(
-                div()
-                    .truncate()
-                    .child(HighlightedLabel::new(name.to_owned(), highlights).color(t.colors.text)),
-            )
-            .when(!command && !item.detail.is_empty(), |d| {
-                d.child(
-                    div()
-                        .truncate()
-                        .text_size(t.metrics.text_xs)
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(t.colors.text_faint)
-                        .child(item.detail.clone()),
-                )
-            });
+            .child(HighlightedLabel::new(name.to_owned(), highlights).color(t.colors.text));
         let end = div()
             .flex()
             .items_center()
             .gap(px(6.))
             .when(shortcut, |d| d.child(Kbd::new(item.detail.clone())))
-            .when(command && !shortcut && !item.detail.is_empty(), |d| {
+            .when(!shortcut && !detail.is_empty(), |d| {
                 d.child(
                     div()
-                        .max_w(px(170.))
+                        .max_w(px(220.))
                         .truncate()
-                        .text_size(t.metrics.text_xs)
-                        .text_color(t.colors.text_muted)
-                        .child(item.detail.clone()),
+                        .text_size(t.metrics.text_sm)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(t.colors.text_faint)
+                        .child(detail),
                 )
             })
             .when(item.attention, |d| {
                 d.child(div().text_color(t.colors.warning).child(glyph(icons::WARNING, 16.)))
             })
-            .when(item.unread > 0, |d| d.child(Badge::count(item.unread as usize)));
+            .when(item.unread > 0, |d| d.child(Badge::count(item.unread as usize)))
+            .when(place, |d| {
+                d.child(
+                    div()
+                        .w(px(34.))
+                        .flex_none()
+                        .text_right()
+                        .text_size(t.metrics.text_xs)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(t.colors.text_faint)
+                        .child(format_relative(mlc_protocol::now_ms(), item.recency)),
+                )
+            });
         div()
             .debug_selector(|| format!("palette-row-{ix}"))
             .flex_none()
             .w_full()
-            .px(px(panel::INSET))
+            .px(px(panel::INSET - 8.))
             .py(px(RESULT_GAP / 2.))
             .child(
                 ListRow::custom(("palette-row", ix), label)
@@ -395,7 +428,7 @@ impl CommandPalette {
                     .start(glyph(item.icon, 17.).text_color(
                         // A color the person gave a channel's icon wins over the selection tint.
                         t.channel_color(item.icon_color.as_deref())
-                            .unwrap_or(if selected { t.colors.accent } else { t.colors.text_muted }),
+                            .unwrap_or(if selected { t.colors.text } else { t.colors.text_faint }),
                     ))
                     .selected(selected)
                     .end(end)
@@ -411,7 +444,7 @@ impl CommandPalette {
 // Keep the leading # searchable but draw it only once, in the icon column (whatever icon the
 // channel was given: its name is `#name` in the list, and the icon stands for the `#`).
 fn result_label<'a>(item: &'a PaletteItem, rank: &Ranked) -> (&'a str, Vec<usize>) {
-    let channel = item.group == PaletteGroup::Room && matches!(item.action, PaletteAction::OpenRoom(room) if room.thread.is_none());
+    let channel = item.group == PaletteGroup::Room;
     if channel
         && let Some(label) = item.label.strip_prefix('#')
     {
@@ -428,12 +461,8 @@ impl Render for CommandPalette {
         self.selected = self.selected.min(len.saturating_sub(1));
         let (scope, _) = split_scope(self.input.read(cx).text());
         let filters = SCOPES.into_iter().map(|(prefix, name)| {
-            let label = if prefix.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{prefix} {name}")
-            };
-            filter_button(name, label, scope == prefix, format!("Filter by {name}"), cx).on_click(cx.listener(
+            let tip = if prefix.is_empty() { "Search everything".to_owned() } else { format!("{name} only · type {prefix}") };
+            filter_button(name, name, scope == prefix, tip, cx).on_click(cx.listener(
                 move |this, _, w, cx| {
                     this.choose_scope(prefix, w, cx);
                 },
@@ -441,8 +470,9 @@ impl Render for CommandPalette {
         });
         let body = panel::body(cx)
             .px(px(0.))
+            .pt(px(if self.embedded { 4. } else { 14. }))
             .pb(px(0.))
-            .gap(px(8.))
+            .gap(px(0.))
             .key_context(PALETTE_CONTEXT)
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_selection(-1, cx)))
@@ -462,11 +492,11 @@ impl Render for CommandPalette {
                     .flex_none()
                     .flex()
                     .flex_wrap()
-                    .gap(px(6.))
-                    .mx(px(panel::INSET))
-                    .pb(px(10.))
+                    .gap(px(4.))
+                    .px(px(panel::INSET))
+                    .py(px(10.))
                     .border_b_1()
-                    .border_color(t.colors.border_strong)
+                    .border_color(t.colors.border)
                     .children(filters),
             )
             .child(self.render_results(len, cx))
@@ -476,14 +506,14 @@ impl Render for CommandPalette {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .mx(px(panel::INSET))
-                        .pt(px(9.))
+                        .gap(px(6.))
+                        .h(px(38.))
+                        .px(px(panel::INSET))
                         .border_t_1()
-                        .border_color(t.colors.border_strong)
+                        .border_color(t.colors.border)
                         .text_size(t.metrics.text_xs)
-                        .text_color(t.colors.text_muted)
-                        .child(div().flex_none().child(format!("{} / {len}", self.selected + 1)))
+                        .text_color(t.colors.text_faint)
+                        .child(div().flex_none().child(if len == 1 { "1 result".to_owned() } else { format!("{len} results") }))
                         .child(div().flex_1())
                         .child(glyph(icons::UP, 14.))
                         .child(glyph(icons::DOWN, 14.))

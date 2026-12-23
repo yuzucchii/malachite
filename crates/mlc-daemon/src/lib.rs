@@ -26,6 +26,7 @@ mod adk; // gemini.md Part 2: hosted:google-adk, agents run by Google's ADK
 mod agents;
 mod attachments; // C4: docs/specs/agentic-ui.md Part 5
 pub mod authorize;
+pub mod logfile; // mlcd.log: its size limit, and panics written to it (called by main)
 pub mod open_files; // the limit of open files, raised at the start (called by main)
 mod backends;
 mod capabilities; // capabilities §2.2, §7, §8: what Malachite provides, per-agent resolution, native wins
@@ -44,6 +45,7 @@ mod storage; // disk space: how much of what, and cleaning
 mod resume; // turns a daemon restart cut short continue by themselves
 mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
 mod guardrails; // providers §7: which preset an agent runs with
+mod import_t3; // T3 Code history into a #t3 forum per project (mlc_protocol::history)
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
 #[doc(hidden)]
 pub mod gc;

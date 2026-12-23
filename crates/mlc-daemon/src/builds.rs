@@ -109,7 +109,7 @@ impl Mine {
         let mut r = self.runs.lock();
         r.0 += 1;
         let n = r.0;
-        r.1.push_back((n, Run { by, from_ms: now_ms(), to_ms: None }));
+        r.1.push_back((n, Run { by, from_ms: mlc_buildstore::learn::file_now_ms(), to_ms: None }));
         if r.1.len() > RUNS {
             r.1.pop_front();
         }
@@ -849,13 +849,14 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
         }
         let used = last_used(core, info);
         // "When its agent stops": its task is over, or it is off.
-        let over = core.agent_rt(info.id).is_none() || core.mine(info.id).ended.load(Ordering::SeqCst);
-        let smallest = |language: &str| settings.policy(info.category, language).level == BuildLevel::Smallest;
+        let over = || core.agent_rt(info.id).is_none() || core.mine(info.id).ended.load(Ordering::SeqCst);
+        let smallest = |language: &str| core.build_settings().policy(info.category, language).level == BuildLevel::Smallest;
         let now = Some((used, settings.clone()));
         let mine = core.mine(info.id);
         let restored = now_for.is_none() && mine.just_restored();
-        if over && !restored && shared::user(core, info.id, None).is_none() && now_for.is_none() && settings.chooses(BuildLevel::Smallest) && *mine.emptied.lock() != now {
-            match delete_builds(core, info, &|_, l| smallest(l)).await {
+        if over() && !restored && shared::user(core, info.id, None).is_none() && now_for.is_none() && settings.chooses(BuildLevel::Smallest) && *mine.emptied.lock() != now {
+            // Asked again when its builds are known: it may have got a new task meanwhile.
+            match delete_builds(core, info, &|_, l| smallest(l) && over()).await {
                 Ok((n, _)) => {
                     *mine.emptied.lock() = now;
                     if n > 0 {
@@ -891,8 +892,9 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
         if core.is_shutting_down() {
             return Ok(kept);
         }
-        // Meanwhile somebody asked for it.
-        if now_for.is_none() && core.mine(info.id).just_restored() {
+        // Meanwhile somebody asked for it, its agent worked again, or the settings that made it due changed (they wake the
+        // next pass).
+        if now_for.is_none() && (core.mine(info.id).just_restored() || last_used(core, &info) != used || core.build_settings() != settings) {
             continue;
         }
         *core.builds.doing.lock() = Some(format!("compresses the {} build of {}", f.kind.language, info.spec.name));

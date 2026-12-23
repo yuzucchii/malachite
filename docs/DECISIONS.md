@@ -497,7 +497,8 @@ The archived "malachite-gui" Windows preview (a mock-only fork of the first comm
      files. Against mlcd each line runs as `$SHELL -lc <line>` (default `/bin/zsh`) from the project root, in its
      own process group, tagged with `tag_env_here` and registered with sub-zero (Bounded, 30 minutes); Stop sends
      SIGINT, then SIGTERM, then SIGKILL to the group, and closing the session or quitting kills everything and
-     releases the owner. It is the person's terminal, not an agent's, so agent policy does not apply. No PTY yet.
+     releases the owner. It is the person's terminal, not an agent's, so agent policy does not apply. (No PTY then; replaced
+     by 457.)
 108. **Windows code is dropped; macOS gets native chrome.** No `build.rs`/`brand.rc`/`windows-sys`/shader blobs.
      The window keeps the native traffic lights over a transparent titlebar (the app owns the drag), uses a
      blurred background unless "reduce transparency" or high contrast is on, and reads status-bar telemetry with
@@ -713,7 +714,8 @@ The archived "malachite-gui" Windows preview (a mock-only fork of the first comm
      process group, and is registered with sub-zero as Bounded with a 30-minute deadline under one owner per
      session (`other:terminal:<project>:<app pid>-<n>`). Registration failures are only logged. End session,
      removing the project, closing the window and quit kill the session's groups and release the owner. The UI does
-     not kill at the deadline: sub-zero flags overdue Bounded processes and the user decides.
+     not kill at the deadline: sub-zero flags overdue Bounded processes and the user decides. (How a command runs:
+     replaced by 457; the mock is as said here.)
 163. **The human terminal is not an agent** (G9), so `mlc-policy` does not apply and commands run in the user's real
      project root as children of the GUI; writes reach Malachite as human changes when mlcd imports them. This is
      the one place the GUI touches the project root directly. Owner: review whether you want it there, or in a
@@ -767,7 +769,8 @@ The archived "malachite-gui" Windows preview (a mock-only fork of the first comm
      privacy is refused with a message and the line stays in the input; a bare `cd` is always the project root.
      The GUI touches the root only when the user runs a command or `cd`s, never while following the selection.
      A command's process group is watched until it is empty and its id is never signalled after that; jobs are
-     keyed by their own id. Removing the last project ends its session too.
+     keyed by their own id. Removing the last project ends its session too. (Since 457 the shell itself decides where
+     its commands run; the terminal decides only where a shell starts.)
 178. **SIGTERM and SIGHUP quit the app like Quit** (a second signal ends it at once), so a sub-zero UI restart and
      logout still save the layout and end terminal sessions; sub-zero reaps the UI itself during a restart, and a
      SIGTERM from anyone else is a user quit. On connecting, the terminal releases the sessions of terminal owners
@@ -2066,3 +2069,80 @@ Taken while the parts were put together:
      first). `mlc-sim` is headless, so the daemon can take it over; until then agents have no `sim_*` tools.
 453. **The wheel is a finger, not a swipe** (2026-12-23, from the owner's first try). Short swipes are flicks, and one of two
      points is a tap: scrolling coasted and pressed things. It goes down after 12 points and lifts after 100 ms of rest.
+
+### T3 Code history (branch feat/import-t3, 2026-12-23)
+
+454. **T3 Code history comes in as a `#t3` forum per project** (`Request::ImportT3`, `mlc import t3`, capability
+     `import.t3`, `mlc_protocol::history`, `mlc-daemon/src/import_t3.rs`). The T3 database is only read. A T3 project
+     goes to the project with the same root (after `--map FROM=TO`, for T3 on Windows and mlcd on Linux), or with
+     `--create-projects` to a new one when the directory exists; otherwise it is reported as skipped. Each live T3
+     thread is a post (tags: `t3`, provider, model, `archived`, `subagent`); user messages stay a person's, the turn
+     items up to the next assistant text form one agent message (reasoning, tool call/result pairs for commands, file
+     changes, tools, web searches and sub-agents), compactions and notices are system messages, checkpoints are
+     dropped; tool output is kept to 8 KB and diffs to 16 KB (head and tail). The answers are signed by one offline
+     agent per project, `@t3` (`custom:mock`, `Stopped`, room = the forum, a branch that does not exist), so a restart
+     never brings it online and a post in an imported thread reaches no agent. Ids are T3-derived ULIDs (time = the T3
+     time, random part = blake3 of the T3 id): a second run skips the posts it wrote and history keeps its order.
+     `mlc import` gets a 2-hour one-shot deadline (`--for` still bounds it).
+     Threads another thread started (T3's lineage names the parent; the id alone misses the provider's own sub-agents)
+     go to a second forum, `#t3-subagents`. The project's main conversation, the only one a person started or one five
+     times longer than the next, goes into `#general` while that is empty; without a clear one, all stay in `#t3`.
+
+### Builds for three platforms, and the app on Windows (2026-12-23)
+
+455. **One script builds every platform** (`script/build.sh`, BUILDING.md): Linux and Windows in Docker, macOS on a Mac. No CI yet. The compiled
+     Direct3D shaders are in the repository with the hash of their source, because only Windows can make them.
+456. **On Windows the app is only a client.** It starts no daemon, no supervisor and no agents; it reaches `mlcd` in the container `malachite`. The
+     container is the only isolation of its agents, so the rule of LINUX.md §1 is still open for a daemon that runs directly on Linux.
+457. **Shortcuts off the Mac** use Ctrl where macOS uses Command. The dock's own ones add Shift or Alt where the terminal or a text field needs the
+     plain one.
+458. **The mock provider is hidden** from the lists of a real daemon. Agents that already use it keep it.
+459. **Numbered code and diffs of tool calls do not wrap; they scroll sideways.** Each column is then one text instead of several elements per line
+     (perf.md §4).
+
+### A real terminal, and the look of the app (2026-12-23)
+
+460. **The terminal is a real one.** Each project has a live shell on a pseudoconsole (ConPTY on Windows, a pty elsewhere) instead of one
+     `$SHELL -lc` per line, so colours, Tab, editors, pagers and other agents work. The emulation is `alacritty_terminal` (Apache-2.0); the drawing,
+     the keys and the colours are ours. A program can neither read nor write the clipboard (OSC 52 is off), a paste cannot end itself, and only http(s)
+     links open, with Ctrl and a click.
+461. **A shell starts when its project is shown** in a terminal, after a quarter of a second, and only in the project's folder or the one it was in.
+     This replaces the part of 177 that the app touches the folder only for a command. A shell in which nothing was ever typed ends when another
+     project is shown. Nothing of what was typed or printed is saved, only the folder.
+462. **The keys of a shell are the shell's.** With the focus in it, Ctrl+A, C, K, N, T, W and `\` and Alt+Left and Right go to the shell and not to the
+     app. Escape too, so it no longer leaves the terminal; Ctrl+` does. Ctrl+C copies when something is selected.
+463. **On Windows the terminal runs on the computer, not in mlcd's container**, in the Bash of Git, else PowerShell. Docker is asked for the
+     container's bind mounts to turn a project's path into one of the computer. Sub-zero does not see these shells: its pids are the container's.
+464. **Blue is the only colour of the brand**, with warm greys for everything else. Selection and focus are grey; a state (running, failed, waiting)
+     keeps its colour. The accent, light or dark, and the width of the text of a conversation can be chosen in Settings → Appearance.
+465. **A list of choices is drawn over the page**, never in it, by one component (`mlc-ui-kit`, `dropdown`), so opening one moves nothing.
+466. **Search groups what it finds** by projects, coordinators and conversations, and a coordinator is shown by its project's name: every project has
+     one called the same.
+
+### Prompts, safety and limits of the daemon (2026-12-23)
+
+467. **What differs between agents comes last in the prompt.** Name, branch, mode, workspace and abilities stand under "This agent", after
+     everything the agents of a preset share, so providers can cache the shared part.
+468. **A summary is made from the whole older conversation.** It was cut to 30 KB first. Now the limit follows the model's window, the middle is
+     what goes, and a refusal for length is retried once with a quarter.
+469. **One rule says which environment variables are secrets**: `mlc_protocol::keys::is_credential_env`, for commands, Claude Code and ADK.
+     `DATABASE_URL` is not one of them, because projects need it.
+470. **Grouped short options are read like single ones.** `fd -Hx rm` and `sort -uo FILE` passed as read-only.
+471. **A dropped command ends with its process group**, also when its turn or install step is cancelled.
+472. **An agent whose task panics reads as failed**, and the panic is in `mlcd.log`. Turning it on starts it anew.
+473. **`mlcd.log` holds 32 MiB**, with one older file, `mlcd.log.1`.
+474. **A provider that is silent for 10 minutes is given up on**, also before its first header.
+475. **The page shortcuts of Settings follow the order of the list.** They kept the numbers of an older order.
+476. **The app on Windows starts its container** when nothing answers, once per run of the app. It never creates one.
+477. **Whether an agent rests, and what the settings say, is asked again right before its builds are deleted or compressed.** One that worked
+     again meanwhile lost its build, and a change of the settings came too late for a pass that was under way.
+478. **A run of a command starts, for its files, by the clock that stamps files** (`learn::file_now_ms`). On Linux that clock is up to 10 ms
+     behind, so what a command made was often taken for the owner's, and the build was kept.
+479. **`run_code` tells Python to write no `__pycache__`**, which showed up as a change of the project.
+480. **Tests that need the shells, the sandbox or the `sed` of macOS say so** and check the rest on Linux.
+
+### Dependencies (2026-12-23)
+
+481. **gix 0.90, with only what the export to git uses.** All 11 open Dependabot alerts were in gix 0.73. mlc-vcs writes objects and one ref into a
+     repository the owner chose, so checkout, the index and revisions are off; submodules and network transports were never used.
+482. **rusqlite 0.41** (SQLite 3.54.1), for RUSTSEC-2026-0459. mlcd opens databases that others wrote: `mlc import t3` does.

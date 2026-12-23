@@ -228,6 +228,24 @@ fn code_is_copied_without_numbers_and_diffs_without_marks(cx: &mut TestAppContex
     assert_eq!(copied(cx), "same\nold\n\tnew");
 }
 
+/// Lines that do not wrap are drawn as one text: the same copies come out of it.
+#[gpui::test]
+fn code_that_does_not_wrap_is_copied_the_same(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx, |_, _| {
+        div()
+            .w(px(500.))
+            .child(CodeBlock::new("a", "one\n\n\ttwo\nthree").line_numbers(true).nowrap())
+            .child(CodeBlock::new("b", " same\n-old\n+\tnew").diff(true).line_numbers(true).nowrap())
+            .into_any_element()
+    });
+    let (from, to) = (before(cx, "one"), behind(cx, "three"));
+    drag(cx, point(px(6.), from.y), to);
+    assert_eq!(copied(cx), "one\n\n\ttwo\nthree");
+    let (from, to) = (before(cx, "same"), behind(cx, "new"));
+    drag(cx, from, to);
+    assert_eq!(copied(cx), "same\nold\n\tnew");
+}
+
 #[gpui::test]
 fn a_right_click_offers_a_copy_of_the_word_or_the_selection(cx: &mut TestAppContext) {
     let asked = Rc::new(RefCell::new(Vec::new()));

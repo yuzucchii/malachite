@@ -27,7 +27,7 @@ pub fn style_from_value(value: &Value) -> Option<PlacementStyle> {
 pub(super) fn section(current: PlacementStyle, cx: &Context<MalachiteRoot>) -> Div {
     let t = cx.theme();
     let c = &t.colors;
-    let (hover, accent) = (c.hover, c.accent);
+    let (hover, accent) = (c.hover, c.focus);
     let rows = PlacementStyle::ALL.into_iter().enumerate().map(|(i, style)| {
         let selected = style == current;
         // "[A|B/C]  text": the pictogram in a fixed-width column, then the sentence.
@@ -55,7 +55,7 @@ pub(super) fn section(current: PlacementStyle, cx: &Context<MalachiteRoot>) -> D
                     .flex_none()
                     .font_family(t.mono_font().family.clone())
                     .text_size(t.metrics.text_sm)
-                    .text_color(if selected { c.accent } else { c.text_faint })
+                    .text_color(if selected { c.text } else { c.text_faint })
                     .child(picto.to_string()),
             )
             .child(
@@ -73,7 +73,7 @@ pub(super) fn section(current: PlacementStyle, cx: &Context<MalachiteRoot>) -> D
         .gap(px(SECTION_INNER))
         .child(line().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child("New widgets open as"))
         .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(
-            "Decides only where a NEW widget lands. Widgets that are already open never move because of it; drag them or use the arrows.",
+            "Where a new widget opens. The ones already open stay where they are.",
         ))
         .child(table(c).children(rows))
 }

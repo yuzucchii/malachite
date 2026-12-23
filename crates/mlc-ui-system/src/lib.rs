@@ -1,13 +1,13 @@
 //! # mlc-ui-system — sub-zero in the GUI
 //!
-//! * [`ProcessesWidget`] (`"processes"`, glyph `icons::PROCESS_TREE`): every
+//! * [`ProcessesWidget`] (`"processes"`, glyph `icons::PROCESSES`): every
 //!   supervised process grouped by owner; processes with no predictable end
 //!   and overdue ones are pinned on top with Extend / Acknowledge / Kill /
 //!   Make daemon…; a budget meter (CPU, RAM, GPU memory). The table drops its
 //!   optional columns (lifetime, state, memory, CPU, then time) as the pane narrows, and a short
 //!   pane drops the meter so the table keeps its rows: both follow the pane's size in the same
 //!   frame (a container query), so a resize never draws a frame with the old layout.
-//! * [`DaemonsWidget`] (`"daemons"`, glyph `icons::GEAR`): bash daemons with
+//! * [`DaemonsWidget`] (`"daemons"`, glyph `icons::DAEMON`): bash daemons with
 //!   enable/disable/restart.
 //! * An "Apply new UI" card (overlay) when a candidate UI build is staged,
 //!   plus a toast line after a rollback: [`overlay`]. It keeps clear of the
@@ -77,11 +77,11 @@ pub fn register(cx: &mut gpui::App) {
         .register_with("processes", "Processes", processes_traits(), |state, window, cx| {
             AnyWidget::new(cx.new(|cx| ProcessesWidget::new(state, window, cx)))
         })
-        .set_icon("processes", icons::PROCESS_TREE)
+        .set_icon("processes", icons::PROCESSES)
         .register_with("daemons", "Daemons", daemons_traits(), |state, window, cx| {
             AnyWidget::new(cx.new(|cx| DaemonsWidget::new(state, window, cx)))
         })
-        .set_icon("daemons", icons::GEAR);
+        .set_icon("daemons", icons::DAEMON);
 }
 
 /// A Phosphor glyph sized `size` (the icon font is named explicitly, so it renders

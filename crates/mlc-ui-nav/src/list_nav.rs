@@ -264,7 +264,7 @@ pub(crate) fn filter_button(
 ) -> gpui::Stateful<gpui::Div> {
     let t = cx.theme();
     let c = &t.colors;
-    let focus = c.accent;
+    let focus = c.focus;
     let hover = c.hover;
     let text = c.text;
     let label = label.into();
@@ -279,13 +279,13 @@ pub(crate) fn filter_button(
         .flex_none()
         .flex()
         .items_center()
-        .h(px(26.))
-        .px(px(8.))
+        .h(px(28.))
+        .px(px(10.))
         .rounded(t.metrics.radius_sm)
         .cursor_pointer()
         .text_size(t.metrics.text_xs)
-        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-        .text_color(if active { c.accent } else { c.text_muted })
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if active { c.text } else { c.text_muted })
         .when(active, |d| d.bg(c.accent_subtle))
         .when(!active, |d| d.hover(move |s| s.text_color(text).bg(hover)))
         .focus_visible(move |s| s.border_1().border_color(focus))

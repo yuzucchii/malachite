@@ -513,7 +513,7 @@ impl Dock {
                     cx.stop_propagation();
                     this.perform(pane, action.clone(), w, cx)
                 }))
-                .child(glyph(row.icon.clone(), 17.).text_color(if selected { c.accent } else { c.text_muted }))
+                .child(glyph(row.icon.clone(), 17.).text_color(if selected { c.text } else { c.text_muted }))
                 .child(label)
                 .when(m.switcher, |d| {
                     let current = self.layout.pane(pane).and_then(|p| p.active_item()).map(|tab| tab.id());
@@ -556,7 +556,7 @@ impl Dock {
                         )
                     },
                 )
-                .when_some(end, |d, g| d.child(glyph(g, 14.).text_color(if selected { c.accent } else { c.text_muted })))
+                .when_some(end, |d, g| d.child(glyph(g, 14.).text_color(if selected { c.text } else { c.text_muted })))
                 .into_any_element(),
         )
     }

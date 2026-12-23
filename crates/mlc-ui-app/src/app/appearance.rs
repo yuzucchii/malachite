@@ -1,8 +1,8 @@
-//! Text size, high contrast and reduced transparency: persisted in the
+//! Theme, accent, text size, reading width, high contrast and reduced transparency: persisted in the
 //! `ui.appearance` setting and applied to the theme, the frost layers and the
 //! window background.
 use gpui::{App, Context, Window, WindowBackgroundAppearance};
-use mlc_ui_theme::{ActiveTheme as _, ReduceEffects, Theme};
+use mlc_ui_theme::{Accent, ReadingWidth, ReduceEffects, Theme, set_accent, set_reading_width};
 use serde_json::{Value, json};
 
 use super::MalachiteRoot;
@@ -20,6 +20,11 @@ pub struct Appearance {
     pub zoom: i8,
     pub contrast: bool,
     pub reduce_transparency: bool,
+    /// The light theme instead of the dark one.
+    pub light: bool,
+    pub accent: Accent,
+    /// How long a line of a conversation gets.
+    pub width: ReadingWidth,
 }
 
 impl Appearance {
@@ -34,11 +39,21 @@ impl Appearance {
             zoom: value.get("zoom").and_then(Value::as_i64).map(|z| z.clamp(-1, 4) as i8).unwrap_or(0),
             contrast: value.get("contrast").and_then(Value::as_bool).unwrap_or(false),
             reduce_transparency: value.get("reduce_transparency").and_then(Value::as_bool).unwrap_or(false),
+            light: value.get("theme").and_then(Value::as_str) == Some("light"),
+            accent: value.get("accent").and_then(Value::as_str).and_then(Accent::from_id).unwrap_or_default(),
+            width: value.get("reading_width").and_then(Value::as_str).and_then(ReadingWidth::from_id).unwrap_or_default(),
         }
     }
 
     pub fn to_value(self) -> Value {
-        json!({ "zoom": self.zoom, "contrast": self.contrast, "reduce_transparency": self.reduce_transparency })
+        json!({
+            "zoom": self.zoom,
+            "contrast": self.contrast,
+            "reduce_transparency": self.reduce_transparency,
+            "theme": if self.light { "light" } else { "dark" },
+            "accent": self.accent.id(),
+            "reading_width": self.width.id(),
+        })
     }
 
     /// The same appearance with `zoom` moved by `step` (clamped).
@@ -47,16 +62,17 @@ impl Appearance {
     }
 }
 
-/// Install `a` app-wide: theme metrics/contrast (keeping the current light or
-/// dark appearance; never `set_appearance`, which resets them), the frost
-/// shade and the window background.
+/// Install `a` app-wide: the theme with its accent, metrics and contrast, the
+/// frost shade and the window background.
 pub(super) fn apply(a: Appearance, window: &mut Window, cx: &mut App) {
-    let base = cx.theme().appearance;
+    let base = if a.light { mlc_ui_theme::Appearance::Light } else { mlc_ui_theme::Appearance::Dark };
+    set_accent(a.accent);
+    set_reading_width(a.width);
     cx.set_global(Theme::desktop_for(base, a.zoom, a.contrast));
     cx.set_global(ReduceEffects(a.opaque()));
     window.set_background_appearance(if a.opaque() { WindowBackgroundAppearance::Opaque } else { WindowBackgroundAppearance::Blurred });
     #[cfg(target_os = "macos")]
-    window.set_traffic_light_position(super::titlebar::traffic_light_position(cx.theme().metrics.caption_height()));
+    window.set_traffic_light_position(super::titlebar::traffic_light_position(mlc_ui_theme::ActiveTheme::theme(cx).metrics.caption_height()));
     cx.refresh_windows();
 }
 
@@ -123,11 +139,20 @@ mod tests {
 
     #[test]
     fn appearance_round_trips_and_clamps() {
-        let a = Appearance { zoom: 3, contrast: true, reduce_transparency: false };
+        let a = Appearance {
+            zoom: 3,
+            contrast: true,
+            reduce_transparency: false,
+            light: true,
+            accent: Accent::Teal,
+            width: ReadingWidth::Wide,
+        };
         assert_eq!(Appearance::from_value(&a.to_value()), a);
         assert!(a.opaque());
         assert_eq!(Appearance::from_value(&json!({"zoom": 99})).zoom, 4);
         assert_eq!(Appearance::from_value(&json!("nope")), Appearance::default());
+        // What an older version saved, and a colour this one does not know.
+        assert_eq!(Appearance::from_value(&json!({"zoom": 1, "accent": "beige"})), Appearance { zoom: 1, ..Default::default() });
         assert_eq!(Appearance::default().zoomed(-5).zoom, -1);
         assert_eq!(Appearance::default().zoomed(9).zoom, 4);
         assert!(!Appearance::default().opaque());

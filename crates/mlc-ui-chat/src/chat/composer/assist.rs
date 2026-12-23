@@ -486,7 +486,7 @@ impl ChatWidget {
             .w(px(PROMPT_BUTTON))
             .child(icon(ic::SPARK).text_size(px(18.)))
             .when(next.is_some(), |d| d.text_color(c.accent))
-            .when(active, |d| d.bg(c.accent_subtle).text_color(c.accent))
+            .when(active, |d| d.bg(c.accent_subtle).text_color(c.text))
             .when(show_tips, |d| d.tooltip(Tooltip::text(label)))
             .when(self.room.is_none(), |d| d.opacity(0.5))
             .when(self.room.is_some(), |d| {
@@ -692,10 +692,10 @@ impl ChatWidget {
                             .h(px(38.))
                             .px(px(10.))
                             .gap(px(10.))
-                            .child(icon(item.glyph).text_color(if i == cursor { c.accent } else { c.text_muted }))
+                            .child(icon(item.glyph).text_color(if i == cursor { c.text } else { c.text_muted }))
                             .child(div().min_w_0().flex_1().truncate().text_color(c.text).font_weight(FontWeight::MEDIUM).child(item.title))
                             .child(div().max_w(px(155.)).truncate().text_size(t.metrics.text_xs).child(item.detail))
-                            .when(i == cursor, |d| d.child(icon(ic::REPLY).text_color(c.accent)))
+                            .when(i == cursor, |d| d.child(icon(ic::CARET_RIGHT).text_color(c.text_muted)))
                             .on_hover(cx.listener(move |this, hover, _, cx| {
                                 if *hover && this.compose.popover.cursor != i {
                                     this.compose.popover.cursor = i;

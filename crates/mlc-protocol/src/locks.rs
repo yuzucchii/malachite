@@ -47,7 +47,7 @@ pub fn program_name(program: &str) -> &str { program.rsplit('/').next().unwrap_o
 const DELETE: &str = "Use delete_file: it removes the file and can be undone.";
 const KILL: &str = "You can't signal processes. Stop a program you left running with stop_process. A command you start with bash ends when it finishes or times out: give it timeout_secs, and run servers in the same command that uses them. Stop a helper agent with fire_child, a workflow with cancel_workflow.";
 const ADMIN: &str = "Nothing runs as admin here. Ask the owner with ask_user, giving the exact command and why; keep working meanwhile.";
-const POWER: &str = "Never needed. If you think the Mac needs a restart, tell the owner.";
+const POWER: &str = "Never needed. If you think the computer needs a restart, tell the owner.";
 const DISK: &str = "Disk tools are off limits. Use normal file tools inside your workspace; ask the owner for disk work.";
 const PERSIST: &str =
     "To run something on a timetable, ask @chordinator for a schedule in plain English (\"every weekday at 9:30\"). Background services: ask the owner.";

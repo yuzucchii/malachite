@@ -24,13 +24,13 @@ use super::*;
 use crate::dock::header_prefs::{HeaderButton, PaneHeaderPrefs};
 
 /// Room kept free at the left and the right end of the row.
-pub(super) const ROW_PAD: (f32, f32) = (4., 6.);
+pub(super) const ROW_PAD: (f32, f32) = (10., 6.);
 /// What the title or tab strip is given before the optional controls start to go.
 pub(super) const TITLE_MIN: f32 = 96.;
 /// What it keeps no matter what, short of the close button (or of the way back from fullscreen).
 pub(super) const TITLE_FLOOR: f32 = 56.;
-/// The grip's box (the dots are 13 px wide).
-pub(super) const GRIP_SLOT: f32 = 18.;
+/// The grip's box (the dots are 7 px wide): the row's padding is on its left, the gap to the title in it.
+pub(super) const GRIP_SLOT: f32 = 12.;
 /// An arrow button and the gap after it.
 pub(super) const ARROW_SLOT: f32 = ARROW_SIZE + 2.;
 /// The fullscreen button.
@@ -479,11 +479,10 @@ impl Dock {
             .w(px(GRIP_SLOT))
             .h_full()
             .child(
-                drag::grip(t.colors.text_faint)
+                drag::grip(t.colors.text_faint.opacity(0.7))
                     .id(("grip", pane.0))
                     .h(px(28.))
                     .cursor_grab()
-                    .hover(move |s| s.opacity(0.7))
                     .tooltip(move |_, cx| cx.new(|_| DockTip("Drag the header to move this widget".into())).into()),
             )
             .into_any_element()
@@ -492,7 +491,7 @@ impl Dock {
     /// The caret after a real tab strip that opens the view launcher.
     fn open_view_button(&self, pane: PaneId, menu_open: bool, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let c = &t.colors;
-        let (text, selected, accent, drop_bg) = (c.text, c.selected, c.accent, c.accent_subtle);
+        let (text, selected, accent, drop_bg) = (c.text, c.selected, c.focus, c.accent_subtle);
         let open_tip = SharedString::from(format!("Open view · {}", self.labels.open));
         div().relative().flex_none().mx(px(PICKER_GUTTER)).child(
             div()
@@ -515,9 +514,9 @@ impl Dock {
                 .border_1()
                 .border_color(if menu_open { accent } else { gpui::transparent_black() })
                 .bg(if menu_open { drop_bg } else { gpui::transparent_black() })
-                .text_color(if menu_open { accent } else { c.text_muted })
+                .text_color(if menu_open { text } else { c.text_muted })
                 .cursor_pointer()
-                .focus_visible(move |s| s.border_color(accent).text_color(accent))
+                .focus_visible(move |s| s.border_color(accent).text_color(text))
                 .hover(move |s| s.bg(selected).text_color(text))
                 .active(move |s| s.bg(drop_bg))
                 .child(glyph(ic::CARET_DOWN, 16.))
@@ -543,7 +542,7 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let c = &t.colors;
-        let (selected, accent, text, subtle) = (c.selected, c.accent, c.text, c.accent_subtle);
+        let (selected, accent, text, subtle) = (c.selected, c.focus, c.text, c.accent_subtle);
         let verb = if maximized { "Exit fullscreen" } else { "Fullscreen" };
         let tip = SharedString::from(format!("{verb} · {}", self.labels.fullscreen));
         let handle = focus.clone();
@@ -563,10 +562,10 @@ impl Dock {
                 .size(px(FULLSCREEN_SIZE))
                 .cursor_pointer()
                 .rounded(t.metrics.radius_sm)
-                .text_color(if maximized { accent } else { c.text_faint })
+                .text_color(if maximized { text } else { c.text_faint })
                 .when(maximized, |d| d.bg(subtle))
-                .focus_visible(move |s| s.bg(selected).text_color(accent).border_1().border_color(accent))
-                .hover(move |s| s.bg(selected).text_color(if maximized { accent } else { text }))
+                .focus_visible(move |s| s.bg(selected).text_color(text).border_1().border_color(accent))
+                .hover(move |s| s.bg(selected).text_color(text))
                 .child(
                     glyph(if maximized { ic::CORNERS_IN } else { ic::CORNERS_OUT }, 16.)
                         .debug_selector(move || format!("dock-fullscreen-glyph:{}:{}", pane.0, if maximized { "exit" } else { "enter" })),
@@ -623,7 +622,7 @@ mod tests {
     #[test]
     fn arrows_go_first_then_tools_then_the_grip_then_the_caret_then_fullscreen() {
         let items = everything(120.);
-        // Everything: 18 + 104 + 120 + 44 + 32 + 32 + 10 padding = 360, plus 96 for the title.
+        // Everything: 12 + 104 + 120 + 44 + 32 + 32 + 16 padding = 360, plus 96 for the title.
         assert!(shown(&items, 456., Slot::Button(HeaderButton::MoveLeft)));
         let narrowest_with_arrows = (300..460).find(|w| shown(&items, *w as f32, Slot::Button(HeaderButton::MoveLeft))).unwrap() as f32;
         assert_eq!(narrowest_with_arrows, 456.);
@@ -639,10 +638,10 @@ mod tests {
         assert!(shown(&items, 351., Slot::Grip), "the grip outlasts the tools");
         // Then the grip, then the caret, then fullscreen; the close button and the title never.
         assert!(shown(&items, 232., Slot::Grip) && !shown(&items, 231., Slot::Grip));
-        assert!(shown(&items, 214., Slot::Button(HeaderButton::OpenView)) && !shown(&items, 213., Slot::Button(HeaderButton::OpenView)));
-        // Fullscreen and close alone: 10 + 64 + the title's floor of 56 = 130.
-        assert!(shown(&items, 130., Slot::Button(HeaderButton::Fullscreen)));
-        assert!(!shown(&items, 129., Slot::Button(HeaderButton::Fullscreen)));
+        assert!(shown(&items, 220., Slot::Button(HeaderButton::OpenView)) && !shown(&items, 219., Slot::Button(HeaderButton::OpenView)));
+        // Fullscreen and close alone: 16 + 64 + the title's floor of 56 = 136.
+        assert!(shown(&items, 136., Slot::Button(HeaderButton::Fullscreen)));
+        assert!(!shown(&items, 135., Slot::Button(HeaderButton::Fullscreen)));
         for w in 0..1000 {
             assert!(shown(&items, w as f32, Slot::Button(HeaderButton::Close)), "close at {w}");
             assert!(shown(&items, w as f32, Slot::Title));
@@ -652,7 +651,7 @@ mod tests {
     #[test]
     fn arrows_need_300_px_as_before_and_no_drag() {
         let items = everything(0.);
-        // 18 + 104 + 44 + 32 + 32 + 10 + 96 = 336: below that the budget says no anyway; the narrow rule is
+        // 12 + 104 + 44 + 32 + 32 + 16 + 96 = 336: below that the budget says no anyway; the narrow rule is
         // checked where the budget would allow them.
         let few: Vec<(Slot, f32)> = vec![(Slot::Title, 0.), (Slot::Button(HeaderButton::MoveLeft), ARROW_SLOT), (Slot::Button(HeaderButton::Close), 32.)];
         assert!(shown(&few, 300., Slot::Button(HeaderButton::MoveLeft)));

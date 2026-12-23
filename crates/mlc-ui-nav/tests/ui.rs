@@ -362,7 +362,7 @@ fn palette_jumps(cx: &mut TestAppContext) {
     assert_eq!(sel.as_deref(), Some("#parser-rewrite"));
 
     // Keyboard: cmd-k opens, typing filters, down moves, enter opens, palette closes.
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     cx.run_until_parked();
     assert!(cx.update(|_, cx| is_palette_open(cx)), "cmd-k opens the palette");
     cx.simulate_input("general");
@@ -376,7 +376,7 @@ fn palette_jumps(cx: &mut TestAppContext) {
     assert_eq!(sel.as_deref(), Some("#general"));
 
     // Arrow keys move the selection.
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     cx.run_until_parked();
     let palette = cx.update(|_, cx| mlc_ui_nav::overlay(cx).read(cx).palette().cloned()).unwrap();
     cx.simulate_keystrokes("down down up");
@@ -394,7 +394,7 @@ fn palette_jumps(cx: &mut TestAppContext) {
     cx.update(|_, cx| close_dialog(cx));
 
     // cmd-n opens the spawn dialog too.
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes("secondary-n");
     cx.run_until_parked();
     assert!(matches!(cx.update(|_, cx| active_dialog(cx)), Some(ActiveDialog::Spawn(_))));
 }
