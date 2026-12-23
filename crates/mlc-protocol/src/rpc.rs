@@ -28,6 +28,7 @@ use crate::workflow::{WorkflowId, WorkflowSpec, WorkflowStatus};
 use crate::merge::*;
 use crate::media::MediaTools;
 use crate::skills::{SkillCommandInfo, SkillDetail, SkillEntry};
+use crate::storage::{CleanPlan, CleanReport, CleanWhat, StorageKind, StorageShare, StorageStatus};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -592,6 +593,37 @@ pub enum Request {
     /// `hosted:google-cloud` (and `hosted:google-adk`, which uses its sign-in). Never sent for an agent. Answers
     /// [`Response::ApiEnabled`].
     EnableProviderApi { provider: ProviderId },
+
+    // ── disk space (`crate::storage`; capability `storage.v1`; additive) ──
+    /// How much disk space Malachite uses and what for. Answers at once with what is known ([`Response::Storage`]) and
+    /// looks at what changed in the background; `StorageChanged` says how far it is. With `refresh`, also when the last
+    /// look was a moment ago.
+    Storage {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Who holds it: each agent's and project's share with the largest things, of one kind or of all, in one project or
+    /// in all. From the last look. Answers [`Response::StorageShares`].
+    StorageDetail {
+        #[serde(default)]
+        kind: Option<StorageKind>,
+        #[serde(default)]
+        category: Option<CategoryId>,
+    },
+    /// The list of what would go and how much it frees (nothing goes). `agents` empty: everybody's. Answers
+    /// [`Response::CleanPlan`].
+    PlanCleaning {
+        what: Vec<CleanWhat>,
+        #[serde(default)]
+        agents: Vec<AgentId>,
+    },
+    /// The owner said yes to a list: remove these items of it (`items` empty: all). Each is checked again right before it
+    /// goes. Answers [`Response::Cleaned`].
+    CleanStorage {
+        plan: String,
+        #[serde(default)]
+        items: Vec<u32>,
+    },
 }
 
 fn default_true() -> bool {
@@ -716,6 +748,11 @@ pub enum Response {
     ApiEnabled(crate::keys::ApiEnable),
     /// Answer to `Request::RoomPage`.
     RoomPage(crate::timeline::RoomPage),
+    // ── disk space (additive) ──
+    Storage(StorageStatus),
+    StorageShares(Vec<StorageShare>),
+    CleanPlan(CleanPlan),
+    Cleaned(CleanReport),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -803,6 +840,11 @@ pub enum Event {
     /// clients whose `Hello` lists `live-turn.v1`: before the `MessageCreated` of the message it makes way for, or after
     /// the `MessageFinished` of the turn it moves under.
     MessageCut { id: MessageId, category: CategoryId, room: Room, keep: usize, cut: crate::timeline::Cut },
+
+    // ── disk space (`crate::storage`; additive) ──
+    /// The numbers changed, also while they are being counted. Global. Sent only to clients whose `Hello` lists
+    /// `storage.v1`.
+    StorageChanged(StorageStatus),
 }
 
 impl Event {
@@ -832,7 +874,7 @@ impl Event {
             Event::SkillsChanged { category, .. } => *category,
             Event::DecisionChanged(d) => d.category,
             Event::AuthChanged(_) | Event::ProviderChanged(_) | Event::CatalogChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
-            Event::UsageChanged(_) => return None,
+            Event::UsageChanged(_) | Event::StorageChanged(_) => return None,
             Event::WatchChanged(w) => w.category,
             Event::WatchRemoved { category, .. } | Event::WatchFired { category, .. } => *category,
         })

@@ -37,6 +37,7 @@
 //!   nudges, watches and the coordinator's subscriptions) and [`locks`] (blocked commands and what to do instead).
 //! * Running turns (docs/specs/live-turn.md): [`timeline`] (where messages stand in a room, where a turn was cut by others'
 //!   messages, and the one projection every view draws them with).
+//! * Disk space: [`storage`] (how much of what, the largest things, what may be cleaned).
 //! * Usage (docs/specs/usage.md): [`usage`] (limit windows, tokens and dollars per provider account, spend per agent,
 //!   holds until a limit resets, dollar caps).
 //!
@@ -68,6 +69,7 @@ pub mod rpc;
 pub mod schedule;
 pub mod skills;
 pub mod slash;
+pub mod storage;
 pub mod subzero;
 pub mod timeline;
 pub mod tuning;
@@ -125,6 +127,10 @@ pub use workflow::{
 pub use web::{FetchRequest, FetchedPage, SearchHit, SearchQuery, SearchResults, WebSource};
 pub use mention::{MentionOutcome, MentionedBy, PostResult};
 pub use routing::RouteOutcome;
+pub use storage::{
+    AdviceAction, AutoClean, CleanItem, CleanPlan, CleanReport, CleanWhat, DiskSpace, KeptItem, KindSize, StorageAdvice, StorageCounting, StorageItem, StorageKind,
+    StorageProject, StorageShare, StorageStatus,
+};
 pub use timeline::{Cut, Place, Pos, RoomPage};
 pub use update::{ApplyWhen, ReleaseSummary, UpdateOutcome, UpdatePhase, UpdateSettings, UpdateStatus};
 pub use usage::{

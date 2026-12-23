@@ -40,6 +40,14 @@ toml.workspace = true
 toml_edit.workspace = true
 blake3.workspace = true
 libc.workspace = true
+# Disk space (src/storage): the index between two looks, and what a project ignores.
+rmp-serde.workspace = true
+ignore.workspace = true
+
+# What changed on disk since the last look (FSEvents; both are in the tree through notify).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDate", "CFRunLoop", "CFString", "CFUUID"] }
+objc2-core-services = { version = "0.3", default-features = false, features = ["std", "libc", "FSEvents"] }
 
 [dev-dependencies]
 mlc-release = { workspace = true, features = ["fetch", "sign"] }

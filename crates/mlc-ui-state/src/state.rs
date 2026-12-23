@@ -1214,6 +1214,8 @@ impl StoreState {
                 return followup;
             }
             Event::Lagged { .. } => return Followup::RefetchAll,
+            // Not sent: `UI_WANTS` does not name `storage.v1` before there is a page for it.
+            Event::StorageChanged(_) => {}
             Event::UpdateChanged(status) => {
                 self.update_events = self.update_events.wrapping_add(1);
                 self.set_update(status.clone());

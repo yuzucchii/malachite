@@ -679,6 +679,9 @@ impl MockInner {
             Request::MemoryWrite { .. } | Request::MemorySeedAliases { .. } => {
                 return Err(rpc_err(ErrorCode::Unavailable, "memory is not available in the mock"));
             }
+            Request::Storage { .. } | Request::StorageDetail { .. } | Request::PlanCleaning { .. } | Request::CleanStorage { .. } => {
+                return Err(rpc_err(ErrorCode::Unavailable, "disk space is not available in the mock"));
+            }
 
             // ── auth / models ──
             Request::AuthStatus => Response::AuthStatus(db.auth.clone()),
