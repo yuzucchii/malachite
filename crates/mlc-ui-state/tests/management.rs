@@ -83,7 +83,7 @@ fn store_forks_renames_clears_and_removes(cx: &mut TestAppContext) {
     assert!(run(cx, t).unwrap_err().contains("can't rename"));
 
     // ── model switch ──
-    let t = store.update(cx, |s, cx| s.configure_agent(copy, ProviderId::Xai, "grok-4".into(), Some("high".into()), cx));
+    let t = store.update(cx, |s, cx| s.configure_agent(copy, ProviderId::Xai, "grok-4".into(), Some(Some("high".into())), cx));
     run(cx, t).unwrap();
     store.read_with(cx, |s, _| {
         let spec = &s.agents[&copy].spec;

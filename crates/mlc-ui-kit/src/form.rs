@@ -11,6 +11,7 @@ use mlc_ui_theme::ActiveTheme;
 
 use crate::Tooltip;
 use crate::button::focus_ring;
+use crate::scroll::UniformListScrollExt;
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type MouseDownHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -548,6 +549,8 @@ pub struct SelectOption {
     pub label: SharedString,
     /// Faint secondary text.
     pub detail: Option<SharedString>,
+    /// Listed, greyed out, and never chosen by a person (`detail` says why).
+    pub disabled: bool,
 }
 
 impl SelectOption {
@@ -556,6 +559,7 @@ impl SelectOption {
             value: value.into(),
             label: label.into(),
             detail: None,
+            disabled: false,
         }
     }
     /// Value and label are the same string.
@@ -565,10 +569,17 @@ impl SelectOption {
             value: s.clone(),
             label: s,
             detail: None,
+            disabled: false,
         }
     }
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+    /// Grey the option out: neither the pointer nor the keyboard can choose it, and the arrows pass over it. It can still be
+    /// the selected one ([`Select::set_selected`]).
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 }
@@ -650,14 +661,23 @@ impl Select {
     pub fn selected_value(&self) -> Option<SharedString> {
         self.selected_option().map(|o| o.value.clone())
     }
-    /// Replace options; keeps the selection if the same value still exists.
+    /// Replace options; keeps the selection if the same value still exists. A list that is open stays open: the
+    /// highlighted option and the one at the top of the view keep their places (nobody chooses while options move).
     pub fn set_options(&mut self, options: Vec<SelectOption>, cx: &mut Context<Self>) {
-        let prev = self.selected_value();
+        if self.options == options {
+            return;
+        }
+        let new_place = |old: Option<&SelectOption>| old.and_then(|old| options.iter().position(|o| o.value == old.value));
+        let selected = new_place(self.selected_option());
+        let cursor = new_place(self.options.get(self.cursor)).unwrap_or(self.cursor.min(options.len().saturating_sub(1)));
+        if self.open {
+            crate::scroll::keep_top_row(&self.scroll, self.options.len(), |top| new_place(self.options.get(top)));
+        }
         self.focus_handle = self.focus_handle.clone().tab_stop(!options.is_empty());
+        self.open &= !options.is_empty();
+        self.cursor = cursor;
+        self.selected = selected;
         self.options = options;
-        self.open = false;
-        self.cursor = 0;
-        self.selected = prev.and_then(|v| self.options.iter().position(|o| o.value == v));
         cx.notify();
     }
     /// Programmatic selection (does not emit).
@@ -677,13 +697,16 @@ impl Select {
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
         self.open = !self.open && !self.options.is_empty();
-        self.cursor = self.selected.unwrap_or(0);
+        self.cursor = self.selected.or_else(|| self.free(0..self.options.len())).unwrap_or(0);
         self.prefix.clear();
         if self.open {
             self.scroll.scroll_to_item(self.cursor, gpui::ScrollStrategy::Nearest);
         }
         cx.notify();
     }
+    /// The first of `rows` that can be chosen.
+    fn free(&self, mut rows: impl Iterator<Item = usize>) -> Option<usize> { rows.find(|ix| self.options.get(*ix).is_some_and(|o| !o.disabled)) }
+
     fn keys(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let count = self.options.len();
         if count == 0 || ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform {
@@ -693,12 +716,20 @@ impl Select {
         match key {
             "down" | "up" | "enter" | "space" if !self.open => self.toggle(cx),
             _ if !self.open => return,
-            "down" => self.cursor = (self.cursor + 1) % count,
-            "up" => self.cursor = (self.cursor + count - 1) % count,
-            "pageup" => self.cursor = self.cursor.saturating_sub(8),
-            "pagedown" => self.cursor = (self.cursor + 8).min(count - 1),
-            "home" => self.cursor = 0,
-            "end" => self.cursor = count - 1,
+            "down" | "up" | "pageup" | "pagedown" | "home" | "end" => {
+                let at = self.cursor.min(count - 1);
+                let (page_up, page_down) = (at.saturating_sub(8), (at + 8).min(count - 1));
+                // A page or a jump that ends on a disabled row goes on to the nearest one that can be chosen.
+                let to = match key {
+                    "down" => self.free((1..count).map(|by| (at + by) % count)),
+                    "up" => self.free((1..count).map(|by| (at + count - by) % count)),
+                    "pageup" => self.free((0..=page_up).rev().chain(page_up..at)),
+                    "pagedown" => self.free((page_down..count).chain((at..page_down).rev())),
+                    "home" => self.free(0..count),
+                    _ => self.free((0..count).rev()),
+                };
+                self.cursor = to.unwrap_or(at);
+            }
             "escape" => self.open = false,
             "enter" | "space" => self.choose(self.cursor, cx),
             "tab" => {
@@ -719,7 +750,7 @@ impl Select {
                 if let Some(index) = self
                     .options
                     .iter()
-                    .position(|o| o.label.to_lowercase().starts_with(&self.prefix))
+                    .position(|o| !o.disabled && o.label.to_lowercase().starts_with(&self.prefix))
                 {
                     self.cursor = index;
                 } else {
@@ -734,6 +765,10 @@ impl Select {
     }
 
     fn choose(&mut self, ix: usize, cx: &mut Context<Self>) {
+        // The list stays open: its row says why. (Enter on the selected one is no choice and only closes.)
+        if self.selected != Some(ix) && self.options.get(ix).is_some_and(|o| o.disabled) {
+            return;
+        }
         self.open = false;
         if let Some(opt) = self.options.get(ix) {
             let changed = self.selected != Some(ix);
@@ -773,6 +808,7 @@ impl Render for Select {
         let open = self.open;
         let bounds = self.trigger_bounds.clone();
         let me = cx.entity_id();
+        let trigger_height = if self.field_label.is_some() { (t.metrics.text_base * 1.45).round() + px(20.) } else { px(32.) };
         let trigger = div()
             .id("select-trigger")
             .role(gpui::Role::ComboBox)
@@ -797,11 +833,7 @@ impl Render for Select {
             .items_center()
             .justify_between()
             .gap(px(8.))
-            .h(if self.field_label.is_some() {
-                (t.metrics.text_base * 1.45).round() + px(20.)
-            } else {
-                px(32.)
-            })
+            .h(trigger_height)
             .px(px(11.))
             .when_some(self.width, |d, w| d.w(w))
             .when(self.width.is_none(), |d| d.w_full())
@@ -860,9 +892,9 @@ impl Render for Select {
                                     .h(px(36.))
                                     .px(px(8.))
                                     .rounded(t.metrics.radius_sm + px(2.))
-                                    .cursor_pointer()
-                                    .text_color(c.text)
+                                    .map(|d| if o.disabled { d.cursor_not_allowed().text_color(c.text_faint) } else { d.cursor_pointer().text_color(c.text) })
                                     .role(gpui::Role::ListBoxOption)
+                                    .aria_disabled(o.disabled)
                                     .aria_label(o.label.clone())
                                     .aria_selected(selected)
                                     .aria_position_in_set(ix + 1)
@@ -872,14 +904,14 @@ impl Render for Select {
                                         None => o.label.to_string(),
                                     }))
                                     .when(this.cursor == ix, |d| d.bg(c.accent_subtle).shadow(focus_ring(c.accent)))
-                                    .hover(move |s| s.bg(hover))
+                                    .when(!o.disabled, |d| d.hover(move |s| s.bg(hover)))
                                     .child(
                                         div()
                                             .flex_none()
                                             .w(px(16.))
                                             .font_family(mlc_ui_theme::icons::FONT)
                                             .text_size(px(16.))
-                                            .text_color(c.accent)
+                                            .text_color(if o.disabled { c.text_faint } else { c.accent })
                                             .when(selected, |d| d.child(crate::icons::CHECK)),
                                     )
                                     .child(div().flex_1().min_w_0().truncate().child(o.label.clone()))
@@ -902,21 +934,22 @@ impl Render for Select {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(&self.scroll)
+            .guard_scroll(&self.scroll)
             .h(height)
             .w_full();
+            // The list is placed where this element sits in the frame being drawn (an absolute child, so its
+            // static position is the top-left corner of the trigger), not from the trigger's bounds measured on an
+            // earlier frame: after a window resize or while a page scrolls it is never a frame behind its trigger.
+            // Only the choices of side, height and width still come from the last measurement.
             let anchor = if above { Anchor::BottomLeft } else { Anchor::TopLeft };
-            let pos = if above {
-                rect.origin - gpui::point(px(0.), px(4.))
-            } else {
-                rect.bottom_left() + gpui::point(px(0.), px(4.))
-            };
+            let offset = if above { gpui::point(px(0.), px(-4.)) } else { gpui::point(px(0.), trigger_height + px(4.)) };
+            // Read when the click happens: where the trigger is on screen then.
+            let trigger_now = self.trigger_bounds.clone();
             div().absolute().child(mlc_ui_theme::frost(19, None)).child(
                 deferred(
                     anchored()
-                        .position_mode(gpui::AnchoredPositionMode::Window)
-                        .position(pos)
                         .anchor(anchor)
+                        .offset(offset)
                         .snap_to_window_with_margin(px(8.))
                         .child(
                             div()
@@ -937,7 +970,7 @@ impl Render for Select {
                                 .shadow_lg()
                                 .text_size(t.metrics.text_base)
                                 .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    if rect.contains(&ev.position) {
+                                    if trigger_now.get().is_some_and(|trigger| trigger.contains(&ev.position)) {
                                         return;
                                     }
                                     this.open = false;
@@ -972,7 +1005,7 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn replacing_options_tracks_values_and_resets_the_cursor(cx: &mut App) {
+    fn replacing_options_tracks_values_and_leaves_an_open_list_open(cx: &mut App) {
         let options = || vec![SelectOption::simple("One"), SelectOption::simple("Two")];
         let select = cx.new(|cx| Select::new(options(), cx).selected_index(Some(99)));
         select.update(cx, |s, cx| {
@@ -981,11 +1014,12 @@ mod tests {
             s.toggle(cx);
             assert!(s.open);
             assert_eq!(s.cursor, 1);
-            s.set_options(vec![SelectOption::simple("Two")], cx);
-            assert!(!s.open);
-            assert_eq!(s.selected(), Some(0));
-            assert_eq!(s.cursor, 0);
+            s.set_options(["Zero", "One", "Two"].map(SelectOption::simple).to_vec(), cx);
+            assert_eq!((s.open, s.selected(), s.cursor), (true, Some(2), 2));
+            s.set_options(vec![SelectOption::simple("One")], cx);
+            assert_eq!((s.open, s.selected(), s.cursor), (true, None, 0));
             s.set_options(Vec::new(), cx);
+            assert!(!s.open);
             s.toggle(cx);
             assert!(!s.open);
             assert!(s.selected_value().is_none());
@@ -999,5 +1033,255 @@ mod tests {
         assert_eq!(list_placement(px(60.), px(100.), px(240.), 12), (false, px(120.)));
         assert_eq!(list_placement(px(12.), px(52.), px(64.), 1).1, px(0.));
         assert_eq!(list_placement(px(0.), px(40.), px(900.), 400).1, px(288.));
+    }
+}
+
+/// The open list of a select is a scroll container in an occluding popover over whatever page holds the select: one
+/// wheel event moves the list or the page beside the popover, never both.
+#[cfg(test)]
+mod scroll_tests {
+    use gpui::{AnyElement, App, Entity, ScrollHandle, TestAppContext, VisualTestContext, Window, div, prelude::*, px, size};
+
+    use super::{Select, SelectOption};
+    use crate::ScrollExt;
+    use crate::test_scene::{open, pause, wheel, y};
+
+    /// A 700 px page: 50 px of spacer, a select (y 50..82), a long spacer.
+    fn page(select: &Entity<Select>, handle: &ScrollHandle) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<> {
+        let (select, handle) = (select.clone(), handle.clone());
+        move |_, _| {
+            div()
+                .size(px(700.))
+                .scroll_y("page")
+                .track_scroll(&handle)
+                .child(div().h(px(50.)))
+                .child(div().w(px(300.)).child(select.clone()))
+                .child(div().h(px(900.)))
+                .into_any_element()
+        }
+    }
+
+    fn new_select(cx: &mut TestAppContext, options: usize) -> Entity<Select> {
+        cx.new(|cx| Select::new((0..options).map(|i| SelectOption::simple(format!("Option {i}"))).collect(), cx))
+    }
+
+    /// Opens the select and lets it measure its trigger and place its list.
+    fn open_select(select: &Entity<Select>, cx: &mut VisualTestContext) {
+        cx.simulate_resize(size(px(700.), px(700.)));
+        select.update(cx, |s, cx| s.toggle(cx));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+        }
+        cx.run_until_parked();
+    }
+
+    fn list_y(select: &Entity<Select>, cx: &mut VisualTestContext) -> f32 {
+        select.read_with(cx, |s, _| f32::from(s.scroll.0.borrow().base_handle.offset().y))
+    }
+
+    // The list opens below the trigger (y 82..) and is 8 rows of 36 px: (100, 150) is inside it.
+    const OVER_LIST: (f32, f32) = (100., 150.);
+
+    /// The options of an open list change (a new branch): the one at the top of the view stays there.
+    #[gpui::test]
+    fn an_open_list_keeps_its_place_when_options_come_in_above(cx: &mut TestAppContext) {
+        let (select, pg) = (new_select(cx, 30), ScrollHandle::new());
+        let (_, cx) = open(cx, page(&select, &pg));
+        open_select(&select, cx);
+        cx.simulate_event(wheel(OVER_LIST.0, OVER_LIST.1, -100.));
+        let change = |cx: &mut VisualTestContext, options: Vec<String>| {
+            select.update(cx, |s, cx| s.set_options(options.into_iter().map(SelectOption::simple).collect(), cx));
+            cx.run_until_parked();
+            assert!(select.read_with(cx, |s, _| s.open), "the list stays open");
+        };
+        let old = || (0..30).map(|i| format!("Option {i}"));
+        change(cx, old().collect());
+        assert_eq!(list_y(&select, cx), -100., "the same options are no change");
+        change(cx, ["A", "B"].map(String::from).into_iter().chain(old()).collect());
+        assert_eq!(list_y(&select, cx), -100. - 2. * 36., "two more above");
+        change(cx, old().skip(1).collect());
+        assert_eq!(list_y(&select, cx), -100. + 36., "one less above");
+        change(cx, old().skip(1).take(3).collect());
+        assert_eq!(list_y(&select, cx), 0., "all of them fit");
+    }
+
+    #[gpui::test]
+    fn the_open_list_scrolls_alone_and_the_page_beside_it_scrolls_on_its_own(cx: &mut TestAppContext) {
+        let (select, pg) = (new_select(cx, 30), ScrollHandle::new());
+        let (_, cx) = open(cx, page(&select, &pg));
+        open_select(&select, cx);
+        assert!(select.read_with(cx, |s, _| s.open), "the list is open");
+
+        cx.simulate_event(wheel(OVER_LIST.0, OVER_LIST.1, -50.));
+        assert_eq!((list_y(&select, cx), y(&pg)), (-50., 0.), "the list scrolls and the page does not");
+        cx.simulate_event(wheel(OVER_LIST.0, OVER_LIST.1, -9000.));
+        let end = list_y(&select, cx);
+        assert!(end < -500., "the list is at its end ({end})");
+        pause(cx);
+        cx.simulate_event(wheel(OVER_LIST.0, OVER_LIST.1, -30.));
+        assert_eq!((list_y(&select, cx), y(&pg)), (end, 0.), "the popover occludes the page: nothing behind it scrolls");
+        // Beside the popover (it is 248 px wide and starts at the select's left edge) the page scrolls as usual.
+        pause(cx);
+        cx.simulate_event(wheel(600., 150., -30.));
+        assert_eq!((list_y(&select, cx), y(&pg)), (end, -30.));
+        assert!(select.read_with(cx, |s, _| s.open), "scrolling the page does not close the list");
+    }
+
+    /// Three options, the second and the last of four greyed out.
+    #[gpui::test]
+    fn a_disabled_option_cannot_be_chosen_with_the_pointer_or_the_keyboard(cx: &mut TestAppContext) {
+        let options = ["Low", "Medium", "High", "Pragma"].map(|o| SelectOption::simple(o).disabled(matches!(o, "Medium" | "Pragma")));
+        let select = cx.new(|cx| Select::new(options.to_vec(), cx).field("Effort").selected_index(Some(0)));
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (heard, pg) = (told.clone(), ScrollHandle::new());
+        let _watch = cx.update(|cx| cx.subscribe(&select, move |_, super::SelectEvent::Changed(_, value), _| heard.borrow_mut().push(value.to_string())));
+        let (_, cx) = open(cx, page(&select, &pg));
+        open_select(&select, cx);
+        let state = |cx: &mut VisualTestContext| select.read_with(cx, |s, _| (s.open, s.cursor, s.selected_value().unwrap().to_string()));
+
+        // A click on the row does nothing: the list stays, and the reason with it.
+        crate::test_scene::a11y_on(cx);
+        let click = |cx: &mut VisualTestContext, label: &str| {
+            let (left, top, right, bottom) = crate::test_scene::a11y_rect(cx, Some(gpui::accesskit::Role::ListBoxOption), label).expect("the row is drawn");
+            cx.simulate_click(gpui::point(px((left + right) / 2.), px((top + bottom) / 2.)), gpui::Modifiers::none());
+        };
+        click(cx, "Pragma");
+        assert_eq!(state(cx), (true, 0, "Low".into()));
+
+        // The arrows, the jumps and typing pass over it.
+        cx.update(|window, cx| window.focus(&gpui::Focusable::focus_handle(&select, cx), cx));
+        for (key, cursor) in [("down", 2), ("down", 0), ("up", 2), ("up", 0), ("end", 2), ("home", 0), ("pagedown", 2), ("pageup", 0), ("m", 0), ("p", 0), ("h", 2)] {
+            cx.simulate_keystrokes(key);
+            assert_eq!(state(cx), (true, cursor, "Low".into()), "after `{key}`");
+        }
+        cx.simulate_keystrokes("enter");
+        assert_eq!((state(cx), told.borrow().clone()), ((false, 2, "High".into()), vec!["High".to_string()]));
+
+        // Selected from outside it shows, and the keyboard leaves it for the nearest one that can be chosen.
+        select.update(cx, |s, cx| s.set_selected(Some(3), cx));
+        open_select(&select, cx);
+        assert_eq!(state(cx), (true, 3, "Pragma".into()));
+        cx.simulate_keystrokes("up");
+        assert_eq!(state(cx), (true, 2, "Pragma".into()));
+        assert_eq!(told.borrow().len(), 1);
+        click(cx, "Low");
+        assert_eq!((state(cx).2, told.borrow().len()), ("Low".to_string(), 2), "the others are chosen with a click");
+    }
+
+    #[gpui::test]
+    fn a_short_list_does_not_scroll_and_still_blocks_the_page_behind_it(cx: &mut TestAppContext) {
+        let (select, pg) = (new_select(cx, 3), ScrollHandle::new());
+        let (_, cx) = open(cx, page(&select, &pg));
+        open_select(&select, cx);
+        cx.simulate_event(wheel(OVER_LIST.0, 100., -50.));
+        assert_eq!((list_y(&select, cx), y(&pg)), (0., 0.), "three options fit: the list has nothing to scroll");
+    }
+}
+
+/// The open list sits under (or over) its trigger in the very frame the trigger moves in (a window resize, a page that
+/// scrolls), not one frame later.
+#[cfg(test)]
+mod placement_tests {
+    use gpui::{AnyElement, App, Entity, ScrollHandle, TestAppContext, VisualTestContext, Window, accesskit, div, prelude::*, px, size};
+
+    use super::{Select, SelectOption};
+    use crate::ScrollExt;
+    use crate::test_scene::{a11y_on, a11y_rect, open, wheel};
+
+    /// A select in a 300 px column centred in the window, `above` px from the top: its trigger moves when the window
+    /// is resized.
+    fn centered(select: &Entity<Select>, above: f32) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<> {
+        let select = select.clone();
+        move |_, _| {
+            div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .child(div().w(px(300.)).pt(px(above)).child(div().debug_selector(|| "host".into()).child(select.clone())))
+                .into_any_element()
+        }
+    }
+
+    fn new_select(cx: &mut TestAppContext, options: usize) -> Entity<Select> {
+        cx.new(|cx| Select::new((0..options).map(|i| SelectOption::simple(format!("Option {i}"))).collect(), cx).field("Kind"))
+    }
+
+    /// Opens the select and draws until it has measured its trigger; then switches accessibility on.
+    fn open_and_settle(select: &Entity<Select>, cx: &mut VisualTestContext) {
+        select.update(cx, |s, cx| s.toggle(cx));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+        }
+        cx.run_until_parked();
+        a11y_on(cx);
+    }
+
+    /// The open list's (left, top, right, bottom).
+    fn popup(cx: &mut VisualTestContext) -> (f32, f32, f32, f32) {
+        a11y_rect(cx, Some(accesskit::Role::ListBox), "Kind").expect("the list is drawn")
+    }
+
+    fn host(cx: &mut VisualTestContext) -> (f32, f32, f32, f32) {
+        let b = cx.debug_bounds("host").expect("the select is drawn");
+        (f32::from(b.left()), f32::from(b.top()), f32::from(b.right()), f32::from(b.bottom()))
+    }
+
+    #[gpui::test]
+    fn the_list_follows_its_trigger_in_the_frame_the_window_is_resized(cx: &mut TestAppContext) {
+        let select = new_select(cx, 5);
+        let (_, cx) = open(cx, centered(&select, 60.));
+        cx.simulate_resize(size(px(900.), px(700.)));
+        open_and_settle(&select, cx);
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!((shown.0, shown.1), (at.0, at.3 + 4.), "at rest the list is 4 px under the trigger");
+
+        // The window gets narrower: the trigger moves 100 px to the left. Look at the first frame drawn after that.
+        cx.simulate_resize(size(px(700.), px(700.)));
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!(at.0, 200., "the trigger moved");
+        assert_eq!((shown.0, shown.1), (200., at.3 + 4.), "the list moved with it, in the same frame");
+    }
+
+    #[gpui::test]
+    fn a_list_that_opens_upwards_sits_on_top_of_its_trigger_and_follows_it(cx: &mut TestAppContext) {
+        // Near the bottom of a 400 px window there is no room below: the list opens upwards.
+        let select = new_select(cx, 8);
+        let (_, cx) = open(cx, centered(&select, 320.));
+        cx.simulate_resize(size(px(900.), px(400.)));
+        open_and_settle(&select, cx);
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!((shown.0, shown.3), (at.0, at.1 - 4.), "the list ends 4 px above the trigger");
+        assert!(shown.1 >= 0., "and it fits in the window");
+
+        cx.simulate_resize(size(px(700.), px(400.)));
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!((shown.0, shown.3), (at.0, at.1 - 4.), "the list moved with its trigger in the same frame");
+    }
+
+    #[gpui::test]
+    fn the_list_follows_its_trigger_in_the_frame_the_page_scrolls(cx: &mut TestAppContext) {
+        let (select, page) = (new_select(cx, 5), ScrollHandle::new());
+        let (sel, pg) = (select.clone(), page.clone());
+        let (_, cx) = open(cx, move |_, _| {
+            div()
+                .size(px(700.))
+                .scroll_y("page")
+                .track_scroll(&pg)
+                .child(div().h(px(100.)))
+                .child(div().w(px(300.)).child(div().debug_selector(|| "host".into()).child(sel.clone())))
+                .child(div().h(px(1500.)))
+                .into_any_element()
+        });
+        cx.simulate_resize(size(px(700.), px(700.)));
+        open_and_settle(&select, cx);
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!((shown.0, shown.1), (at.0, at.3 + 4.));
+        // The pointer is beside the list (it is 300 wide at the left edge of the page).
+        cx.simulate_event(wheel(600., 300., -40.));
+        let (now, shown) = (host(cx), popup(cx));
+        assert_eq!(now.1, at.1 - 40., "the page scrolled and the trigger with it");
+        assert_eq!((shown.0, shown.1), (now.0, now.3 + 4.), "the list moved with it, in the same frame");
     }
 }

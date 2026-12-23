@@ -10,12 +10,13 @@ use std::cell::OnceCell;
 
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, Focusable, FontWeight, IntoElement,
-    ListAlignment, ListOffset, ListState, MouseButton, Render, SharedString, StyledText, Subscription, Task, Window, div,
-    list, prelude::*, px,
+    ListAlignment, ListOffset, ListState, MouseButton, Render, SharedString, Subscription, Task, Window, div, list,
+    prelude::*, px,
 };
 use mlc_protocol::*;
+use mlc_ui_kit::scroll::{AtStart, Edits};
 use mlc_ui_kit::{
-    Button, ButtonSize, DiffLineKind, IconButton, InputEvent, Select, SelectEvent, SelectOption, Spinner, SyntaxSpan, TextInput,
+    Button, ButtonSize, DiffLineKind, IconButton, InputEvent, ListScrollExt as _, ScrollExt, Select, SelectEvent, SelectOption, Spinner, SyntaxSpan, TextInput,
     Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, Surface, show_menu};
@@ -24,11 +25,19 @@ use mlc_ui_workspace::{KindTraits, Widget};
 use serde_json::{Value, json};
 
 use crate::inspector::*;
+use crate::merge;
 use crate::model::{self, DiffRow};
 use crate::symbols::file_location;
 mod body;
 mod changes;
 mod history;
+mod select;
+#[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
+mod scroll_tests;
+#[cfg(test)]
+mod select_tests;
 
 /// Number of changesets fetched per log request.
 pub const LOG_LIMIT: u32 = 100;
@@ -41,6 +50,8 @@ const ALL_BRANCHES: &str = "";
 /// words only: no recovery command, nothing about storage (docs/VCS_GC_PLAN.md §0).
 pub const UNAVAILABLE_TEXT: &str = "This change is no longer available.";
 const LOG_ROW_HEIGHT: f32 = 64.;
+/// Debug selector of the line with the command that merges the shown branch.
+pub const MERGE_SELECTOR: &str = "diff-merge";
 /// Debug selector prefix of the commit rows: `"{COMMIT_SELECTOR}-{row}"` (tests only).
 pub const COMMIT_SELECTOR: &str = "diff-commit";
 
@@ -103,6 +114,7 @@ pub struct DiffWidget {
     search: Entity<TextInput>,
     matching: Vec<usize>,
     history_open: bool,
+    /// The pane of the frame being drawn is low (see [`frame`]).
     compact: bool,
     changes_only: bool,
     log_list: ListState,
@@ -156,7 +168,7 @@ impl DiffWidget {
         let subs = vec![
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Changed) {
-                    this.filter_log(cx);
+                    this.filter_log(Vec::new(), cx);
                     if !this.search.read(cx).is_empty() {
                         this.history_open = true;
                     }
@@ -372,8 +384,9 @@ impl DiffWidget {
                 match res {
                     Ok(log) => {
                         this.error = None;
+                        let shown = this.matching.iter().map(|&ix| this.log[ix].id).collect();
                         this.log = log;
-                        this.filter_log(cx);
+                        this.filter_log(shown, cx);
                     }
                     Err(e) => this.error = Some(e),
                 }
@@ -385,7 +398,11 @@ impl DiffWidget {
     /// Apply the history search to the log. Keeps the selected changeset
     /// while it matches (loading its diff if a restored selection has none
     /// yet), else selects the first match.
-    fn filter_log(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// `shown`: the commits the list has, when it is only read again: then what is in view stays in view. A search, or the
+    /// first commits of a project or branch, start at the top or at the selected commit.
+    fn filter_log(&mut self, shown: Vec<ChangesetId>, cx: &mut Context<Self>) {
+        let fresh = shown.is_empty();
         let query = self.search.read(cx).text().trim().to_lowercase();
         let terms = query.split_whitespace().collect::<Vec<_>>();
         let store = self.store.read(cx);
@@ -395,10 +412,17 @@ impl DiffWidget {
             .enumerate()
             .filter_map(|(ix, cs)| (terms.is_empty() || commit_matches(cs, &store.author_name(cs.author), &terms)).then_some(ix))
             .collect();
-        self.log_list.reset_with_uniform_height(self.matching.len(), px(LOG_ROW_HEIGHT));
         let keep = self.matching.iter().position(|&ix| Some(self.log[ix].id) == self.selected);
+        if fresh {
+            self.log_list.reset_with_uniform_height(self.matching.len(), px(LOG_ROW_HEIGHT));
+            if let Some(ix) = keep {
+                self.log_list.scroll_to_reveal_item(ix);
+            }
+        } else {
+            let now: Vec<_> = self.matching.iter().map(|&ix| self.log[ix].id).collect();
+            Edits::between(&shown, &now, |id| *id).apply(&self.log_list, AtStart::ShowNew);
+        }
         if let Some(ix) = keep {
-            self.log_list.scroll_to_reveal_item(ix);
             if self.rows.is_empty() && !self.loading_diff && !self.unavailable {
                 self.select(self.log[self.matching[ix]].id, cx);
             }

@@ -1,20 +1,33 @@
 //! Monospace code / tool-output block on `code_bg`, with optional header,
 //! copy button, syntax highlighting, diff coloring and line numbers.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
+    ops::Range,
+    sync::Arc,
+};
 
-use gpui::{AnyElement, App, ElementId, FontWeight, Hsla, Pixels, SharedString, StyledText, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ElementId, FontWeight, Hsla, Pixels, SharedString, Window, div, prelude::*, px};
 use mlc_ui_theme::ActiveTheme;
 
 use crate::{
     copy_button::CopyButton,
     highlight::{self, SyntaxSpan, SyntaxToken},
     icons,
+    scroll::ScrollExt,
+    select::{Piece, SelectText, auto_area, ground, scroller, solid},
     tooltip::Tooltip,
 };
 
 /// Debug selector of a code block's copy button (`VisualTestContext::debug_bounds`).
 pub const CODE_COPY_SELECTOR: &str = "code-block-copy";
+
+/// Debug selectors of a code block's scroll viewport and of the content inside it (`VisualTestContext::debug_bounds`).
+/// The content's top (or left) minus the viewport's is how far the block is scrolled, which is how a test tells that a
+/// wheel event moved the block. With several blocks in one window these name the one drawn last.
+pub const CODE_VIEWPORT_SELECTOR: &str = "code-block-viewport";
+/// See [`CODE_VIEWPORT_SELECTOR`].
+pub const CODE_CONTENT_SELECTOR: &str = "code-block-content";
 
 /// Per-line kind for diff coloring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +127,7 @@ pub struct CodeBlock {
     max_height: Option<Pixels>,
     text_color: Option<Hsla>,
     syntax: Syntax,
+    written: Option<SharedString>,
     copy_text: Option<SharedString>,
     header_end: Option<AnyElement>,
 }
@@ -141,6 +155,7 @@ impl CodeBlock {
             max_height: None,
             text_color: None,
             syntax: Syntax::None,
+            written: None,
             copy_text: None,
             header_end: None,
         }
@@ -159,7 +174,12 @@ impl CodeBlock {
         self.syntax = Syntax::Spans(spans);
         self
     }
-    /// What the copy button (and the right-click menu) copies (default: the code as given).
+    /// The code as it was written, when the tabs of the one given are expanded already: what is copied.
+    pub fn written(mut self, code: impl Into<SharedString>) -> Self {
+        self.written = Some(code.into());
+        self
+    }
+    /// What the copy button (and the right-click menu) copies (default: the code as written).
     pub fn copy_text(mut self, text: impl Into<SharedString>) -> Self {
         self.copy_text = Some(text.into());
         self
@@ -224,7 +244,8 @@ struct Row {
     bg: Option<Hsla>,
     fg: Hsla,
     marker: &'static str,
-    text: SharedString,
+    /// As written; an empty line and a tab are drawn as spaces.
+    line: String,
     hl: Vec<(Range<usize>, SyntaxToken)>,
 }
 
@@ -235,7 +256,8 @@ impl RenderOnce for CodeBlock {
         let code_text = self.text_color.unwrap_or(c.code_text);
         // Tabs are expanded once; spans always index this text.
         let code: SharedString = if self.code.contains('\t') { self.code.replace('\t', "    ").into() } else { self.code.clone() };
-        let code_for_copy = self.copy_text.clone().unwrap_or_else(|| self.code.clone());
+        let written = self.written.clone().unwrap_or_else(|| self.code.clone());
+        let code_for_copy = self.copy_text.clone().unwrap_or_else(|| written.clone());
         // The menu copies what the copy button copies.
         let menu = mlc_ui_theme::Control::Code(code_for_copy.clone(), self.diff);
         let show_header = self.header && (self.lang.is_some() || self.copy || self.diff || self.header_end.is_some());
@@ -250,12 +272,12 @@ impl RenderOnce for CodeBlock {
             }
         }
         .filter(|s| !s.is_empty());
-        let styled = |text: SharedString, hl: Vec<(Range<usize>, SyntaxToken)>| -> AnyElement {
-            if hl.is_empty() {
-                text.into_any_element()
-            } else {
-                StyledText::new(text).with_highlights(hl.into_iter().map(|(r, tok)| (r, highlight::token_style(tok, t)))).into_any_element()
-            }
+        let block = BuildHasherDefault::<DefaultHasher>::default().hash_one(&self.id).max(1);
+        let selectable = |piece: Piece, hl: Vec<(Range<usize>, SyntaxToken)>| {
+            SelectText::new(piece.block(block)).styled(|text| match hl.is_empty() {
+                true => text,
+                false => text.with_highlights(hl.into_iter().map(|(r, tok)| (r, highlight::token_style(tok, t)))),
+            })
         };
         let mut added = 0usize;
         let mut removed = 0usize;
@@ -286,19 +308,18 @@ impl RenderOnce for CodeBlock {
                             DiffLineKind::Meta => (None, c.text_muted),
                             DiffLineKind::Context => (None, code_text),
                         };
-                        let text: SharedString = if source.is_empty() { " ".into() } else { source.replace('\t', "    ").into() };
-                        Row { bg, fg, marker, text, hl: Vec::new() }
+                        Row { bg, fg, marker, line: source.to_owned(), hl: Vec::new() }
                     })
                     .collect()
             } else {
                 highlighted_lines(&code, spans.as_deref())
-                    .map(|(line, hl)| {
-                        let text: SharedString = if line.is_empty() { " ".into() } else { line.to_owned().into() };
-                        Row { bg: None, fg: code_text, marker: "", text, hl }
-                    })
+                    .zip(written.lines())
+                    .map(|((_, hl), line)| Row { bg: None, fg: code_text, marker: "", line: line.to_owned(), hl })
                     .collect()
             };
-            let lines = rows.into_iter().enumerate().map(|(ix, Row { bg, fg, marker, text, hl })| {
+            let lines = rows.into_iter().enumerate().map(|(ix, Row { bg, fg, marker, line, hl })| {
+                let drawn = if line.is_empty() { " ".to_owned() } else { line.replace('\t', "    ") };
+                let piece = Piece::code(drawn).source(line).gap(if ix == 0 { "\n\n" } else { "\n" });
                 div()
                     .flex()
                     .flex_none()
@@ -342,7 +363,7 @@ impl RenderOnce for CodeBlock {
                             })
                             .when(self.wrap, |d| d.flex_1().min_w_0())
                             .when(!self.wrap, |d| d.flex_none().whitespace_nowrap())
-                            .child(styled(text, hl)),
+                            .child(selectable(piece, hl)),
                     )
             });
             div().flex().flex_col().py(px(8.)).children(lines).into_any_element()
@@ -353,15 +374,10 @@ impl RenderOnce for CodeBlock {
                 .when(!self.embedded || !show_header, |d| d.py(px(8.)))
                 .text_color(code_text)
                 .when(!self.wrap, |d| d.whitespace_nowrap())
-                .child(match spans {
-                    Some(spans) => {
-                        let styles = spans
-                            .iter()
-                            .filter(|(r, _)| r.end <= code.len() && code.is_char_boundary(r.start) && code.is_char_boundary(r.end))
-                            .map(|(r, tok)| (r.clone(), highlight::token_style(*tok, t)));
-                        StyledText::new(code.clone()).with_highlights(styles).into_any_element()
-                    }
-                    None => code.into_any_element(),
+                .child({
+                    let fits = |r: &Range<usize>| r.end <= code.len() && code.is_char_boundary(r.start) && code.is_char_boundary(r.end);
+                    let hl = spans.iter().flat_map(|spans| spans.iter()).filter(|(r, _)| fits(r)).cloned().collect();
+                    selectable(Piece::code(code.clone()).source(written).gap("\n\n"), hl)
                 })
                 .into_any_element()
         };
@@ -379,7 +395,9 @@ impl RenderOnce for CodeBlock {
         let id = self.id.clone();
         let scroll_id = ElementId::NamedChild(Arc::new(id.clone()), "scroll".into());
         let copy_id = ElementId::NamedChild(Arc::new(id.clone()), "copy".into());
-        div()
+        let along = ElementId::NamedChild(Arc::new(id.clone()), "along".into());
+        let select = ElementId::NamedChild(Arc::new(id.clone()), "select".into());
+        let surface = div()
             .id(id)
             .on_mouse_down(gpui::MouseButton::Right, move |ev, w, cx| mlc_ui_theme::control_menu(menu.clone(), ev.position, w, cx))
             .flex()
@@ -394,7 +412,7 @@ impl RenderOnce for CodeBlock {
             .text_size(t.metrics.text_sm)
             .line_height(t.metrics.text_sm + px(8.))
             .when(show_header, |d| {
-                d.child(
+                d.child(solid(
                     div()
                         .flex()
                         .items_center()
@@ -443,17 +461,29 @@ impl RenderOnce for CodeBlock {
                         .when(self.copy, |d| {
                             d.child(CopyButton::new(copy_id, code_for_copy).tooltip(copy_tooltip).debug_name(CODE_COPY_SELECTOR))
                         }),
-                )
+                ))
             })
-            .child(
+            .child(scroller(
+                along,
+                // The body scrolls sideways with `.nowrap()` and vertically with `.max_height(..)`. It is arbitrated
+                // (docs/specs/scroll.md): a block inside a page, a transcript or a card moves alone and passes the
+                // wheel on at its end; a one-axis block only moves for input along its axis, so a vertical wheel
+                // over a nowrap block without a height cap scrolls the page.
                 div()
-                    .id(scroll_id)
                     .w_full()
                     .min_w_0()
-                    .when(!self.wrap, |d| d.flex().overflow_x_scroll())
-                    .when_some(self.max_height, |d, h| d.max_h(h).overflow_y_scroll())
-                    .child(div().when(!self.wrap, |d| d.flex_none().min_w(gpui::relative(1.))).child(body)),
-            )
+                    .when(!self.wrap, |d| d.flex())
+                    .when_some(self.max_height, |d, h| d.max_h(h))
+                    .debug_selector(|| CODE_VIEWPORT_SELECTOR.into())
+                    .scroll_axes(scroll_id, !self.wrap, self.max_height.is_some())
+                    .child(
+                        div()
+                            .when(!self.wrap, |d| d.flex_none().min_w(gpui::relative(1.)))
+                            .debug_selector(|| CODE_CONTENT_SELECTOR.into())
+                            .child(ground(body)),
+                    ),
+            ));
+        auto_area(select, surface)
     }
 }
 
@@ -557,5 +587,157 @@ mod tests {
         // Spans that do not fit the text never cut a char.
         let foreign: Vec<SyntaxSpan> = vec![(1..2, Keyword)];
         assert!(highlighted_lines("é", Some(&foreign)).all(|(_, hl)| hl.is_empty()));
+    }
+}
+
+/// A code block is a scroll container inside whatever shows it (a page, the chat transcript, a card): one wheel event
+/// moves the block or the container behind it, never both (docs/specs/scroll.md).
+#[cfg(test)]
+mod scroll_tests {
+    use gpui::{AnyElement, App, ListAlignment, ListState, ScrollHandle, TestAppContext, Window, div, list, prelude::*, px};
+
+    use super::{CODE_CONTENT_SELECTOR, CODE_VIEWPORT_SELECTOR, CodeBlock};
+    use crate::test_scene::{open, pause, redraw, scrolled, swipe, wheel, y};
+    use crate::{ListScrollExt, ScrollExt};
+
+    /// `lines` short lines. In line-number mode every line is a row of fixed height, whatever the font.
+    fn code(lines: usize) -> String {
+        (0..lines).map(|i| format!("let line_{i} = {i};")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// A 100 px tall (capped) block of 40 numbered lines.
+    fn capped() -> CodeBlock {
+        CodeBlock::new("blk", code(40)).header(false).line_numbers(true).max_height(px(100.))
+    }
+
+    /// A nowrap block with a line far wider than any test window.
+    fn wide() -> CodeBlock {
+        CodeBlock::new("blk", format!("let wide = [{}];", "1234567890, ".repeat(60))).header(false).nowrap()
+    }
+
+    /// A 400 px page with a 50 px spacer, the block at y 50.., and a long spacer after it. The block is under (50, 100).
+    fn page(handle: &ScrollHandle, block: fn() -> CodeBlock) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<> {
+        let handle = handle.clone();
+        move |_, _| {
+            div()
+                .size(px(400.))
+                .scroll_y("page")
+                .track_scroll(&handle)
+                .child(div().h(px(50.)))
+                .child(block())
+                .child(div().h(px(800.)))
+                .into_any_element()
+        }
+    }
+
+    const OVER_BLOCK: (f32, f32) = (50., 100.);
+
+    fn block_y(cx: &mut gpui::VisualTestContext) -> f32 {
+        scrolled(cx, CODE_VIEWPORT_SELECTOR, CODE_CONTENT_SELECTOR).1
+    }
+
+    fn block_x(cx: &mut gpui::VisualTestContext) -> f32 {
+        scrolled(cx, CODE_VIEWPORT_SELECTOR, CODE_CONTENT_SELECTOR).0
+    }
+
+    /// How far the capped block can scroll: its content minus its viewport.
+    fn block_range(cx: &mut gpui::VisualTestContext) -> f32 {
+        let (v, c) = (cx.debug_bounds(CODE_VIEWPORT_SELECTOR).unwrap(), cx.debug_bounds(CODE_CONTENT_SELECTOR).unwrap());
+        f32::from(c.size.height - v.size.height)
+    }
+
+    #[gpui::test]
+    fn a_capped_block_in_a_page_moves_alone_and_hands_the_wheel_over_at_its_end(cx: &mut TestAppContext) {
+        let pg = ScrollHandle::new();
+        let (_, cx) = open(cx, page(&pg, capped));
+        assert_eq!((block_y(cx), y(&pg)), (0., 0.));
+        let range = block_range(cx);
+        assert!(range > 300., "the content is much taller than its 100 px cap ({range})");
+
+        cx.simulate_event(wheel(OVER_BLOCK.0, OVER_BLOCK.1, -30.));
+        assert_eq!((block_y(cx), y(&pg)), (-30., 0.), "the block takes the wheel and the page stays");
+        cx.simulate_event(wheel(OVER_BLOCK.0, OVER_BLOCK.1, -30.));
+        assert_eq!((block_y(cx), y(&pg)), (-60., 0.));
+
+        // To the end of the block in one go: still its own movement.
+        cx.simulate_event(wheel(OVER_BLOCK.0, OVER_BLOCK.1, -5000.));
+        assert_eq!((block_y(cx), y(&pg)), (-range, 0.));
+        // The rest of the gesture is the block's too: it is held at its end (momentum must not leak into the page).
+        cx.simulate_event(wheel(OVER_BLOCK.0, OVER_BLOCK.1, -30.));
+        assert_eq!((block_y(cx), y(&pg)), (-range, 0.), "the end of the block swallows the rest of the gesture");
+        // A new flick at the end of the block goes to the page.
+        pause(cx);
+        cx.simulate_event(wheel(OVER_BLOCK.0, OVER_BLOCK.1, -30.));
+        assert_eq!((block_y(cx), y(&pg)), (-range, -30.), "at its end the block passes the wheel to the page");
+    }
+
+    #[gpui::test]
+    fn a_capped_block_at_its_start_hands_an_upward_wheel_to_the_page(cx: &mut TestAppContext) {
+        let pg = ScrollHandle::new();
+        let (scene, cx) = open(cx, page(&pg, capped));
+        pg.set_offset(gpui::point(px(0.), px(-100.)));
+        redraw(cx, &scene);
+        // The page is scrolled by 100, so the block now covers y -50..52: aim at its visible part.
+        cx.simulate_event(wheel(50., 20., 30.));
+        assert_eq!((block_y(cx), y(&pg)), (0., -70.), "the block is at its start: the page scrolls up");
+    }
+
+    #[gpui::test]
+    fn a_block_without_a_cap_does_not_scroll_and_the_page_gets_the_wheel(cx: &mut TestAppContext) {
+        let pg = ScrollHandle::new();
+        let (_, cx) = open(cx, page(&pg, || CodeBlock::new("blk", code(3)).header(false).line_numbers(true)));
+        cx.simulate_event(wheel(OVER_BLOCK.0, 60., -30.));
+        assert_eq!(y(&pg), -30.);
+    }
+
+    #[gpui::test]
+    fn a_nowrap_block_lets_a_vertical_wheel_through_and_pans_for_a_sideways_swipe(cx: &mut TestAppContext) {
+        let pg = ScrollHandle::new();
+        let (_, cx) = open(cx, page(&pg, wide));
+        assert!(
+            cx.debug_bounds(CODE_CONTENT_SELECTOR).unwrap().size.width > cx.debug_bounds(CODE_VIEWPORT_SELECTOR).unwrap().size.width,
+            "the line is wider than the block"
+        );
+        // The block has an x-only scroller and no height cap: a vertical wheel over it is the page's.
+        cx.simulate_event(wheel(OVER_BLOCK.0, 60., -30.));
+        assert_eq!((block_x(cx), y(&pg)), (0., -30.), "a vertical wheel scrolls the page, not the code");
+        pause(cx);
+        // The page moved by 30: the one-line block (y 50..87 before) is under y 40 now.
+        cx.simulate_event(swipe(OVER_BLOCK.0, 40., -40.));
+        assert_eq!((block_x(cx), y(&pg)), (-40., -30.), "a sideways swipe pans the code and not the page");
+    }
+
+    /// The transcript is a bottom-aligned `gpui::list` whose rows hold code blocks: the same nesting as the chat's
+    /// tool output and permission cards.
+    #[gpui::test]
+    fn a_capped_block_in_a_transcript_list_moves_alone_and_the_list_gets_the_wheel_at_its_end(cx: &mut TestAppContext) {
+        let state = ListState::new(12, ListAlignment::Top, px(200.));
+        let st = state.clone();
+        let (_, cx) = open(cx, move |_, _| {
+            let rows = st.clone();
+            div()
+                .size(px(400.))
+                .child(
+                    list(st.clone(), move |ix, _, _| match ix {
+                        1 => div().w_full().child(capped()).into_any_element(),
+                        _ => div().w_full().h(px(100.)).into_any_element(),
+                    })
+                    .guard_scroll(&rows, "transcript")
+                    .size_full(),
+                )
+                .into_any_element()
+        });
+        // Row 0 is 100 px high: the block is the second row, at y 100..202.
+        assert_eq!(f32::from(state.scroll_px_offset_for_scrollbar().y), 0.);
+        let list_y = |s: &ListState| f32::from(s.scroll_px_offset_for_scrollbar().y);
+        cx.simulate_event(wheel(50., 150., -30.));
+        assert_eq!((block_y(cx), list_y(&state)), (-30., 0.), "the block moves and the transcript does not");
+        let range = block_range(cx);
+        cx.simulate_event(wheel(50., 150., -5000.));
+        assert_eq!((block_y(cx), list_y(&state)), (-range, 0.));
+        pause(cx);
+        cx.simulate_event(wheel(50., 150., -30.));
+        assert_eq!(block_y(cx), -range, "the block stays at its end");
+        assert_ne!(list_y(&state), 0., "and the transcript scrolls");
     }
 }

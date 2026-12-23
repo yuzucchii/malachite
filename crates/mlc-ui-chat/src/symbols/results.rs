@@ -47,7 +47,7 @@ impl SymbolSearchWidget {
                 self.visible.len(),
                 cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|ix| this.render_hit(ix, cx)).collect::<Vec<_>>()),
             )
-            .track_scroll(&self.list)
+            .guard_scroll(&self.list)
             .with_decoration(mlc_ui_kit::ListScrollbar::new(cx.entity_id(), &self.list))
             .flex_1()
             .min_h_0()
@@ -55,6 +55,6 @@ impl SymbolSearchWidget {
             .into_any_element()
         };
 
-        column().flex_1().id("sym-body").when(self.visible.is_empty(), |d| d.overflow_y_scroll()).child(body).into_any_element()
+        column().debug_selector(|| "sym-body".into()).flex_1().scroll_axes("sym-body", false, self.visible.is_empty()).child(body).into_any_element()
     }
 }

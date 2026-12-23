@@ -267,6 +267,7 @@ mod tests {
             created_ms: 1,
             parts,
             status: MessageStatus::Complete,
+            place: Default::default(),
         }
     }
 

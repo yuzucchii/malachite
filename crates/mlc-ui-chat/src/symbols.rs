@@ -8,13 +8,13 @@ use std::{cell::OnceCell, time::Duration};
 
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    IntoElement, MouseButton, Render, ScrollStrategy, SharedString, StyledText, Subscription, Task, UniformListScrollHandle, Window,
+    IntoElement, MouseButton, Render, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
     div, prelude::*, px, uniform_list,
 };
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Button, ButtonSize, HighlightedLabel, IconButton, InputEvent, Select, SelectEvent, SelectOption, Spinner, TextInput, Tooltip,
-    fuzzy_match, icons,
+    Button, ButtonSize, HighlightedLabel, IconButton, InputEvent, ScrollExt, Select, SelectEvent, SelectOption, Spinner, TextInput, Tooltip,
+    UniformListScrollExt, fuzzy_match, icons,
 };
 use mlc_ui_state::{AppStore, Surface, show_menu};
 use mlc_ui_theme::{ActiveTheme, keys};
@@ -25,6 +25,10 @@ use crate::inspector::*;
 use crate::model;
 mod detail;
 mod results;
+#[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
+mod scroll_tests;
 mod toolbar;
 
 /// Bound the response, independently of the number of visible rows.
@@ -168,6 +172,7 @@ pub struct SymbolSearchWidget {
     list: UniformListScrollHandle,
     /// Position within the filtered list.
     selected: Option<usize>,
+    /// The pane of the frame being drawn is low (see [`frame`]).
     compact: bool,
     filters_open: bool,
     details_open: bool,
@@ -448,28 +453,30 @@ fn preserve_selection(previous: Option<usize>, visible: &[usize]) -> Option<usiz
     previous.and_then(|id| visible.iter().position(|i| *i == id)).or_else(|| (!visible.is_empty()).then_some(0))
 }
 
-impl Render for SymbolSearchWidget {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl SymbolSearchWidget {
+    /// The search in the density of this frame (`self.compact`): in a low pane the definition takes the place of the list.
+    fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let details = self.selected.is_some() && self.details_open;
         let has_list = !self.compact || !details;
-        frame(
-            self.compact,
-            |this, v| {
-                this.compact = v;
+        column()
+            .size_full()
+            .id("symbols-inspector")
+            .capture_key_down(cx.listener(Self::keys))
+            .child(self.toolbar(window, cx).debug_selector(|| "sym-toolbar".into()))
+            .when(has_list, |d| d.child(self.results_body(cx)))
+            .when(details, |d| d.children(self.render_selection(cx)))
+    }
+}
+
+impl Render for SymbolSearchWidget {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        frame(&self.panel, cx, |this, compact, window, cx| {
+            // A definition that is open in a pane that gets low would hide the list.
+            if std::mem::replace(&mut this.compact, compact) != compact {
                 this.details_open = false;
-            },
-            &self.panel,
-            cx,
-        )
-        .child(
-            column()
-                .size_full()
-                .id("symbols-inspector")
-                .capture_key_down(cx.listener(Self::keys))
-                .child(self.toolbar(window, cx))
-                .when(has_list, |d| d.child(self.results_body(cx)))
-                .when(details, |d| d.children(self.render_selection(cx))),
-        )
+            }
+            this.page(window, cx)
+        })
     }
 }
 

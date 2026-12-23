@@ -23,6 +23,14 @@ pub(crate) struct Subs {
     usage: bool,
     /// The client's `Hello` lists `watch.v1`: it is sent `Event::WatchChanged` / `WatchRemoved` / `WatchFired`.
     watch: bool,
+    /// The client's `Hello` lists `live-turn.v1`: it is sent `Event::MessageCut`.
+    live_turn: bool,
+    /// The client's `Hello` lists `pragma.v1`: it is sent `Event::WorkflowChanged` (docs/specs/pragma.md §4.6).
+    pragma: bool,
+    /// The client's `Hello` lists `storage.v1`: it is sent `Event::StorageChanged`.
+    storage: bool,
+    /// The client's `Hello` lists `setting-changed.v1`: it is sent `Event::SettingChanged`.
+    settings: bool,
 }
 
 impl Subs {
@@ -51,6 +59,18 @@ impl Subs {
             return false;
         }
         if matches!(ev, Event::WatchChanged(_) | Event::WatchRemoved { .. } | Event::WatchFired { .. }) && !self.watch {
+            return false;
+        }
+        if matches!(ev, Event::MessageCut { .. }) && !self.live_turn {
+            return false;
+        }
+        if matches!(ev, Event::WorkflowChanged(_)) && !self.pragma {
+            return false;
+        }
+        if matches!(ev, Event::StorageChanged(_)) && !self.storage {
+            return false;
+        }
+        if matches!(ev, Event::SettingChanged { .. }) && !self.settings {
             return false;
         }
         match ev.category() {
@@ -156,6 +176,10 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
                 crate::hello::note_client(client, build.as_ref());
                 subs.lock().usage = speaks_usage(build.as_ref());
                 subs.lock().watch = speaks(build.as_ref(), mlc_protocol::build::caps::WATCH_V1);
+                subs.lock().live_turn = speaks(build.as_ref(), mlc_protocol::build::caps::LIVE_TURN_V1);
+                subs.lock().storage = speaks(build.as_ref(), mlc_protocol::build::caps::STORAGE_V1);
+                subs.lock().settings = speaks(build.as_ref(), mlc_protocol::build::caps::SETTING_CHANGED_V1);
+                subs.lock().pragma = speaks(build.as_ref(), mlc_protocol::build::caps::PRAGMA_V1);
                 hello = true;
                 Some(Ok(Response::Hello {
                     protocol_version: PROTOCOL_VERSION,
@@ -315,6 +339,26 @@ mod tests {
     }
 
     #[test]
+    fn storage_changed_goes_only_to_clients_that_speak_storage_v1() {
+        let ev = Event::StorageChanged(Default::default());
+        let mut s = Subs::default();
+        s.subscribe(None);
+        assert!(!s.wants(&ev) && s.wants(&Event::Lagged { skipped: 1 }));
+        s.storage = true;
+        assert!(s.wants(&ev));
+    }
+
+    #[test]
+    fn a_changed_setting_goes_only_to_clients_that_know_the_event() {
+        let ev = Event::SettingChanged { key: "agents.spawn.enabled".into() };
+        let mut s = Subs::default();
+        s.subscribe(None);
+        assert!(!s.wants(&ev));
+        s.settings = true;
+        assert!(s.wants(&ev));
+    }
+
+    #[test]
     fn usage_changed_goes_only_to_clients_that_speak_usage_v1() {
         let report = Event::UsageChanged(mlc_protocol::usage::UsageReport {
             provider: ProviderId::ClaudeCode,
@@ -339,6 +383,21 @@ mod tests {
         b.wants.clear();
         b.caps.push(mlc_protocol::build::caps::USAGE_V1.into());
         assert!(speaks_usage(Some(&b)));
+    }
+
+    #[test]
+    fn workflow_changed_goes_only_to_clients_that_speak_pragma_v1() {
+        let category = CategoryId::new();
+        let ev = Event::WorkflowChanged(WorkflowStatus::from_spec("wf_1".into(), category, None, &WorkflowSpec::default(), 1));
+        let mut s = Subs::default();
+        s.subscribe(Some(category));
+        assert!(!s.wants(&ev) && s.wants(&Event::CategoryDeleted { id: category }));
+        s.pragma = true;
+        assert!(s.wants(&ev));
+        // Of its own projects only, like every event.
+        s.unsubscribe(Some(category));
+        s.subscribe(Some(CategoryId::new()));
+        assert!(!s.wants(&ev));
     }
 
     use std::pin::Pin;

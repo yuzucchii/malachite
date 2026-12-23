@@ -18,6 +18,9 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// Name of the permission-prompt tool (Claude Code sees `mcp__malachite__authorize`).
 pub const AUTHORIZE_TOOL: &str = "authorize";
+/// Claude Code defers MCP tools behind its tool search when there are many. These two are what an agent on Pragma is
+/// taught to use and what it is asked to answer with, so they are always in its context.
+const ALWAYS_LOADED: &[&str] = &["run_workflow", "steer_workflow"];
 
 /// Answer to a permission prompt.
 #[derive(Clone, Debug, PartialEq)]
@@ -195,10 +198,7 @@ async fn handle_message(handler: Arc<dyn ToolHandler>, msg: Value) -> Option<Val
             };
             tools.retain(|t| t.name != AUTHORIZE_TOOL);
             tools.push(authorize_tool_def());
-            let tools: Vec<Value> = tools
-                .into_iter()
-                .map(|t| json!({ "name": t.name, "description": t.description, "inputSchema": normalize_schema(t.input_schema) }))
-                .collect();
+            let tools: Vec<Value> = tools.into_iter().map(listed).collect();
             ok_response(id, json!({ "tools": tools }))
         }
         "tools/call" => {
@@ -212,6 +212,16 @@ async fn handle_message(handler: Arc<dyn ToolHandler>, msg: Value) -> Option<Val
         "prompts/list" => ok_response(id, json!({ "prompts": [] })),
         other => error_response(id, -32601, &format!("method not found: {other}")),
     })
+}
+
+/// A tool as `tools/list` shows it.
+fn listed(t: ToolDef) -> Value {
+    let always = ALWAYS_LOADED.contains(&t.name.as_str());
+    let mut v = json!({ "name": t.name, "description": t.description, "inputSchema": normalize_schema(t.input_schema) });
+    if always {
+        v["_meta"] = json!({ "anthropic/alwaysLoad": true });
+    }
+    v
 }
 
 /// MCP requires `inputSchema` to be an object schema.

@@ -172,6 +172,21 @@ ALTER TABLE channels ADD COLUMN icon TEXT;
 ALTER TABLE channels ADD COLUMN icon_color TEXT;
 "#;
 
+// ── cuts (docs/specs/live-turn.md) ──
+// Where running turns were interrupted (`Message::place`): one row per turn that was cut, `reach` = the `seq` its newest
+// segment stands behind. A side table made on open and NOT a schema version: a build without it opens the same file,
+// ignores the table (its rows go with their messages) and shows each turn where it began, so an update can be undone.
+const SIDE_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS message_cuts (
+    seq      INTEGER PRIMARY KEY NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+    channel  TEXT NOT NULL,
+    thread   TEXT,
+    reach    INTEGER NOT NULL,
+    cuts     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS message_cuts_by_room ON message_cuts(channel, thread, reach, seq);
+"#;
+
 /// Ordered list of migrations; `MIGRATIONS[i]` upgrades version `i` → `i + 1`.
 pub(crate) const MIGRATIONS: &[&str] = &[V1, V2_MEMORY, V3_AGENT_ACTIVITY, V4_CHANNEL_ICONS];
 
@@ -192,6 +207,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
             return Err(StoreError::SchemaTooNew { found: v, supported: SCHEMA_VERSION });
         }
         if v == SCHEMA_VERSION {
+            tx.execute_batch(SIDE_TABLES)?;
             tx.commit()?;
             return Ok(());
         }

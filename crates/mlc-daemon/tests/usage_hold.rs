@@ -627,3 +627,149 @@ async fn an_external_agents_refused_message_is_handed_over_again_at_the_resume()
     drop(c);
     d.shutdown().await;
 }
+
+// ───────────────────────────────── a limit that is reset early ─────────────────────────────────
+
+/// A subscription whose weekly window is used up until `open`. It answers as the `claude` CLI does: the windows, then
+/// the end of the turn (an error while the limit stands).
+#[derive(Clone, Default)]
+struct Sub {
+    open: Arc<std::sync::atomic::AtomicBool>,
+    sent: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+}
+
+impl Sub {
+    /// The requests that were sent only to look, with their model.
+    fn looks(&self) -> Vec<String> { self.sent.lock().iter().filter(|(_, t)| t.contains("single word ok")).map(|(m, _)| m.clone()).collect() }
+}
+
+struct SubSession(Sub, String);
+
+fn window(id: &str, status: usage::LimitStatus, pct: f32, resets: u64) -> usage::UsageWindow {
+    usage::UsageWindow { used_pct: Some(pct), resets_at_ms: Some(resets), ..usage::UsageWindow::new(id, status) }
+}
+
+fn windows(list: Vec<usage::UsageWindow>) -> UsageMeter { UsageMeter::Windows { windows: list } }
+
+#[async_trait::async_trait]
+impl AgentSession for SubSession {
+    async fn send(&self, text: String) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> {
+        self.0.sent.lock().push((self.1.clone(), text.clone()));
+        let open = self.0.open.load(std::sync::atomic::Ordering::SeqCst);
+        let sat = now_ms() + 96 * HOUR;
+        let evs = if open {
+            vec![
+                AgentEvent::Meter(windows(vec![window("seven_day", usage::LimitStatus::Allowed, 0.0, sat)])),
+                AgentEvent::TextDelta { text: format!("echo: {text}") },
+                AgentEvent::TurnDone { error: None },
+            ]
+        } else {
+            vec![
+                AgentEvent::Meter(windows(vec![window("seven_day", usage::LimitStatus::Rejected, 100.0, sat)])),
+                AgentEvent::TurnDone { error: Some("limit reached".into()) },
+            ]
+        };
+        Ok(futures::stream::iter(evs.into_iter().map(Ok)).boxed())
+    }
+    async fn interrupt(&self) -> LlmResult<()> { Ok(()) }
+    async fn shutdown(&self) -> LlmResult<()> { Ok(()) }
+}
+
+#[async_trait::async_trait]
+impl AgentBackend for Sub {
+    fn provider(&self) -> ProviderId { ProviderId::ClaudeCode }
+    async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(vec![]) }
+    async fn start(&self, cfg: AgentSessionConfig) -> LlmResult<Box<dyn AgentSession>> { Ok(Box::new(SubSession(self.clone(), cfg.model))) }
+}
+
+const EARLY: &str = "It was reset early: the wait was until ";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reading_with_room_in_the_awaited_window_ends_every_wait_on_the_account() {
+    let env = TestEnv::new();
+    let sub = Sub::default();
+    sub.open.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (d, c) = env.start_with(vec![Backend::Agent(Arc::new(sub.clone()))]).await;
+    let cat = env.category(&c).await;
+    let alice = spawn_on(&c, cat, "Alice", ProviderId::ClaudeCode).await;
+    let bob = spawn_on(&c, cat, "Bob", ProviderId::ClaudeCode).await;
+    let sat = testing::now(&d) + 96 * HOUR;
+    testing::limit_reached(&d, alice.id, Some(sat), Some("weekly"), HoldReason::LimitReached).await;
+    // A 5-hour limit met by a turn that was still running does not rename what is waited for.
+    testing::limit_reached(&d, bob.id, Some(testing::now(&d) + HOUR), Some("5-hour"), HoldReason::LimitReached).await;
+    let hold = hold_of(&c, bob.id).await.unwrap();
+    assert_eq!((hold.window.as_deref(), hold.until_ms), (Some("weekly"), Some(sat)));
+    send(&c, bob.room, "hello bob").await;
+
+    use usage::LimitStatus::{Allowed, Rejected, Warning};
+    let five = |s, p| window("five_hour", s, p, testing::now(&d) + 5 * HOUR);
+    // Room in the other window; a figure from just before the limit; the weekly window still used up.
+    for list in [vec![five(Allowed, 0.0)], vec![window("seven_day", Warning, 99.0, sat)], vec![five(Allowed, 0.0), window("seven_day", Rejected, 100.0, sat)]] {
+        testing::record_meter(&d, alice.id, windows(list)).await;
+    }
+    settle().await;
+    assert!(hold_of(&c, alice.id).await.is_some() && hold_of(&c, bob.id).await.is_some(), "nobody was freed by a reading that does not say so");
+
+    // The week was given back while the 5-hour window is used up: that one is waited for.
+    testing::record_meter(&d, alice.id, windows(vec![five(Rejected, 100.0), window("seven_day", Allowed, 0.0, sat)])).await;
+    let hold = hold_of(&c, bob.id).await.unwrap();
+    assert_eq!((hold.window.as_deref(), hold.until_ms.is_some_and(|t| t < sat), hold.queued.len()), (Some("5-hour"), true, 1), "{hold:?}");
+    // And that one too.
+    testing::record_meter(&d, alice.id, windows(vec![five(Allowed, 0.0), window("seven_day", Allowed, 0.0, sat)])).await;
+    let start = Instant::now();
+    wait_released(&c, alice.id).await;
+    wait_released(&c, bob.id).await;
+    assert!(start.elapsed() >= Duration::from_millis(usage::RESUME_STAGGER_MS - 200), "one after the other");
+    let msgs = wait_room(&c, bob.room, "Bob's answer", |m| replies(m, bob.id).iter().any(|t| t.contains("hello bob"))).await;
+    assert!(notices(&msgs).iter().any(|t| t.starts_with(usage::RESUMED_NOTICE) && t.contains(EARLY)), "{:?}", notices(&msgs));
+    let msgs = history(&c, alice.room).await;
+    assert!(notices(&msgs).iter().any(|t| t.contains(EARLY)), "{:?}", notices(&msgs));
+    assert!(sub.looks().is_empty(), "nobody had to ask");
+    drop(c);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_account_that_waits_is_asked_now_and_then_and_goes_on_when_it_is_served() {
+    let env = TestEnv::new();
+    let sub = Sub::default();
+    let backend = || vec![Backend::Agent(Arc::new(sub.clone()))];
+    let (d, c) = env.start_with(backend()).await;
+    let cat = env.category(&c).await;
+    let alice = spawn_on(&c, cat, "Alice", ProviderId::ClaudeCode).await;
+    testing::limit_reached(&d, alice.id, Some(testing::now(&d) + 96 * HOUR), Some("weekly"), HoldReason::LimitReached).await;
+    testing::tick(&d).await;
+    settle().await;
+    assert!(sub.looks().is_empty(), "not right after the limit");
+    testing::advance_clock(&d, (16 * MIN) as i64);
+    for _ in 0..3 {
+        testing::tick(&d).await;
+        settle().await;
+    }
+    assert_eq!(sub.looks(), ["haiku"], "asked once, with the smallest model");
+    assert!(hold_of(&c, alice.id).await.is_some(), "still refused");
+    // The owner's refresh right after it asks nothing; a while later it does.
+    let refresh = || c.call(Request::RefreshUsage { provider: Some(ProviderId::ClaudeCode) });
+    refresh().await.unwrap();
+    settle().await;
+    assert_eq!(sub.looks().len(), 1);
+    testing::advance_clock(&d, (3 * MIN) as i64);
+    refresh().await.unwrap();
+    settle().await;
+    assert_eq!(sub.looks().len(), 2);
+    assert!(hold_of(&c, alice.id).await.is_some(), "still refused");
+
+    // The limit is reset; nobody else uses the account.
+    sub.open.store(true, std::sync::atomic::Ordering::SeqCst);
+    testing::advance_clock(&d, (16 * MIN) as i64);
+    wait_released(&c, alice.id).await;
+    assert_eq!(sub.looks().len(), 3);
+    let msgs = wait_room(&c, alice.room, "the answer", |m| !replies(m, alice.id).is_empty()).await;
+    assert!(notices(&msgs).iter().any(|t| t.contains(EARLY)), "{:?}", notices(&msgs));
+    testing::advance_clock(&d, (2 * HOUR) as i64);
+    testing::tick(&d).await;
+    settle().await;
+    assert_eq!(sub.looks().len(), 3, "nobody waits, nobody asks");
+    drop(c);
+    d.shutdown().await;
+}

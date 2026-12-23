@@ -1,0 +1,43 @@
+name = "java"
+title = "Java"
+covers = ["Kotlin", "Groovy", "Android", "Maven", "Gradle"]
+checked = "documentation"
+sources = [
+  "https://maven.apache.org/guides/introduction/introduction-to-the-standard-directory-layout.html",
+  "https://maven.apache.org/guides/mini/guide-configuring-maven.html",
+  "https://docs.gradle.org/current/userguide/directory_layout.html",
+  "https://kotlinlang.org/docs/gradle-compilation-and-caches.html",
+]
+note = "Gradle clears its own shared cache of what was not used for a while. Maven never does, and has no command for it."
+project = ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+
+[[folder]]
+path = "target"
+is = "build"
+beside = ["pom.xml"]
+results = ["*.jar", "*.war", "*.ear"]
+again = "mvn package builds it again"
+only = ["classes", "test-classes", "generated-*", "maven-*", "surefire*", "failsafe*", "antrun", "site", "apidocs", "javadoc*", "jacoco*", "quarkus*", "native*", "*.jar", "*.war", "*.ear", "*.original"]
+
+[[folder]]
+path = "build"
+is = "build"
+beside = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+results = ["libs/**", "distributions/**", "install/**", "outputs/**"]
+again = "gradle build makes it again"
+
+[[folder]]
+path = ".gradle"
+is = "cache"
+beside = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+again = "Gradle makes it again"
+
+[[cache]]
+name = "Gradle's packages, builds and versions"
+places = ["~/.gradle"]
+env = "GRADLE_USER_HOME"
+agents = "gradle"
+
+[[cache]]
+name = "Maven's packages"
+places = ["~/.m2/repository"]

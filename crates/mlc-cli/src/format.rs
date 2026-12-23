@@ -2,11 +2,20 @@
 //! `String` so it can be unit tested; nothing here prints.
 
 use crate::style::*;
+use mlc_protocol::plural;
+use mlc_protocol::timeline::Segment;
 use mlc_protocol::*;
 use std::collections::HashMap;
+use unicode_width::UnicodeWidthStr;
 
 /// Indentation used for message bodies.
 pub const INDENT: &str = "  ";
+
+/// `provider model` of an agent for listings, with `· Pragma` when it is on Pragma (it starts swarms of agents).
+pub fn agent_model(spec: &AgentSpec) -> String {
+    let pragma = if is_pragma(spec.reasoning_effort.as_deref()) { " · Pragma" } else { "" };
+    format!("{} {}{pragma}", spec.provider, spec.model)
+}
 
 // ───────────────────────────── names ─────────────────────────────
 
@@ -28,6 +37,8 @@ impl Names {
     pub fn insert(&mut self, a: &AgentInfo) {
         self.agents.insert(a.id, a.spec.name.clone());
     }
+
+    pub fn knows(&self, id: AgentId) -> bool { self.agents.contains_key(&id) }
 
     /// Plain (uncoloured) name of an agent.
     pub fn agent(&self, id: AgentId) -> String {
@@ -74,6 +85,27 @@ pub fn truncate(s: &str, max: usize) -> String {
     out.push('…');
     out
 }
+
+/// A line of a file or a message as a terminal can show it: tabs as spaces, and characters that would steer the terminal or hide
+/// what stands there as something to see.
+pub fn printable(line: &str) -> String {
+    let mut out = String::new();
+    for c in line.trim_end_matches('\n').trim_end_matches('\r').chars() {
+        match c {
+            '\t' => {
+                let n = 4 - out.width() % 4;
+                out.push_str(&" ".repeat(n));
+            }
+            '\0'..='\x1f' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?')),
+            '\x7f'..='\u{9f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The first line of a change's message, at most `max` characters of it. Agents write these.
+pub fn headline(message: &str, max: usize) -> String { truncate(&printable(message.lines().next().unwrap_or("").trim()), max) }
 
 /// Collapse whitespace/newlines into one line.
 pub fn one_line(s: &str) -> String {
@@ -203,6 +235,16 @@ pub fn scope_name(s: PermissionScope) -> &'static str {
     }
 }
 
+/// How long an answer holds, for people.
+pub fn scope_words(s: PermissionScope) -> &'static str {
+    match s {
+        PermissionScope::Once => "once",
+        PermissionScope::Agent => "always, for this agent",
+        PermissionScope::Category => "always, in this project",
+        PermissionScope::Global => "always, in every project",
+    }
+}
+
 pub fn parse_scope(s: &str) -> Result<PermissionScope, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "once" | "o" => Ok(PermissionScope::Once),
@@ -295,6 +337,7 @@ pub fn subject_summary(s: &PermissionSubject) -> String {
         }
         PermissionSubject::WriteOutside { path } => format!("write {}", tilde(path)),
         PermissionSubject::Network { host } => format!("connect to {host}"),
+        PermissionSubject::Tool { name, input } if tool_name(name) == "merge_branch" => format!("merge {}", tool_input_summary(name, input)),
         PermissionSubject::Tool { name, input } => {
             let s = tool_input_summary(name, input);
             if s.is_empty() {
@@ -310,7 +353,7 @@ pub fn resolution_text(r: &PermissionResolution) -> String {
     match r {
         PermissionResolution::Pending => yellow("pending"),
         PermissionResolution::Allowed { scope } => {
-            green(&format!("allowed ({})", scope_name(*scope)))
+            green(&format!("allowed ({})", scope_words(*scope)))
         }
         PermissionResolution::Denied { reason: Some(r) } => red(&format!("denied: {r}")),
         PermissionResolution::Denied { reason: None } => red("denied"),
@@ -331,8 +374,16 @@ pub fn decision(d: &PolicyDecision) -> String {
     }
 }
 
-pub fn auth_line(a: &AuthStatus) -> String {
-    let p = format!("{:<12}", a.provider.to_string());
+pub fn auth_line(a: &AuthStatus) -> String { auth_row(a, 0) }
+
+/// The sign-in state of every provider, in columns.
+pub fn auth_lines(all: &[AuthStatus]) -> Vec<String> {
+    let width = all.iter().map(|a| a.provider.to_string().chars().count()).max().unwrap_or(0);
+    all.iter().map(|a| auth_row(a, width)).collect()
+}
+
+fn auth_row(a: &AuthStatus, width: usize) -> String {
+    let p = format!("{:<width$}", a.provider.to_string());
     let st = match &a.state {
         AuthState::SignedOut => dim("signed out"),
         AuthState::SignedIn {
@@ -371,8 +422,19 @@ fn until(ms: Millis, now: Millis) -> String {
 // ───────────────────────────── tools & parts ─────────────────────────────
 
 /// One-line summary of a tool's input (the interesting argument).
-pub fn tool_input_summary(_name: &str, input: &serde_json::Value) -> String {
-    const KEYS: [&str; 11] = [
+/// A Malachite tool under its own name, however the agent calls it.
+fn tool_name(name: &str) -> &str { name.strip_prefix("mcp__malachite__").unwrap_or(name) }
+
+pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
+    if tool_name(name) == "run_code"
+        && let Some(t) = ["title", "file", "code"].iter().find_map(|k| input.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    {
+        return tool_input_summary("", &serde_json::json!({ "text": t }));
+    }
+    if tool_name(name) == "merge_branch" {
+        return truncate(&mlc_protocol::merge::merge_branch_line(input), 100);
+    }
+    const KEYS: [&str; 12] = [
         "command",
         "path",
         "file_path",
@@ -380,6 +442,7 @@ pub fn tool_input_summary(_name: &str, input: &serde_json::Value) -> String {
         "query",
         "focus",
         "message",
+        "summary",
         "url",
         "text",
         "channel",
@@ -406,9 +469,11 @@ pub fn tool_input_summary(_name: &str, input: &serde_json::Value) -> String {
     truncate(&one_line(&s), 100)
 }
 
-/// One-line summary of a tool result.
+/// One-line summary of a tool result. Of a command: what it printed; that it ended well, or where its error output
+/// begins, is no line of its own.
 pub fn tool_result_summary(output: &str, is_error: bool) -> String {
-    let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
+    let frame = |l: &str| matches!(l, "--- stderr ---" | "[exit code 0]") || l.starts_with("[script: ");
+    let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty() && !frame(l)).collect();
     if lines.is_empty() {
         return if is_error {
             "error".into()
@@ -416,9 +481,9 @@ pub fn tool_result_summary(output: &str, is_error: bool) -> String {
             "ok".into()
         };
     }
-    let first = truncate(lines[0].trim(), 90);
+    let first = truncate(lines[0], 90);
     let more = if lines.len() > 1 {
-        format!(" (+{} lines)", lines.len() - 1)
+        format!(" (+{})", plural(lines.len() - 1, "line"))
     } else {
         String::new()
     };
@@ -490,10 +555,11 @@ pub fn part_lines(part: &Part, verbose: bool) -> Vec<String> {
             magenta("●"),
             magenta(&changeset.short()),
             truncate(&one_line(summary), 80),
-            dim(&format!("({files_changed} files)"))
+            dim(&format!("({})", plural(*files_changed as usize, "file")))
         )],
         // TODO(D2, docs/specs/skills.md): richer lines for plan, form and grant cards.
         Part::Decision { title, .. } => vec![format!("{} {}", yellow("?"), truncate(&one_line(title), 100))],
+        Part::FilesSent { sent } => vec![dim(&format!("{} ({})", sent.line(), sent.target().display()))],
         Part::Permission { request } => vec![format!(
             "{} permission to {} · {}",
             yellow("?"),
@@ -563,6 +629,21 @@ pub fn message_block(m: &Message, names: &Names, verbose: bool) -> String {
     }
     out
 }
+
+/// One segment of a room (`mlc_protocol::timeline::project`): a message, or the stretch of a turn that stands here.
+pub fn segment_block(msgs: &[Message], seg: &Segment, names: &Names, verbose: bool) -> String {
+    let block = message_block(&seg.excerpt(msgs), names, verbose);
+    if !seg.continued() {
+        return block;
+    }
+    match block.split_once('\n') {
+        Some((header, rest)) => format!("{header}{}\n{rest}", dim(CONTINUED)),
+        None => block,
+    }
+}
+
+/// Follows the name in the header of a turn that goes on below other messages.
+pub const CONTINUED: &str = " (continued)";
 
 fn push_indented(out: &mut String, line: &str) {
     if line.is_empty() {
@@ -651,6 +732,7 @@ mod tests {
             created_ms: now_ms(),
             parts,
             status,
+            place: Default::default(),
         }
     }
 
@@ -666,6 +748,13 @@ mod tests {
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(2048), "2.0 KiB");
         assert_eq!(one_line("a\n  b\tc"), "a b c");
+    }
+
+    #[test]
+    fn files_one_agent_sent_another_are_one_line() {
+        let sent = SentFiles { from: AgentId::new(), from_name: "rigger".into(), to: AgentId::new(), to_name: "painter".into(), dir: "/in/from-rigger-1".into(), files: 2, bytes: 9, names: vec!["a".into(), "b".into()], attachments: vec![] };
+        let lines = part_lines(&Part::FilesSent { sent }, false);
+        assert!(matches!(&lines[..], [one] if one.contains("rigger sent 2 files to painter (/in/from-rigger-1)")), "{lines:?}");
     }
 
     #[test]
@@ -732,6 +821,14 @@ mod tests {
             "line1 (+2 lines)"
         );
         assert_eq!(tool_result_summary("boom", true), "error: boom");
+        // A command: what it printed.
+        assert_eq!(tool_result_summary("2000\n[exit code 0]", false), "2000");
+        assert_eq!(tool_result_summary("[exit code 0]", false), "ok");
+        assert_eq!(tool_result_summary("0 0\n1 40\n[exit code 0]\n[script: .scratch/code/a.py]", false), "0 0 (+1 line)");
+        assert_eq!(tool_result_summary("--- stderr ---\nterraform: command not found\n[exit code 127]", true), "error: terraform: command not found (+1 line)");
+        assert_eq!(tool_input_summary("finish_task", &json!({"summary": "Done: it runs."})), "Done: it runs.");
+        let card = PermissionSubject::Tool { name: "merge_branch".into(), input: json!({"branch": "agent/ann", "into": "main"}) };
+        assert_eq!(subject_summary(&card), "merge agent/ann into main");
     }
 
     #[test]
@@ -778,7 +875,7 @@ mod tests {
         assert_eq!(lines[2], "  Hello");
         assert_eq!(lines[3], "  world");
         assert_eq!(lines[4], "  ⚙ bash ls");
-        assert_eq!(lines[5], "    ↳ a (+1 lines)");
+        assert_eq!(lines[5], "    ↳ a (+1 line)");
         assert_eq!(lines[6], "  ● abababababab fix it (2 files)");
         assert_eq!(lines[7], "  ✗ this turn failed: rate limited");
         assert_eq!(lines.len(), 8);

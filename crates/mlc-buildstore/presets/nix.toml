@@ -1,0 +1,14 @@
+name = "nix"
+title = "Nix"
+checked = "documentation"
+sources = [
+  "https://nix.dev/manual/nix/latest/command-ref/nix-collect-garbage",
+  "https://nix.dev/manual/nix/latest/command-ref/nix-build",
+]
+note = "A build is in the store; the project only has a link to it (result)."
+project = ["flake.nix", "default.nix", "shell.nix"]
+
+[[cache]]
+name = "the store"
+places = ["/nix/store"]
+clean = "nix-collect-garbage"

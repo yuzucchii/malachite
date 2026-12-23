@@ -98,7 +98,7 @@ fn join_message(parts: &[String]) -> Result<String> {
 }
 
 /// The project whose root contains `cwd` (the deepest, when projects nest).
-fn project_of(cats: &[Category], cwd: &Path) -> Option<Category> {
+pub(crate) fn project_of(cats: &[Category], cwd: &Path) -> Option<Category> {
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     cats.iter()
         .filter(|k| {
@@ -189,16 +189,16 @@ fn relative_to(root: &Path, cwd: Option<&Path>, p: &str) -> Result<Option<String
 
 // ───────────────────────────── words ─────────────────────────────
 
-fn files(n: u32) -> String {
-    if n == 1 {
-        "1 file".to_string()
-    } else {
-        format!("{n} files")
-    }
+fn files(n: u32) -> String { mlc_protocol::plural(n as usize, "file") }
+
+/// The command that undoes `change` on `branch` of `project`.
+pub(crate) fn undo_command(project: &str, branch: &str, change: &ChangesetId) -> String {
+    let branch = if branch == "main" { String::new() } else { format!(" {}", word(branch)) };
+    format!("mlc vcs undo {}{branch} --change {}", word(project), change.short())
 }
 
 /// A project name as one shell word, for the next step a message suggests.
-fn word(name: &str) -> String {
+pub(crate) fn word(name: &str) -> String {
     if !name.is_empty()
         && name
             .chars()
@@ -273,7 +273,7 @@ fn print_status(cat: &Category, s: &FolderChanges) {
     if s.earlier_missing {
         match &s.waiting_merge {
             Some(_) => outln(&yellow(&format!(
-                "Your last commit is waiting for a decision before it reaches {}: see mlc vcs conflicts {project}",
+                "Your last commit is waiting for a decision before it reaches {}: see mlc merge --project {project}",
                 s.branch
             ))),
             None => outln(&yellow(&format!(
@@ -312,7 +312,7 @@ fn print_commit(cat: &Category, r: &PersonCommit) {
         for f in &r.waiting {
             outln(&format!("  {} {f}", paint("1;31", "C")));
         }
-        outln(&dim(&format!("decide with: mlc vcs conflicts {project}")));
+        outln(&dim(&format!("settle it with: mlc merge {} --project {project}", r.merge.as_deref().unwrap_or_default())));
         return;
     }
     match &r.landed {
@@ -322,7 +322,7 @@ fn print_commit(cat: &Category, r: &PersonCommit) {
                 files(r.added + r.modified + r.deleted),
                 bold(&r.branch),
                 yellow(&cs.id.short()),
-                truncate(cs.message.lines().next().unwrap_or(""), 72)
+                headline(&cs.message, 72)
             ));
             outln(&dim(&what));
         }

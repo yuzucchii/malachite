@@ -1,5 +1,5 @@
 //! The settings dialog: Usage, Providers & subscriptions, Layout &
-//! appearance (with the font licenses) and Updates & About (`updates.rs`,
+//! appearance (with the font licenses), Storage (`settings/storage.rs`) and Updates & About (`updates.rs`,
 //! cmd-4: versions, signed releases, the update controls).
 //!
 //! Entry points (wired from `app.rs` / `chrome.rs` / `titlebar.rs`):
@@ -37,13 +37,16 @@
 mod capabilities_settings;
 #[path = "permissions_settings.rs"]
 mod permissions_settings;
+#[path = "pragma_settings.rs"]
+mod pragma_settings;
+mod storage;
 mod usage;
 
 use std::time::{Duration, Instant};
 
 use gpui::{prelude::*, *};
 use mlc_protocol::{AuthState, AuthStatus, ProviderId, Request};
-use mlc_ui_kit::{InputEvent, TextInput, Tooltip, icons as ic};
+use mlc_ui_kit::{InputEvent, ScrollExt as _, TextInput, Tooltip, icons as ic};
 use mlc_ui_nav::provider_label;
 use mlc_ui_state::{AppStore, Surface};
 use mlc_ui_theme::{ActiveTheme as _, Colors, keys};
@@ -71,10 +74,12 @@ pub enum Page {
     /// Blocked commands with what agents do instead, approvals ahead of time, the approval timeout
     /// (`permissions_settings.rs`).
     Permissions,
+    /// What Malachite uses on the disk, recommendations and cleaning (`settings/storage.rs`).
+    Storage,
 }
 
 /// The tabs in order: (page, name, icon, selector slug `settings-tab:<slug>`).
-const PAGES: [(Page, &str, &str, &str); 8] = [
+const PAGES: [(Page, &str, &str, &str); 9] = [
     (Page::Usage, "Usage", ic::USAGE, "usage"),
     (Page::Providers, "Providers & subscriptions", ic::PLUG, "providers"),
     (Page::Keys, "API keys & search", ic::KEY, "keys"),
@@ -83,6 +88,7 @@ const PAGES: [(Page, &str, &str, &str); 8] = [
     (Page::Updates, "Updates & About", ic::DOWNLOAD, "updates"),
     (Page::Agents, "Agents & context", ic::COMPACT, "agents"),
     (Page::Permissions, "Permissions", ic::SHIELD, "permissions"),
+    (Page::Storage, "Storage", ic::DISK, "storage"),
 ];
 
 impl Page {
@@ -95,12 +101,12 @@ impl Page {
 }
 
 /// The widest the dialog gets.
-const DIALOG_MAX_WIDTH: f32 = 1440.;
+const DIALOG_MAX_WIDTH: f32 = 1540.;
 /// From this dialog width (plus [`NAMED_PER_ZOOM`] per zoom step) every tab shows its name; below it the tabs you
-/// are not on show only their icon (the name is in the tooltip). The eight names with their icons, the gaps, the
-/// "Local preview" note and the two buttons need about 1,410 px at the default text size and about 55 px more per
+/// are not on show only their icon (the name is in the tooltip). The nine names with their icons, the gaps, the
+/// "Local preview" note and the two buttons need about 1,510 px at the default text size and about 55 px more per
 /// step; `tests/capabilities_settings.rs` measures the header with the embedded fonts.
-const NAMED_FROM: f32 = 1420.;
+const NAMED_FROM: f32 = 1520.;
 const NAMED_PER_ZOOM: f32 = 60.;
 
 /// The digit of a page's shortcut (`secondary-<digit>`), as the key handler maps it: the pages keep the order of
@@ -115,6 +121,7 @@ fn page_shortcut(page: Page) -> u8 {
         Page::Agents => 6,
         Page::Models => 7,
         Page::Permissions => 8,
+        Page::Storage => 9,
     }
 }
 
@@ -164,10 +171,14 @@ pub(super) struct Settings {
     pub(super) updates: updates::PageState,
     /// What only the Agents & context page needs (`agents_settings.rs`).
     pub(super) agents: super::agents_settings::PageState,
+    /// The Pragma section of that page, made when the page first opens (`pragma_settings.rs`).
+    pragma: Option<Entity<pragma_settings::PragmaSection>>,
     /// The Models page, made when it first opens (`capabilities_settings.rs`).
     models: Option<capabilities_settings::Models>,
     /// The Permissions page, made when it first opens (`permissions_settings.rs`).
     permissions: Option<permissions_settings::Permissions>,
+    /// The Storage page, made when it first opens (`settings/storage.rs`).
+    storage: Option<Entity<storage::StoragePage>>,
     _watch: [Subscription; 2],
     _refreshed: Option<Task<()>>,
     _tick: Option<Task<()>>,
@@ -227,8 +238,10 @@ impl MalachiteRoot {
             refreshed: None,
             updates: updates::PageState::default(),
             agents: Default::default(),
+            pragma: None,
             models: None,
             permissions: None,
+            storage: None,
             _watch: self.watch_settings(cx),
             _refreshed: None,
             _tick: demo.then(|| tick_countdowns(cx)),
@@ -240,12 +253,16 @@ impl MalachiteRoot {
         }
         if page == Page::Agents {
             self.agents_opened(cx);
+            self.pragma_opened(w, cx);
         }
         if page == Page::Models {
             self.models_opened(w, cx);
         }
         if page == Page::Permissions {
             self.permissions_opened(w, cx);
+        }
+        if page == Page::Storage {
+            self.storage_opened(false, cx);
         }
         cx.notify();
     }
@@ -339,12 +356,16 @@ impl MalachiteRoot {
                 }
                 if page == Page::Agents {
                     self.agents_opened(cx);
+                    self.pragma_opened(w, cx);
                 }
                 if page == Page::Models {
                     self.models_opened(w, cx);
                 }
                 if page == Page::Permissions {
                     self.permissions_opened(w, cx);
+                }
+                if page == Page::Storage {
+                    self.storage_opened(false, cx);
                 }
             }
             Act::Manage(provider) => {
@@ -374,6 +395,9 @@ impl MalachiteRoot {
                 }
                 if page == Page::Permissions {
                     self.permissions_opened(w, cx);
+                }
+                if page == Page::Storage {
+                    self.storage_opened(true, cx);
                 }
                 // The status bar's memory / disk / process readings too.
                 self.monitor.refresh(cx);
@@ -532,6 +556,11 @@ impl MalachiteRoot {
         let secondary = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
         let action = match ev.keystroke.key.as_str() {
             "escape" if !mods.modified() => {
+                // A list of the Storage page goes back to the page first.
+                if d.page == Page::Storage && d.storage.clone().is_some_and(|s| s.update(cx, |s, cx| s.back(w, cx))) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if d.editor.is_some() || d.remove.is_some() || d.updates.confirming() {
                     Act::Cancel
                 } else {
@@ -555,6 +584,7 @@ impl MalachiteRoot {
             "6" if secondary => Act::Page(Page::Agents),
             "7" if secondary => Act::Page(Page::Models),
             "8" if secondary => Act::Page(Page::Permissions),
+            "9" if secondary => Act::Page(Page::Storage),
             _ => return,
         };
         self.settings_action(action, w, cx);
@@ -611,7 +641,7 @@ pub(super) const SECTION_INNER: f32 = 8.;
 pub(super) const ROW_HEIGHT: f32 = 64.;
 pub(super) const ROW_INSET: f32 = 16.;
 
-pub(super) fn page_heading(title: impl Into<SharedString>, description: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
+pub(super) fn page_heading(title: impl Into<SharedString>, description: impl Into<SharedString>, cx: &App) -> Div {
     let t = cx.theme();
     line().flex_none().min_h(px(52.)).gap(px(12.)).child(
         stack()
@@ -656,8 +686,8 @@ fn subscription(name: &str, env: usize, pinned: bool, cx: &Context<MalachiteRoot
 }
 
 /// A table row with an icon and a muted message.
-pub(super) fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
-    let t = cx.theme();
+pub(super) fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &App) -> Div {
+    let (t, message) = (cx.theme(), message.into());
     line()
         .min_h(px(ROW_HEIGHT))
         .px(px(ROW_INSET))
@@ -665,7 +695,7 @@ pub(super) fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &
         .text_size(t.metrics.text_sm)
         .text_color(t.colors.text_muted)
         .child(glyph(icon))
-        .child(message.into())
+        .child(div().flex_1().min_w_0().child(mlc_ui_kit::select::words(message.clone(), message)))
 }
 
 fn grouped(n: u128) -> String {
@@ -844,6 +874,7 @@ impl MalachiteRoot {
             Page::Agents => self.agents_view(d, inset, cx),
             Page::Models => self.models_view(d, inset, cx),
             Page::Permissions => self.permissions_view(d, inset, cx),
+            Page::Storage => storage::view(d),
         };
         let card = stack()
             .id("settings-dialog")
@@ -903,11 +934,10 @@ impl MalachiteRoot {
         let active_id = book.active(s, self.active_room(cx)).map(|p| p.id);
         let preferred = preferred_provider(s);
         let mut body = stack()
-            .id("providers-body")
             .debug_selector(|| "settings-page:providers".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("providers-body")
             .px(px(inset))
             .py(px(PAGE_VERTICAL))
             .gap(px(SECTION_GAP));
@@ -1218,10 +1248,9 @@ impl MalachiteRoot {
             .when(d.licenses, |v| {
                 v.child(
                     stack()
-                        .id("license-texts")
                         .debug_selector(|| "settings:license-texts".into())
                         .max_h(px(220.))
-                        .overflow_y_scroll()
+                        .scroll_y("license-texts")
                         .gap(px(12.))
                         .p(px(ROW_INSET))
                         .border_t_1()
@@ -1243,12 +1272,12 @@ impl MalachiteRoot {
                 .child(line().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(title))
                 .child(content)
         };
+        let header = self.dock.read(cx).header_prefs().clone();
         stack()
-            .id("layout-options")
             .debug_selector(|| "settings-page:layout".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("layout-options")
             .px(px(inset))
             .py(px(PAGE_VERTICAL))
             .gap(px(SECTION_GAP))
@@ -1257,6 +1286,7 @@ impl MalachiteRoot {
             .child(section("Appearance", appearance))
             .child(super::chrome::blur_settings::section(cx))
             .child(super::placement_settings::section(self.dock.read(cx).placement(), cx))
+            .child(super::header_settings::section(&header, cx))
             .child(section("About", about))
             .into_any_element()
     }

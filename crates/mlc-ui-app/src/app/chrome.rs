@@ -14,11 +14,11 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Action, Anchor, AnchoredPositionMode, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point, px, size,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point, px, size,
 };
 use mlc_protocol::{AgentId, AgentState, CategoryId, ChannelKind, Room};
-use mlc_ui_kit::{icons as ic, input};
+use mlc_ui_kit::{ScrollExt as _, icons as ic, input};
 use mlc_ui_nav::{DialogRequest, open_dialog, open_palette};
 use mlc_ui_state::{ManageAction, Surface};
 use mlc_ui_theme::{ActiveTheme as _, keys};
@@ -114,6 +114,8 @@ pub(super) enum Command {
     /// Open a chat pinned to a room, split to the right.
     Pinned(Room),
     Reset,
+    /// Open the dock's header editor under the header of the tab's pane.
+    CustomizeHeader(TabId),
     CloseTab(TabId),
     CloseGroup(PaneId),
     Parallel,
@@ -191,7 +193,10 @@ impl MalachiteRoot {
             Surface::Settings(page) => return self.open_settings(Page::named(&page), window, cx),
             _ => {}
         }
-        let (title, rows) = self.menu_rows(&target, tab, cx);
+        let (title, mut rows) = self.menu_rows(&target, tab, cx);
+        if matches!(target, Surface::Message(..) | Surface::Code(..) | Surface::Text) && mlc_ui_kit::select::has_selection(window, cx) {
+            rows.insert(0, Entry::new(ic::COPY, "Copy", Command::Edit("Copy")).key("secondary-c"));
+        }
         if rows.is_empty() {
             return;
         }
@@ -332,6 +337,10 @@ impl MalachiteRoot {
                 }
                 rows.push(Entry::new(ic::SYMBOL, "Find symbol", Show("symbols")));
             }
+            Surface::Text => {
+                title = "Text".into();
+                rows.push(Entry::new(ic::SELECT, "Select all", Edit("Select all")).key("secondary-a"));
+            }
             Surface::Editor => {
                 title = "Edit".into();
                 for (icon, name, key) in [
@@ -442,6 +451,7 @@ impl MalachiteRoot {
             rows.push(Entry::new(ic::SPLIT_H, "Open beside", OpenBeside(tab)));
             rows.push(Entry::new(ic::LAYOUT, "Parallel chats", Parallel));
             rows.push(Entry::new(ic::REFRESH, "Reset layout", Reset));
+            rows.push(Entry::new(ic::SLIDERS, "Customize header…", CustomizeHeader(tab)));
             if dock.tab(tab).is_some_and(|t| t.closable(cx)) {
                 rows.push(Entry::new(ic::CLOSE, "Close view", CloseTab(tab)).key("secondary-w"));
             }
@@ -540,6 +550,7 @@ impl MalachiteRoot {
                 self.dock.update(cx, |d, cx| d.open_snapshot_placed(snapshot, None, Some(Direction::Right), window, cx));
             }
             Reset => self.reset_layout(window, cx),
+            CustomizeHeader(tab) => self.customize_header(tab, window, cx),
             CloseTab(tab) => {
                 self.dock.update(cx, |d, cx| d.close_tab(tab, window, cx));
             }
@@ -656,6 +667,8 @@ impl MalachiteRoot {
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(Self::menu_key))
             .on_mouse_down_out(cx.listener(|this, _, w, cx| this.dismiss_popup(w, cx)))
+            // Not a click on what is behind it: selected text stays selected for "Copy".
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .p(px(5.))
@@ -668,11 +681,11 @@ impl MalachiteRoot {
             .text_size(metrics.text_sm)
             .text_color(c.text)
             .child(div().px(px(9.)).py(px(6.)).text_size(metrics.text_xs).text_color(c.text_faint).truncate().child(m.title.clone()))
-            .child(div().id("quick-rows").max_h(px(450.)).overflow_y_scroll().track_scroll(&m.scroll).children(rows));
+            .child(div().max_h(px(450.)).scroll_y("quick-rows").track_scroll(&m.scroll).children(rows));
         Some(
             div()
                 .absolute()
-                .child(mlc_ui_theme::frost(19, None))
+                .child(mlc_ui_theme::backdrop(19, None))
                 .child(
                     deferred(
                         anchored()

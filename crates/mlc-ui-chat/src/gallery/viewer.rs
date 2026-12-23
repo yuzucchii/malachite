@@ -1,23 +1,47 @@
 //! The gallery's viewer: one image in the pane over a chosen backdrop, its badge and prompt, stepping and the
 //! verdict buttons.
 
-use gpui::{AnyElement, ImageSource, ObjectFit, canvas, img, px};
-use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, IconButton, Label, LabelColor, Spinner};
+use gpui::{ImageSource, ObjectFit, img, px};
+use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, IconButton, Label, LabelColor, ScrollExt, Spinner};
 
-use super::tiles::{decode_file, empty};
+use super::tiles::{GIVES_WAY, decode_file, empty, small_line};
 use super::*;
 
-/// Space kept around a fitted image (logical px).
+/// Space kept around a fitted image (logical px). In a stage that is less than 96 px high it is a sixth of the height.
 const FIT_MARGIN: f32 = 16.;
+/// The stage is at least this high, or this share of a low pane. What is above and below it gives way and scrolls: the prompt
+/// and an error first, then the buttons, then the bar, down to one line each.
+const STAGE: f32 = 120.;
+const STAGE_SHARE: f32 = 0.4;
+/// In a pane lower than this (at the normal text size) there is no line about the keys, and an open note takes the place of
+/// the prompt and the verdict buttons.
+const SHORT: f32 = 300.;
+/// The foot: the space between its parts, the space and the border around them, and the height of a row of its buttons.
+const FOOT_GAP: f32 = 6.;
+const FOOT_EDGE: f32 = 17.;
+const BUTTONS: f32 = 28.;
 
 /// The scale that fits `natural` into `area` with a margin (any scale up or down; 1 for a degenerate size).
 pub fn fit_scale(natural: (f32, f32), area: (f32, f32)) -> f32 {
     let (w, h) = natural;
-    let (aw, ah) = ((area.0 - 2. * FIT_MARGIN).max(1.), (area.1 - 2. * FIT_MARGIN).max(1.));
+    let inside = |side: f32| (side - 2. * FIT_MARGIN.min(side / 6.)).max(1.);
     if w <= 0. || h <= 0. {
         return 1.;
     }
-    (aw / w).min(ah / h)
+    (inside(area.0) / w).min(inside(area.1) / h)
+}
+
+/// What the stage of the viewer shows.
+struct Shown {
+    /// The image and its pixel size, once there is something to draw.
+    image: Option<(Arc<RenderImage>, (f32, f32))>,
+    /// Why there will be none.
+    failed: Option<String>,
+    /// At 100% instead of fitted.
+    actual: bool,
+    /// Whether there is a newer and an older image to step to.
+    newer: bool,
+    older: bool,
 }
 
 impl GalleryWidget {
@@ -43,7 +67,7 @@ impl GalleryWidget {
                 cx.drop_image(image, None);
             }
             if let Some(pos) = self.visible.iter().position(|i| *i == v.id) {
-                self.list.scroll_to_item(pos / self.columns(), gpui::ScrollStrategy::Nearest);
+                self.list.scroll_to_item(pos / self.columns, gpui::ScrollStrategy::Nearest);
             }
             self.note_open = false;
             cx.notify();
@@ -131,13 +155,15 @@ impl GalleryWidget {
         }
     }
 
-    pub(crate) fn render_viewer(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The viewer in a pane of `size`: the bar, the stage with the image, and the foot with the prompt and the verdict.
+    pub(crate) fn render_viewer(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let Some(v) = self.viewer.as_ref() else { return div().into_any_element() };
         let id = v.id.clone();
         let actual = v.actual;
         let full_error = v.full_error.clone();
         let Some(item) = self.item(&id, cx).cloned() else {
             return div()
+                .debug_selector(|| "gallery-words".into())
                 .size_full()
                 .flex()
                 .flex_col()
@@ -174,6 +200,8 @@ impl GalleryWidget {
         let t = cx.theme();
         let c = &t.colors;
         let backdrop = self.backdrop;
+        let short = size.height < px(SHORT) + (t.metrics.text_base - px(14.)).max(px(0.)) * 15.;
+        let line = small_line(cx);
 
         let alpha_badge = facts.map(|(_, a)| {
             let (text, color) = match a {
@@ -192,15 +220,12 @@ impl GalleryWidget {
         let verdict_word = if approved_and_sent { Some(("Approved".to_string(), c.success)) } else { verdict_word };
 
         let bar = div()
-            .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(6.))
             .px(px(10.))
             .py(px(6.))
-            .border_b_1()
-            .border_color(c.border)
             .child(IconButton::new("gallery-back", icons::CHEVRON_LEFT).tooltip("Back to the grid (Esc)").on_click(cx.listener(|this, _, _, cx| this.close_viewer(cx))))
             .child(
                 div()
@@ -231,117 +256,65 @@ impl GalleryWidget {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_backdrop(b, cx)))
             }));
 
-        // The stage: the image fitted (or at 100%, scrolling) over the backdrop.
-        let stage_cell = self.stage.clone();
-        let weak = cx.entity().downgrade();
-        let measure = canvas(
-            move |b, _, cx| {
-                let size = (f32::from(b.size.width), f32::from(b.size.height));
-                let old = stage_cell.get();
-                if (old.0 - size.0).abs() > 0.5 || (old.1 - size.1).abs() > 0.5 {
-                    stage_cell.set(size);
-                    let weak = weak.clone();
-                    cx.defer(move |cx| {
-                        let _ = weak.update(cx, |_, cx| cx.notify());
-                    });
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
+        // Its first row (two lines of text) always shows.
+        let bar = div()
+            .debug_selector(|| "gallery-bar".into())
+            .flex_shrink(GIVES_WAY)
+            .min_h(px(line * 2. + 13.))
+            .border_b_1()
+            .border_color(c.border)
+            .scroll_y("gallery-bar")
+            .child(bar);
+
         let natural = facts.map(|((w, h), _)| (w as f32, h as f32)).or_else(|| {
             image.as_ref().map(|i| {
                 let s = i.size(0);
                 (s.width.0 as f32, s.height.0 as f32)
             })
         });
-        let area = self.stage.get();
-        let picture: AnyElement = match (&image, natural) {
-            (Some(image), Some(n)) if n.0 > 0. && n.1 > 0. => {
-                let scale = if actual { 1. } else { fit_scale(n, area) };
-                let (w, h) = (n.0 * scale, n.1 * scale);
-                let framed = div()
-                    .relative()
-                    .flex_none()
-                    .w(px(w))
-                    .h(px(h))
-                    .debug_selector(|| VIEWER_IMAGE_SELECTOR.to_string())
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .debug_selector(move || format!("{BACKDROP_SELECTOR}-{}", backdrop.as_str()))
-                            .child(match backdrop {
-                                Backdrop::Checker => Checkerboard::new().into_any_element(),
-                                other => other.element(),
-                            }),
-                    )
-                    .child(img(ImageSource::Render(image.clone())).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));
-                if actual {
-                    div()
-                        .id("gallery-actual")
-                        .size_full()
-                        .overflow_scroll()
-                        .child(div().p(px(FIT_MARGIN)).flex().min_w_full().min_h_full().items_center().justify_center().child(framed))
-                        .into_any_element()
-                } else {
-                    div().size_full().flex().items_center().justify_center().child(framed).into_any_element()
-                }
-            }
-            _ => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(match (&full_error, self.thumbs.get(&id)) {
-                    (Some(e), _) | (None, Some(ThumbState::Failed(e))) => Label::new(format!("Could not open this image: {e}")).color(LabelColor::Danger).into_any_element(),
-                    _ => Spinner::new("gallery-viewer-spin").label("Loading…").into_any_element(),
-                })
-                .into_any_element(),
+        let shown = Shown {
+            image: image.zip(natural.filter(|n| n.0 > 0. && n.1 > 0.)),
+            failed: full_error.or_else(|| match self.thumbs.get(&id) {
+                Some(ThumbState::Failed(e)) => Some(e.clone()),
+                _ => None,
+            }),
+            actual,
+            newer: pos.is_some_and(|p| p > 0),
+            older: pos.is_some_and(|p| p + 1 < count),
         };
-        let arrow = |sel: &'static str, glyph: &'static str, delta: isize, enabled: bool, left: bool, cx: &mut Context<Self>| {
-            div()
-                .absolute()
-                .top(px((area.1 / 2. - 14.).max(0.)))
-                .when(left, |d| d.left(px(8.)))
-                .when(!left, |d| d.right(px(8.)))
-                .debug_selector(move || sel.to_string())
-                .child(
-                    IconButton::new(sel, glyph)
-                        .disabled(!enabled)
-                        .tooltip(if delta < 0 { "Newer image (←)" } else { "Older image (→)" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.step(delta, cx);
-                        })),
-                )
-        };
-        let prev = arrow("gallery-prev", icons::CHEVRON_LEFT, -1, pos.is_some_and(|p| p > 0), true, cx);
-        let next = arrow(NEXT_SELECTOR, icons::CHEVRON_RIGHT, 1, pos.is_some_and(|p| p + 1 < count), false, cx);
-        let stage = div().relative().flex_1().min_h_0().overflow_hidden().child(measure).child(picture).child(prev).child(next);
+        let view = cx.entity();
+        let stage = div()
+            .debug_selector(|| "gallery-stage".into())
+            .relative()
+            .flex_grow_1()
+            .flex_basis(px(STAGE.min(f32::from(size.height) * STAGE_SHARE)))
+            .flex_shrink(1.)
+            .min_h_0()
+            .overflow_hidden()
+            .child(responsive(move |area, _, cx| view.update(cx, |this, cx| this.render_stage(shown, area, cx))));
 
-        // Under the image: the prompt and the verdict buttons.
-        let t = cx.theme();
-        let c = &t.colors;
-        let caption = (!item.caption.is_empty()).then(|| {
-            div()
-                .id("gallery-caption")
+        // Under the image: the prompt and the verdict buttons. Each part with the least height it needs.
+        let note_open = self.note_open;
+        let note_alone = short && note_open;
+        let mut foot: Vec<(f32, AnyElement)> = Vec::new();
+        if !item.caption.is_empty() && !note_alone {
+            let caption = div()
+                .debug_selector(|| "gallery-caption".into())
+                .flex_shrink(GIVES_WAY)
+                .min_h(px(line))
                 .max_h(px(88.))
-                .overflow_y_scroll()
+                .scroll_y("gallery-caption")
                 .text_size(t.metrics.text_sm)
                 .child(
                     div()
+                        .debug_selector(|| CAPTION_SELECTOR.to_string())
                         .flex()
                         .gap(px(6.))
                         .child(Label::faint(if item.caption_is_prompt { "Prompt" } else { "Message" }).small().bold())
                         .child(div().flex_1().min_w_0().child(item.caption.clone())),
-                )
-        });
-        let note_open = self.note_open;
+                );
+            foot.push((line, caption.into_any_element()));
+        }
         let actions = div()
             .flex()
             .flex_wrap()
@@ -371,7 +344,7 @@ impl GalleryWidget {
             .children(rooms.iter().take(2).map(|(n, title)| {
                 let relayed = *n > 0;
                 let id = id.clone();
-                div().when(!relayed, |d| d.debug_selector(|| OPEN_ROOM_SELECTOR.to_string())).child(
+                div().max_w_full().when(!relayed, |d| d.debug_selector(|| OPEN_ROOM_SELECTOR.to_string())).child(
                     Button::ghost(("gallery-open-room", *n), format!("Open in {title}"))
                         .size(ButtonSize::Sm)
                         .icon(icons::CHAT)
@@ -380,9 +353,24 @@ impl GalleryWidget {
                 )
             }))
             .child(div().flex_1())
-            .when_some(verdict_word, |d, (w, color)| d.child(Label::new(w).small().color(LabelColor::Custom(color)).truncate()));
-        let note_row = note_open.then(|| {
-            div()
+            .when_some(verdict_word, |d, (w, color)| {
+                d.child(div().debug_selector(|| "gallery-verdict".into()).max_w_full().child(Label::new(w).small().color(LabelColor::Custom(color)).truncate()))
+            });
+        if !note_alone {
+            let actions = div()
+                .debug_selector(|| "gallery-actions".into())
+                .flex_shrink(1.)
+                .min_h(px(BUTTONS))
+                .scroll_y("gallery-actions")
+                .child(actions);
+            foot.push((BUTTONS, actions.into_any_element()));
+        }
+        if note_open {
+            // The height of the kit's text field.
+            let field = f32::from((t.metrics.text_base * 1.45).round()) + 20.;
+            let note = div()
+                .debug_selector(|| "gallery-note".into())
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -397,22 +385,36 @@ impl GalleryWidget {
                             })),
                     ),
                 )
-                .child(Button::ghost("gallery-reject-cancel", "Cancel").size(ButtonSize::Sm).on_click(cx.listener(|this, _, window, cx| this.cancel_reject(window, cx))))
-        });
+                .child(Button::ghost("gallery-reject-cancel", "Cancel").size(ButtonSize::Sm).on_click(cx.listener(|this, _, window, cx| this.cancel_reject(window, cx))));
+            foot.push((field, note.into_any_element()));
+        }
+        if let Some(e) = self.error.clone() {
+            let error = div()
+                .debug_selector(|| "gallery-error".into())
+                .flex_shrink(GIVES_WAY)
+                .min_h(px(line))
+                .scroll_y("gallery-error")
+                .child(Label::new(e).small().color(LabelColor::Danger).selectable("error"));
+            foot.push((line, error.into_any_element()));
+        }
+        if !short {
+            let keys = Label::faint("← → step · A approve · R reject · B backdrop · 0 fit · 1 100% · Esc grid").small().truncate();
+            foot.push((line, div().flex_none().child(keys).into_any_element()));
+        }
+        let least = FOOT_EDGE - FOOT_GAP + foot.iter().map(|(least, _)| least + FOOT_GAP).sum::<f32>();
         let footer = div()
-            .flex_none()
+            .debug_selector(|| "gallery-foot".into())
+            // Before the bar does.
+            .flex_shrink(GIVES_WAY * 100.)
+            .min_h(px(least))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(FOOT_GAP))
             .px(px(10.))
             .py(px(8.))
             .border_t_1()
             .border_color(c.border)
-            .children(caption)
-            .child(actions)
-            .children(note_row)
-            .when_some(self.error.clone(), |d, e| d.child(Label::new(e).small().color(LabelColor::Danger)))
-            .child(Label::faint("← → step · A approve · R reject · B backdrop · 0 fit · 1 100% · Esc grid").small().truncate());
+            .children(foot.into_iter().map(|(_, part)| part));
 
         div()
             .id(VIEWER_SELECTOR)
@@ -424,6 +426,83 @@ impl GalleryWidget {
             .child(bar)
             .child(stage)
             .child(footer)
+            .into_any_element()
+    }
+
+    /// The image over its backdrop, fitted into the stage of this frame (or at 100%, scrolling), with the arrows beside it.
+    fn render_stage(&self, shown: Shown, area: Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let area = (f32::from(area.width), f32::from(area.height));
+        let backdrop = self.backdrop;
+        let picture: AnyElement = match shown.image {
+            Some((image, n)) => {
+                let scale = if shown.actual { 1. } else { fit_scale(n, area) };
+                let framed = div()
+                    .relative()
+                    .flex_none()
+                    .w(px(n.0 * scale))
+                    .h(px(n.1 * scale))
+                    .debug_selector(|| VIEWER_IMAGE_SELECTOR.to_string())
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .debug_selector(move || format!("{BACKDROP_SELECTOR}-{}", backdrop.as_str()))
+                            .child(match backdrop {
+                                Backdrop::Checker => Checkerboard::new().into_any_element(),
+                                other => other.element(),
+                            }),
+                    )
+                    .child(img(ImageSource::Render(image)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));
+                if shown.actual {
+                    // What scrolls is as large as the image with its margin, and at least the stage, where a small image is
+                    // centered. (As a plain block it was only as wide as the stage: a wider image stuck out of it on both
+                    // sides, and there was no way to scroll to its left and right parts.)
+                    div()
+                        .flex()
+                        .items_start()
+                        .size_full()
+                        .scroll_xy("gallery-actual")
+                        .child(div().flex_none().p(px(FIT_MARGIN)).flex().min_w_full().min_h_full().items_center().justify_center().child(framed))
+                        .into_any_element()
+                } else {
+                    div().size_full().flex().items_center().justify_center().child(framed).into_any_element()
+                }
+            }
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(match shown.failed {
+                    Some(e) => Label::new(format!("Could not open this image: {e}")).color(LabelColor::Danger).selectable("gallery-image-error").into_any_element(),
+                    None => Spinner::new("gallery-viewer-spin").label("Loading…").into_any_element(),
+                })
+                .into_any_element(),
+        };
+        let arrow = |sel: &'static str, glyph: &'static str, delta: isize, enabled: bool| {
+            div()
+                .absolute()
+                .top(px((area.1 / 2. - BUTTONS / 2.).max(0.)))
+                .when(delta < 0, |d| d.left(px(8.)))
+                .when(delta > 0, |d| d.right(px(8.)))
+                .debug_selector(move || sel.to_string())
+                .child(
+                    IconButton::new(sel, glyph)
+                        .disabled(!enabled)
+                        .tooltip(if delta < 0 { "Newer image (←)" } else { "Older image (→)" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.step(delta, cx);
+                        })),
+                )
+        };
+        div()
+            .relative()
+            .size_full()
+            .child(picture)
+            .child(arrow("gallery-prev", icons::CHEVRON_LEFT, -1, shown.newer))
+            .child(arrow(NEXT_SELECTOR, icons::CHEVRON_RIGHT, 1, shown.older))
             .into_any_element()
     }
 }

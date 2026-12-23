@@ -10,7 +10,7 @@ Read everything from `cx.theme()` (`ActiveTheme`); never hard-code a color, a fo
 * Dark, light and high-contrast variants exist. Text needs 4.5:1 on its surface, graphics 3:1 (contrast test: `crates/mlc-ui-kit/src/button.rs`).
 * Every render root (window root, tooltip, drag preview) sets `.font(cx.theme().ui_font())`; nested text inherits. `Styled::font` resets weight and style, so never use it on nested elements: use `.font_family(t.fonts.mono.clone())` there.
 
-Spacing in practice: `mlc_ui_kit::panel::{body, context, search}` give the standard pane (inset `panel::INSET` 16, gap `panel::GAP` 12, a 32 px context row); rows use 4/6/8/12 px gaps; one scroll container per pane; secondary text is `text_sm` + `text_muted`, footnotes `text_xs` + `text_faint`.
+Spacing in practice: `mlc_ui_kit::panel::{body, context, search}` give the standard pane (inset `panel::INSET` 16, gap `panel::GAP` 12, a 32 px context row); rows use 4/6/8/12 px gaps; one scroll container per pane; text a person may want to copy is selectable (`mlc_ui_kit::select::words(id, text)`, `Label::selectable(id)`); secondary text is `text_sm` + `text_muted`, footnotes `text_xs` + `text_faint`.
 
 ### Icons
 `mlc_ui_kit::icons` re-exports `mlc_ui_theme::icons` (`crates/mlc-ui-theme/src/icons.rs`): Phosphor Regular 2.1.2 code points as `&str` constants (`GEAR`, `SEARCH`, `PLUS`, `CLOSE`, `CHECK`, `COPY`, `REFRESH`, `WARNING`, `TERMINAL`, `AGENT`, ...). They draw only in the font family `icons::FONT` ("Phosphor"). Kit components set it themselves; in your own elements use

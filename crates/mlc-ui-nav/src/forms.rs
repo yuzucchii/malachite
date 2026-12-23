@@ -3,6 +3,7 @@
 
 use crate::status::fallback_model;
 use mlc_protocol::keys::valid_key_id;
+use mlc_protocol::pragma::{Block, PRAGMA, is_pragma};
 use mlc_protocol::reasoning::{FastCaps, effort_label};
 use mlc_protocol::tuning::{AgentTuning, CompactTuning, CompactionPolicy, GuardrailPreset, SOUL_MAX_CHARS, Speed, clean_soul};
 use mlc_protocol::*;
@@ -455,11 +456,13 @@ pub struct EffortView {
 
 pub fn effort_view(caps: Option<&ModelCaps>, effort: Option<&str>) -> EffortView {
     const UNKNOWN: &str = "Pick a model from the list to choose its effort.";
+    // Pragma is the agent's level, whatever the model has (or whether anything is known about it).
+    let pragma = if is_pragma(effort) { PRAGMA.to_owned() } else { String::new() };
     let Some(caps) = caps else {
         return EffortView {
             levels: Vec::new(),
             default_level: None,
-            selected: String::new(),
+            selected: pragma,
             thinking_on: false,
             thinking: ThinkingControl::Unavailable(UNKNOWN),
             picker_note: Some(UNKNOWN),
@@ -470,7 +473,7 @@ pub fn effort_view(caps: Option<&ModelCaps>, effort: Option<&str>) -> EffortView
         return EffortView {
             levels: Vec::new(),
             default_level: None,
-            selected: String::new(),
+            selected: pragma,
             thinking_on: false,
             thinking: ThinkingControl::Unavailable("This model does not reason."),
             picker_note: Some("This model does not reason."),
@@ -478,7 +481,7 @@ pub fn effort_view(caps: Option<&ModelCaps>, effort: Option<&str>) -> EffortView
     }
     let levels: Vec<(String, &'static str)> = r.efforts.iter().map(|e| (e.clone(), effort_label(e))).collect();
     let thinking_on = r.resolve(effort).enabled;
-    let selected = effort.filter(|e| levels.iter().any(|(v, _)| v == e)).unwrap_or_default().to_owned();
+    let selected = effort.filter(|e| levels.iter().any(|(v, _)| v == e)).map_or(pragma, str::to_owned);
     let picker_note = if levels.is_empty() {
         Some("This model only has an on/off switch for thinking.")
     } else if !thinking_on {
@@ -496,11 +499,42 @@ pub fn effort_view(caps: Option<&ModelCaps>, effort: Option<&str>) -> EffortView
     }
 }
 
+/// What the picker says under Pragma.
+pub const PRAGMA_HINT: &str = "Plans in phases and runs a swarm of agents for each one, at the model's strongest level.";
+
+/// What the effort picker lists, as `(value, label, detail)`, and the value it shows. `pragma`: `None` when Pragma is not
+/// offered at all (an older mlcd), else what keeps this agent off it, which is the row's detail.
+pub fn effort_choices(view: &EffortView, pragma: Option<Option<Block>>) -> (Vec<(String, &'static str, Option<&'static str>)>, String) {
+    let Some(block) = pragma else {
+        if view.picker_note.is_some() {
+            return (Vec::new(), String::new());
+        }
+        let mut rows = vec![(String::new(), "Model default", view.default_level)];
+        rows.extend(view.levels.iter().map(|(v, l)| (v.clone(), *l, None)));
+        return (rows, view.selected.clone());
+    };
+    // Thinking switched off is a state of its own here, because the picker stays usable for Pragma.
+    let off = !view.thinking_on && view.thinking == ThinkingControl::Switch;
+    let mut rows = if off {
+        vec![("none".to_owned(), effort_label("none"), None)]
+    } else {
+        let mut rows = vec![(String::new(), "Model default", view.default_level)];
+        rows.extend(view.levels.iter().map(|(v, l)| (v.clone(), *l, None)));
+        rows
+    };
+    rows.push((PRAGMA.to_owned(), effort_label(PRAGMA), block.map(Block::reason)));
+    (rows, if off { "none".to_owned() } else { view.selected.clone() })
+}
+
 /// Map an effort chosen for one model onto another: a level it has stays, one it lacks becomes the nearest, "off"
-/// stays only where the model can be switched off, and a model that does not reason has none.
+/// stays only where the model can be switched off, and a model that does not reason has none. Pragma is not a level of
+/// the model, so it always stays.
 pub fn retarget_effort(caps: &ModelCaps, effort: Option<&str>) -> Option<String> {
     let r = &caps.reasoning;
     let e = effort.map(str::trim).filter(|e| !e.is_empty())?;
+    if is_pragma(Some(e)) {
+        return Some(PRAGMA.to_owned());
+    }
     if !r.supported {
         return None;
     }
@@ -554,7 +588,7 @@ pub fn guardrail_at(index: usize) -> Option<GuardrailPreset> {
 /// The choices of the dialogs that create and edit agents.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TuningForm {
-    /// `AgentSpec::reasoning_effort`: `None` the model's default, `"none"` thinking off, `"on"`, or a level.
+    /// `AgentSpec::reasoning_effort`: `None` the model's default, `"none"` thinking off, `"on"`, a level, or `"pragma"`.
     pub effort: Option<String>,
     /// What `effort` was before Thinking was switched off, so switching it on goes back to it.
     pub effort_before_off: Option<String>,
@@ -616,7 +650,7 @@ impl TuningForm {
                 self.fast &= caps.fast.is_some();
             }
             None => {
-                self.effort = None;
+                self.effort = self.effort.take().filter(|e| is_pragma(Some(e)));
                 self.effort_before_off = None;
                 self.fast = false;
             }

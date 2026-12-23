@@ -7,6 +7,8 @@ use mlc_protocol::subzero::{
     BudgetUsage, DaemonInfo, EnforceAction, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState, ReleaseInfo, SzEvent,
     UiBuild, UiBuildStatus,
 };
+use mlc_protocol::build::caps;
+use mlc_protocol::timeline::{self, Segment};
 use mlc_protocol::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -18,6 +20,8 @@ const MAX_RECENT_COMMITS: usize = 200;
 const MAX_PENDING_PER_ROOM: usize = 4096;
 /// Page size used to refetch a single (stale) message.
 pub const REFRESH_PAGE: u32 = 8;
+/// Most messages asked for when a room is loaded again (reconnect, lag), so what was scrolled to stays.
+const MAX_RELOAD: u32 = 500;
 /// Max characters kept in a room's [`RoomMeta::preview`].
 pub const PREVIEW_CHARS: usize = 160;
 
@@ -30,11 +34,16 @@ pub enum LoadState {
     Loaded,
 }
 
-/// Messages of one room (lazily loaded, newest last).
+/// Messages of one room (lazily loaded), in the order of [`Message::place`]: the newest *posted* last. What is drawn, and
+/// where a running turn stands, is [`StoreState::segments`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoomHistory {
     pub messages: Vec<Message>,
     pub load: LoadState,
+    /// Where the loaded history begins (`mlc_protocol::RoomPage::floor`), for `timeline::project` and as the cursor of the
+    /// next older page. Turns that began before it are in `messages` when they reach into it. 0: the room is loaded from
+    /// its beginning, or by an mlcd without `live-turn.v1`.
+    pub floor: u64,
     /// More (older) messages exist on the server.
     pub has_more: bool,
     /// An older page is being fetched.
@@ -45,6 +54,9 @@ pub struct RoomHistory {
     /// Unique across evictions (the global revision is monotonic), so a view
     /// can compare it to know whether to rebuild its rows.
     pub revision: u64,
+    /// The [`StoreState::revision`] of the last change that can give other [`StoreState::segments`]: a message came, went,
+    /// moved, was cut or finished, a part was added. Text that only grows moves `revision` but not this.
+    pub layout: u64,
     /// Streaming messages whose content may have missed or duplicated deltas
     /// (they came from a history snapshot that raced the live event stream).
     /// They are refetched from the server once they finish.
@@ -60,6 +72,7 @@ pub struct RoomHistory {
 enum PendingOp {
     Delta(PartDelta),
     Finished(MessageStatus),
+    Cut { keep: usize, cut: Cut },
     /// `Event::MessageDeleted`: the in-flight snapshot may still contain it.
     Removed,
 }
@@ -68,15 +81,18 @@ impl RoomHistory {
     /// Whether `id` may be inaccurate until it is refetched (see [`Followup::RefetchMessage`]).
     pub fn is_stale(&self, id: MessageId) -> bool { self.stale.contains(&id) }
 
-    fn upsert(&mut self, msg: Message) {
-        match self.messages.iter_mut().rev().find(|m| m.id == msg.id) {
-            Some(m) => *m = msg,
-            None => {
-                // Keep chronological order (events are almost always newest).
-                let pos = self.messages.iter().rposition(|m| m.created_ms <= msg.created_ms).map_or(0, |p| p + 1);
-                self.messages.insert(pos, msg);
+    fn upsert(&mut self, mut msg: Message) {
+        if let Some(i) = self.messages.iter().rposition(|m| m.id == msg.id) {
+            let known = &mut self.messages[i];
+            msg.place.merge(&known.place);
+            if msg.place.seq == known.place.seq {
+                *known = msg;
+                return;
             }
+            // Its place in the room is known now (an answer was faster than the event).
+            self.messages.remove(i);
         }
+        self.messages.insert(timeline::slot(&self.messages, &msg), msg);
     }
 
     fn find_mut(&mut self, id: MessageId) -> Option<&mut Message> { self.messages.iter_mut().rev().find(|m| m.id == id) }
@@ -96,13 +112,7 @@ pub struct RoomMeta {
 /// Drop the reasoning of a finished message: reasoning is streamed to the UI
 /// and never kept (decision 25). Streaming messages keep it so it can be
 /// shown live; their deltas address parts by index.
-fn strip_reasoning(m: &mut Message) -> bool {
-    if m.status == MessageStatus::Streaming || !m.parts.iter().any(|p| matches!(p, Part::Reasoning { .. })) {
-        return false;
-    }
-    m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
-    true
-}
+fn strip_reasoning(m: &mut Message) -> bool { m.status != MessageStatus::Streaming && m.drop_reasoning() }
 
 fn preview_of(m: &Message) -> Option<String> {
     let text = m.text();
@@ -215,8 +225,8 @@ pub struct StoreState {
     pub last_error: Option<String>,
     /// sub-zero slice: supervised processes, budget, daemons, UI builds.
     pub subzero: SubzeroState,
-    /// Merges waiting for decisions, per category, oldest first
-    /// (docs/VCS_FINGERPRINT_PLAN.md §6).
+    /// Merges that wait, per category, oldest first. Agents and the terminal settle them (`mlc merge`): the app only
+    /// names the command in the room they concern.
     pub merges: HashMap<CategoryId, Vec<PendingMerge>>,
     /// Bumped on every mutation; cheap change detection for views.
     pub revision: u64,
@@ -244,6 +254,10 @@ pub struct StoreState {
     pub providers: crate::providers::ProvidersState,
     /// Workflows: phases of focused agents (see `workflows.rs`).
     pub workflows: crate::workflows::WorkflowsState,
+    /// The owner's Pragma settings (see `pragma.rs`).
+    pub pragma: crate::pragma::PragmaState,
+    /// Disk space of the data folder, once a page asked for it (see `storage.rs`).
+    pub storage: crate::storage::StorageState,
     /// Skills shelves and plan / question / grant cards (see `skills.rs`).
     pub skills: crate::skills::SkillsState,
     /// Usage meters, caps and the pause setting (see `usage.rs`); holds and spend ride on the agents' `meta`.
@@ -286,6 +300,15 @@ impl StoreState {
         }
     }
 
+    /// Like [`Self::touch_room`] for a change of what is drawn where (see [`RoomHistory::layout`]).
+    fn touch_layout(&mut self, room: Room) {
+        self.touch_room(room);
+        let rev = self.revision;
+        if let Some(h) = self.rooms.get_mut(&room) {
+            h.layout = rev;
+        }
+    }
+
     // ───────────────────────────── connection ─────────────────────────────
 
     /// Returns true when this is a transition *into* `Connected` (caller refetches).
@@ -318,6 +341,10 @@ impl StoreState {
             None => !self.unsupported.contains(&action),
         }
     }
+
+    /// Whether the connected mlcd keeps running turns below newer messages (`live-turn.v1`): history then comes as
+    /// `Request::RoomPage`.
+    pub fn live_turns(&self) -> bool { self.daemon_build.as_ref().is_some_and(|b| b.provides(caps::LIVE_TURN_V1)) }
 
     /// Record that the source does not implement `action`. Returns whether that is news.
     pub(crate) fn mark_unsupported(&mut self, action: ManageAction) -> bool {
@@ -599,7 +626,7 @@ impl StoreState {
         {
             strip_reasoning(&mut msg);
             h.upsert(msg);
-            self.touch_room(room);
+            self.touch_layout(room);
         }
         if meta {
             self.touch_meta();
@@ -715,7 +742,7 @@ impl StoreState {
         }
         if let Some(h) = self.rooms.get_mut(&room) {
             *h = RoomHistory { load: LoadState::Loaded, ..Default::default() };
-            self.touch_room(room);
+            self.touch_layout(room);
         }
         if meta {
             self.touch_meta();
@@ -784,7 +811,7 @@ impl StoreState {
             }
         }
         if changed {
-            self.touch_room(room);
+            self.touch_layout(room);
         }
         if meta {
             self.touch_meta();
@@ -817,21 +844,41 @@ impl StoreState {
     /// refetched once it finishes. Returns messages to refetch right away
     /// (they finished while the page was in flight).
     pub fn finish_history_load(&mut self, room: Room, page: Vec<Message>, limit: u32) -> Vec<MessageId> {
+        let has_more = page.len() as u32 >= limit && limit > 0;
+        self.land_newest(room, page, has_more, 0)
+    }
+
+    /// [`Self::finish_history_load`] for a `RoomPage`: the turns that reach into it (running ones above all) are kept too.
+    pub fn finish_page_load(&mut self, room: Room, page: RoomPage) -> Vec<MessageId> {
+        let (has_more, floor) = (page.has_more, page.floor());
+        self.land_newest(room, page.into_messages(), has_more, floor)
+    }
+
+    fn land_newest(&mut self, room: Room, page: Vec<Message>, has_more: bool, floor: u64) -> Vec<MessageId> {
         let h = self.rooms.entry(room).or_default();
         let live = std::mem::take(&mut h.messages);
-        h.has_more = page.len() as u32 >= limit && limit > 0;
-        let page_last = page.last().map(|m| m.created_ms);
+        (h.has_more, h.floor) = (has_more, floor);
+        let last = page.last().map(|m| (m.place.seq, m.created_ms));
+        let newer = |m: &Message| match last {
+            None => true,
+            Some((seq, ms)) if seq == 0 || m.place.seq == 0 => m.created_ms >= ms,
+            Some((seq, _)) => m.place.seq > seq,
+        };
         h.messages = page;
-        for m in live {
+        for mut m in live {
             match h.find_mut(m.id) {
                 Some(existing) => {
                     if prefer_live(&m, existing) {
-                        *existing = m;
+                        std::mem::swap(existing, &mut m);
+                    }
+                    // A cut may have reached only one of the two copies.
+                    if existing.status == m.status {
+                        existing.place.merge(&m.place);
                     }
                 }
                 // Arrived after the snapshot: keep. Older ones outside the page are dropped
                 // (the server is authoritative; older pages load on demand).
-                None if page_last.is_none_or(|l| m.created_ms >= l) => h.upsert(m),
+                None if newer(&m) => h.upsert(m),
                 None => {}
             }
         }
@@ -843,7 +890,7 @@ impl StoreState {
         }
         h.load = LoadState::Loaded;
         h.error = None;
-        self.touch_room(room);
+        self.touch_layout(room);
         if self.note_page(room) {
             self.touch_meta();
         }
@@ -869,15 +916,17 @@ impl StoreState {
             }
             strip_reasoning(&mut m);
             changed |= h.stale.remove(&m.id);
-            if let Some(local) = h.find_mut(m.id)
-                && *local != m
-            {
-                *local = m;
+            let news = h.find_mut(m.id).is_some_and(|local| {
+                m.place.merge(&local.place);
+                *local != m
+            });
+            if news {
+                h.upsert(m);
                 changed = true;
             }
         }
         if changed {
-            self.touch_room(room);
+            self.touch_layout(room);
         }
     }
 
@@ -919,12 +968,18 @@ impl StoreState {
     }
 
     /// Start loading the page before the oldest known message. Returns the cursor.
-    pub fn begin_load_older(&mut self, room: Room) -> Option<MessageId> {
+    pub fn begin_load_older(&mut self, room: Room) -> Option<MessageId> { self.begin_older(room, |h| h.messages.first().map(|m| m.id)) }
+
+    /// [`Self::begin_load_older`] for `Request::RoomPage`: the cursor is the floor. `None` too when the room was not
+    /// loaded by pages.
+    pub fn begin_load_older_page(&mut self, room: Room) -> Option<u64> { self.begin_older(room, |h| (h.floor > 0).then_some(h.floor)) }
+
+    fn begin_older<T>(&mut self, room: Room, cursor: impl FnOnce(&RoomHistory) -> Option<T>) -> Option<T> {
         let h = self.rooms.get_mut(&room)?;
         if h.load != LoadState::Loaded || !h.has_more || h.loading_older {
             return None;
         }
-        let cursor = h.messages.first()?.id;
+        let cursor = cursor(h)?;
         h.loading_older = true;
         self.touch_room(room);
         Some(cursor)
@@ -941,8 +996,41 @@ impl StoreState {
         }
         let n = fresh.len();
         h.messages.splice(0..0, fresh);
-        self.touch_room(room);
+        self.touch_layout(room);
         n
+    }
+
+    /// The page before `floor` ([`Self::begin_load_older_page`]) came. Turns that began in it may be loaded already (they
+    /// reached into a newer page): each message is kept once. Returns how many new messages were added.
+    pub fn finish_load_older_page(&mut self, room: Room, floor: u64, page: RoomPage) -> usize {
+        let Some(h) = self.rooms.get_mut(&room) else { return 0 };
+        if h.floor != floor {
+            // The room was loaded again meanwhile: another request covers it.
+            return 0;
+        }
+        h.loading_older = false;
+        (h.has_more, h.floor) = (page.has_more, page.floor());
+        let mut added = 0;
+        for mut m in page.into_messages() {
+            if h.messages.iter().any(|x| x.id == m.id) {
+                continue;
+            }
+            strip_reasoning(&mut m);
+            if m.status == MessageStatus::Streaming {
+                h.stale.insert(m.id);
+            }
+            h.messages.insert(timeline::slot(&h.messages, &m), m);
+            added += 1;
+        }
+        self.touch_layout(room);
+        added
+    }
+
+    /// How many messages to ask for when `room` is loaded (again): as many as it shows and a page more, so a reconnect
+    /// does not take away what was scrolled to.
+    pub(crate) fn reload_limit(&self, room: Room) -> u32 {
+        let n = self.messages(room).len() as u32;
+        if n > HISTORY_PAGE { (n + HISTORY_PAGE).min(MAX_RELOAD) } else { HISTORY_PAGE }
     }
 
     /// Reset every requested room to `NotLoaded` and return them (for a refetch).
@@ -1014,8 +1102,20 @@ impl StoreState {
             Event::MessageDelta { id, room, delta, .. } => {
                 let Some(h) = self.rooms.get_mut(room) else { return Followup::None };
                 if let Some(m) = h.find_mut(*id) {
+                    let parts = m.parts.len();
                     m.apply(delta);
-                    self.touch_room(*room);
+                    // Growing text moves nothing, except where a cut still waits for a break in it.
+                    let moves = m.parts.len() != parts
+                        || match delta {
+                            PartDelta::Text { index, .. } => m.place.cuts.iter().any(|c| c.part == *index),
+                            PartDelta::Reasoning { .. } => false,
+                            PartDelta::Push { .. } | PartDelta::Replace { .. } => true,
+                        };
+                    if moves {
+                        self.touch_layout(*room);
+                    } else {
+                        self.touch_room(*room);
+                    }
                 } else if h.load == LoadState::Loading && h.pending.len() < MAX_PENDING_PER_ROOM {
                     h.pending.push((*id, PendingOp::Delta(delta.clone())));
                 }
@@ -1028,7 +1128,7 @@ impl StoreState {
                     strip_reasoning(m);
                     let m = m.clone();
                     let refetch = *status != MessageStatus::Streaming && h.stale.contains(id);
-                    self.touch_room(*room);
+                    self.touch_layout(*room);
                     if self.note_message(&m) {
                         self.touch_meta();
                     }
@@ -1037,6 +1137,22 @@ impl StoreState {
                     }
                 } else if h.load == LoadState::Loading && h.pending.len() < MAX_PENDING_PER_ROOM {
                     h.pending.push((*id, PendingOp::Finished(status.clone())));
+                }
+            }
+            Event::MessageCut { id, room, keep, cut, .. } => {
+                let Some(h) = self.rooms.get_mut(room) else { return Followup::None };
+                if let Some(m) = h.find_mut(*id) {
+                    // A turn only ever moves down: a cut the page already had is no news.
+                    if cut.at > m.place.last() {
+                        let missed = *keep > m.place.cuts.len();
+                        m.place.apply_cut(*keep, cut);
+                        if missed {
+                            h.stale.insert(*id);
+                        }
+                        self.touch_layout(*room);
+                    }
+                } else if h.load == LoadState::Loading && h.pending.len() < MAX_PENDING_PER_ROOM {
+                    h.pending.push((*id, PendingOp::Cut { keep: *keep, cut: cut.clone() }));
                 }
             }
             Event::AgentUpserted(a) => self.upsert_agent(a.clone()),
@@ -1100,6 +1216,12 @@ impl StoreState {
                 return followup;
             }
             Event::Lagged { .. } => return Followup::RefetchAll,
+            Event::StorageChanged(status) => {
+                self.storage.events = self.storage.events.wrapping_add(1);
+                self.set_storage(status.clone());
+            }
+            // Who shows it asks for it (`AppStore::handle_source_events`).
+            Event::SettingChanged { .. } => {}
             Event::UpdateChanged(status) => {
                 self.update_events = self.update_events.wrapping_add(1);
                 self.set_update(status.clone());
@@ -1114,7 +1236,7 @@ impl StoreState {
                 self.upsert_workflow(w.clone());
             }
 
-            // ── merges waiting for decisions ──
+            // ── merges that wait ──
             Event::MergePending { category, merge } | Event::MergeResolved { category, merge, .. } => {
                 self.upsert_merge(*category, merge.clone())
             }
@@ -1163,7 +1285,7 @@ impl StoreState {
         }
     }
 
-    // ───────────────────────────── merges waiting for decisions ─────────────────────────────
+    // ───────────────────────────── merges that wait ─────────────────────────────
 
     /// Replace the waiting merges of a category.
     pub fn set_merges(&mut self, category: CategoryId, mut merges: Vec<PendingMerge>) {
@@ -1208,10 +1330,7 @@ impl StoreState {
     /// Waiting merges of a category, oldest first.
     pub fn merges_of(&self, category: CategoryId) -> &[PendingMerge] { self.merges.get(&category).map(Vec::as_slice).unwrap_or(&[]) }
 
-    /// One waiting merge by id.
-    pub fn pending_merge(&self, category: CategoryId, id: &str) -> Option<&PendingMerge> { self.merges_of(category).iter().find(|m| m.id == id) }
-
-    /// Waiting merges shown in a room: those involving the branch of the room's agent.
+    /// Waiting merges that concern a room: those involving the branch of the room's agent.
     pub fn merges_for_room(&self, room: Room) -> Vec<&PendingMerge> {
         let Some(agent) = self.agent_in_room(room) else { return Vec::new() };
         self.merges_of(agent.category).iter().filter(|m| m.involves(&agent.branch)).collect()
@@ -1235,6 +1354,11 @@ impl StoreState {
     pub fn history(&self, room: Room) -> Option<&RoomHistory> { self.rooms.get(&room) }
 
     pub fn messages(&self, room: Room) -> &[Message] { self.rooms.get(&room).map(|h| h.messages.as_slice()).unwrap_or(&[]) }
+
+    /// The loaded part of `room` as it is drawn, top to bottom: finished turns where they were, running ones below them
+    /// (`timeline::project`). Indices point into [`Self::messages`]. The result only changes when [`RoomHistory::layout`]
+    /// does, so views keep it and compare that.
+    pub fn segments(&self, room: Room) -> Vec<Segment> { self.rooms.get(&room).map(|h| timeline::project(&h.messages, h.floor)).unwrap_or_default() }
 
     pub fn message(&self, room: Room, id: MessageId) -> Option<&Message> { self.messages(room).iter().rev().find(|m| m.id == id) }
 
@@ -1275,11 +1399,10 @@ impl StoreState {
         v
     }
 
-    /// Pending permissions raised by the agent(s) of a room, or a merge
-    /// waiting on the room's agent's branch (attention highlight).
+    /// Something in a room waits for the owner: a permission its agents
+    /// asked for, or a card (attention highlight). A merge never does.
     pub fn room_needs_attention(&self, room: Room) -> bool {
         self.permissions.values().any(|p| self.agents.get(&p.agent).is_some_and(|a| a.room == room))
-            || !self.merges_for_room(room).is_empty()
             || self.skills_have_pending_in(room)
     }
 
@@ -1355,26 +1478,32 @@ impl RoomHistory {
     fn replay_pending(&mut self) -> Vec<MessageId> {
         let pending = std::mem::take(&mut self.pending);
         let mut order: Vec<MessageId> = Vec::new();
-        let mut by_msg: HashMap<MessageId, (Vec<PartDelta>, Option<MessageStatus>)> = HashMap::new();
+        let mut by_msg: HashMap<MessageId, (Vec<PartDelta>, Option<MessageStatus>, Vec<(usize, Cut)>)> = HashMap::new();
         for (id, op) in pending {
             let e = by_msg.entry(id).or_insert_with(|| {
                 order.push(id);
-                (Vec::new(), None)
+                Default::default()
             });
             match op {
                 PendingOp::Delta(d) => e.0.push(d),
                 PendingOp::Finished(st) => e.1 = Some(st),
+                PendingOp::Cut { keep, cut } => e.2.push((keep, cut)),
                 PendingOp::Removed => self.messages.retain(|m| m.id != id),
             }
         }
         let mut refetch = Vec::new();
         for id in order {
-            let (deltas, finished) = by_msg.remove(&id).unwrap_or_default();
+            let (deltas, finished, cuts) = by_msg.remove(&id).unwrap_or_default();
             // Outside the page (older): the message loads on demand with its final content.
             let Some(m) = self.find_mut(id) else { continue };
             // Finished before the snapshot: it already holds every delta.
             if m.status != MessageStatus::Streaming {
                 continue;
+            }
+            for (keep, cut) in cuts {
+                if cut.at > m.place.last() {
+                    m.place.apply_cut(keep, &cut);
+                }
             }
             let skip = included_prefix(m, &deltas);
             for d in &deltas[skip..] {

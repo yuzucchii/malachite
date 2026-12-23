@@ -2,8 +2,10 @@
 //! extraction, tool input summaries, diff rows and small formatting helpers.
 //! Everything here is unit tested.
 
+use mlc_protocol::timeline::{Segment, Slice, project};
 use mlc_protocol::*;
 use mlc_ui_kit::DiffLineKind;
+use mlc_ui_kit::scroll::Edits;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -13,12 +15,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 /// virtual list's measured heights / scroll anchor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowKey {
-    /// "Load older messages" / "Beginning of the conversation".
-    Top,
-    /// Author + time line of a message.
-    Header(MessageId),
-    /// One part of a message.
-    Part(MessageId, usize),
+    /// "Load older messages" / "Beginning of the conversation", above the oldest message that is loaded. Above another
+    /// message it is another row: a page that arrives comes in its place, and the messages in view stay where they are.
+    Top(Option<MessageId>),
+    /// Author + time line of a segment: the message, and how many segments of it stand above (0: it begins here).
+    Header(MessageId, u32),
+    /// A part of a message, or a piece of its text: `(message, part, piece)`, see [`Slice`]. The segment is left out on
+    /// purpose: an open tool that goes on below a newcomer is the same row, so it keeps its height and its state.
+    Part(MessageId, usize, u32),
     /// Streaming indicator / failed / cancelled status after a message.
     Status(MessageId),
     /// Placeholder when the room has no messages.
@@ -53,6 +57,8 @@ pub enum PartRow {
     /// A plan, question or skill-grant card. The part is a pointer (`Part::Decision`): the card itself is read
     /// from the store by id when the row is drawn, so it survives restarts and shows its live state.
     Decision,
+    /// Files one agent sent another: one quiet line.
+    FilesSent,
 }
 
 /// Status line after a message.
@@ -80,7 +86,16 @@ pub struct Row {
     /// Cheap content fingerprint: a change means the row must be re-measured.
     pub version: u64,
     pub kind: RowKind,
+    /// What a `Part` row draws of its part (`None` for the other rows).
+    pub slice: Option<Slice>,
 }
+
+impl Row {
+    fn new(key: RowKey, version: u64, kind: RowKind) -> Self { Self { key, version, kind, slice: None } }
+}
+
+/// A number for `(part, piece)`, unique in its message (element ids, the markdown cache). The part itself when it is whole.
+pub fn slice_ix(slice: &Slice) -> usize { slice.part | ((slice.piece as usize) << 32) }
 
 /// Messages by the same author within this window are grouped (no header).
 pub const GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
@@ -133,33 +148,34 @@ fn tool_call_ids(messages: &[Message]) -> std::collections::HashSet<&str> {
         .collect()
 }
 
-/// Map one part to its row model (`None` = no row, e.g. empty text or a
-/// tool result rendered together with its call).
+/// Map one part (or a piece of a text) to its row model (`None` = no row, e.g. empty text or a
+/// tool result rendered together with its call). `live`: it stands where the turn is running; everything above that
+/// is history and shows no work in progress.
 pub fn part_row(
     message: &Message,
-    part_ix: usize,
+    slice: &Slice,
+    live: bool,
     results: &HashMap<&str, (usize, usize)>,
     calls: &std::collections::HashSet<&str>,
 ) -> Option<PartRow> {
-    let part = message.parts.get(part_ix)?;
-    let streaming = message.status == MessageStatus::Streaming;
-    let is_last = part_ix + 1 == message.parts.len();
+    let part = message.parts.get(slice.part)?;
+    let is_last = slice.part + 1 == message.parts.len();
     Some(match part {
         Part::Text { text } => {
-            if text.trim().is_empty() {
+            if slice.text(text).trim().is_empty() {
                 return None;
             }
             PartRow::Text
         }
         Part::Reasoning { text } => {
-            if text.is_empty() && !(streaming && is_last) {
+            if text.is_empty() && !(live && is_last) {
                 return None;
             }
-            PartRow::Reasoning { streaming: streaming && is_last }
+            PartRow::Reasoning { streaming: live && is_last }
         }
         Part::ToolCall { call_id, .. } => {
             let result = results.get(call_id.as_str()).copied();
-            PartRow::ToolCall { result, running: result.is_none() && streaming }
+            PartRow::ToolCall { result, running: result.is_none() && live }
         }
         Part::ToolResult { call_id, .. } => {
             if calls.contains(call_id.as_str()) {
@@ -173,15 +189,17 @@ pub fn part_row(
         Part::Usage { .. } => PartRow::Usage,
         Part::Attachment { .. } => PartRow::Attachment,
         Part::Decision { .. } => PartRow::Decision,
+        Part::FilesSent { .. } => PartRow::FilesSent,
     })
 }
 
-fn part_version(messages: &[Message], msg_ix: usize, part_ix: usize, row: &PartRow) -> u64 {
+fn part_version(messages: &[Message], msg_ix: usize, slice: &Slice, row: &PartRow) -> u64 {
     let m = &messages[msg_ix];
-    let p = &m.parts[part_ix];
+    let p = &m.parts[slice.part];
     fingerprint(|h| {
         match p {
-            Part::Text { text } | Part::Reasoning { text } => text.len().hash(h),
+            Part::Text { text } => slice.text(text).len().hash(h),
+            Part::Reasoning { text } => text.len().hash(h),
             Part::ToolCall { .. } => {
                 if let PartRow::ToolCall { result: Some((rm, rp)), .. } = row
                     && let Some(Part::ToolResult { output, is_error, .. }) = messages.get(*rm).and_then(|m| m.parts.get(*rp))
@@ -211,109 +229,97 @@ pub fn is_image_part(m: &Message, pi: usize) -> bool {
 /// How many image attachments follow each other in `m` from part `pi` on (0 when `pi` is not one).
 pub fn image_run(m: &Message, pi: usize) -> usize { (pi..m.parts.len()).take_while(|&p| is_image_part(m, p)).count() }
 
-/// Build the timeline rows of a room.
+/// Build the timeline rows of a room that is loaded from its beginning.
 ///
 /// * `history` = `(has_more, loading_older)` for the top row (`None` = no top row).
 pub fn build_rows(messages: &[Message], history: Option<(bool, bool)>) -> Vec<Row> {
+    segment_rows(messages, &project(messages, 0), history)
+}
+
+/// The timeline rows of `segments`, which are those of `messages` (`StoreState::segments`).
+///
+/// The state of a turn (busy, failed, cancelled) and its work in progress are drawn in its newest segment only.
+pub fn segment_rows(messages: &[Message], segments: &[Segment], history: Option<(bool, bool)>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(messages.len() * 3 + 1);
     if let Some((has_more, loading)) = history {
-        rows.push(Row {
-            key: RowKey::Top,
-            version: fingerprint(|h| (has_more, loading).hash(h)),
-            kind: RowKind::Top { has_more, loading },
-        });
+        rows.push(Row::new(RowKey::Top(messages.first().map(|m| m.id)), fingerprint(|h| (has_more, loading).hash(h)), RowKind::Top { has_more, loading }));
     }
     if messages.is_empty() {
-        rows.push(Row { key: RowKey::Empty, version: 0, kind: RowKind::Empty });
+        rows.push(Row::new(RowKey::Empty, 0, RowKind::Empty));
         return rows;
     }
     let results = tool_results(messages);
     let calls = tool_call_ids(messages);
-    for (mi, m) in messages.iter().enumerate() {
-        let grouped = mi > 0 && {
-            let prev = &messages[mi - 1];
-            prev.author == m.author
-                && m.author != Author::System
-                && m.created_ms.saturating_sub(prev.created_ms) < GROUP_WINDOW_MS
-                && prev.status == MessageStatus::Complete
-        };
-        if !grouped {
-            rows.push(Row {
-                key: RowKey::Header(m.id),
-                version: 0,
-                kind: RowKind::Header { msg_ix: mi, author: m.author, created_ms: m.created_ms },
+    let mut above: Option<&Segment> = None;
+    for seg in segments {
+        let (mi, m) = (seg.msg, &messages[seg.msg]);
+        let live = seg.live(messages);
+        // A turn that goes on says so in a header of its own.
+        let grouped = !seg.continued()
+            && above.is_some_and(|a| {
+                let prev = &messages[a.msg];
+                prev.author == m.author
+                    && m.author != Author::System
+                    && seg.ms.saturating_sub(a.ms) < GROUP_WINDOW_MS
+                    && a.last
+                    && prev.status == MessageStatus::Complete
             });
+        above = Some(seg);
+        if !grouped {
+            let kind = RowKind::Header { msg_ix: mi, author: m.author, created_ms: seg.ms };
+            rows.push(Row::new(RowKey::Header(m.id, seg.n), 0, kind));
         }
-        let mut pi = 0;
-        while pi < m.parts.len() {
-            let run = image_run(m, pi);
-            if run >= 2 {
-                let parts: Vec<usize> = (pi..pi + run).collect();
-                let version = fingerprint(|h| {
-                    for &p in &parts {
-                        if let Part::Attachment { attachment } = &m.parts[p] {
-                            attachment.id.hash(h);
+        let mut slices = seg.slices().peekable();
+        while let Some(slice) = slices.next() {
+            let pi = slice.part;
+            let (version, row) = if is_image_part(m, pi) {
+                let mut parts = vec![pi];
+                while let Some(next) = slices.next_if(|s| s.part == pi + parts.len() && is_image_part(m, s.part)) {
+                    parts.push(next.part);
+                }
+                if parts.len() >= 2 {
+                    let version = fingerprint(|h| {
+                        for &p in &parts {
+                            if let Part::Attachment { attachment } = &m.parts[p] {
+                                attachment.id.hash(h);
+                            }
                         }
-                    }
-                });
-                rows.push(Row {
-                    key: RowKey::Part(m.id, pi),
-                    version,
-                    kind: RowKind::Part { msg_ix: mi, part_ix: pi, row: PartRow::ImageGrid { parts } },
-                });
-                pi += run;
-                continue;
-            }
-            if let Some(row) = part_row(m, pi, &results, &calls) {
-                let version = part_version(messages, mi, pi, &row);
-                rows.push(Row { key: RowKey::Part(m.id, pi), version, kind: RowKind::Part { msg_ix: mi, part_ix: pi, row } });
-            }
-            pi += 1;
+                    });
+                    (version, PartRow::ImageGrid { parts })
+                } else {
+                    (part_version(messages, mi, &slice, &PartRow::Attachment), PartRow::Attachment)
+                }
+            } else {
+                let Some(row) = part_row(m, &slice, live, &results, &calls) else { continue };
+                (part_version(messages, mi, &slice, &row), row)
+            };
+            let kind = RowKind::Part { msg_ix: mi, part_ix: pi, row };
+            rows.push(Row { slice: Some(slice), ..Row::new(RowKey::Part(m.id, pi, slice.piece), version, kind) });
         }
         let status = match &m.status {
+            _ if !seg.last => None,
             MessageStatus::Streaming => Some(StatusRow::Streaming),
             MessageStatus::Failed { error } => Some(StatusRow::Failed(error.clone())),
             MessageStatus::Cancelled => Some(StatusRow::Cancelled),
             MessageStatus::Complete => None,
         };
         if let Some(status) = status {
-            rows.push(Row {
-                key: RowKey::Status(m.id),
-                version: fingerprint(|h| status_tag(&m.status).hash(h)),
-                kind: RowKind::Status { msg_ix: mi, status },
-            });
+            let version = fingerprint(|h| status_tag(&m.status).hash(h));
+            rows.push(Row::new(RowKey::Status(m.id), version, RowKind::Status { msg_ix: mi, status }));
         }
     }
     rows
 }
 
-/// Minimal edit between two row lists for `ListState::splice`:
-/// returns `(old_range, new_count)` covering everything between the common
-/// key prefix and the common key suffix, or `None` if the keys are identical.
-pub fn row_splice(old: &[Row], new: &[Row]) -> Option<(std::ops::Range<usize>, usize)> {
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a.key == b.key).count();
-    if prefix == old.len() && prefix == new.len() {
-        return None;
-    }
-    let max_suffix = old.len().min(new.len()) - prefix;
-    let suffix = old.iter().rev().zip(new.iter().rev()).take(max_suffix).take_while(|(a, b)| a.key == b.key).count();
-    Some((prefix..old.len() - suffix, new.len() - prefix - suffix))
+/// The edits that turn `old` into `new`. Rows that both have, in the same order, stay: so when running turns move below a
+/// newcomer, what stays keeps its measured height, and a reader above or between them stays put.
+pub fn row_edits(old: &[Row], new: &[Row]) -> Edits {
+    Edits::between(old, new, |row| row.key)
 }
 
-/// Where to move the list's scroll anchor after a splice that inserted older
-/// rows right below the `Top` row while the viewport was anchored on it (the
-/// virtual list leaves such an anchor in place, which would jump the view to
-/// the oldest page and keep the Top row visible, cascading more loads).
-/// Returns the new index of the first old row kept after the insertion.
-pub fn prepend_anchor(old: &[Row], range: &std::ops::Range<usize>, count: usize, anchor_ix: usize) -> Option<usize> {
-    let anchored_on_top = old.get(anchor_ix).is_some_and(|r| r.key == RowKey::Top);
-    (anchored_on_top && count > 0 && range.start == anchor_ix + 1 && range.end < old.len()).then_some(range.start + count)
-}
-
-/// Indices (into `new`) of rows whose key is unchanged but whose content
-/// version changed, given that `old` and `new` have identical keys.
-pub fn changed_rows(old: &[Row], new: &[Row]) -> Vec<usize> {
-    old.iter().zip(new).enumerate().filter(|(_, (a, b))| a.key == b.key && a.version != b.version).map(|(i, _)| i).collect()
+/// Indices (into `new`) of the rows that `edits` ([`row_edits`]) left in place but whose content version changed.
+pub fn changed_rows(old: &[Row], new: &[Row], edits: &Edits) -> Vec<usize> {
+    edits.kept().filter(|&(o, n)| old[o].version != new[n].version).map(|(_, n)| n).collect()
 }
 
 // ───────────────────────────── trajectory ─────────────────────────────
@@ -348,16 +354,18 @@ pub struct TrajectoryEntry {
     pub kind: TrajectoryKind,
 }
 
-/// Chronological tool / commit timeline of a room.
-pub fn extract_trajectory(messages: &[Message]) -> Vec<TrajectoryEntry> {
+/// Tool / commit timeline of a room, in the order the chat draws it: `segments` are those of `messages`
+/// (`StoreState::segments`), so the steps of a turn that goes on below a newcomer stand below it here too.
+pub fn extract_trajectory(messages: &[Message], segments: &[Segment]) -> Vec<TrajectoryEntry> {
     let results = tool_results(messages);
     let mut out = Vec::new();
-    for m in messages {
+    for seg in segments {
+        let m = &messages[seg.msg];
         let streaming = m.status == MessageStatus::Streaming;
         let entry = |part_ix: Option<usize>, kind: TrajectoryKind| TrajectoryEntry {
             msg_id: m.id,
             part_ix,
-            created_ms: m.created_ms,
+            created_ms: seg.ms,
             author: m.author,
             kind,
         };
@@ -368,8 +376,8 @@ pub fn extract_trajectory(messages: &[Message]) -> Vec<TrajectoryEntry> {
             }
             continue;
         }
-        for (pi, p) in m.parts.iter().enumerate() {
-            let kind = match p {
+        for pi in seg.slices().map(|s| s.part) {
+            let kind = match &m.parts[pi] {
                 Part::ToolCall { call_id, name, input } => {
                     let (status, output_preview) = match results.get(call_id.as_str()) {
                         Some(&(rm, rp)) => match &messages[rm].parts[rp] {
@@ -403,6 +411,7 @@ pub fn extract_trajectory(messages: &[Message]) -> Vec<TrajectoryEntry> {
             out.push(entry(Some(pi), kind));
         }
         match &m.status {
+            _ if !seg.last => {}
             MessageStatus::Failed { error } => out.push(entry(None, TrajectoryKind::TurnEnded { failed: Some(error.clone()) })),
             MessageStatus::Cancelled => out.push(entry(None, TrajectoryKind::TurnEnded { failed: None })),
             _ => {}
@@ -425,10 +434,46 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// A Malachite tool by its own name: Claude Code calls it `mcp__malachite__<name>`.
+pub fn own_tool(name: &str) -> &str { name.strip_prefix("mcp__malachite__").unwrap_or(name) }
+
+/// The language and program of a `run_code` call.
+pub fn program_of<'a>(name: &str, input: &'a serde_json::Value) -> Option<(&'a str, &'a str)> {
+    if own_tool(name) != "run_code" {
+        return None;
+    }
+    let code = input.get("code")?.as_str().filter(|c| !c.trim().is_empty())?;
+    Some((input.get("language").and_then(|v| v.as_str()).unwrap_or("code"), code))
+}
+
+/// The one line of a call. A merge that is over says what landed: its input is an id, which tells nobody anything.
+pub fn tool_summary(name: &str, input: &serde_json::Value, output: Option<&str>) -> String {
+    match output {
+        Some(output) if own_tool(name) == "finish_merge" => truncate_chars(first_line(output), 160),
+        _ => tool_input_summary(name, input),
+    }
+}
+
 /// One-line human summary of a tool input: the command / path / pattern when
 /// present, otherwise compact JSON.
 pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
-    let _ = name;
+    if own_tool(name) == "run_code" {
+        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(s) = text("title").or_else(|| text("file")).or_else(|| text("code")) {
+            return truncate_chars(first_line(s), 160);
+        }
+    }
+    if own_tool(name) == "merge_branch" {
+        return truncate_chars(&mlc_protocol::merge::merge_branch_line(input), 160);
+    }
+    if own_tool(name) == "resolve_conflict" {
+        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).map(|s| first_line(s.trim())).filter(|s| !s.is_empty());
+        let line: Vec<&str> = [text("path"), text("why")].into_iter().flatten().collect();
+        return truncate_chars(&line.join(" · "), 160);
+    }
+    if matches!(own_tool(name), "merge_conflicts" | "finish_merge") {
+        return String::new();
+    }
     const KEYS: [&str; 10] = ["command", "cmd", "file_path", "path", "pattern", "query", "url", "channel", "message", "text"];
     if let Some(obj) = input.as_object() {
         for k in KEYS {
@@ -454,7 +499,8 @@ pub fn permission_subject_summary(subject: &PermissionSubject) -> String {
         PermissionSubject::Network { host } => format!("network {host}"),
         PermissionSubject::Tool { name, input } => {
             let s = tool_input_summary(name, input);
-            if s.is_empty() { name.clone() } else { format!("{name} {s}") }
+            let name = if own_tool(name) == "merge_branch" { "merge" } else { name.as_str() };
+            if s.is_empty() { name.into() } else { format!("{name} {s}") }
         }
     }
 }
@@ -658,6 +704,7 @@ mod tests {
             created_ms,
             parts,
             status,
+            place: Default::default(),
         }
     }
 
@@ -724,7 +771,7 @@ mod tests {
             ]
         );
         let grid = rows.iter().find(|r| matches!(r.kind, RowKind::Part { row: PartRow::ImageGrid { .. }, .. })).unwrap();
-        assert_eq!(grid.key, RowKey::Part(m.id, 1));
+        assert_eq!(grid.key, RowKey::Part(m.id, 1, 0));
         // One more image arriving into the run changes the row (it is measured again).
         let mut m2 = m.clone();
         m2.parts.insert(5, png('9'));
@@ -829,17 +876,18 @@ mod tests {
         let r1 = build_rows(std::slice::from_ref(&m), None);
         m.apply(&PartDelta::Text { index: 0, text: "bc".into() });
         let r2 = build_rows(std::slice::from_ref(&m), None);
-        assert_eq!(row_splice(&r1, &r2), None);
-        assert_eq!(changed_rows(&r1, &r2), vec![1]);
+        let edits = row_edits(&r1, &r2);
+        assert!(edits.is_empty());
+        assert_eq!(changed_rows(&r1, &r2, &edits), vec![1]);
 
         m.apply(&PartDelta::Push { part: Part::Text { text: "x".into() } });
         // `Text` at index 1 is a different part; a new part row appears before the status
         let r3 = build_rows(std::slice::from_ref(&m), None);
-        assert_eq!(row_splice(&r2, &r3), Some((2..2, 1)));
+        assert_eq!(row_edits(&r2, &r3).splices(), [(2..2, 1)]);
 
         m.status = MessageStatus::Complete;
         let r4 = build_rows(std::slice::from_ref(&m), None);
-        assert_eq!(row_splice(&r3, &r4), Some((3..4, 0)));
+        assert_eq!(row_edits(&r3, &r4).splices(), [(3..4, 0)]);
     }
 
     #[test]
@@ -847,17 +895,17 @@ mod tests {
         let a = msg(Author::Human, 0, vec![Part::Text { text: "a".into() }], MessageStatus::Complete);
         let b = msg(agent(), 10_000_000, vec![Part::Text { text: "b".into() }], MessageStatus::Complete);
         let old = build_rows(std::slice::from_ref(&b), Some((true, false)));
-        let new = build_rows(&[a, b], Some((false, false)));
-        // top row key is kept, two rows inserted after it
-        assert_eq!(row_splice(&old, &new), Some((1..1, 2)));
-        // Anchored on the Top row: keep the previously first message in view.
-        assert_eq!(prepend_anchor(&old, &(1..1), 2, 0), Some(3));
-        assert_eq!(new[3].key, old[1].key);
-        // Anchored further down (or at the tail): the list handles it.
-        assert_eq!(prepend_anchor(&old, &(1..1), 2, 1), None);
-        assert_eq!(prepend_anchor(&old, &(1..1), 2, old.len()), None);
-        // Appends at the end never move the anchor.
-        assert_eq!(prepend_anchor(&old, &(old.len()..old.len()), 2, 0), None);
+        let new = build_rows(&[a, b.clone()], Some((false, false)));
+        // The page comes in place of the row above it, and what was there stays as it was drawn.
+        let edits = row_edits(&old, &new);
+        assert_eq!(edits.splices(), [(0..1, 3)]);
+        assert_eq!(edits.kept().collect::<Vec<_>>(), (1..old.len()).map(|i| (i, i + 2)).collect::<Vec<_>>());
+        assert_eq!(changed_rows(&old, &new, &edits), Vec::<usize>::new());
+        // While the page is on its way, that row only says so.
+        let loading = build_rows(std::slice::from_ref(&b), Some((true, true)));
+        let edits = row_edits(&old, &loading);
+        assert!(edits.is_empty());
+        assert_eq!(changed_rows(&old, &loading, &edits), [0]);
     }
 
     #[test]
@@ -883,7 +931,8 @@ mod tests {
             vec![Part::ToolCall { call_id: "3".into(), name: "grep".into(), input: json!({"pattern": "foo"}) }],
             MessageStatus::Streaming,
         );
-        let t = extract_trajectory(&[human, reply, running]);
+        let messages = [human, reply, running];
+        let t = extract_trajectory(&messages, &project(&messages, 0));
         let kinds: Vec<_> = t.iter().map(|e| e.kind.clone()).collect();
         assert_eq!(kinds[0], TrajectoryKind::Prompt { text: "fix the bug".into() });
         assert_eq!(kinds[1], TrajectoryKind::Context { summary: "map".into(), tokens: 5 });
@@ -897,12 +946,51 @@ mod tests {
         assert_eq!(t[2].part_ix, Some(2));
     }
 
+    /// A running turn's steps stand where the chat draws them: what it did before a newcomer above it, what is still
+    /// open and what came later below it, at the time it went on.
+    #[test]
+    fn a_running_turns_steps_stand_in_the_order_of_the_chat() {
+        let call = |id: &str| Part::ToolCall { call_id: id.into(), name: "bash".into(), input: json!({"command": id}) };
+        let done = |id: &str| Part::ToolResult { call_id: id.into(), output: "ok".into(), is_error: false };
+        let mut turn = msg(agent(), 1, vec![call("a"), done("a"), call("open")], MessageStatus::Streaming);
+        turn.place.seq = 1;
+        let mut human = msg(Author::Human, 2, vec![Part::Text { text: "and this?".into() }], MessageStatus::Complete);
+        human.place.seq = 2;
+        timeline::sink(&mut [&mut turn], human.place.last(), Some(Author::Human), 5, &|_| false);
+        turn.parts.push(call("b"));
+        let mut messages = [turn, human];
+        let steps = |messages: &[Message]| -> Vec<(String, Millis)> {
+            extract_trajectory(messages, &project(messages, 0))
+                .into_iter()
+                .map(|e| match e.kind {
+                    TrajectoryKind::Tool { summary, .. } => (summary, e.created_ms),
+                    TrajectoryKind::Prompt { text } => (text, e.created_ms),
+                    TrajectoryKind::TurnEnded { .. } => ("ended".into(), e.created_ms),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let own = |v: &[(&str, Millis)]| v.iter().map(|(s, ms)| (s.to_string(), *ms)).collect::<Vec<_>>();
+        assert_eq!(steps(&messages), own(&[("a", 1), ("and this?", 2), ("open", 5), ("b", 5)]));
+        messages[0].status = MessageStatus::Cancelled;
+        assert_eq!(steps(&messages), own(&[("a", 1), ("and this?", 2), ("open", 5), ("b", 5), ("ended", 5)]), "it ends once");
+    }
+
     #[test]
     fn tool_summaries() {
+        let merge = PermissionSubject::Tool { name: "merge_branch".into(), input: serde_json::json!({"branch": "agent/ann", "into": "main"}) };
+        assert_eq!(permission_subject_summary(&merge), "merge agent/ann into main");
         assert_eq!(tool_input_summary("bash", &json!({"command": "ls -la\nmore"})), "ls -la");
         assert_eq!(tool_input_summary("x", &json!({"limit": 3})), "{\"limit\":3}");
         assert_eq!(tool_input_summary("x", &json!({})), "");
         assert_eq!(tool_input_summary("x", &serde_json::Value::Null), "");
+        // Merges: which file and why, then what landed. Ids say nothing.
+        let settled = json!({"merge": "4d2c", "path": "src/a.rs", "pick": "combined", "why": "both are needed\nmore"});
+        assert_eq!(tool_input_summary("mcp__malachite__resolve_conflict", &settled), "src/a.rs · both are needed");
+        let merge = json!({"merge": "4d2c"});
+        assert_eq!(tool_summary("finish_merge", &merge, None), "");
+        assert_eq!(tool_summary("finish_merge", &merge, Some("agent/a landed on main.\nUndo: …")), "agent/a landed on main.");
+        assert_eq!(tool_summary("bash", &json!({"command": "ls"}), Some("out")), "ls");
         assert_eq!(truncate_chars("héllo", 2), "hé…");
         assert_eq!(truncate_chars("hi", 2), "hi");
         assert_eq!(compact_count(999), "999");

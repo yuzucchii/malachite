@@ -4,17 +4,18 @@
 use crate::forms::DialogRequest;
 use crate::keys;
 use crate::overlay::{focus_forum, focused_forum, open_dialog, overlay_entity, toggle_palette};
+use crate::palette::list_nav::popup_menu;
 use crate::status::AgentActivity;
 use crate::time::format_relative;
 use crate::tree::{NavRow, RoomFlags, TreeOptions, flatten_projects};
 use gpui::prelude::*;
 use gpui::{
-    AnchoredPositionMode, AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, MouseButton,
-    Pixels, Point, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, anchored, deferred, div,
-    px, uniform_list,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, MouseButton, Pixels, Point,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use mlc_protocol::*;
-use mlc_ui_kit::{Badge, Button, InputEvent, ListRow, Menu, TextInput, Tooltip, icons};
+use mlc_ui_kit::layout::responsive;
+use mlc_ui_kit::{Badge, Button, InputEvent, ListRow, Menu, TextInput, Tooltip, UniformListScrollExt, icons};
 use mlc_ui_state::{AppStore, StoreState};
 use mlc_ui_state::{Surface, show_menu};
 use mlc_ui_theme::ActiveTheme;
@@ -87,6 +88,7 @@ const ACTION_SIZE: f32 = 24.;
 const CHANNEL_INSET: f32 = 24.;
 const THREAD_INSET: f32 = 44.;
 
+/// Whether a tree this wide leaves out the relative times (larger text needs more room).
 fn compact_tree(width: Pixels, base: Pixels) -> bool {
     width < px(268.) + (base - px(14.)).max(px(0.)) * 12.
 }
@@ -343,7 +345,6 @@ pub struct SidebarWidget {
     selected_room: Option<Room>,
     reveal: Option<CategoryId>,
     reordering: bool,
-    compact: bool,
     menu: Option<OpenMenu>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -370,6 +371,7 @@ pub fn tree_options_from_state(state: &Value) -> TreeOptions {
         collapsed_categories: ids(state, "collapsed"),
         collapsed_forums: ids(state, "collapsed_forums"),
         expanded_forums: ids(state, "expanded_forums"),
+        open_swarms: ids(state, "open_workflows"),
         order: state
             .get("order")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -385,6 +387,7 @@ pub fn tree_options_to_state(opts: &TreeOptions) -> Value {
         "collapsed": ids_json(&opts.collapsed_categories),
         "collapsed_forums": ids_json(&opts.collapsed_forums),
         "expanded_forums": ids_json(&opts.expanded_forums),
+        "open_workflows": ids_json(&opts.open_swarms),
     })
 }
 
@@ -428,7 +431,7 @@ impl SidebarWidget {
         let subs = vec![
             // Everything the tree shows is navigation metadata: message deltas
             // don't rebuild it.
-            crate::observe_meta_with(&store, cx, |this, cx| this.sync_selection(cx)),
+            crate::observe_swarms_with(&store, cx, |this, cx| this.sync_selection(cx)),
             cx.subscribe(&search, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Changed => this.scroll_to_top(cx),
                 InputEvent::Submit(_) => {
@@ -465,7 +468,6 @@ impl SidebarWidget {
             selected_room: None,
             reveal: None,
             reordering: false,
-            compact: true,
             menu: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -583,6 +585,14 @@ impl SidebarWidget {
         self.refresh_tree(cx);
     }
 
+    /// List the agents of a workflow, or fold them into its row.
+    pub fn toggle_swarm(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.opts.open_swarms.remove(id) {
+            self.opts.open_swarms.insert(id.to_string());
+        }
+        self.refresh_tree(cx);
+    }
+
     fn open_project(&mut self, id: CategoryId, cx: &mut Context<Self>) {
         self.opts.collapsed_categories.remove(&id);
         if let Some(room) = project_room(self.store.read(cx), id) {
@@ -627,6 +637,7 @@ impl SidebarWidget {
                 focus_forum(Some(id), cx);
                 self.refresh_tree(cx);
             }
+            NavRow::Swarm { id, .. } => self.toggle_swarm(id, cx),
             NavRow::MoreThreads { forum, .. } => {
                 self.opts.expanded_forums.insert(*forum);
                 self.refresh_tree(cx);
@@ -703,11 +714,11 @@ impl SidebarWidget {
             )
     }
 
-    fn room_end(&self, key: &str, flags: &RoomFlags, time: Option<String>, cx: &App) -> Option<AnyElement> {
+    fn room_end(key: &str, flags: &RoomFlags, time: Option<String>, compact: bool, cx: &App) -> Option<AnyElement> {
         let t = cx.theme();
         let mut parts: Vec<AnyElement> = Vec::new();
         // Give the title priority. Keep the time in the agent tooltip on crowded rows.
-        if !self.compact
+        if !compact
             && flags.agent.is_none()
             && !flags.attention
             && flags.unread == 0
@@ -715,6 +726,7 @@ impl SidebarWidget {
         {
             parts.push(
                 div()
+                    .debug_selector(|| format!("nav-time-{key}"))
                     .text_size(t.metrics.text_xs)
                     .text_color(t.colors.text_faint)
                     .font_weight(FontWeight::NORMAL)
@@ -799,9 +811,9 @@ impl SidebarWidget {
         self.opts.reposition(self.store.read(cx), group, source, key)
     }
 
-    fn draggable_row(&self, index: usize, row: NavRow, now: Millis, cx: &mut Context<Self>) -> AnyElement {
+    fn draggable_row(&self, index: usize, row: NavRow, now: Millis, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(group) = row.group() else {
-            return self.render_row(row, now, cx);
+            return self.render_row(row, now, compact, cx);
         };
         let key = row.key();
         let (title, snapshot, target) = match &row {
@@ -817,7 +829,7 @@ impl SidebarWidget {
             ),
             _ => {
                 let Some(room) = row.room() else {
-                    return self.render_row(row, now, cx);
+                    return self.render_row(row, now, compact, cx);
                 };
                 (
                     self.store.read(cx).room_title(room),
@@ -842,7 +854,7 @@ impl SidebarWidget {
             .id(SharedString::from(format!("drag-{key}")))
             .flex_none()
             .w_full()
-            .child(self.render_row(row, now, cx))
+            .child(self.render_row(row, now, compact, cx))
             .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, w, cx| {
                 let key = &ev.keystroke;
                 if let Some(collapsed) = disclosure
@@ -897,7 +909,7 @@ impl SidebarWidget {
             .into_any_element()
     }
 
-    fn render_row(&self, row: NavRow, now: Millis, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, row: NavRow, now: Millis, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme().clone();
         let active_forum = crate::overlay::active_forum(cx);
         let key = row.key();
@@ -1052,7 +1064,7 @@ impl SidebarWidget {
                 (flags.selected && active_forum.is_none(), flags.attention, flags.unread),
                 cx,
             )
-            .children(self.room_end(&key, &flags, None, cx))
+            .children(Self::room_end(&key, &flags, None, compact, cx))
             .on_click(click)
             .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
                 show_menu(Surface::Room(Room::channel(id)), ev.position, w, cx)
@@ -1143,6 +1155,7 @@ impl SidebarWidget {
                 flags,
                 id,
                 forum,
+                swarm,
                 ..
             } => tree_item(
                 key.clone().into(),
@@ -1153,12 +1166,26 @@ impl SidebarWidget {
                 (flags.selected && active_forum.is_none(), flags.attention, flags.unread),
                 cx,
             )
-            .children(self.room_end(&key, &flags, Some(format_relative(now, updated_ms)), cx))
+            // An agent of a workflow is one step below the row of its workflow.
+            .when(swarm.is_some(), |d| d.pl(px(THREAD_INSET + 16.)))
+            .children(Self::room_end(&key, &flags, Some(format_relative(now, updated_ms)), compact, cx))
             .on_click(click)
             .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
                 show_menu(Surface::Room(Room::thread(forum, id)), ev.position, w, cx)
             })
             .into_any_element(),
+            NavRow::Swarm { id, label, working, collapsed, unread, .. } => tree_item(key.into(), label.clone(), icons::PROCESS_TREE, None, true, (false, false, unread), cx)
+                .debug_selector(move || format!("nav-swarm-{id}"))
+                .aria_label(crate::swarms::spoken(&label, !collapsed, unread))
+                .when(working, |d| d.text_color(t.colors.text))
+                .when(unread > 0, |d| d.child(Badge::count(unread as usize)))
+                .child(
+                    glyph(if collapsed { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN }, 16.)
+                        .size(px(ACTION_SIZE))
+                        .text_color(t.colors.text_faint),
+                )
+                .on_click(click)
+                .into_any_element(),
             NavRow::MoreThreads { hidden, .. } => ListRow::navigation(SharedString::from(key), format!("Show {hidden} more"))
                 .start(glyph(icons::MORE, 16.))
                 .indent(px(THREAD_INSET - 8.))
@@ -1321,22 +1348,7 @@ impl SidebarWidget {
         } else {
             self.project_options(m, cx)
         };
-        Some(
-            div()
-                .absolute()
-                .child(mlc_ui_theme::frost(4, None))
-                .child(
-                    deferred(
-                        anchored()
-                            .position_mode(AnchoredPositionMode::Window)
-                            .position(menu.position)
-                            .snap_to_window_with_margin(px(8.))
-                            .child(m.on_dismiss(close)),
-                    )
-                    .priority(5),
-                )
-                .into_any_element(),
-        )
+        Some(popup_menu(menu.position, px(8.), m.on_dismiss(close)))
     }
 }
 
@@ -1368,70 +1380,54 @@ impl Render for SidebarWidget {
             None
         };
         let height = t.metrics.row_height;
-        let tree = uniform_list(
-            "nav-projects",
-            data.rows.len() + 1,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|i| {
-                        let content = match data.rows.get(i) {
-                            Some(row) => this.draggable_row(i, row.clone(), now, cx),
-                            None => ListRow::navigation("nav-add-project", "Add project")
-                                .icon(icons::PLUS)
-                                .muted(true)
-                                .on_click(|_, _, cx| open_dialog(DialogRequest::NewCategory, cx))
-                                .into_any_element(),
-                        };
-                        // A single measured cell height keeps hit testing and scroll offsets
-                        // exact even when the first visible item is a smaller post.
-                        div()
-                            .w_full()
-                            .h(height)
-                            .px(px(GUTTER))
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .when(highlighted == Some(i), |d| {
-                                        d.rounded(cx.theme().metrics.radius_sm).bg(cx.theme().colors.accent_subtle)
-                                    })
-                                    .child(content),
-                            )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.scroll)
-        .with_decoration(ProjectScrollbar::new(cx.entity_id(), &self.scroll))
-        .size_full();
+        let len = data.rows.len() + 1;
+        let rows = cx.processor(move |this, (range, compact): (std::ops::Range<usize>, bool), _, cx| {
+            range
+                .map(|i| {
+                    let content = match data.rows.get(i) {
+                        Some(row) => this.draggable_row(i, row.clone(), now, compact, cx),
+                        None => ListRow::navigation("nav-add-project", "Add project")
+                            .icon(icons::PLUS)
+                            .muted(true)
+                            .on_click(|_, _, cx| open_dialog(DialogRequest::NewCategory, cx))
+                            .into_any_element(),
+                    };
+                    // A single measured cell height keeps hit testing and scroll offsets
+                    // exact even when the first visible item is a smaller post.
+                    div()
+                        .debug_selector(|| format!("nav-row-{i}"))
+                        .w_full()
+                        .h(height)
+                        .px(px(GUTTER))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(
+                            div()
+                                .when(highlighted == Some(i), |d| {
+                                    d.rounded(cx.theme().metrics.radius_sm).bg(cx.theme().colors.accent_subtle)
+                                })
+                                .child(content),
+                        )
+                })
+                .collect::<Vec<_>>()
+        });
         let me = cx.entity_id();
+        // How much a row has room for follows from the width of the tree, in the frame that draws it: measuring the
+        // width after layout and rendering again would draw one frame of every resize with the rows of the old width.
+        let (scroll, base) = (self.scroll.clone(), t.metrics.text_base);
+        let tree = responsive(move |size, _, _| {
+            let compact = compact_tree(size.width, base);
+            uniform_list("nav-projects", len, move |range, window, cx| rows((range, compact), window, cx))
+                .guard_scroll(&scroll)
+                .with_decoration(ProjectScrollbar::new(me, &scroll))
+                .size_full()
+        });
         let overlay = overlay_entity(cx);
         let host_overlay = overlay.update(cx, |o, _| o.claim_fallback(me));
         let menu = self.render_menu(cx);
 
         div()
-            .on_children_prepainted({
-                let compact = self.compact;
-                // Trigger a redraw only when the available width crosses a density threshold.
-                let base = t.metrics.text_base;
-                let weak = cx.entity().downgrade();
-                move |bounds, w, cx| {
-                    let Some(first) = bounds.first() else {
-                        return;
-                    };
-                    let narrow = compact_tree(first.size.width, base);
-                    if narrow != compact {
-                        let weak = weak.clone();
-                        w.defer(cx, move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.compact = narrow;
-                                cx.notify();
-                            });
-                        });
-                    }
-                }
-            })
             .id("nav-sidebar")
             .key_context("MlcSidebar")
             .track_focus(&self.focus)
@@ -1632,6 +1628,10 @@ impl Widget for SidebarWidget {
         // Saved order of deleted projects, rooms and posts is not written back.
         let mut opts = self.opts.clone();
         opts.prune_order(self.store.read(cx));
+        let state = self.store.read(cx);
+        if state.workflows.loaded {
+            opts.open_swarms.retain(|id| state.workflow(id).is_some());
+        }
         let mut state = tree_options_to_state(&opts);
         state["pinned_projects"] = ids_json(&self.pinned);
         state["folds_initialized"] = json!(self.initialized);

@@ -1,0 +1,33 @@
+name = "ruby"
+title = "Ruby"
+covers = ["Rails", "Bundler", "RubyGems"]
+checked = "run"
+checked_with = "bundler 4.0.23; Rails from its documentation, 2026-12-22" # tests/tools.rs
+sources = [
+  "https://guides.rubygems.org/deploying/",
+  "https://guides.rubygems.org/command-reference/",
+  "https://guides.rubyonrails.org/command_line.html",
+]
+project = ["Gemfile", "*.gemspec"]
+
+[[folder]]
+path = "vendor/bundle"
+is = "dependencies"
+again = "bundle install fetches it again"
+
+[[folder]]
+path = "tmp/cache"
+is = "cache"
+beside = ["config.ru", "Rakefile"]
+again = "Rails makes it again"
+
+[[cache]]
+name = "installed gems"
+places = ["~/.gem"]
+clean = "gem cleanup"
+
+[[cache]]
+name = "Bundler's downloads"
+places = ["~/.bundle/cache"]
+env = "BUNDLE_USER_HOME"
+agents = "bundle"

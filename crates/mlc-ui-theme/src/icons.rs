@@ -136,6 +136,12 @@ pub const LINK: &str = "\u{e2e2}"; // link: reads web pages
 pub const BROWSER: &str = "\u{e0f4}"; // browser: the sandbox browser
 pub const CAPABILITY: &str = "\u{e596}"; // puzzle-piece: a capability this build does not know
 
+// The header of a widget (docs/specs/widgets.md §3.4.1): its buttons, also in the editor and the Settings that arrange them.
+pub const CORNERS_OUT: &str = "\u{e1d0}"; // corners-out: fill the dock with the widget (fullscreen)
+pub const CORNERS_IN: &str = "\u{e1ce}"; // corners-in: put the widget back
+pub const WRENCH: &str = "\u{e5d4}"; // wrench: the widget's own tools
+pub const DOTS_SIX_VERTICAL: &str = "\u{eae2}"; // dots-six-vertical: the grip the widget is dragged by
+
 /// The icons a text channel can show instead of [`HASH`], as `(name, glyph)` in the picker's order.
 /// The names are those of `mlc_protocol::appearance::CHANNEL_ICONS` (a test in `mlc-ui-nav` holds the
 /// two lists together); the glyphs are Phosphor Regular 2.1.2 code points, named after Phosphor's own
@@ -274,7 +280,10 @@ mod tests {
             assert_eq!(glyph_of(&glyph), Some(want), "icons::{constant} says it is Phosphor's {word}, but it is another glyph");
             checked.push(constant);
         }
-        for constant in ["EAR", "PAINT_BRUSH", "SPEAKER", "BRACES", "LINK", "BROWSER", "CAPABILITY", "WEB", "IMAGE"] {
+        for constant in [
+            "EAR", "PAINT_BRUSH", "SPEAKER", "BRACES", "LINK", "BROWSER", "CAPABILITY", "WEB", "IMAGE", "CORNERS_OUT", "CORNERS_IN",
+            "WRENCH", "DOTS_SIX_VERTICAL",
+        ] {
             assert!(checked.iter().any(|c| c == constant), "icons::{constant} has no Phosphor name in its comment");
         }
     }

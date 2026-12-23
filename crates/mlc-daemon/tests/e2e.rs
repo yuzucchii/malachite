@@ -244,8 +244,11 @@ async fn category_channels_index_policy_and_mock_agent() {
     // follows what the daemon says instead of assuming a clean environment.
     assert!(tools.iter().any(|t| t.name == "web_fetch"));
     let search = tools.iter().any(|t| t.name == "web_search");
-    // `goal_done` only while the agent has a goal (autonomy.md §3.3): none here.
-    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1 - usize::from(!search) - 1);
+    // `goal_done` only while the agent has a goal (autonomy.md §3.3): none here. The workflow tools only on Pragma.
+    let workflow = ["run_workflow", "steer_workflow", "workflow_status", "cancel_workflow"];
+    assert!(workflow.iter().all(|t| mlc_agent::ALL_TOOLS.contains(t)));
+    assert!(!tools.iter().any(|t| workflow.contains(&t.name.as_str())));
+    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1 - usize::from(!search) - 1 - workflow.len());
     assert!(!tools.iter().any(|t| t.name == "goal_done"));
     assert!(!tools.iter().any(|t| t.name == "delegate"));
     assert!(tools.iter().any(|t| t.name == "finish_task"));

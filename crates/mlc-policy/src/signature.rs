@@ -4,6 +4,7 @@
 //! `cargo test --release -p foo` share the signature `cargo test --release -p`.
 
 use crate::parse::SimpleCommand;
+use sha2::{Digest, Sha256};
 
 /// Tools whose first positional argument is a subcommand.
 pub(crate) fn has_subcommand(name: &str) -> bool {
@@ -106,11 +107,59 @@ pub(crate) fn flags(cmd: &SimpleCommand) -> Vec<String> {
     out
 }
 
+/// Stands for one exact text: the text itself, or its beginning and a hash of all of it when it is long or holds the
+/// separator that approvals are split at. (Cut off without the hash, one approval covered every text that begins alike,
+/// and one with ` && ` in it covered none.)
+pub(crate) fn exact(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= 160 && !text.contains(crate::policy::SIGNATURE_SEPARATOR) {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(160).collect::<String>().replace(crate::policy::SIGNATURE_SEPARATOR, "&&");
+    let hash: String = Sha256::digest(text.as_bytes()).iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("{}… #{hash}", head.trim_end())
+}
+
+/// Flags that do not change what an approval of this tool is about: `curl -s` and `curl -sSL -o x` ask the same
+/// question (may it use the network?), and converters are only asked about as such. Where a command writes and what is
+/// never allowed is checked for each command, whatever is approved.
+fn flag_is_noise(name: &str, flag: &str) -> bool {
+    match name {
+        "ffmpeg" | "ffprobe" | "djpeg" | "cjpeg" | "cwebp" | "dwebp" | "pngquant" | "optipng" => true,
+        "sips" => !flag.starts_with("-j") && !flag.starts_with("--j"), // runs JavaScript
+        "curl" => match flag.strip_prefix("--") {
+            Some(long) => matches!(
+                long,
+                "silent" | "show-error" | "location" | "fail" | "fail-with-body" | "write-out" | "output" | "include" | "head" | "verbose"
+                    | "max-time" | "connect-timeout" | "retry" | "retry-delay" | "compressed" | "progress-bar" | "globoff" | "no-buffer"
+                    | "http1.1" | "http2"
+            ),
+            None => flag[1..].chars().all(|c| matches!(c, 's' | 'S' | 'L' | 'f' | 'w' | 'o' | 'v' | 'i' | 'I' | 'm' | '#' | 'g' | 'N')),
+        },
+        _ => false,
+    }
+}
+
+/// The signature a stored approval would have today, when it was given before flags of that tool stopped counting.
+pub(crate) fn without_noise(sig: &str) -> Option<String> {
+    let mut parts = sig.split(' ');
+    let name = parts.next()?;
+    let flags: Vec<&str> = parts.collect();
+    if flags.is_empty() || !flags.iter().all(|f| f.len() > 1 && f.starts_with('-')) || !flags.iter().any(|f| flag_is_noise(name, f)) {
+        return None;
+    }
+    let mut out = name.to_string();
+    for f in flags.into_iter().filter(|f| !flag_is_noise(name, f)) {
+        out.push(' ');
+        out.push_str(f);
+    }
+    Some(out)
+}
+
 /// Signature of a single command. Opaque commands use their (trimmed) source.
 pub fn signature(cmd: &SimpleCommand) -> String {
     if cmd.opaque.is_some() {
-        let s: String = cmd.source.chars().take(200).collect();
-        return s;
+        return exact(&cmd.source);
     }
     let name = cmd.name();
     let mut sig = String::from(name);
@@ -141,7 +190,7 @@ pub fn signature(cmd: &SimpleCommand) -> String {
                 sig.push(' ');
                 sig.push_str(script);
             }
-    for f in flags(cmd) {
+    for f in flags(cmd).into_iter().filter(|f| !flag_is_noise(name, f)) {
         sig.push(' ');
         sig.push_str(&f);
     }
@@ -166,7 +215,7 @@ mod tests {
         assert_eq!(sig("git stash drop"), "git stash drop");
         assert_eq!(sig("docker ps -a"), "docker ps -a");
         assert_eq!(sig("npm run build -- --watch"), "npm run build");
-        assert_eq!(sig("curl -sS -L https://example.com"), "curl -L -sS");
+        assert_eq!(sig("curl -sS -L https://example.com"), "curl");
         assert_eq!(sig("bash ./build.sh --fast"), "bash ./build.sh --fast");
         assert_eq!(sig("/usr/local/bin/terraform apply -auto-approve"), "terraform apply -auto-approve");
         assert_eq!(sig("head -n 5 x"), "head -n");

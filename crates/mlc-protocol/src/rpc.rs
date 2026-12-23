@@ -23,10 +23,12 @@ use crate::keys::{CatalogStatus, ImportReport, KeyCheck, KeyId, ProviderState};
 use crate::mention::PostResult;
 use crate::update::{ApplyWhen, UpdateStatus};
 use crate::usage::{CapScope, UsageReport, UsageStatus};
+use crate::workflow::steer::WorkflowAction;
 use crate::workflow::{WorkflowId, WorkflowSpec, WorkflowStatus};
 use crate::merge::*;
 use crate::media::MediaTools;
 use crate::skills::{SkillCommandInfo, SkillDetail, SkillEntry};
+use crate::storage::{CleanPlan, CleanReport, CleanWhat, StorageKind, StorageShare, StorageStatus};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -80,6 +82,9 @@ pub enum Request {
     // ── messages ──
     /// Newest-last page of history. `before` = exclusive cursor.
     History { room: Room, before: Option<MessageId>, limit: u32 },
+    /// A page with the turns that reach into it (docs/specs/live-turn.md §5; capability `live-turn.v1`). `before` = the
+    /// [`crate::timeline::RoomPage::floor`] of the page after it, `None` = the newest page. Answers [`Response::RoomPage`].
+    RoomPage { room: Room, before: Option<u64>, limit: u32 },
     /// Post as the human. If an agent lives in `room`, it receives the message.
     SendMessage { room: Room, text: String },
     /// Cancel the agent turn producing this message.
@@ -253,6 +258,8 @@ pub enum Request {
     },
     /// Stop a running workflow: its running tasks are cancelled and later phases never start. Answers `Ok`.
     CancelWorkflow { id: WorkflowId },
+    /// Pause, resume, limit a running workflow, or decide one of its tasks. Answers [`Response::Workflow`].
+    SteerWorkflow { id: WorkflowId, action: WorkflowAction },
 
     // ── sub-zero (proxied by mlcd to the init system) ──
     /// Forwarded verbatim to sub-zero. Answers [`Response::Subzero`].
@@ -303,6 +310,26 @@ pub enum Request {
     FinishMerge { category: CategoryId, merge: String },
     /// Abandon a pending merge; the target branch is untouched. Answers `Ok`.
     AbortMerge { category: CategoryId, merge: String },
+    /// One conflicted file, conflict by conflict (settle them with `ConflictChoice::Parts`). Answers
+    /// [`Response::ConflictParts`]. Needs `caps::MERGE_SETTLE_V1`, like the next two.
+    ConflictParts { category: CategoryId, merge: String, path: String },
+    /// Leave a pending merge to an agent: it decides what is still open (decisions already taken stay) and lands it.
+    /// `agent`: one that works on either branch of the merge; `None` picks it. Answers [`Response::MergeSettling`].
+    SettleMerge { category: CategoryId, merge: String, agent: Option<AgentRef> },
+    /// A version's text from byte `offset` on, up to `MAX_VERSION_PIECE`: nothing of a long file is out of reach.
+    /// `truncated` says that more follows (go on at `offset` + the length of the text). Answers
+    /// [`Response::VersionContents`].
+    VersionText { category: CategoryId, merge: String, path: String, candidate: CandidateRef, offset: u64 },
+    /// What a pending merge changes on its target in the files both sides changed: those decided so far, and those
+    /// combined on their own. Answers [`Response::Diff`].
+    MergeResult { category: CategoryId, merge: String },
+    /// Branches with work that `into` (default `main`) does not have, newest first, and how merging each would go.
+    /// Nothing moves. `branch`: only this one, or what the waiting merge with this id brings. An empty list when `into`
+    /// has all of it and there is no more to say (`note`, `settling`). Answers [`Response::MergeableBranches`].
+    MergeableBranches { category: CategoryId, into: Option<String>, branch: Option<String> },
+    /// Undo the one step that brought `branch` (default `main`) to `change` (an id or a unique prefix) with a new change
+    /// that takes it out again, also when more landed since. Answers [`Response::Undone`].
+    UndoChange { category: CategoryId, branch: Option<String>, change: String },
 
     // ── agentic UI (docs/specs/agentic-ui.md; additive) ──
     /// Bring an agent online (start it if offline, retry if in error). `deliver`: a
@@ -604,6 +631,42 @@ pub enum Request {
     /// `hosted:google-cloud` (and `hosted:google-adk`, which uses its sign-in). Never sent for an agent. Answers
     /// [`Response::ApiEnabled`].
     EnableProviderApi { provider: ProviderId },
+
+    // ── disk space (`crate::storage`; capability `storage.v1`; additive) ──
+    /// How much disk space Malachite uses and what for. Answers at once with what is known ([`Response::Storage`]) and
+    /// looks at what changed in the background; `StorageChanged` says how far it is. With `refresh`, also when the last
+    /// look was a moment ago.
+    Storage {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Who holds it: each agent's and project's share with the largest things, of one kind or of all, in one project or
+    /// in all. From the last look. Answers [`Response::StorageShares`].
+    StorageDetail {
+        #[serde(default)]
+        kind: Option<StorageKind>,
+        #[serde(default)]
+        category: Option<CategoryId>,
+    },
+    /// The list of what would go and how much it frees (nothing goes). `agents` empty: everybody's. Answers
+    /// [`Response::CleanPlan`].
+    PlanCleaning {
+        what: Vec<CleanWhat>,
+        #[serde(default)]
+        agents: Vec<AgentId>,
+    },
+    /// The owner said yes to a list: remove these items of it (`items` empty: all). Each is checked again right before it
+    /// goes. Answers [`Response::Cleaned`].
+    CleanStorage {
+        plan: String,
+        #[serde(default)]
+        items: Vec<u32>,
+    },
+    // ── the builds of agents on the disk (docs/specs/build-store.md; capability `builds.v1`; additive) ──
+    /// Answers [`Response::Builds`]. The settings are written with `SetSetting` (`storage.builds.*`).
+    Builds(crate::buildstore::BuildsRequest),
+    /// Answers [`Response::Languages`].
+    Languages(crate::languages::LanguagesRequest),
 }
 
 fn default_true() -> bool {
@@ -695,6 +758,9 @@ pub enum Response {
     PendingMerges(Vec<PendingMerge>),
     PendingMerge(PendingMerge),
     VersionContents(VersionContents),
+    ConflictParts(ConflictParts),
+    MergeSettling(MergeSettling),
+    MergeableBranches(Vec<MergeableBranch>),
     // ── agentic UI ──
     AgentSwitched(AgentSwitch),
     AgentStatuses(Vec<AgentStatusEntry>),
@@ -728,6 +794,17 @@ pub enum Response {
     Approvals(Vec<crate::locks::ApprovalEntry>),
     /// Answer to `EnableProviderApi`.
     ApiEnabled(crate::keys::ApiEnable),
+    /// Answer to `Request::RoomPage`.
+    RoomPage(crate::timeline::RoomPage),
+    // ── disk space (additive) ──
+    Storage(StorageStatus),
+    StorageShares(Vec<StorageShare>),
+    CleanPlan(CleanPlan),
+    Cleaned(CleanReport),
+    /// Answer to `Request::Builds`.
+    Builds(crate::buildstore::BuildsStatus),
+    /// Answer to `Request::Languages`.
+    Languages(crate::languages::Languages),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -809,6 +886,23 @@ pub enum Event {
     WatchRemoved { id: crate::watch::WatchId, category: CategoryId },
     /// A watch fired: `what` says what it did, in English ("nudged @kitsune: Step done…").
     WatchFired { id: crate::watch::WatchId, agent: AgentId, category: CategoryId, what: String },
+
+    // ── running turns (docs/specs/live-turn.md; additive) ──
+    /// The running turn `id` goes on below another message: apply with [`crate::timeline::Place::apply_cut`]. Sent only to
+    /// clients whose `Hello` lists `live-turn.v1`: before the `MessageCreated` of the message it makes way for, or after
+    /// the `MessageFinished` of the turn it moves under.
+    MessageCut { id: MessageId, category: CategoryId, room: Room, keep: usize, cut: crate::timeline::Cut },
+
+    // ── disk space (`crate::storage`; additive) ──
+    /// The numbers changed, also while they are being counted. Global. Sent only to clients whose `Hello` lists
+    /// `storage.v1`.
+    StorageChanged(StorageStatus),
+
+    // ── settings (additive) ──
+    /// Somebody wrote this setting (`Request::SetSetting`: the app, the terminal, another window). Who shows it asks for it;
+    /// the value is not said. Global. Sent only to clients whose `Hello` lists `setting-changed.v1`. Never of an API key,
+    /// which is `AuthChanged`.
+    SettingChanged { key: String },
 }
 
 impl Event {
@@ -822,7 +916,7 @@ impl Event {
             Event::ThreadUpserted(t) => t.category,
             Event::MessageCreated(m) => m.category,
             Event::MessageDelta { category, .. } => *category,
-            Event::MessageFinished { category, .. } => *category,
+            Event::MessageFinished { category, .. } | Event::MessageCut { category, .. } => *category,
             Event::AgentUpserted(a) => a.category,
             Event::AgentRemoved { category, .. } => *category,
             Event::PermissionRequested(p) | Event::PermissionResolved(p) => p.category,
@@ -838,7 +932,7 @@ impl Event {
             Event::SkillsChanged { category, .. } => *category,
             Event::DecisionChanged(d) => d.category,
             Event::AuthChanged(_) | Event::ProviderChanged(_) | Event::CatalogChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
-            Event::UsageChanged(_) => return None,
+            Event::UsageChanged(_) | Event::StorageChanged(_) | Event::SettingChanged { .. } => return None,
             Event::WatchChanged(w) => w.category,
             Event::WatchRemoved { category, .. } | Event::WatchFired { category, .. } => *category,
         })
@@ -1043,6 +1137,7 @@ mod additive_tests {
                 },
             }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         };
         let posted = Response::Posted(PostResult {
             message: msg,

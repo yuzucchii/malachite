@@ -7,11 +7,12 @@ use mlc_auth::AuthManager;
 use mlc_index::{CodeIndex, IndexWatcher};
 use mlc_llm::Backend;
 use mlc_policy::Policy;
+use mlc_protocol::timeline::{Call, Moved, sink, sink_below};
 use mlc_protocol::*;
 use mlc_store::Store;
 use mlc_vcs::{Repo, VcsError, WorkspaceHandle};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,7 +51,18 @@ pub(crate) struct AgentRt {
     pub ws: WorkspaceHandle,
 }
 
+tokio::task_local! {
+    /// The tool call an agent outside of `mlc-agent` (Claude Code, ADK) is having done by this task: name and input.
+    static CALL: (String, serde_json::Value);
+}
+
+/// Run a tool call of an agent. What it posts in the agent's room is known to come from this call, so that of several open
+/// calls the right one stays above the post ([`Core::publish`]).
+pub(crate) async fn as_call<F: Future>(name: &str, input: &serde_json::Value, f: F) -> F::Output { CALL.scope((name.to_string(), input.clone()), f).await }
+
 pub(crate) struct Core {
+    /// This very daemon, for work that goes on in a task of its own ([`Core::shared`]).
+    me: std::sync::Weak<Core>,
     pub cfg: DaemonConfig,
     pub store: Store,
     pub policy: Policy,
@@ -95,6 +107,10 @@ pub(crate) struct Core {
     pub updates: crate::updates::State,
     /// Usage (docs/specs/usage.md): the book of meters, agents' spend, holds and their timer (`crate::usage`).
     pub usage: crate::usage::State,
+    /// Disk space: the last look, and the lists of what would be cleaned (`crate::storage`).
+    pub storage: crate::storage::State,
+    /// The builds of agents on the disk (`crate::builds`).
+    pub builds: crate::builds::State,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -126,7 +142,9 @@ impl Core {
     pub fn new(cfg: DaemonConfig, store: Store, policy: Policy, auth: AuthManager, backends: HashMap<ProviderId, Backend>) -> Self {
         let (bus, _) = broadcast::channel(cfg.bus_capacity.max(16));
         let (shutdown_tx, _) = watch::channel(false);
+        policy.set_enclosed(cfg.enclosed());
         Self {
+            me: Default::default(),
             cfg,
             store,
             policy,
@@ -152,8 +170,16 @@ impl Core {
             quiesce: Default::default(),
             updates: Default::default(),
             usage: Default::default(),
+            storage: Default::default(),
+            builds: Default::default(),
         }
     }
+
+    /// The core as every part of the daemon holds it, which knows itself ([`Core::handle`]).
+    pub fn shared(self) -> Arc<Self> { Arc::new_cyclic(|me| Self { me: me.clone(), ..self }) }
+
+    /// This very daemon, for work that goes on in a task of its own. None while it is being dropped.
+    pub fn handle(&self) -> Option<Arc<Self>> { self.me.upgrade() }
 
     pub fn is_shutting_down(&self) -> bool { self.shutting_down.load(Ordering::SeqCst) }
 
@@ -166,27 +192,55 @@ impl Core {
     ///
     /// Reasoning is broadcast live but never kept: the stored (and in-memory
     /// live) copy of a message carries no reasoning text (see [`scrub_reasoning`]).
+    ///
+    /// A message that lands in a room moves the turns running there below it, and so does a turn that ends
+    /// ([`mlc_protocol::timeline`]): the cuts are stored with it and sent right before (after) it.
     pub fn publish(&self, mut ev: Event) {
         // Parent, firing and statistics live in the settings table (`crate::tuning`), not in the actors' snapshots.
         if let Event::AgentUpserted(info) = &mut ev {
             crate::tuning::attach_meta(self, info);
         }
         let mut follow_up = None;
+        // Held from the change of a message until its events are on the bus: they reach every client in the order they
+        // were applied here, and no delta or page of the room gets between a message and the cuts that belong to it.
+        let mut order = None;
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut place = None;
         match &ev {
             Event::MessageCreated(m) => {
                 {
                     let mut kept = m.clone();
                     scrub_reasoning(&mut kept);
-                    let mut live = self.live.lock();
-                    if let Err(e) = self.store.insert_message(&kept) {
-                        if e.is_constraint() && self.store.get_message(m.id).ok().flatten().is_some() {
-                            if let Err(e) = self.store.upsert_message(&kept) {
-                                tracing::warn!("upsert message {:?}: {e}", m.id);
-                            }
-                        } else {
-                            tracing::warn!("insert message {:?}: {e}", m.id);
+                    let live = order.insert(self.live.lock());
+                    let mut running = running_in(live, m.room, m.id);
+                    let cards = self.open_cards(&running);
+                    let mut moved = Vec::new();
+                    let stored = self.store.insert_message_moving(&kept, |seq| {
+                        let by = Some(kept.author);
+                        let mut turns: Vec<&mut Message> = running.iter_mut().collect();
+                        let call = CALL.try_with(Clone::clone).ok();
+                        let call = call.as_ref().map(|(name, input)| Call { name, input });
+                        moved = sink_below(&mut turns, Pos { seq, n: 0 }, by, call, now_ms(), &|d| cards.contains(&d));
+                        running.retain(|r| moved.iter().any(|x| x.id == r.id));
+                        running
+                    });
+                    match stored {
+                        Ok((seq, turns)) => {
+                            kept.place.seq = seq;
+                            take_places(live, turns);
+                            before = cut_events(m.category, m.room, moved);
                         }
+                        Err(e) => match self.store.get_message(m.id).ok().flatten().filter(|_| e.is_constraint()) {
+                            Some(known) => {
+                                kept.place = known.place;
+                                if let Err(e) = self.store.upsert_message(&kept) {
+                                    tracing::warn!("upsert message {:?}: {e}", m.id);
+                                }
+                            }
+                            None => tracing::warn!("insert message {:?}: {e}", m.id),
+                        },
                     }
+                    place = Some(kept.place.clone());
                     if m.status == MessageStatus::Streaming {
                         live.insert(m.id, LiveMsg { msg: kept, dirty: false });
                     }
@@ -198,7 +252,7 @@ impl Core {
                 }
             }
             Event::MessageDelta { id, delta, .. } => {
-                let mut live = self.live.lock();
+                let live = order.insert(self.live.lock());
                 if let Some(l) = live.get_mut(id) {
                     let parts = l.msg.parts.len();
                     match blank_reasoning_delta(delta) {
@@ -207,6 +261,13 @@ impl Core {
                         None => l.msg.apply(delta),
                     }
                     l.dirty |= !matches!(delta, PartDelta::Reasoning { .. }) || l.msg.parts.len() != parts;
+                    // What a tool did cannot wait for the next checkpoint: after a crash the agent would do it again.
+                    if matches!(delta, PartDelta::Push { part: Part::ToolResult { .. } }) {
+                        match self.store.upsert_message(&l.msg) {
+                            Ok(_) => l.dirty = false,
+                            Err(e) => tracing::warn!("store message {id:?} after a tool: {e}"),
+                        }
+                    }
                 }
             }
             Event::MessageFinished { id, status, .. } => {
@@ -217,24 +278,47 @@ impl Core {
                     tracing::info!("OpenRouter refuses this account closed-weight models: automatic helpers skip them now");
                     let _ = self.store.set_setting(crate::capabilities::CLOSED_WEIGHT_REFUSED, &serde_json::json!(mlc_protocol::now_ms()));
                 }
-                let mut live = self.live.lock();
-                match live.remove(id) {
+                let live = order.insert(self.live.lock());
+                let ended = match live.remove(id) {
                     Some(mut l) => {
                         l.msg.status = status.clone();
                         scrub_reasoning(&mut l.msg);
-                        if let Err(e) = self.store.upsert_message(&l.msg) {
-                            tracing::warn!("persist finished message {id:?}: {e}");
-                        }
+                        Some(l.msg)
                     }
                     None => {
                         let st = status.clone();
-                        if let Err(e) = self.store.update_message(*id, move |m| {
+                        match self.store.update_message(*id, move |m| {
                             m.status = st;
                             scrub_reasoning(m);
-                        }) && !e.is_not_found()
-                        {
-                            tracing::warn!("finish message {id:?}: {e}");
+                        }) {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                if !e.is_not_found() {
+                                    tracing::warn!("finish message {id:?}: {e}");
+                                }
+                                None
+                            }
                         }
+                    }
+                };
+                if let Some(m) = ended {
+                    // What still runs stands below everything that is finished.
+                    let mut turns = running_in(live, m.room, m.id);
+                    let cards = self.open_cards(&turns);
+                    let moved = if m.place.seq == 0 {
+                        Vec::new()
+                    } else {
+                        sink(&mut turns.iter_mut().collect::<Vec<_>>(), m.live_pos(), None, now_ms(), &|d| cards.contains(&d))
+                    };
+                    turns.retain(|r| moved.iter().any(|x| x.id == r.id));
+                    let (category, room) = (m.category, m.room);
+                    turns.push(m);
+                    match self.store.upsert_messages(&turns) {
+                        Ok(()) => {
+                            take_places(live, turns);
+                            after = cut_events(category, room, moved);
+                        }
+                        Err(e) => tracing::warn!("persist finished message {id:?}: {e}"),
                     }
                 }
             }
@@ -264,10 +348,42 @@ impl Core {
         }
         // Turns and token counts for the usage book; a removed agent's hold goes with it.
         crate::usage::observe(self, &ev);
-        let _ = self.bus.send(ev);
-        if let Some(f) = follow_up {
-            let _ = self.bus.send(f);
+        if let (Event::MessageCreated(m), Some(p)) = (&mut ev, place) {
+            m.place = p;
         }
+        for e in before.into_iter().chain([ev]).chain(after).chain(follow_up) {
+            let _ = self.bus.send(e);
+        }
+        drop(order);
+    }
+
+    /// The bookkeeping of an agent (`AgentMeta`: spend, statistics, a hold) changed: tell the clients. Its record is not
+    /// written, because its state is the actor's to write: a copy of it read here can be older than the stop that was
+    /// recorded meanwhile, and the agent would be stored as online without an actor and brought back at the next start.
+    pub(crate) fn publish_meta(&self, agent: AgentId) {
+        let mut sent: Option<AgentState> = None;
+        // Its state changed while this went out: the last word is the true one.
+        for _ in 0..4 {
+            let Ok(info) = self.agent_info(agent) else { return };
+            if sent.as_ref() == Some(&info.state) {
+                return;
+            }
+            sent = Some(info.state.clone());
+            let _ = self.bus.send(Event::AgentUpserted(info));
+        }
+    }
+
+    /// The cards in `running` that still wait for the owner.
+    fn open_cards(&self, running: &[Message]) -> HashSet<DecisionId> {
+        let mut open = HashSet::new();
+        for m in running {
+            if let Author::Agent(a) = m.author
+                && m.parts.iter().any(|p| matches!(p, Part::Decision { .. }))
+            {
+                open.extend(crate::skills::open_cards(self, a));
+            }
+        }
+        open
     }
 
     /// Whether a streaming message has changed since the last checkpoint: a cheap check (one short lock, no
@@ -314,6 +430,21 @@ impl Core {
             scrub_reasoning(m);
         }
         Ok(msgs)
+    }
+
+    /// A page of a room and the turns that reach into it, the running ones as they are now. Read under the lock that
+    /// orders message events, so it is the room between two of them.
+    pub fn room_page(&self, room: Room, before: Option<u64>, limit: u32) -> RpcResult<RoomPage> {
+        let live = self.live.lock();
+        let mut page = self.store.room_page(room, before, limit)?;
+        for m in page.messages.iter_mut().chain(&mut page.reaching_in) {
+            if let Some(l) = live.get(&m.id) {
+                *m = l.msg.clone();
+            }
+        }
+        drop(live);
+        page.messages.iter_mut().chain(&mut page.reaching_in).for_each(scrub_reasoning);
+        Ok(page)
     }
 
     /// Current in-memory version of a streaming message.
@@ -408,31 +539,21 @@ impl Core {
         Ok(out)
     }
 
-    /// Online agents living in `room` (busy or idle). An agent in error
-    /// receives nothing until `/agent on` retries it.
-    pub fn live_agents_in_room(&self, room: Room) -> Vec<Arc<AgentRt>> {
-        self.agents
-            .read()
-            .values()
-            .filter(|rt| rt.handle.is_alive() && {
-                let info = rt.handle.info();
-                info.room == room && info.state.lifecycle().is_online()
-            })
-            .cloned()
-            .collect()
-    }
-
     pub fn backend(&self, provider: &ProviderId) -> Option<Backend> { self.backends.read().get(provider).cloned() }
 
     // ──────────────────────────── permissions ────────────────────────────
 
     /// Deny the pending permission requests of `agents` in `category` without
     /// a human (`reason` shows on the card): their work was cancelled, cleared
-    /// or removed. A turn waiting on one gets the denial at once. Returns how
-    /// many were denied.
+    /// or removed. A turn waiting on one gets the denial at once. Their turns
+    /// are cancelled first: a turn that gets a denial while it runs asks its
+    /// model what to do next. Returns how many were denied.
     pub fn deny_pending_of(&self, category: CategoryId, agents: &[AgentId], reason: &str) -> usize {
         if agents.is_empty() {
             return 0;
+        }
+        for rt in agents.iter().filter_map(|a| self.agent_rt(*a)) {
+            rt.handle.cancel();
         }
         let pending = match self.store.list_pending_permissions(Some(category)) {
             Ok(p) => p,
@@ -503,6 +624,27 @@ impl Core {
     }
 }
 
+// ───────────────────────────── running turns ─────────────────────────────
+
+/// Copies of the turns running in `room`, `but` left out.
+fn running_in(live: &HashMap<MessageId, LiveMsg>, room: Room, but: MessageId) -> Vec<Message> {
+    live.values().filter(|l| l.msg.room == room && l.msg.id != but).map(|l| l.msg.clone()).collect()
+}
+
+/// `turns` (from [`running_in`], under the same lock) were cut and stored: the live ones stand there now.
+fn take_places(live: &mut HashMap<MessageId, LiveMsg>, turns: Vec<Message>) {
+    for t in turns {
+        if let Some(l) = live.get_mut(&t.id) {
+            l.msg.place = t.place;
+            l.dirty = false;
+        }
+    }
+}
+
+fn cut_events(category: CategoryId, room: Room, moved: Vec<Moved>) -> Vec<Event> {
+    moved.into_iter().map(|m| Event::MessageCut { id: m.id, category, room, keep: m.keep, cut: m.cut }).collect()
+}
+
 // ───────────────────────────── reasoning ─────────────────────────────
 
 /// Reasoning is never kept. While a message streams its reasoning parts are
@@ -517,7 +659,7 @@ pub(crate) fn scrub_reasoning(m: &mut Message) {
             }
         }
     } else {
-        m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
+        m.drop_reasoning();
     }
 }
 
@@ -598,6 +740,7 @@ pub(crate) fn vcs_err(e: VcsError) -> RpcError {
         }
         VcsError::Dirty => RpcError::new(ErrorCode::Conflict, "the working copy has uncommitted changes"),
         VcsError::NothingToUndo(b) => RpcError::new(ErrorCode::Conflict, format!("nothing more to undo on {b}")),
+        VcsError::AlreadyUndone { branch, change } => RpcError::new(ErrorCode::Conflict, format!("change {} is undone on {branch} already", change.short())),
         VcsError::InvalidBranchName(b) => RpcError::bad_request(format!("invalid branch name: {b}")),
         VcsError::InvalidPath(p) => RpcError::bad_request(format!("invalid path: {p}")),
         VcsError::NotAGitRepo(p) => RpcError::bad_request(format!("not a git repository: {}", p.display())),
@@ -614,7 +757,15 @@ pub(crate) fn vcs_err(e: VcsError) -> RpcError {
         // Merges that wait for decisions (docs/VCS_FINGERPRINT_PLAN.md §5).
         VcsError::Unresolved(files) => RpcError::new(
             ErrorCode::Conflict,
-            format!("{} file(s) still need a decision: {}", files.len(), files.join(", ")),
+            format!("{} a decision: {}", if files.len() == 1 { "1 file still needs".into() } else { format!("{} files still need", files.len()) }, files.join(", ")),
+        ),
+        VcsError::MergeBegun { from, into } => RpcError::new(
+            ErrorCode::Conflict,
+            format!("the owner is merging `{from}` into `{into}` and has decided a part of it, so that merge is theirs to finish. Say in one line that `{from}` is ready; they go on with `mlc merge {from}`, or leave it to its agent with `mlc merge {from} --agent`"),
+        ),
+        VcsError::BuiltOn(files) => RpcError::new(
+            ErrorCode::Conflict,
+            format!("later changes built on {}, so this one cannot be taken out alone. Nothing was changed; ask an agent to take it out", files.join(", ")),
         ),
         VcsError::MergePending(_) => {
             RpcError::new(ErrorCode::Conflict, "this working copy's last change is waiting for a merge decision")
@@ -674,6 +825,7 @@ mod tests {
             created_ms: 0,
             parts: vec![],
             status: MessageStatus::Streaming,
+            place: Default::default(),
         };
         for d in [
             PartDelta::Reasoning { index: 0, text: "secret".into() },
@@ -693,6 +845,180 @@ mod tests {
         m.parts[0] = Part::Reasoning { text: "old row".into() };
         scrub_reasoning(&mut m);
         assert_eq!(m.parts, vec![Part::Text { text: "hello world".into() }]);
+    }
+
+    /// An uncertain place is no question only where the sandbox encloses the command (docs/ARCHITECTURE.md, mlc-policy).
+    #[test]
+    fn the_policy_knows_whether_there_is_a_sandbox() {
+        for sandbox in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = crate::config::DaemonConfig { sandbox, ..crate::config::DaemonConfig::with_data_dir(dir.path()) };
+            let store = mlc_store::Store::open(cfg.db_path()).unwrap();
+            let auth = mlc_auth::AuthManager::new(vec![], std::sync::Arc::new(mlc_auth::MemoryTokenStore::new()));
+            let enclosed = cfg.enclosed();
+            assert!(sandbox || !enclosed);
+            let core = super::Core::new(cfg, store, mlc_policy::Policy::new(), auth, Default::default());
+            let ctx = mlc_policy::CommandCtx::new(AgentId::new(), CategoryId::new(), dir.path().join("w"), PermissionMode::FullAuto);
+            let decision = core.policy.check_command(&ctx, "cd \"$D\" && echo x > y");
+            assert_eq!(decision == mlc_policy::PolicyDecision::Allow, enclosed, "sandbox {sandbox}: {decision:?}");
+        }
+    }
+
+    /// Claude Code's own shell runs in a wider profile than the daemon's commands. It keeps writes out of another agent's
+    /// working copy just the same, through a link, a hard link or a folder nobody could tell before.
+    #[test]
+    fn claude_codes_profile_encloses_uncertain_places() {
+        if !crate::config::DaemonConfig::default().enclosed() {
+            eprintln!("sandbox-exec not available; skipping");
+            return;
+        }
+        // In the build directory: under `$TMPDIR` and `/tmp` every profile allows writes.
+        let base = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let (work, other) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("f"), "theirs").unwrap();
+        let profile = mlc_claude_code::claude_profile(&mlc_claude_code::ClaudeSandbox { workdir: work.clone(), ..Default::default() });
+        let run = |script: &str| {
+            let script = script.replace("OTHER", &other.display().to_string());
+            let mut c = std::process::Command::new(mlc_claude_code::sandbox::SANDBOX_EXEC);
+            c.args(["-p", &profile, "/bin/bash", "-c", &script]).current_dir(&work).output().unwrap()
+        };
+        assert!(run("echo mine > own").status.success() && work.join("own").exists(), "the profile lets the agent work");
+        for script in [
+            "cd \"$(dirname OTHER/f)\" && echo mine > new",
+            "cd \"$(dirname OTHER/f)\" && echo mine > f",
+            "ln -s OTHER/f l1; echo mine > l1",
+            "ln OTHER/f l2; echo mine > l2; cat l2 > /dev/null; false",
+            "ln -s OTHER l3; echo mine > l3/new",
+        ] {
+            let out = run(script);
+            assert!(!out.status.success(), "{script}: {out:?}");
+            assert_eq!(std::fs::read_to_string(other.join("f")).unwrap(), "theirs", "{script}");
+            assert!(!other.join("new").exists(), "{script}");
+        }
+    }
+
+    /// What Claude Code's profile cannot close is what the policy asks about (`OPEN_TO_CLAUDE`), and nothing else is open.
+    #[test]
+    fn the_policy_guards_what_claude_codes_profile_leaves_open() {
+        let home = std::path::PathBuf::from("/Users/somebody");
+        let open: Vec<&str> = mlc_policy::HOME_SECRETS
+            .iter()
+            .copied()
+            .filter(|name| {
+                let secret = home.join(name);
+                let profile = mlc_claude_code::claude_profile(&mlc_claude_code::ClaudeSandbox {
+                    workdir: "/w".into(),
+                    home: Some(home.clone()),
+                    deny_paths: vec![secret.clone()],
+                    ..Default::default()
+                });
+                let denied = profile.rsplit_once("(deny file-read* file-write*").map(|(_, d)| d).unwrap_or("");
+                !denied.contains(&format!("{:?}", secret.display().to_string()))
+            })
+            .collect();
+        for name in &open {
+            assert!(mlc_policy::OPEN_TO_CLAUDE.iter().any(|o| name.starts_with(o)), "{name} is open to a Claude Code agent and the policy does not know");
+        }
+        assert!(open.contains(&".zshrc") && !open.contains(&".ssh"), "{open:?}");
+    }
+
+    /// A daemon with one empty room.
+    fn room_of(dir: &std::path::Path) -> (super::Core, CategoryId, Room) {
+        let cfg = crate::config::DaemonConfig::with_data_dir(dir);
+        let store = mlc_store::Store::open(cfg.db_path()).unwrap();
+        let auth = mlc_auth::AuthManager::new(vec![], std::sync::Arc::new(mlc_auth::MemoryTokenStore::new()));
+        let core = super::Core::new(cfg, store, mlc_policy::Policy::new(), auth, Default::default());
+        let category = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 1 };
+        let ch = Channel {
+            id: ChannelId::new(),
+            category: category.id,
+            name: "general".into(),
+            kind: ChannelKind::Text,
+            topic: None,
+            position: 0,
+            created_ms: 1,
+            icon: None,
+            icon_color: None,
+        };
+        core.store.insert_category(&category).unwrap();
+        core.store.insert_channel(&ch).unwrap();
+        (core, category.id, Room::channel(ch.id))
+    }
+
+    /// A turn that ends between two running ones moves both (docs/specs/live-turn.md §3): what clients hear, what is stored
+    /// and what a page shows are the same places, and the order of the running turns stays.
+    #[test]
+    fn every_turn_that_moves_is_stored_and_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, category, room) = room_of(dir.path());
+        let post = |author, status: MessageStatus, text: &str| {
+            let parts = if text.is_empty() { vec![] } else { vec![Part::Text { text: text.into() }] };
+            let m = Message { id: MessageId::new(), category, room, author, created_ms: 1, parts, status, place: Default::default() };
+            core.publish(Event::MessageCreated(m.clone()));
+            m.id
+        };
+        let mut events = core.bus.subscribe();
+        let turns = [(); 3].map(|_| post(Author::Agent(AgentId::new()), MessageStatus::Streaming, ""));
+        post(Author::Human, MessageStatus::Complete, "go");
+        for id in turns {
+            core.publish(Event::MessageDelta { id, category, room, delta: PartDelta::Text { index: 0, text: "Done this.".into() } });
+        }
+        let order = |all: &[Message]| -> Vec<MessageId> { timeline::project(all, 0).iter().filter(|s| s.live(all)).map(|s| all[s.msg].id).collect() };
+        let was = order(&core.room_page(room, None, 50).unwrap().into_messages());
+        assert_eq!(was.len(), 3);
+        core.publish(Event::MessageFinished { id: was[1], category, room, status: MessageStatus::Complete });
+
+        // A client that heard everything.
+        let (mut all, mut last) = (Vec::<Message>::new(), Vec::new());
+        while let Ok(ev) = events.try_recv() {
+            let find = |all: &mut Vec<Message>, id: MessageId| all.iter().position(|m| m.id == id).unwrap();
+            match ev {
+                Event::MessageCreated(m) => all.push(m),
+                Event::MessageDelta { id, delta, .. } => {
+                    let i = find(&mut all, id);
+                    all[i].apply(&delta);
+                }
+                Event::MessageCut { id, keep, cut, .. } => {
+                    let i = find(&mut all, id);
+                    assert!(cut.at > all[i].live_pos(), "a turn only moves down");
+                    all[i].place.apply_cut(keep, &cut);
+                    last.push((id, keep));
+                }
+                Event::MessageFinished { id, status, .. } => {
+                    let i = find(&mut all, id);
+                    all[i].status = status;
+                    last.clear();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(last, [(was[0], 1), (was[2], 0)], "after the end: one is cut, the other keeps its only cut and makes room");
+        assert_eq!(order(&all), [was[0], was[2]]);
+        assert_eq!(core.room_page(room, None, 50).unwrap().into_messages(), all);
+        assert_eq!(core.store.room_page(room, None, 50).unwrap().into_messages(), all);
+    }
+
+    /// Claude Code asked for two pictures at once, and the first one is in the chat.
+    #[tokio::test]
+    async fn the_call_that_posted_stays_above_its_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, category, room) = room_of(dir.path());
+        let author = Author::Agent(AgentId::new());
+        let post = |status, parts| {
+            let m = Message { id: MessageId::new(), category, room, author, created_ms: 1, parts, status, place: Default::default() };
+            core.publish(Event::MessageCreated(m.clone()));
+            m.id
+        };
+        let input = |path: &str| serde_json::json!({ "path": path });
+        let call = |id: &str| Part::ToolCall { call_id: id.into(), name: "mcp__malachite__send_media".into(), input: input(id) };
+        let turn = post(MessageStatus::Streaming, vec![call("a.png"), call("b.png"), call("c.png")]);
+        super::as_call("send_media", &input("b.png"), async { post(MessageStatus::Complete, vec![Part::Text { text: "b".into() }]) }).await;
+        let all = core.room_page(room, None, 50).unwrap().into_messages();
+        let turn = all.iter().find(|m| m.id == turn).unwrap();
+        assert_eq!(turn.place.cuts[0].open, [0, 2], "the other two still run");
     }
 
     #[test]
@@ -731,8 +1057,11 @@ mod tests {
                 | E::ActorCrashed
                 | E::NoLongerAvailable(_)
                 | E::NothingToUndo(_)
+                | E::AlreadyUndone { .. }
                 | E::NotRecoverable(_)
                 | E::Unresolved(_)
+                | E::BuiltOn(_)
+                | E::MergeBegun { .. }
                 | E::MergePending(_)
                 | E::Other(_) => {}
             }
@@ -748,6 +1077,7 @@ mod tests {
             E::BranchExists("agent/fix-1a2b".into()),
             E::InvalidBranchName("a..b".into()),
             E::InvalidPath("../x".into()),
+            E::MergeBegun { from: "agent/fix-1a2b".into(), into: "main".into() },
             E::Stale { branch: "main".into(), expected: "ref a".into(), found: "ref b".into() },
             E::Dirty,
             E::Corrupt("gc: record of blob abc not where the index says (tree, segment, pack)".into()),
@@ -757,8 +1087,10 @@ mod tests {
             E::ActorCrashed,
             E::NoLongerAvailable(format!("object {}", "cd".repeat(32))),
             E::NothingToUndo("main".into()),
+            E::AlreadyUndone { branch: "main".into(), change: ChangesetId([7; 32]) },
             E::NotRecoverable("agent/fix-1a2b".into()),
             E::Unresolved(vec!["src/lib.rs".into(), "README.md".into()]),
+            E::BuiltOn(vec!["src/lib.rs".into()]),
             E::MergePending("0123456789abcdef".into()),
             E::Other("gc: edge sidecar of seg-1 too large; unreachable epoch mark sweep garbage".into()),
             E::Other("branch main has no changesets to export".into()),

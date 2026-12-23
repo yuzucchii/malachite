@@ -1,0 +1,24 @@
+ Merging \e[1magent/ann-1a2b\e[0m into \e[1mmain\e[0m                                0 of 4 settled
+\e[1m old.txt\e[0m                                                            file 3 of 3
+\e[2m────────────────────────────────────────────────────────────────────────────────\e[0m
+ agent/ann-1a2b changed this file. main deleted it, or moved it somewhere else.
+
+\e[1;32m Current change\e[0m\e[32m  main, you, 2h ago: Limit the depth\e[0m
+ \e[32mc  leave it deleted, as on main\e[0m
+\e[1;94m Incoming change\e[0m\e[94m  agent/ann-1a2b, Ann, 5m ago: Allow deep nesting\e[0m
+ \e[94mi  keep the file as it is on agent/ann-1a2b (8 B)\e[0m
+
+ \e[2mThe file on agent/ann-1a2b:\e[0m
+       1 │ one
+       2 │ two
+
+
+
+
+
+
+
+
+\e[2m────────────────────────────────────────────────────────────────────────────────\e[0m
+ \e[1mc\e[0m current   \e[1mi\e[0m incoming   \e[1me\e[0m edit   \e[1mn/p\e[0m next, previous   \e[1mu\e[0m undo   \e[1ma\e[0m leave to Ann
+ \e[1mq\e[0m save and quit   \e[1m?\e[0m help

@@ -1,12 +1,72 @@
 //! Daemon configuration.
 
+use crate::mac::{Mac, RoomyMac, ThisMac};
 use mlc_agent::AgentOptions;
 use mlc_auth::TokenStore;
 use mlc_llm::Backend;
-use mlc_protocol::paths;
+use mlc_protocol::{Millis, paths};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The clocks of the workflows' engine (docs/specs/pragma-engine.md; the section is named with each). Tests make them
+/// short.
+#[derive(Clone, Debug)]
+pub struct SwarmTimes {
+    /// §10.2: more agents may start this long after a full ramp without a limit.
+    pub ramp: Duration,
+    /// §10.2: nothing starts for this long after a rate limit.
+    pub limited: Duration,
+    /// §10.2: an agent counts with all the memory it may need for this long after its start.
+    pub settling: Duration,
+    /// §8, §10.4, §11: agents that all go on again (a restart, an outage, a pause) begin this far apart.
+    pub apart: Duration,
+    /// §10.4: the wait before one agent tries a provider that does not answer, by how often it was tried.
+    pub probe_after_ms: fn(u32) -> Millis,
+    /// §10.3: a build slot given to Claude Code comes back after this at the latest.
+    pub build_slot: Duration,
+    /// §13: the longest a task's `check` may take.
+    pub check: Duration,
+    /// §6: an agent that stopped with an error is brought back after this.
+    pub crashed: Duration,
+    /// §6: an agent is silent when nothing was heard of it for this long.
+    pub silent: Duration,
+    /// The same, while it waits for `delegate`.
+    pub silent_delegate: Duration,
+    /// §6: waits before an agent that could not be started is tried again.
+    pub not_started: [Duration; 3],
+    /// §5: waits before a refused merge is tried again.
+    pub not_merged: [Duration; 2],
+    /// §5: times an agent combines its finished work with what was merged before it; then the orchestrator decides.
+    pub combines: u8,
+    /// §8: questions to the orchestrator are gathered this long.
+    pub gather: Duration,
+    /// §4: the longest a new phase waits for the end of the orchestrator's turn.
+    pub owner_turn: Duration,
+}
+
+impl Default for SwarmTimes {
+    fn default() -> Self {
+        let (s, min) = (Duration::from_secs, |n: u64| Duration::from_secs(60 * n));
+        Self {
+            ramp: s(10),
+            limited: s(30),
+            settling: s(20),
+            apart: s(2),
+            probe_after_ms: mlc_protocol::workflow::faults::probe_after_ms,
+            build_slot: min(15),
+            check: min(20),
+            crashed: s(20),
+            silent: min(20),
+            silent_delegate: min(45),
+            not_started: [s(30), min(2), min(10)],
+            not_merged: [s(30), min(2)],
+            combines: 2,
+            gather: s(20),
+            owner_turn: min(10),
+        }
+    }
+}
 
 /// Everything [`crate::Daemon::start`] needs. `Default` follows
 /// `mlc_protocol::paths` (so it honours `MLC_HOME` / `MLC_SOCKET`).
@@ -69,6 +129,10 @@ pub struct DaemonConfig {
     /// the local repository instead of the network. The URL still goes through the production rules first (an agent
     /// can never name a local path), and the hook is honoured only when `MLC_HOME` is set (tests).
     pub skill_clone_overrides: Vec<(String, PathBuf)>,
+    /// What the Mac has left, for the swarms (`crate::mac`). [`DaemonConfig::with_data_dir`]: one that has room.
+    pub mac: Arc<dyn Mac>,
+    /// The clocks of the workflows' engine.
+    pub swarm: SwarmTimes,
 }
 
 impl Default for DaemonConfig {
@@ -96,15 +160,18 @@ impl Default for DaemonConfig {
             lease_ms: 120_000,
             stop_timeout: Duration::from_secs(15),
             skill_clone_overrides: Vec::new(),
+            mac: Arc::new(ThisMac::default()),
+            swarm: SwarmTimes::default(),
         }
     }
 }
 
 impl DaemonConfig {
-    /// Config rooted at `data_dir` (socket = `data_dir/mlcd.sock`), other fields default.
+    /// Config of a test, rooted at `data_dir` (socket = `data_dir/mlcd.sock`), other fields default. How much memory the
+    /// machine has left right now does not decide what a test sees: [`DaemonConfig::mac`] has room.
     pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
-        Self { socket: data_dir.join("mlcd.sock"), data_dir, ..Self::default() }
+        Self { socket: data_dir.join("mlcd.sock"), data_dir, mac: Arc::new(RoomyMac), ..Self::default() }
     }
 
     /// The sub-zero socket this daemon links to.
@@ -129,12 +196,20 @@ impl DaemonConfig {
     /// Where the working copies of deleted agents go when their uncommitted
     /// work could not be saved to their branch (`kept/<name>-<id>-<ms>`).
     pub fn kept_dir(&self, cat: mlc_protocol::CategoryId) -> PathBuf { self.category_dir(cat).join("kept") }
-    /// Per-task cargo target dir of an agent (`paths::target_dir` under this data dir).
+    /// The build store (docs/specs/build-store.md): packed builds of all agents and projects.
+    pub fn builds_dir(&self) -> PathBuf { self.data_dir.join("builds") }
+    /// The owner's language presets, and the learned ones (docs/specs/build-store.md §1).
+    pub fn languages_dir(&self) -> PathBuf { self.data_dir.join("languages") }
+    /// The cargo target dir of an agent (`paths::target_dir` under this data dir).
     pub fn target_dir(&self, cat: mlc_protocol::CategoryId, agent: mlc_protocol::AgentId) -> PathBuf {
         self.category_dir(cat).join("target").join(agent.to_string())
     }
     /// Root of the sandbox's private state (tool caches, per-workdir `$TMPDIR`).
     pub fn sandbox_state_dir(&self) -> PathBuf { self.data_dir.join("sandbox") }
+
+    /// Does Seatbelt enclose everything that agents run: the daemon's commands, `claude` and the ADK runners? The switches
+    /// are [`Self::sandbox`] and `MLC_CLAUDE_SANDBOX=0`.
+    pub fn enclosed(&self) -> bool { self.sandbox && mlc_policy::sandbox::sandbox_available() && mlc_claude_code::sandbox::sandbox_default() }
 
     /// The `mlc` binary path used for Claude Code's MCP bridge.
     pub fn resolved_mlc_binary(&self) -> PathBuf {

@@ -739,7 +739,8 @@ fn the_showcase_waits_for_claudes_limit_and_resume_starts_the_window_over(cx: &m
     store.read_with(cx, |s, _| {
         assert_eq!(s.held_agents()[0].id, quill.id);
         let bar = s.hold_text(quill.id, now).unwrap();
-        assert!(bar.starts_with("Waiting for Claude's 5-hour limit · resumes at ") && bar.ends_with("(in 1 h 12 m)"), "{bar}");
+        // "resumes at 1:12 pm", or "resumes Tue 12:44 am" when that is after midnight.
+        assert!(bar.starts_with("Waiting for Claude's 5-hour limit · resumes ") && bar.ends_with("(in 1 h 12 m)"), "{bar}");
         let meter = s.meter_text(&ProviderId::ClaudeCode, Some(quill.id), now).unwrap();
         assert!(meter.starts_with("Claude: limit reached · resumes "), "{meter}");
         let bolt = s.agents.values().find(|a| a.spec.name == "Bolt").unwrap().id;

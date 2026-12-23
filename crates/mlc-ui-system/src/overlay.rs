@@ -134,6 +134,9 @@ impl Render for SystemOverlay {
         let c = &t.colors;
         let now = now_ms();
         let viewport = window.viewport_size();
+        // The card is as wide as it wants to be unless the window is narrower: then it keeps its
+        // margins (a card wider than the window runs off the edge, taking its buttons with it).
+        let width = px(CARD_WIDTH).min((viewport.width - px(2. * MARGIN)).max(px(0.)));
 
         let toast = self.rollback.as_ref().map(|r| {
             div()
@@ -143,7 +146,7 @@ impl Render for SystemOverlay {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .w(px(CARD_WIDTH))
+                .w(width)
                 .pl(px(12.))
                 .pr(px(6.))
                 .py(px(8.))
@@ -183,7 +186,7 @@ impl Render for SystemOverlay {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .w(px(CARD_WIDTH))
+                .w(width)
                 .p(px(14.))
                 .rounded(t.metrics.radius_lg)
                 .border_1()
@@ -249,7 +252,7 @@ impl Render for SystemOverlay {
                             .text_size(t.metrics.text_xs)
                             .text_color(c.danger)
                             .child(glyph(icons::WARNING, px(14.)))
-                            .child(div().flex_1().min_w_0().child(e)),
+                            .child(div().flex_1().min_w_0().child(mlc_ui_kit::select::words("overlay-error", e))),
                     )
                 })
                 .child(

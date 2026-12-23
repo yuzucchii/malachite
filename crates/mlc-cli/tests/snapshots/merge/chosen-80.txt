@@ -1,0 +1,24 @@
+ Merging agent/ann-1a2b into main                                1 of 4 settled
+ src/parser/entry.rs                       file 1 of 3, conflict 1 of 2, line 5
+────────────────────────────────────────────────────────────────────────────────
+         │ fn parse(input: &str) -> Ast {
+         │     let mut p = Parser::new(input);
+         │     p.trace = false;
+ Current change  main, you, 2h ago: Limit the depth
+ c     5 │     p.depth = 64;
+ ✓ Incoming change  agent/ann-1a2b, Ann, 5m ago: Allow deep nesting in every ex…
+ i     5 │     p.depth = 512;
+ i     6 │     p.stack = Stack::with_capacity(p.depth * 2); // deep nesting need
+ i       │ s room, see the note above on recursion
+         │     p.run()
+         │ }
+         │
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+ c current   i incoming   b both   e edit   n/p next, previous   u undo
+ f whole file   a leave to Ann   q save and quit   ? help

@@ -18,7 +18,6 @@ parking_lot.workspace = true
 dashmap.workspace = true
 tokio.workspace = true
 imara-diff.workspace = true
-diffy.workspace = true
 gix.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -28,4 +27,5 @@ rayon.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
+diffy.workspace = true
 tempfile.workspace = true

@@ -56,6 +56,25 @@ pub(crate) fn command_ctx(ctx: &AgentCtx) -> CommandCtx {
     CommandCtx::new(ctx.agent, ctx.category, ctx.workdir.clone(), ctx.mode)
 }
 
+/// [`command_ctx`] of a command that mlcd runs ([`AgentEnv::exec`]): the policy knows the variables it starts with.
+pub(crate) fn exec_ctx(core: &Core, ctx: &AgentCtx) -> CommandCtx {
+    let (set, mut own) = exec_env(core, ctx);
+    let mut env = Vec::new();
+    if core.cfg.sandbox {
+        let state = core.cfg.sandbox_state_dir();
+        own.extend([state.join("cache"), sandbox_tmp(&core.cfg, ctx)]);
+        env = mlc_policy::sandbox::tool_env(&mlc_policy::ExecRequest { workdir: ctx.workdir.clone(), state_dir: Some(state), ..Default::default() });
+    }
+    env.extend(set);
+    command_ctx(ctx).started_with(env, own)
+}
+
+/// The same for a command that Claude Code runs itself, in the environment of its session ([`AgentEnv::session_env`]).
+pub(crate) fn session_ctx(core: &Core, ctx: &AgentCtx) -> CommandCtx {
+    let (env, own) = build_env(core, ctx);
+    command_ctx(ctx).started_with(env, own)
+}
+
 fn rpc(e: RpcError) -> anyhow::Error { anyhow!(e.message) }
 
 impl DaemonEnv {
@@ -70,7 +89,7 @@ impl DaemonEnv {
             .filter(|a| match a.scope {
                 PermissionScope::Global => true,
                 PermissionScope::Category => a.category == Some(ctx.category),
-                PermissionScope::Agent => a.agent == Some(ctx.agent),
+                PermissionScope::Agent => self.core.policy.is_for(a, ctx.agent),
                 PermissionScope::Once => false,
             })
             // Approved `write <dir>` signatures are literal directories (no globs).
@@ -117,11 +136,22 @@ impl DaemonEnv {
 
 #[async_trait::async_trait]
 impl AgentEnv for DaemonEnv {
-    fn emit(&self, event: Event) { self.core.publish(event); }
+    fn emit(&self, event: Event) {
+        if let Event::MessageCreated(m) = &event {
+            // An answer begins: what it is for is known now, while the turn that writes it has its input.
+            crate::spawn::note_answer(&self.core, m);
+        }
+        self.core.publish(event);
+    }
 
     async fn history(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<Vec<Message>> {
         self.check_category(ctx, room)?;
         self.core.history(room, None, limit).map_err(rpc)
+    }
+
+    async fn room_page(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<RoomPage> {
+        self.check_category(ctx, room)?;
+        self.core.room_page(room, None, limit).map_err(rpc)
     }
 
     async fn save_backend_session(&self, ctx: &AgentCtx, session: &str) -> Result<()> {
@@ -136,11 +166,18 @@ impl AgentEnv for DaemonEnv {
     // symlink-resolved path (a link in the workdir may point anywhere) and the
     // `mlc_agent::fs` helpers open exactly that resolved path with O_NOFOLLOW.
 
-    async fn fs_read(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> {
+    async fn fs_read(&self, ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> {
         if self.core.is_secret(path) {
             bail!("reading {} is not allowed (credential location)", path.display());
         }
+        crate::builds::reach(&self.core, ctx, path).await?;
         mlc_agent::fs::read(path).await
+    }
+
+    async fn fs_size(&self, ctx: &AgentCtx, path: &Path) -> Option<u64> {
+        // What keeps it from being restored is said when it is read.
+        crate::builds::reach(&self.core, ctx, path).await.ok()?;
+        mlc_agent::fs::size(path).await
     }
 
     async fn fs_write(&self, ctx: &AgentCtx, path: &Path, data: &[u8]) -> Result<()> {
@@ -149,24 +186,35 @@ impl AgentEnv for DaemonEnv {
         if self.core.is_secret(path) {
             bail!("writing {} is not allowed (credential location)", path.display());
         }
+        crate::builds::reach(&self.core, ctx, path).await?;
+        crate::builds::edited(&self.core, ctx.agent, path);
         let r = mlc_agent::fs::write(path, data).await;
         self.core.touch_agent_index(ctx.agent);
         r
     }
 
-    async fn fs_list(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<DirEntry>> {
+    async fn fs_list(&self, ctx: &AgentCtx, path: &Path) -> Result<Vec<DirEntry>> {
         if self.core.is_secret(path) {
             bail!("listing {} is not allowed (credential location)", path.display());
         }
-        mlc_agent::fs::list(path).await
+        crate::builds::reach(&self.core, ctx, path).await?;
+        let mut all = mlc_agent::fs::list(path).await?;
+        // One that is compressed is as much there as before.
+        for name in crate::builds::packed_in(&self.core, path) {
+            if !all.iter().any(|e| e.name == name) {
+                let at = all.partition_point(|e| e.is_dir && e.name < name);
+                all.insert(at, DirEntry { name, is_dir: true, size: 0 });
+            }
+        }
+        Ok(all)
     }
 
     async fn check_command(&self, ctx: &AgentCtx, command: &str) -> PolicyDecision {
-        self.core.policy.check_command(&command_ctx(ctx), command)
+        self.core.policy.check_command(&exec_ctx(&self.core, ctx), command)
     }
 
     async fn check_command_in(&self, ctx: &AgentCtx, cwd: &Path, command: &str) -> PolicyDecision {
-        self.core.policy.check_command_in(&command_ctx(ctx), cwd, command)
+        self.core.policy.check_command_in(&exec_ctx(&self.core, ctx), cwd, command)
     }
 
     async fn check_write(&self, ctx: &AgentCtx, path: &Path) -> PolicyDecision {
@@ -181,7 +229,13 @@ impl AgentEnv for DaemonEnv {
         let cfg = &self.core.cfg;
         let cwd = if req.cwd.as_os_str().is_empty() { ctx.workdir.clone() } else { req.cwd };
         let mut extra_write_paths = self.extra_write_paths(ctx);
-        let build_env = build_env(&self.core, ctx, &mut extra_write_paths).await;
+        let (env, own) = exec_env(&self.core, ctx);
+        create_dirs(&own).await;
+        extra_write_paths.extend(own);
+        // Builds of a swarm take turns; the command's time begins after the wait.
+        let _turn = crate::build_slots::turn(&self.core, ctx.agent, &req.command).await;
+        // What was packed since is there again, and stays while the command runs.
+        let _uses = crate::builds::enter(&self.core, ctx, &req.command, Some(&cwd)).await?;
         let preq = mlc_policy::ExecRequest {
             command: req.command,
             cwd,
@@ -190,7 +244,7 @@ impl AgentEnv for DaemonEnv {
             timeout: req.timeout,
             max_output: cfg.exec_max_output,
             extra_write_paths,
-            env: build_env,
+            env,
             sandboxed: cfg.sandbox,
             // The socket / auth dir / database this daemon actually uses (they
             // differ from the default paths with `mlcd --socket` or a custom data dir).
@@ -244,6 +298,11 @@ impl AgentEnv for DaemonEnv {
         self.check_category(ctx, room)?;
         // A finish summary answers the turn's input: noted now, while the turn still has it.
         crate::spawn::note_finish(&self.core, ctx.agent, text);
+        if !crate::workflow::may_post(&self.core, ctx, text)? {
+            let msg = crate::agents::text_message(ctx.category, room, Author::Agent(ctx.agent), text);
+            self.core.publish(Event::MessageCreated(msg.clone()));
+            return Ok(msg);
+        }
         Ok(self.core.post_agent_message(ctx, room, text))
     }
 
@@ -273,6 +332,7 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn delete_file(&self, ctx: &AgentCtx, path: &str) -> Result<()> {
+        crate::builds::reach(&self.core, ctx, &ctx.workdir.join(path)).await?;
         let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
         let removed = ws.delete_file(path).await;
         self.core.touch_agent_index(ctx.agent);
@@ -284,7 +344,9 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn release_task(&self, ctx: &AgentCtx) -> Result<()> {
-        self.core.release_task_dirs(ctx).await;
+        if !crate::workflow::keeps_build(&self.core, ctx.agent) {
+            self.core.release_task_dirs(ctx).await;
+        }
         Ok(())
     }
 
@@ -301,11 +363,37 @@ impl AgentEnv for DaemonEnv {
         tracing::info!("agent {} stopped with {} message(s) not yet taken; they can be delivered again", ctx.agent, messages.len());
     }
 
+    fn notice_taken(&self, ctx: &AgentCtx, message: MessageId, text: &str) { crate::resume::notice_taken(&self.core, ctx.agent, message, text) }
+
+    async fn notices_taken(&self, ctx: &AgentCtx) -> Vec<MessageId> { crate::resume::notices(&self.core, ctx.agent) }
+
+    async fn save_requests(&self, ctx: &AgentCtx, requests: String) { crate::resume::save_requests(&self.core, ctx.agent, requests) }
+    async fn save_waiting(&self, ctx: &AgentCtx, waiting: Option<String>) { crate::resume::save_waiting(&self.core, ctx.agent, waiting) }
+    async fn load_waiting(&self, ctx: &AgentCtx) -> Option<String> { crate::resume::load_waiting(&self.core, ctx.agent) }
+    async fn load_requests(&self, ctx: &AgentCtx) -> Option<String> { crate::resume::load_requests(&self.core, ctx.agent) }
+    async fn message_deleted(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.core.live_message(message).is_none() && matches!(self.core.store.get_message(message), Ok(None)) }
+    async fn request_withdrawn(&self, ctx: &AgentCtx, message: MessageId) -> bool { crate::resume::is_withdrawn(&self.core, ctx.agent, message) }
+
+    async fn is_unrecorded(&self, ctx: &AgentCtx, rel: &str) -> bool {
+        let (root, path, cat, branch) = (ctx.workdir.clone(), rel.to_string(), self.core.cat_rt(ctx.category), ctx.branch.clone());
+        tokio::task::spawn_blocking(move || {
+            // A file the branch has already is recorded whatever the ignore files say.
+            mlc_vcs::is_ignored(&root, &path) && !cat.is_ok_and(|c| c.repo.head(&branch).and_then(|h| c.repo.list_files(&h)).is_ok_and(|all| all.contains(&path)))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     fn delegates(&self) -> Vec<String> { crate::delegate::available(&self.core) }
 
     async fn session_env(&self, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
-        let mut write_paths = Vec::new();
-        let env = build_env(&self.core, ctx, &mut write_paths).await;
+        let (mut env, write_paths) = build_env(&self.core, ctx);
+        create_dirs(&write_paths).await;
+        // Claude Code runs its commands itself. This process has the bare PATH of a LaunchAgent: with the owner's own, its
+        // shell finds `node`, `cargo` and the rest, as `bash` and `run_code` do.
+        if let Ok(Some(path)) = tokio::task::spawn_blocking(mlc_policy::sandbox::login_path).await {
+            env.push(("PATH".into(), path));
+        }
         (env, write_paths)
     }
 
@@ -314,6 +402,7 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn stage_ui_build(&self, ctx: &AgentCtx, binary: &Path, note: Option<&str>) -> Result<UiBuild> {
+        crate::builds::reach(&self.core, ctx, binary).await?;
         let binary = check_ui_binary(&self.core, ctx, binary)?;
         let who = format!("agent {} ({})", ctx.name, ctx.agent);
         let note = Some(match note.map(str::trim).filter(|n| !n.is_empty()) {
@@ -363,9 +452,13 @@ impl AgentEnv for DaemonEnv {
     async fn ask_child(&self, ctx: &AgentCtx, req: mlc_protocol::AskChild) -> Result<mlc_protocol::ChildReport> { crate::spawn::ask_child(&self.core, ctx, req).await }
     async fn children(&self, ctx: &AgentCtx) -> Result<Vec<ChildInfo>> { crate::spawn::children(&self.core, ctx).await }
     async fn fire_child(&self, ctx: &AgentCtx, child: &str, reason: &str) -> Result<ChildInfo> { crate::fire::fire_child(&self.core, ctx, child, reason).await }
+    fn workflows_offered(&self, ctx: &AgentCtx) -> bool { crate::workflow::offered(&self.core, ctx) }
     async fn start_workflow(&self, ctx: &AgentCtx, spec: WorkflowSpec) -> Result<WorkflowStatus> { crate::workflow::start_workflow(&self.core, ctx, spec).await }
     async fn workflows(&self, ctx: &AgentCtx) -> Result<Vec<WorkflowStatus>> { crate::workflow::workflows(&self.core, ctx).await }
     async fn cancel_workflow(&self, ctx: &AgentCtx, id: &str) -> Result<()> { crate::workflow::cancel_workflow(&self.core, ctx, id).await }
+    async fn steer_workflow(&self, ctx: &AgentCtx, id: Option<&str>, steer: Steer) -> Result<WorkflowStatus> { crate::workflow::steer_workflow(&self.core, ctx, id, steer).await }
+    fn task_form(&self, ctx: &AgentCtx) -> Option<TaskForm> { crate::workflow::reviews::form(&self.core, ctx) }
+    async fn task_report(&self, ctx: &AgentCtx, report: &TaskReport) -> Result<()> { crate::workflow::reviews::file(&self.core, ctx, report) }
     fn web_tools(&self) -> WebAvail { crate::search::avail(&self.core) }
     async fn web_search(&self, ctx: &AgentCtx, query: SearchQuery) -> Result<SearchResults> { crate::search::web_search(&self.core, ctx, query).await }
     async fn web_fetch(&self, ctx: &AgentCtx, req: FetchRequest) -> Result<FetchedPage> { crate::search::web_fetch(&self.core, ctx, req).await }
@@ -437,6 +530,7 @@ impl AgentEnv for DaemonEnv {
         }
     }
 
+    async fn send_files(&self, ctx: &AgentCtx, req: SendFilesInput) -> Result<mlc_agent::ToolReply> { Ok(crate::send_files::send(&self.core, ctx, req).await) }
     async fn send_media(&self, ctx: &AgentCtx, req: SendMediaInput) -> Result<mlc_agent::ToolReply> { Ok(crate::media::send_media(&self.core, ctx, req).await) }
     async fn convert_media(&self, ctx: &AgentCtx, req: ConvertInput) -> Result<mlc_agent::ToolReply> { Ok(crate::media::convert_media(&self.core, ctx, req).await) }
     async fn remove_background(&self, ctx: &AgentCtx, req: RemoveBackgroundInput) -> Result<RemoveBackgroundReport> { crate::cutout_tool::remove_background(&self.core, ctx, req).await }
@@ -456,6 +550,8 @@ impl AgentEnv for DaemonEnv {
 
     // ── goals (docs/specs/autonomy.md §3.3; crate::watch) ──
 
+    async fn stop_process(&self, ctx: &AgentCtx, pid: Option<u32>) -> Result<String> { crate::processes::stop(&self.core, ctx.agent, pid).await }
+
     async fn active_goal(&self, ctx: &AgentCtx) -> Option<String> { crate::watch::active_goal(&self.core, ctx.agent) }
 
     async fn goal_done(&self, ctx: &AgentCtx, evidence: &str) -> Result<String> { crate::watch::goal_done(&self.core, ctx, evidence).map_err(|e| anyhow!(e)) }
@@ -474,14 +570,21 @@ impl AgentEnv for DaemonEnv {
         crate::merges::agent_resolve(&self.core, ctx, merge, path, pick, why).await.map_err(rpc)
     }
 
-    async fn ask_about_conflict(&self, ctx: &AgentCtx, merge: &str, path: &str, question: &str) -> Result<PendingMerge> {
-        crate::merges::agent_ask(&self.core, ctx, merge, path, question).await.map_err(rpc)
+    async fn conflict_parts(&self, ctx: &AgentCtx, merge: &str, path: &str) -> Result<ConflictParts> {
+        crate::merges::agent_parts(&self.core, ctx, merge, path).await.map_err(rpc)
     }
 
     async fn finish_merge(&self, ctx: &AgentCtx, merge: &str) -> Result<mlc_agent::FinishedMerge> {
-        let (_, o) = crate::merges::agent_finish(&self.core, ctx, merge).await.map_err(rpc)?;
-        Ok(mlc_agent::FinishedMerge { head: o.head, waiting: o.pending, conflicts: o.conflicts })
+        let (m, o) = crate::merges::agent_finish(&self.core, ctx, merge).await.map_err(rpc)?;
+        let land_on = crate::landing::order(&self.core, ctx.agent).map(|o| o.into).filter(|into| m.from.as_ref() == Some(into));
+        Ok(mlc_agent::FinishedMerge { head: o.head, waiting: o.pending, conflicts: o.conflicts, land_on })
     }
+
+    // ── bringing branches in and landing (crate::landing) ──
+
+    async fn bring_branch(&self, ctx: &AgentCtx, branch: &str) -> Result<mlc_agent::BroughtIn> { crate::landing::bring(&self.core, ctx, branch).await.map_err(rpc) }
+    async fn plan_landing(&self, ctx: &AgentCtx, into: &str) -> Result<mlc_agent::LandingPlan> { crate::landing::plan(&self.core, ctx, into).await.map_err(rpc) }
+    async fn land(&self, ctx: &AgentCtx, into: &str) -> Result<mlc_agent::Landed> { crate::landing::land(&self.core, ctx, into).await.map_err(rpc) }
 
     // usage (docs/specs/usage.md)
 
@@ -492,7 +595,7 @@ impl AgentEnv for DaemonEnv {
     async fn spend_check(&self, ctx: &AgentCtx) -> Option<String> { crate::usage::spend_check(&self.core, ctx.agent).await }
 }
 
-/// The agent's per-task cargo target dir (`paths::target_dir` under this daemon's data dir).
+/// The agent's cargo target dir (`paths::target_dir` under this daemon's data dir).
 fn agent_target_dir(core: &Core, ctx: &AgentCtx) -> PathBuf { core.cfg.target_dir(ctx.category, ctx.agent) }
 
 /// The sandbox's private `$TMPDIR` for the agent's workdir (released when a
@@ -508,38 +611,54 @@ pub(crate) fn sandbox_tmp(cfg: &crate::config::DaemonConfig, ctx: &AgentCtx) -> 
 /// sccache on the daemon's `PATH`, looked up once.
 fn sccache() -> Option<&'static Path> {
     static SCCACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    SCCACHE
-        .get_or_init(|| {
-            use std::os::unix::fs::PermissionsExt;
-            let path = std::env::var_os("PATH")?;
-            std::env::split_paths(&path)
-                .filter(|d| d.is_absolute())
-                .map(|d| d.join("sccache"))
-                .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-        })
-        .as_deref()
+    SCCACHE.get_or_init(|| on_path("sccache")).as_deref()
+}
+
+/// A program on the daemon's `PATH`.
+pub(crate) fn on_path(program: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(program))
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
 /// Seconds an idle sccache server of an agent lives (sccache's default is 600).
 const SCCACHE_IDLE_SECS: &str = "120";
 
-/// Build environment of an agent command: its own cargo target dir (created
-/// on first use, deleted when a task finishes or the agent goes offline) and, when sccache is
-/// installed, a compiler cache shared by all tasks. Writable dirs are added
-/// to `write_paths`.
-async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) -> Vec<(String, String)> {
-    let target = agent_target_dir(core, ctx);
-    if let Err(e) = tokio::fs::create_dir_all(&target).await {
-        tracing::warn!("create {}: {e}", target.display());
+/// What mlcd sets for a command it runs, but for what the sandbox adds (`mlc_policy::sandbox::tool_env`), and the
+/// folders of [`build_env`].
+fn exec_env(core: &Core, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
+    let (mut env, dirs) = build_env(core, ctx);
+    if core.cfg.sandbox {
+        crate::languages::shared_env(core, ctx.agent, &mut env);
     }
+    (env, dirs)
+}
+
+async fn create_dirs(dirs: &[PathBuf]) {
+    for d in dirs {
+        if let Err(e) = tokio::fs::create_dir_all(d).await {
+            tracing::warn!("create {}: {e}", d.display());
+        }
+    }
+}
+
+/// Build environment of an agent command: its own cargo target dir (`crate::builds` packs it when nobody uses it) and,
+/// when sccache is installed, a compiler cache shared by all tasks. With it the folders it writes to, which
+/// [`create_dirs`] makes before a command runs.
+fn build_env(core: &Core, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
+    let target = agent_target_dir(core, ctx);
     let mut env = vec![("CARGO_TARGET_DIR".to_string(), target.to_string_lossy().into_owned())];
-    write_paths.push(target);
+    let mut dirs = vec![target];
+    if crate::workflow::room::employs(core, ctx.agent) {
+        env.push(crate::build_slots::jobs_env(core));
+    }
+    crate::languages::frugal_env(core, ctx.agent, &mut env);
     if let Some(sccache) = sccache() {
         // Same place `mlc_policy::sandbox::tool_env` points SCCACHE_DIR at.
         let dir = core.cfg.sandbox_state_dir().join("cache").join("sccache");
-        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-            tracing::warn!("create {}: {e}", dir.display());
-        }
         env.push(("RUSTC_WRAPPER".into(), sccache.to_string_lossy().into_owned()));
         env.push(("SCCACHE_DIR".into(), dir.to_string_lossy().into_owned()));
         // One server per agent: a server runs inside the sandbox of the agent
@@ -547,9 +666,9 @@ async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) 
         // It is attributed to (and released with) that agent.
         env.push(("SCCACHE_SERVER_PORT".into(), sccache_port(ctx.agent).to_string()));
         env.push(("SCCACHE_IDLE_TIMEOUT".into(), SCCACHE_IDLE_SECS.into()));
-        write_paths.push(dir);
+        dirs.push(dir);
     }
-    env
+    (env, dirs)
 }
 
 /// A stable per-agent sccache server port in 20000..60000.
@@ -564,7 +683,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 /// A UI binary to stage must be a regular file inside the agent's workdir or
-/// its per-task target dir (symlinks resolved), and not a credential location.
+/// its cargo target dir (symlinks resolved), and not a credential location.
 /// Returns the resolved path.
 pub(crate) fn check_ui_binary(core: &Core, ctx: &AgentCtx, binary: &Path) -> Result<PathBuf> {
     use mlc_agent::fs::real_path;

@@ -14,6 +14,7 @@ use crate::style::*;
 use crate::{out, out_json, outln};
 use anyhow::{Result, bail};
 use mlc_client::Client;
+use mlc_protocol::timeline::project;
 use mlc_protocol::*;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
@@ -30,30 +31,41 @@ async fn call_bounded(c: &Client, req: Request) -> Result<Response> {
     }
 }
 
-async fn history(c: &Client, room: Room, limit: u32) -> Result<Vec<Message>> {
-    match call_bounded(
-        c,
-        Request::History {
-            room,
-            before: None,
-            limit,
-        },
-    )
-    .await?
-    {
-        Response::Messages(v) => Ok(v),
+/// The newest part of a room: its messages in order (turns that reach in from earlier included) and the floor for
+/// [`project`]. An mlcd without `live-turn.v1` gives plain history, which draws as it always did.
+struct Page {
+    msgs: Vec<Message>,
+    floor: u64,
+}
+
+async fn history(c: &Client, room: Room, limit: u32) -> Result<Page> {
+    let live_turn = c.daemon_build().is_some_and(|b| b.provides(build::caps::LIVE_TURN_V1));
+    let req = if live_turn {
+        Request::RoomPage { room, before: None, limit }
+    } else {
+        Request::History { room, before: None, limit }
+    };
+    match call_bounded(c, req).await? {
+        Response::RoomPage(p) => {
+            let floor = p.floor();
+            Ok(Page { msgs: p.into_messages(), floor })
+        }
+        Response::Messages(msgs) => Ok(Page { msgs, floor: 0 }),
         other => Err(unexpected(&other)),
     }
 }
 
-fn print_history(ctx: &Ctx, msgs: &[Message], names: &Names) {
+/// JSON: whole messages. Text: the room as it reads, a turn divided where others spoke, running turns last.
+fn print_history(ctx: &Ctx, page: &Page, names: &Names) {
     let mut s = String::new();
-    for m in msgs {
-        if ctx.json {
+    if ctx.json {
+        for m in &page.msgs {
             s.push_str(&serde_json::to_string(m).unwrap_or_default());
             s.push('\n');
-        } else {
-            s.push_str(&message_block(m, names, ctx.verbose));
+        }
+    } else {
+        for seg in project(&page.msgs, page.floor) {
+            s.push_str(&segment_block(&page.msgs, &seg, names, ctx.verbose));
         }
     }
     out(&s);
@@ -148,6 +160,59 @@ const CHAT_HELP: &str = "\
 
 // ───────────────────────────── send ─────────────────────────────
 
+/// Exit code of `send` when the message is in the room but an agent it was for did not get it.
+pub const EXIT_NOT_DELIVERED: i32 = 3;
+
+/// Who did not get a message that was for them, and what to do: one line each. Empty when it arrived, or was for nobody.
+fn missed(sent: &mention::PostResult, agents: &[AgentInfo]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for m in &sent.mentions {
+        match m {
+            mention::MentionOutcome::Offline { agent, name, .. } => lines.push(match agents.iter().find(|a| a.id == *agent) {
+                Some(a) => mention::not_reached(a),
+                None => format!("{name} did not get this message."),
+            }),
+            mention::MentionOutcome::Unknown { error, .. } if !sent.reached() => lines.push(error.clone()),
+            _ => {}
+        }
+    }
+    if let routing::RouteOutcome::Unavailable { reason } = &sent.route {
+        lines.extend(reason.lines().map(str::to_string));
+    }
+    lines
+}
+
+/// Who got a message somewhere else than where it was written: agents answer in their own room, and a message that names
+/// agents goes to them alone.
+struct Elsewhere {
+    lines: Vec<String>,
+    /// Nobody who lives in the room has it, so no answer comes there.
+    all: bool,
+}
+
+fn elsewhere(sent: &mention::PostResult, agents: &[AgentInfo], room: Room) -> Elsewhere {
+    let named = sent.mentions.iter().filter_map(|m| match m {
+        mention::MentionOutcome::Routed { agent, .. } => Some(*agent),
+        _ => None,
+    });
+    let ruled = match &sent.route {
+        routing::RouteOutcome::DefaultAgent { agent, .. } | routing::RouteOutcome::Chordinator { agent } => Some(*agent),
+        _ => None,
+    };
+    let got: Vec<AgentId> = named.chain(ruled).collect();
+    let (here, away): (Vec<&AgentInfo>, Vec<&AgentInfo>) = agents.iter().filter(|a| got.contains(&a.id)).partition(|a| a.room == room);
+    let at = |a: &AgentInfo| format!("@{}", mention::handle(&a.spec.name));
+    let mut lines: Vec<String> =
+        away.iter().map(|a| format!("{} got this message and answers in its own room: mlc tail -f {}", a.spec.name, at(a))).collect();
+    if !away.is_empty() && matches!(sent.route, routing::RouteOutcome::Addressed) {
+        let passed = agents.iter().filter(|a| a.room == room && a.state.lifecycle().is_online() && !got.contains(&a.id));
+        lines.extend(passed.map(|a| {
+            format!("{} did not: a message with @names goes to those agents alone. Name {} too, or write the other name without the @.", a.spec.name, at(a))
+        }));
+    }
+    Elsewhere { all: here.is_empty() && !away.is_empty(), lines }
+}
+
 pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bool) -> Result<i32> {
     let text = if text.len() == 1 && text[0] == "-" {
         read_stdin(ctx).await?
@@ -161,41 +226,45 @@ pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bo
     let rr = resolve_room(c, room).await?;
     let mut events = c.events();
     let mut renderer = None;
+    let agents = c.agents(Some(rr.category.id)).await?;
     if wait {
         c.call(Request::Subscribe {
             category: Some(rr.category.id),
         })
         .await?;
-        let agents = c.agents(Some(rr.category.id)).await?;
         let mut r =
             LiveRenderer::new(Some(rr.room()), Some(rr.category.id), &agents).json(ctx.json);
         r.expect_own(&text);
         renderer = Some(r);
     }
-    let sent = match c
-        .call(Request::SendMessage {
-            room: rr.room(),
-            text: text.clone(),
-        })
-        .await?
-    {
-        Response::Message(m) => Some(m),
-        Response::Ok => None,
-        other => return Err(unexpected(&other)),
-    };
-    let Some(mut r) = renderer else {
+    let sent = c.post_message(rr.room(), text, vec![]).await?;
+    let missed = missed(&sent, &agents);
+    let code = if missed.is_empty() { 0 } else { EXIT_NOT_DELIVERED };
+    let elsewhere = elsewhere(&sent, &agents, rr.room());
+    // Without anybody here who has it there is no reply to wait for.
+    let renderer = renderer.filter(|_| (code == 0 || sent.reached()) && !elsewhere.all);
+    if renderer.is_none() {
         if ctx.json {
-            out_json(
-                &serde_json::json!({ "room": rr.room(), "label": rr.label(), "message": sent }),
-            );
+            out_json(&serde_json::json!({
+                "room": rr.room(), "label": rr.label(), "message": sent.message,
+                "delivered": code == 0, "mentions": sent.mentions, "route": sent.route,
+            }));
         } else {
-            let id = sent
-                .map(|m| format!(" ({})", dim(&format!("msg_{}", m.id))))
-                .unwrap_or_default();
-            outln(&format!("sent to {}{id}", bold(&rr.label())));
+            let what = if code == 0 || sent.reached() { "sent to" } else { "not delivered, only kept in" };
+            let id = dim(&format!("msg_{}", sent.message.id));
+            outln(&format!("{what} {} ({id})", bold(&rr.label())));
         }
-        return Ok(0);
-    };
+    }
+    for line in &missed {
+        eprintln!("{}", yellow(line));
+    }
+    for line in &elsewhere.lines {
+        eprintln!("{}", dim(line));
+    }
+    if code != 0 {
+        eprintln!("{}", dim("It is not handed over later: send it again after that."));
+    }
+    let Some(mut r) = renderer else { return Ok(code) };
     if r.answering_agents().is_empty() {
         eprintln!(
             "{}",
@@ -204,7 +273,7 @@ pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bo
                 rr.label()
             ))
         );
-        return Ok(0);
+        return Ok(code);
     }
     let mut life = ctx.clock.enter_follow();
     loop {
@@ -240,7 +309,7 @@ pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bo
         }
     }
     out(&r.flush_line());
-    Ok(0)
+    Ok(code)
 }
 
 // ───────────────────────────── tail ─────────────────────────────
@@ -256,21 +325,21 @@ pub async fn tail(ctx: &Ctx, c: &Client, room: &str, follow: bool, limit: u32) -
     }
     let agents = c.agents(Some(rr.category.id)).await?;
     let names = Names::new(&agents);
-    let msgs = history(c, rr.room(), limit).await?;
+    let page = history(c, rr.room(), limit).await?;
     if !follow {
         if ctx.json {
-            out_json(&msgs);
+            out_json(&page.msgs);
         } else {
-            if msgs.is_empty() {
+            if page.msgs.is_empty() {
                 eprintln!("{}", dim(&format!("{} has no messages yet", rr.label())));
             }
-            print_history(ctx, &msgs, &names);
+            print_history(ctx, &page, &names);
         }
         return Ok(0);
     }
-    print_history(ctx, &msgs, &names);
+    print_history(ctx, &page, &names);
     let mut r = LiveRenderer::new(Some(rr.room()), Some(rr.category.id), &agents).json(ctx.json);
-    for m in &msgs {
+    for m in &page.msgs {
         r.adopt(m);
     }
     let mut life = ctx.clock.enter_follow();
@@ -344,12 +413,12 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
     .await?;
     let agents = c.agents(Some(rr.category.id)).await?;
     let names = Names::new(&agents);
-    let msgs = history(c, room, limit).await?;
-    print_history(ctx, &msgs, &names);
+    let page = history(c, room, limit).await?;
+    print_history(ctx, &page, &names);
     let mut r = LiveRenderer::new(Some(room), Some(rr.category.id), &agents)
         .interactive(true)
         .json(ctx.json);
-    for m in &msgs {
+    for m in &page.msgs {
         r.adopt(m);
     }
     // Permissions raised before we attached.
@@ -375,10 +444,9 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
             .filter(|a| a.room == room && a.state != AgentState::Stopped)
             .map(|a| {
                 format!(
-                    "{} ({} {}, {})",
+                    "{} ({}, {})",
                     a.spec.name,
-                    a.spec.provider,
-                    a.spec.model,
+                    agent_model(&a.spec),
                     mode_name(a.spec.permission_mode)
                 )
             })
@@ -473,9 +541,9 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
                         if pend.is_empty() { outln(&dim("no pending permissions")) } else { outln(&pend.join("\n")) }
                     }
                     ChatInput::History(n) => match history(c, room, n).await {
-                        Ok(msgs) => {
+                        Ok(page) => {
                             out(&r.flush_line());
-                            print_history(ctx, &msgs, &r.names);
+                            print_history(ctx, &page, &r.names);
                         }
                         Err(e) => eprintln!("{} {e:#}", red("error:")),
                     },
@@ -484,12 +552,11 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
                         if let Ok(Ok(all)) = tokio::time::timeout(CALL_TIMEOUT, c.agents(Some(rr.category.id))).await {
                             for a in all.iter().filter(|a| a.room == room) {
                                 s.push_str(&format!(
-                                    "  {} {} {} · {} {} · {}\n",
+                                    "  {} {} {} · {} · {}\n",
                                     state_dot(&a.state),
                                     name_color(&a.spec.name),
                                     state_colored(&a.state),
-                                    a.spec.provider,
-                                    a.spec.model,
+                                    agent_model(&a.spec),
                                     mode_name(a.spec.permission_mode)
                                 ));
                             }

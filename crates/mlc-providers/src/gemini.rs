@@ -55,7 +55,6 @@ use mlc_protocol::{ModelCaps, ModelInfo, ProviderId};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -364,14 +363,6 @@ fn text_hash(text: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.trim().hash(&mut h);
     h.finish()
-}
-
-/// A call id for a call the model gave none: unique within the process.
-fn own_call_id() -> String {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
-    format!("{OWN_ID_PREFIX}{t:x}_{n}")
 }
 
 // ───────────────────────────────── models ─────────────────────────────────
@@ -927,7 +918,7 @@ fn thinking_config(facts: &Facts, requested: Option<&str>, max_output: Option<u3
     if !caps.supported && generation < (2, 5) {
         return None;
     }
-    let requested = requested.map(str::trim).filter(|r| !r.is_empty());
+    let requested = mlc_protocol::reasoning::request_effort(requested).map(str::trim).filter(|r| !r.is_empty());
     let (enabled, effort, can_disable) = if caps.supported {
         let r = caps.resolve(requested);
         (r.enabled, r.effort, caps.can_disable)
@@ -1230,7 +1221,7 @@ impl GeminiMapper {
             let name = fc.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
             let given = fc.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256);
             let google_id = given.is_some();
-            let id = given.map(str::to_string).unwrap_or_else(own_call_id);
+            let id = given.map(str::to_string).unwrap_or_else(|| crate::own_call_id(OWN_ID_PREFIX));
             let arguments = match fc.get("args") {
                 Some(a @ Value::Object(_)) => a.to_string(),
                 Some(Value::Null) | None => "{}".into(),

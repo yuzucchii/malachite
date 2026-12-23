@@ -45,6 +45,14 @@ pub(crate) fn same_files(a: &FlatTree, b: &FlatTree) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|((pa, ma), (pb, mb))| pa == pb && ma.same_content(mb))
 }
 
+/// Can no file be put at `path` in `files`, because a folder with files is
+/// there or a part of the way to it is a file?
+pub(crate) fn blocked(files: &FlatTree, path: &str) -> bool {
+    let below = format!("{path}/");
+    files.range(below.clone()..).next().is_some_and(|(p, _)| p.starts_with(&below))
+        || path.match_indices('/').any(|(i, _)| files.contains_key(&path[..i]))
+}
+
 /// `path → file` for a whole snapshot.
 pub type FlatTree = BTreeMap<String, FileMeta>;
 

@@ -1,0 +1,24 @@
+ Merging \e[1magent/ann-1a2b\e[0m into \e[1mmain\e[0m                                4 of 4 settled
+\e[2m────────────────────────────────────────────────────────────────────────────────\e[0m
+ \e[1mThis is what main gets in the files both sides changed.\e[0m
+
+\e[1m src/parser/entry.rs\e[0m\e[2m  both in all 2 conflicts\e[0m
+\e[2m  @@ -4,2 +4,3 @@\e[0m
+       p.depth = 64;
+\e[32m  +    p.depth = 512;\e[0m
+
+\e[1m assets/logo.png\e[0m\e[2m  as it is on agent/ann-1a2b\e[0m
+\e[32m  the whole file is replaced\e[0m
+
+\e[1m old.txt\e[0m\e[2m  deleted, as on main\e[0m
+\e[2m  nothing changes: it stays as it is on main\e[0m
+
+\e[1m src/lib.rs\e[0m\e[2m  both sides combined, no choice was needed\e[0m
+\e[2m  @@ -1,2 +1,2 @@\e[0m
+   mod a;
+\e[31m  -mod b;\e[0m
+\e[32m  +mod c;\e[0m
+\e[33m ↓ 2 more lines below: space or the arrow keys\e[0m
+\e[2m────────────────────────────────────────────────────────────────────────────────\e[0m
+ \e[1mMerge agent/ann-1a2b into main?\e[0m
+ \e[1mEnter\e[0m yes   \e[1mp\e[0m back   \e[1mu\e[0m undo the last choice   \e[1mq\e[0m not now

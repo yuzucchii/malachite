@@ -291,7 +291,7 @@ pub(crate) async fn ensure(core: &Arc<Core>, category: CategoryId) -> RpcResult<
 }
 
 /// "3 min ago" style age of `ms`.
-fn ago(ms: Millis) -> String {
+pub(crate) fn ago(ms: Millis) -> String {
     let s = now_ms().saturating_sub(ms) / 1000;
     match s {
         0..=59 => "just now".into(),
@@ -415,7 +415,7 @@ impl Core {
             return Err(already());
         }
         let state = self.effective_state(&target);
-        if !state.lifecycle().is_online() {
+        if !self.can_take(&target, &state) {
             return Err(RpcError::new(
                 ErrorCode::Conflict,
                 format!("{at} is {}: bring it online with agent_on first", state.lifecycle().label()),

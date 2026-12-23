@@ -1,0 +1,24 @@
+ Merging \e[1magent/ann-1a2b\e[0m into \e[1mmain\e[0m                                1 of 4 settled
+\e[1m src/parser/entry.rs\e[0m                      file 1 of 3, conflict 2 of 2, line 11
+\e[2m────────────────────────────────────────────────────────────────────────────────\e[0m
+\e[2m         │ \e[0m
+\e[2m         │ fn other() {}\e[0m
+\e[2m         │ fn more() {}\e[0m
+\e[1;32m Current change\e[0m\e[32m  main, you, 2h ago: Limit the depth\e[0m
+\e[32m c    11 │ fn a() {}\e[0m
+\e[1;94m Incoming change\e[0m\e[94m  agent/ann-1a2b, Ann, 5m ago: Allow deep nesting in every expr…\e[0m
+\e[94m i       │ \e[0m\e[2m(these lines are gone here)\e[0m
+
+
+
+
+
+
+
+
+
+
+\e[2m────────────────────────────────────────────────────────────────────────────────\e[0m
+ \e[1mTake the whole file from which side? It replaces everything, also what the\e[0m
+ \e[1mother side changed elsewhere in src/parser/entry.rs.\e[0m
+ \e[1mc\e[0m current   \e[1mi\e[0m incoming   \e[1many other key\e[0m back

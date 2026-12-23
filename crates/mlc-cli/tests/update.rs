@@ -1371,7 +1371,7 @@ async fn apply_when_idle_waits_for_the_agents_before_asking_subzero() {
     let o = run(c).await;
     assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
     assert!(
-        o.stderr.contains("waiting for 1 busy agent(s): coder"),
+        o.stderr.contains("waiting for 1 busy agent: coder"),
         "{}",
         o.stderr
     );

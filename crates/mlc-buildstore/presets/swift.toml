@@ -1,0 +1,22 @@
+name = "swift"
+title = "Swift"
+covers = ["Swift Package Manager"]
+checked = "run"
+checked_with = "swift 6.4.4, 2026-12-22" # tests/tools.rs
+sources = [
+  "https://raw.githubusercontent.com/swiftlang/swift-package-manager/main/Sources/PackageManagerDocs/Documentation.docc/SwiftBuild.md",
+  "https://raw.githubusercontent.com/swiftlang/swift-package-manager/main/Sources/PackageManagerDocs/Documentation.docc/Package/PackagePurgeCache.md",
+]
+project = ["Package.swift"]
+
+[[folder]]
+path = ".build"
+is = "build"
+speed = ["**/ModuleCache", "**/ModuleCache.noindex", "index-build"]
+programs = ["*/debug/*", "*/release/*"]
+again = "swift build makes it again"
+
+[[cache]]
+name = "downloaded packages"
+places = ["~/Library/Caches/org.swift.swiftpm", "~/.cache/org.swift.swiftpm"]
+clean = "swift package purge-cache"

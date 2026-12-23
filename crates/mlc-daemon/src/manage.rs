@@ -36,7 +36,8 @@
 //!   project by `mention::handle`, `@chordinator` can't be renamed and no
 //!   other agent can take that name. A new provider must be available; an
 //!   empty model (or a new provider without a model) means the provider's
-//!   default. A running actor is restarted on the new spec (record, working
+//!   default. Pragma is refused where the agent cannot be on it, and a change
+//!   that takes it away says so (docs/specs/pragma.md section 2). A running actor is restarted on the new spec (record, working
 //!   copy, branch and history stay); a new provider also resets the backend
 //!   session. `AgentUpserted`, plus a system notice in the agent's room. If
 //!   the actor doesn't stop in time, nothing is changed (`Unavailable`; the
@@ -130,13 +131,18 @@ pub(crate) async fn delete_thread(core: &Arc<Core>, id: ThreadId) -> RpcResult<(
     // goes to the project's default text channel.
     for (a, k) in agents.iter().zip(kept) {
         let Some(k) = k else { continue };
-        match default_text_room(core, th.category) {
-            Some(r) => core.publish(Event::MessageCreated(text_message(th.category, r, Author::System, &k.notice(&a.spec.name)))),
-            None => tracing::warn!("no text channel in category {} to say where the work of {} was kept", th.category, a.spec.name),
-        }
+        tell_project(core, th.category, &k.notice(&a.spec.name));
     }
     tracing::info!("deleted post \"{}\" ({id}) with {} agent(s)", th.title, agents.len());
     Ok(())
+}
+
+/// Say something as the system in the project's default text channel (the room it is about is gone).
+pub(crate) fn tell_project(core: &Core, category: CategoryId, text: &str) {
+    match default_text_room(core, category) {
+        Some(r) => core.publish(Event::MessageCreated(text_message(category, r, Author::System, text))),
+        None => tracing::warn!("no text channel in category {category} to say: {text}"),
+    }
 }
 
 /// The project's default text channel: `#general`, else its first text channel.
@@ -208,6 +214,7 @@ pub(crate) async fn delete_message(core: &Arc<Core>, id: MessageId) -> RpcResult
         }
     }
     core.erase_message(id)?;
+    crate::spawn::request_deleted(core, id);
     // The dispatch ledger keeps the message: a turn still answering it must
     // not hand it to an agent it already reached (bounded, ids never return).
     core.publish(Event::MessageDeleted { id, category: msg.category, room: msg.room });
@@ -255,6 +262,9 @@ pub(crate) async fn clear_room(core: &Arc<Core>, room: Room) -> RpcResult<()> {
         }
         // A forked copy's context describes the conversation that is gone.
         core.forget_fork_context(a.id);
+        crate::resume::forget_requests(core, a.id);
+        crate::usage::conversation_cleared(core, a.id);
+        crate::spawn::conversation_cleared(core, a.id);
     }
     core.publish(Event::RoomCleared { category, room });
     for (a, p) in residents.iter().zip(paused) {
@@ -289,6 +299,7 @@ fn change_notice(before: &AgentSpec, after: &AgentSpec) -> Option<String> {
         let effort = match after.reasoning_effort.as_deref() {
             Some("none") => " with thinking off".to_string(),
             Some("on") => " with thinking on".to_string(),
+            e if is_pragma(e) => " with Pragma on".to_string(),
             Some(e) => format!(" with {e} reasoning effort"),
             None => String::new(),
         };
@@ -357,14 +368,37 @@ pub(crate) async fn update_agent(core: &Arc<Core>, id: AgentId, patch: AgentPatc
     let tuning = patch.tuning.map(crate::tuning::sanitize_tuning).map(clean_tuning_soul).filter(|t| *t != info.spec.tuning);
     // The stored effort is always one the final model accepts: a new model re-clamps the old choice, a new choice is
     // clamped to the model. What is left of it is what really changes (never a reason to refuse the update).
+    let asks_pragma = effort.as_ref().is_some_and(|e| is_pragma(e.as_deref()));
+    let had_pragma = is_pragma(info.spec.reasoning_effort.as_deref());
+    let mut known = None;
     if provider.is_some() || model.is_some() || effort.is_some() {
         let final_model = model.clone().unwrap_or_else(|| info.spec.model.clone());
-        let known = crate::tuning::model_info(core, &target, &final_model).await;
+        known = crate::tuning::model_info(core, &target, &final_model).await;
         let wanted = match &effort {
             Some(e) => e.clone(),
             None => info.spec.reasoning_effort.clone(),
         };
         effort = Some(crate::tuning::normalize_effort(known.as_ref(), wanted.as_deref())).filter(|e| *e != info.spec.reasoning_effort);
+    }
+    // Pragma (docs/specs/pragma.md §2): asked for where the agent cannot be on it, the update is refused; a change that
+    // only takes it away from an agent that is on it goes through, and the notice says so.
+    let mut pragma_off = None;
+    if asks_pragma || (had_pragma && effort.is_none()) {
+        let mut next = info.spec.clone();
+        next.name = name.clone().unwrap_or(next.name);
+        next.provider = target.clone();
+        next.model = model.clone().unwrap_or(next.model);
+        next.tuning = tuning.clone().unwrap_or(next.tuning);
+        match crate::pragma::refusal(core, &next, &crate::tuning::load_meta(core, id), known.as_ref()) {
+            // Spawning is off for everyone: a stored Pragma stays, and works again once it is on.
+            None | Some(pragma::Block::SpawnOff) if had_pragma => {}
+            None => {}
+            Some(why) if asks_pragma => return Err(RpcError::bad_request(why.reason())),
+            Some(why) => {
+                effort = Some(None);
+                pragma_off = Some(why.reason());
+            }
+        }
     }
     if name.is_none() && provider.is_none() && model.is_none() && effort.is_none() && tuning.is_none() {
         return Ok(info);
@@ -430,7 +464,12 @@ pub(crate) async fn update_agent(core: &Arc<Core>, id: AgentId, patch: AgentPatc
     {
         tracing::warn!("reset the backend session of agent {id:?}: {e}");
     }
-    if let Some(text) = change_notice(&before, &updated.spec) {
+    let notice = change_notice(&before, &updated.spec);
+    let notice = match pragma_off {
+        Some(why) => Some(format!("{} Pragma is off: {why}", notice.unwrap_or_default()).trim_start().to_string()),
+        None => notice,
+    };
+    if let Some(text) = notice {
         core.publish(Event::MessageCreated(text_message(updated.category, updated.room, Author::System, &text)));
     }
     tracing::info!("agent {:?} changed: {:?} → {:?}", id, before, updated.spec);

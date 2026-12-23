@@ -27,7 +27,7 @@ impl DiffWidget {
         } else {
             notice(icons::COMMIT, "No commits yet", "The first commit will appear here.", cx)
         };
-        column().id("diff-empty").overflow_y_scroll().flex_1().child(content).into_any_element()
+        column().scroll_y("diff-empty").debug_selector(|| "diff-empty".into()).flex_1().child(content).into_any_element()
     }
 
     fn review(&self, cx: &Context<Self>) -> AnyElement {
@@ -37,52 +37,75 @@ impl DiffWidget {
         let c = &cx.theme().colors;
         column()
             .flex_1()
-            .child(self.review_controls(cx))
+            .child(self.review_controls(cx).debug_selector(|| "diff-controls".into()))
             .child(
-                column().flex_1().bg(c.code_bg).overflow_hidden().child(
-                    list(self.diff_list.clone(), cx.processor(|this, ix, _, cx| this.render_diff_row(ix, cx))).flex_1().min_h_0().w_full(),
-                ),
+                column().flex_1().bg(c.code_bg).overflow_hidden().child(self.selectable_lines(
+                    list(self.diff_list.clone(), cx.processor(|this, ix, _, cx| this.render_diff_row(ix, cx))).guard_scroll(&self.diff_list, "diff-lines")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
+                    cx,
+                )),
             )
             .into_any_element()
     }
-}
 
-impl Render for DiffWidget {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The inspector in the density of this frame (`self.compact`): a low pane leaves the selected commit's row out.
+    fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let c = &cx.theme().colors;
         let current = (!self.history_open && !self.compact).then(|| self.current(cx)).flatten();
         if current.is_none() {
             self.current_row.set(None);
         }
-        let current_row = self.current_row.clone();
-        frame(self.compact, |this, v| this.compact = v, &self.panel, cx).child(
-            column()
-                .size_full()
-                .id("diff-inspector")
-                // Keep the shortcuts active when the search field is hidden.
-                .when(!self.history_open, |d| d.track_focus(&self.search.focus_handle(cx)))
-                .capture_key_down(cx.listener(Self::keys))
-                .when(self.category.is_some(), |d| d.child(self.toolbar(window, cx)))
-                .when_some(
-                    self.error.as_ref().filter(|_| !self.rows.is_empty() || (self.history_open && !self.matching.is_empty())),
-                    |d, e| {
-                        d.child(
-                            div()
-                                .id("diff-error")
-                                .max_h(px(66.))
-                                .overflow_y_scroll()
-                                .px(px(16.))
-                                .py(px(6.))
-                                .text_color(c.danger)
-                                .child(e.clone()),
-                        )
-                    },
-                )
-                .when(self.history_open, |d| d.child(if self.matching.is_empty() { self.empty(cx) } else { self.history(cx) }))
-                .when(!self.history_open, |d| {
-                    d.children(current.map(|row| div().on_children_prepainted(move |b, _, _| current_row.set(b.first().copied())).child(row)))
-                        .child(self.review(cx))
-                }),
-        )
+        // The branch is read here and merged in the terminal. A low pane keeps to the changes.
+        let branch = self.branch.as_ref().filter(|b| *b != merge::MAIN && !self.compact);
+        let merge = branch.map(|b| merge::command_line(MERGE_SELECTOR, "Merge in the terminal".into(), merge::command(b, merge::MAIN), cx));
+        let place = self.current_row.clone();
+        column()
+            .size_full()
+            .id("diff-inspector")
+            // Keep the shortcuts active when the search field is hidden.
+            .when(!self.history_open, |d| d.track_focus(&self.search.focus_handle(cx)))
+            .capture_key_down(cx.listener(Self::keys))
+            .when(self.category.is_some(), |d| d.child(self.toolbar(window, cx).debug_selector(|| "diff-toolbar".into())))
+            .children(merge)
+            .when_some(
+                self.error.as_ref().filter(|_| !self.rows.is_empty() || (self.history_open && !self.matching.is_empty())),
+                |d, e| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "diff-error".into())
+                            // Gives way to the list under it, down to a line.
+                            .flex_shrink(1.)
+                            .min_h(px(24.))
+                            .max_h(px(66.))
+                            .scroll_y("diff-error")
+                            .px(px(16.))
+                            .py(px(6.))
+                            .text_color(c.danger)
+                            .child(mlc_ui_kit::select::words("error", e.clone())),
+                    )
+                },
+            )
+            .when(self.history_open, |d| d.child(if self.matching.is_empty() { self.empty(cx) } else { self.history(cx) }))
+            .when(!self.history_open, |d| {
+                let current = current.map(|row| {
+                    div()
+                        .debug_selector(|| "diff-current".into())
+                        .flex_none()
+                        .on_children_prepainted(move |bounds, _, _| place.set(bounds.first().copied()))
+                        .child(row)
+                });
+                d.children(current).child(self.review(cx))
+            })
+    }
+}
+
+impl Render for DiffWidget {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        frame(&self.panel, cx, |this, compact, window, cx| {
+            this.compact = compact;
+            this.page(window, cx)
+        })
     }
 }

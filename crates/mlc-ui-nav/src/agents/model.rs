@@ -1,5 +1,7 @@
 //! Stable ordering, filters and section boundaries. No view state.
+use crate::swarms;
 use crate::status::{AgentActivity, agent_state_long, provider_label};
+use mlc_protocol::workflow::WorkflowId;
 use mlc_protocol::*;
 use mlc_ui_state::StoreState;
 use std::{
@@ -235,6 +237,11 @@ fn arrange<'a>(
     for kids in &mut children {
         kids.sort_by(|a, b| cmp(*a, *b));
     }
+    // The agents of one workflow stand together, where the first of them in the sort order is.
+    together(&agents, &mut roots);
+    for kids in &mut children {
+        together(&agents, kids);
+    }
     let mut order = Vec::with_capacity(n);
     let mut seen = vec![false; n];
     // Cycle members have a parent but are unreachable from any root: they come last, in sort order.
@@ -252,6 +259,21 @@ fn arrange<'a>(
         }
     }
     order
+}
+
+/// Move the agents of a workflow up to the first of them; all others keep their order.
+fn together(agents: &[&AgentInfo], list: &mut [usize]) {
+    if list.iter().all(|i| swarms::of(agents[*i]).is_none()) {
+        return;
+    }
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    list.sort_by_cached_key({
+        let mut at = 0;
+        move |i| {
+            at += 1;
+            swarms::of(agents[*i]).map_or(at, |id| *first.entry(id).or_insert(at))
+        }
+    });
 }
 
 /// Index of each agent's parent within `agents`; `None` for top-level agents and for orphans.
@@ -284,6 +306,20 @@ thread_local! {
     static COLLAPSED: RefCell<HashSet<AgentId>> = RefCell::new(HashSet::new());
 }
 
+thread_local! {
+    /// Workflows whose agents are listed (folded otherwise), like [`COLLAPSED`] for every panel.
+    static OPEN_SWARMS: RefCell<HashSet<WorkflowId>> = RefCell::new(HashSet::new());
+}
+
+pub(super) fn toggle_swarm(id: &str) {
+    OPEN_SWARMS.with(|c| {
+        let mut set = c.borrow_mut();
+        if !set.remove(id) {
+            set.insert(id.to_string());
+        }
+    })
+}
+
 pub(super) fn collapsed_ids() -> HashSet<AgentId> {
     COLLAPSED.with(|c| c.borrow().clone())
 }
@@ -306,6 +342,7 @@ pub fn permission_summary(subject: &PermissionSubject) -> String {
         PermissionSubject::Command { command, .. } => format!("$ {command}"),
         PermissionSubject::WriteOutside { path } => format!("write {}", path.display()),
         PermissionSubject::Network { host } => format!("network access to {host}"),
+        PermissionSubject::Tool { name, input } if name == "merge_branch" => format!("merge {}", mlc_protocol::merge::merge_branch_line(input)),
         PermissionSubject::Tool { name, .. } => format!("use tool {name}"),
     }
 }
@@ -345,9 +382,42 @@ pub(super) struct Descendants {
     pub attention: usize,
 }
 
+/// The row the agents of one workflow are folded into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SwarmRow {
+    pub id: WorkflowId,
+    /// "csv-reports: 23 agents, 18 at work", of the agents the panel lists.
+    pub label: String,
+    pub working: bool,
+    pub open: bool,
+}
+
+/// One item of the drawn list. The headings are items of their own, so that a row that comes to lead its group, or stops
+/// doing so, does not move under the reader.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Item {
+    Heading(&'static str),
+    Agent(AgentId),
+    Swarm(WorkflowId),
+}
+
+/// The items `rows` are drawn as, each with the index of its row (for a heading, of the first row under it).
+pub(super) fn items(rows: &[PanelRow], sort: AgentSort) -> Vec<(Item, usize)> {
+    let mut items = Vec::with_capacity(rows.len() + 4);
+    for (ix, row) in rows.iter().enumerate() {
+        if let Some((title, _)) = row.section.filter(|_| sort == AgentSort::Activity) {
+            items.push((Item::Heading(title), ix));
+        }
+        items.push((row.swarm.as_ref().map_or(Item::Agent(row.id), |swarm| Item::Swarm(swarm.id.clone())), ix));
+    }
+    items
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PanelRow {
+    /// For a [`SwarmRow`]: the first agent of the workflow.
     pub id: AgentId,
+    pub swarm: Option<SwarmRow>,
     pub activity: AgentActivity,
     pub requests: Vec<PermissionId>,
     /// A heading belongs to the first row in its group, so keyboard indices always refer to an agent.
@@ -364,12 +434,35 @@ pub(super) struct PanelRow {
 }
 
 impl PanelRow {
-    /// Rows for `agents` (in the order `panel_agents` returns them) with the parents folded in the panels.
-    pub fn collect(agents: &[&AgentInfo], pending: &Requests<'_>, sort: AgentSort) -> Vec<Self> {
-        Self::collect_with(agents, pending, sort, &collapsed_ids())
+    /// Rows for `agents` (in the order `panel_agents` returns them) with the parents folded in the panels. The agents of a
+    /// workflow are one row until it is opened; `searching` lists what was found instead.
+    pub fn collect(state: &StoreState, agents: &[&AgentInfo], pending: &Requests<'_>, sort: AgentSort, searching: bool) -> Vec<Self> {
+        let open = OPEN_SWARMS.with(|c| c.borrow().clone());
+        Self::collect_folded(agents, pending, sort, &collapsed_ids(), (!searching).then_some((state, &open)))
     }
 
+    #[cfg(test)]
     pub fn collect_with(agents: &[&AgentInfo], pending: &Requests<'_>, sort: AgentSort, collapsed: &HashSet<AgentId>) -> Vec<Self> {
+        Self::collect_folded(agents, pending, sort, collapsed, None)
+    }
+
+    /// The same place in the list (it stays under the cursor).
+    pub fn is(&self, other: &Self) -> bool {
+        match (&self.swarm, &other.swarm) {
+            (None, None) => self.id == other.id,
+            (Some(a), Some(b)) => a.id == b.id,
+            _ => false,
+        }
+    }
+
+    /// `swarms`: the store and the workflows that are open; `None` lists every agent by itself.
+    pub fn collect_folded(
+        agents: &[&AgentInfo],
+        pending: &Requests<'_>,
+        sort: AgentSort,
+        collapsed: &HashSet<AgentId>,
+        swarms: Option<(&StoreState, &HashSet<WorkflowId>)>,
+    ) -> Vec<Self> {
         let n = agents.len();
         let parent = parents(agents);
         let activity: Vec<_> = agents.iter().map(|a| presence(a, pending)).collect();
@@ -407,12 +500,53 @@ impl PanelRow {
                 hidden[i] = hidden[p] || collapsed.contains(&agents[p].id);
             }
         }
+        // Runs of agents of one workflow with the same parent (`together` made them so): one row above each.
+        let mut folds: Vec<Option<SwarmRow>> = vec![None; n];
+        if let Some((state, open)) = swarms {
+            let mut runs: HashMap<(&str, Option<usize>), Vec<usize>> = HashMap::new();
+            for (i, a) in agents.iter().enumerate() {
+                if let Some(id) = swarms::of(a) {
+                    runs.entry((id, parent[i])).or_default().push(i);
+                }
+            }
+            for ((id, _), run) in runs {
+                let (first, is_open) = (run[0], open.contains(id));
+                let working = run.iter().filter(|i| activity[**i] == AgentActivity::Busy).count();
+                let label = swarms::label(&swarms::name(state, id), run.len(), working);
+                if !hidden[first] {
+                    folds[first] = Some(SwarmRow { id: id.to_string(), label, working: working > 0, open: is_open });
+                }
+                let asked = run.iter().any(|i| asks[*i]);
+                for i in run {
+                    depth[i] += 1;
+                    // Without a parent in the list they are a family of their own.
+                    (group[i], asks[i]) = (group[first], asked);
+                    hidden[i] |= !is_open && !pending.contains_key(&agents[i].id) && !swarms::stays_visible(state, agents[i].room);
+                }
+            }
+        }
         let mut rows: Vec<_> = (0..n)
-            .filter(|i| !hidden[*i])
-            .map(|i| {
+            .flat_map(|i| [folds[i].take().map(|f| (i, Some(f))), (!hidden[i]).then_some((i, None))])
+            .flatten()
+            .map(|(i, swarm)| {
                 let a = agents[i];
+                if let Some(swarm) = swarm {
+                    return PanelRow {
+                        id: a.id,
+                        swarm: Some(swarm),
+                        activity: activity[i],
+                        requests: Vec::new(),
+                        section: None,
+                        depth: depth[i] - 1,
+                        group: group[i],
+                        asks: asks[i],
+                        descendants: Descendants::default(),
+                        collapsed: false,
+                    };
+                }
                 PanelRow {
                     id: a.id,
+                    swarm: None,
                     activity: activity[i],
                     requests: pending.get(&a.id).into_iter().flatten().map(|p| p.id).collect(),
                     section: None,

@@ -15,6 +15,7 @@ members = [
     "crates/mlc-adk",
     "crates/mlc-policy",
     "crates/mlc-vcs",
+    "crates/mlc-buildstore",
     "crates/mlc-index",
     "crates/mlc-memory",
     "crates/mlc-agent",
@@ -27,6 +28,7 @@ members = [
     "crates/mlc-skills",
     # ── UI (gpui) ────────────────────────────────────────────────────
     "crates/mlc-ui-theme",
+    "crates/mlc-ui-scroll",
     "crates/mlc-ui-kit",
     "crates/mlc-ui-workspace",
     "crates/mlc-ui-state",
@@ -56,6 +58,7 @@ mlc-claude-code = { path = "crates/mlc-claude-code" }
 mlc-adk = { path = "crates/mlc-adk" }
 mlc-policy = { path = "crates/mlc-policy" }
 mlc-vcs = { path = "crates/mlc-vcs" }
+mlc-buildstore = { path = "crates/mlc-buildstore" }
 mlc-index = { path = "crates/mlc-index" }
 mlc-memory = { path = "crates/mlc-memory" }
 mlc-agent = { path = "crates/mlc-agent" }
@@ -65,6 +68,7 @@ mlc-search = { path = "crates/mlc-search" }
 mlc-skills = { path = "crates/mlc-skills" }
 mlc-client = { path = "crates/mlc-client" }
 mlc-ui-theme = { path = "crates/mlc-ui-theme" }
+mlc-ui-scroll = { path = "crates/mlc-ui-scroll" }
 mlc-ui-kit = { path = "crates/mlc-ui-kit" }
 mlc-ui-workspace = { path = "crates/mlc-ui-workspace" }
 mlc-ui-state = { path = "crates/mlc-ui-state" }
@@ -112,6 +116,7 @@ dashmap = "6"
 rayon = "1"
 crossbeam-channel = "0.5"
 libc = "0.2"
+unicode-width = "0.2"
 
 # storage
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -185,6 +190,8 @@ opt-level = 2
 # daemon, the CLI and the other core crates stay unoptimized so their rebuilds stay fast.
 [profile.dev.package.mlc-ui-state]
 opt-level = 2
+[profile.dev.package.mlc-ui-scroll]
+opt-level = 2
 [profile.dev.package.mlc-ui-kit]
 opt-level = 2
 [profile.dev.package.mlc-ui-chat]
@@ -198,6 +205,10 @@ opt-level = 2
 [profile.dev.package.mlc-ui-system]
 opt-level = 2
 [profile.dev.package.mlc-ui-app]
+opt-level = 2
+
+# Cutting and hashing run over every byte of a build: 20x slower unoptimized.
+[profile.dev.package.mlc-buildstore]
 opt-level = 2
 
 [profile.release]

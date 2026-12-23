@@ -251,7 +251,7 @@ impl AgentBackend for AdkBackend {
 /// The effort the runner gets in `MLC_ADK_THINKING`: `none`, `minimal`, `low`, `medium` or `high` (xhigh and max
 /// are `high`, Gemini's top). Unknown strings are dropped (the model's default).
 pub fn effort_for_adk(effort: Option<&str>) -> Option<&'static str> {
-    Some(match effort?.trim().to_ascii_lowercase().as_str() {
+    Some(match mlc_protocol::reasoning::request_effort(effort)?.trim().to_ascii_lowercase().as_str() {
         "none" | "off" => "none",
         "minimal" => "minimal",
         "low" => "low",
@@ -883,6 +883,7 @@ mod tests {
     fn efforts_map_to_gemini_levels() {
         assert_eq!(effort_for_adk(Some("XHigh")), Some("high"));
         assert_eq!(effort_for_adk(Some("max")), Some("high"));
+        assert_eq!(effort_for_adk(Some("pragma")), Some("high"), "Pragma is the harness's level: the model gets its strongest");
         assert_eq!(effort_for_adk(Some("none")), Some("none"));
         assert_eq!(effort_for_adk(Some("minimal")), Some("minimal"));
         assert_eq!(effort_for_adk(Some("bogus")), None);

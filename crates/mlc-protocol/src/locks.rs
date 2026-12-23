@@ -27,9 +27,10 @@ pub struct Lock {
 }
 
 impl Lock {
-    /// Does this group cover `program` (a bare name, or a path whose file name is checked)?
+    /// Does this group cover `program` (a bare name, or a path whose file name is checked)? In any case: the disk of a Mac
+    /// ignores it, so `/bin/RM` is `rm`.
     pub fn covers(&self, program: &str) -> bool {
-        let name = program_name(program);
+        let name = program_name(program).to_ascii_lowercase();
         self.names.iter().any(|n| match n.strip_suffix('*') {
             Some(prefix) => name.starts_with(prefix),
             None => name == *n,
@@ -44,7 +45,7 @@ impl Lock {
 pub fn program_name(program: &str) -> &str { program.rsplit('/').next().unwrap_or(program) }
 
 const DELETE: &str = "Use delete_file: it removes the file and can be undone.";
-const KILL: &str = "You can't signal processes. A command you start with bash ends when it finishes or times out: give it timeout_secs, and run servers in the same command that uses them. Stop a helper agent with fire_child, a workflow with cancel_workflow.";
+const KILL: &str = "You can't signal processes. Stop a program you left running with stop_process. A command you start with bash ends when it finishes or times out: give it timeout_secs, and run servers in the same command that uses them. Stop a helper agent with fire_child, a workflow with cancel_workflow.";
 const ADMIN: &str = "Nothing runs as admin here. Ask the owner with ask_user, giving the exact command and why; keep working meanwhile.";
 const POWER: &str = "Never needed. If you think the Mac needs a restart, tell the owner.";
 const DISK: &str = "Disk tools are off limits. Use normal file tools inside your workspace; ask the owner for disk work.";
@@ -93,7 +94,7 @@ pub fn deny_line(program: &str, instead: &str) -> String {
 
 /// The Claude Code route's form of a text: the harness tool names become `mcp__malachite__<name>`.
 pub fn for_claude_code(text: &str) -> String {
-    const TOOLS: &[&str] = &["delete_file", "ask_user", "fire_child", "cancel_workflow", "timeout_secs"];
+    const TOOLS: &[&str] = &["delete_file", "ask_user", "fire_child", "cancel_workflow", "stop_process", "timeout_secs"];
     let mut out = text.to_string();
     for t in TOOLS {
         if *t == "timeout_secs" {
@@ -216,6 +217,7 @@ mod tests {
             assert!(is_default_locked(n), "{n}");
         }
         assert!(is_default_locked("mkfs.ext4") && is_default_locked("newfs_hfs") && is_default_locked("/bin/rm"));
+        assert!(is_default_locked("/bin/RM") && is_default_locked("Kill") && is_default_locked("MKFS.ext4") && is_critical("SUDO"));
         assert!(!is_default_locked("ls") && !is_default_locked("rmate") && !is_default_locked("git"));
         let count: usize = DEFAULT_LOCKS.iter().map(|l| l.names.len()).sum();
         assert_eq!(count, OLD.len() + 2, "the old list plus mkfs* and newfs*");

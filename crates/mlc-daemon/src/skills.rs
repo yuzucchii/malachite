@@ -124,6 +124,13 @@ pub(crate) fn read_decisions(core: &Core, agent: AgentId) -> RpcResult<Vec<Decis
     read_list(core, &decisions_setting_key(agent))
 }
 
+/// The cards of `agent` that wait for the owner. Without the lock (one row is one state): `Core::publish` asks while it
+/// holds the messages, and what holds this lock may publish.
+pub(crate) fn open_cards(core: &Core, agent: AgentId) -> Vec<DecisionId> {
+    let cards: Vec<Decision> = read_list(core, &decisions_setting_key(agent)).unwrap_or_default();
+    cards.into_iter().filter(|d| d.state.is_pending()).map(|d| d.id).collect()
+}
+
 /// Inputs for an agent that was offline: appended, delivered in order when it comes online.
 pub(crate) fn notices_push(core: &Core, agent: AgentId, text: &str) {
     let _g = LOCK.lock();

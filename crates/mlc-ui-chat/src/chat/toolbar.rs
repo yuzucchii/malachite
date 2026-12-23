@@ -51,7 +51,6 @@ pub(super) struct ChatToolbar {
 struct ToolbarKey {
     room: Option<Room>,
     tab: ChatTab,
-    compact: bool,
     steps: usize,
     busy: bool,
     agent: Option<(String, AgentState)>,
@@ -132,7 +131,6 @@ impl ToolbarKey {
         Self {
             room,
             tab: chat.tab,
-            compact: chat.compact_header,
             steps: chat.activity.step_count(),
             busy: chat.is_busy(cx),
             agent: chat.agent(cx).map(|a| (a.spec.name, a.state)),
@@ -292,7 +290,7 @@ impl ChatToolbar {
                         .children(fires.into_iter().map(|f| div().min_w_0().truncate().text_color(c.text_muted).child(f))),
                 )
             })
-            .when_some(self.error.clone(), |d, e| d.child(div().text_color(c.danger).child(e)))
+            .when_some(self.error.clone(), |d, e| d.child(div().text_color(c.danger).child(mlc_ui_kit::select::words("autonomy-error", e))))
             .when(chip.is_live(), |d| {
                 d.child(
                     div()
@@ -373,8 +371,14 @@ fn autonomy_chip(chip: &AutonomyChip, compact: bool, cx: &mut Context<ChatToolba
         .into_any_element()
 }
 
+/// Whether the pane whose header the toolbar is drawn in is narrow (`COMPACT_WIDTH`), in the frame being drawn. The dock lays
+/// the header out before the chat under it, so the chat could only say how wide it was in the frame before: the tools
+/// would be too long for the header of a pane that just got narrow, and be left out of it for a frame. The header is as
+/// wide as its pane, which clips it.
+fn narrow(window: &Window) -> bool { window.content_mask().bounds.size.width < px(COMPACT_WIDTH) }
+
 impl Render for ChatToolbar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(owner) = self.chat.upgrade() else {
             return div().into_any_element();
         };
@@ -383,7 +387,7 @@ impl Render for ChatToolbar {
             return div().into_any_element();
         };
         let agent = chat.agent(cx);
-        let compact = chat.compact_header;
+        let compact = narrow(window);
         let busy = chat.is_busy(cx);
         let (topic, branch) = room_info(chat, cx);
         let info: Vec<String> = topic.iter().chain(branch.iter()).cloned().collect();

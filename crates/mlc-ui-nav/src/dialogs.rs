@@ -11,13 +11,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Subscription, Window, div, px};
+use mlc_protocol::pragma::{self, Block, is_pragma};
 use mlc_protocol::tuning::SOUL_MAX_CHARS;
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Button, ButtonSize, Collapsible, Field, InputEvent, Modal, Select, SelectEvent, SelectOption, Slider, Switch, Tabs, TabsVariant,
+    Button, ButtonSize, Checkbox, Collapsible, Field, InputEvent, Modal, Select, SelectEvent, SelectOption, Slider, Switch, Tabs, TabsVariant,
     TextArea, TextInput, Tooltip, icons,
 };
-use mlc_ui_state::{AppStore, Surface};
+use mlc_ui_state::{AppStore, PragmaTerms, Surface};
 use mlc_ui_theme::ActiveTheme;
 
 /// A preview shares the same columns, inset and truncation rules as the form.
@@ -897,14 +898,144 @@ impl ModelFields {
     }
 }
 
-fn effort_options(view: &EffortView) -> Vec<SelectOption> {
-    let default = SelectOption::new("", "Model default");
-    let mut out = vec![match view.default_level {
-        Some(level) => default.detail(level),
-        None => default,
-    }];
-    out.extend(view.levels.iter().map(|(value, label)| SelectOption::new(value.clone(), *label)));
-    out
+// ───────────────────────────── Pragma: the higher-usage terms ─────────────────────────────
+
+/// The flame that marks Pragma ("fire" in the icon font).
+pub(crate) const PRAGMA_ICON: &str = "\u{e242}";
+
+/// The question a dialog asks before it stores Pragma (docs/specs/pragma.md §7), shown in place of its form.
+struct PragmaAsk {
+    terms: PragmaTerms,
+    /// The model the terms were written for: agreeing counts for it alone.
+    target: (ProviderId, String),
+    dont_ask: bool,
+    /// Around the Cancel button, where the focus starts.
+    focus: FocusHandle,
+    pending_focus: bool,
+}
+
+/// A dialog that can store Pragma.
+trait AsksPragma: Sized + 'static {
+    /// The open question, and the model the owner agreed to it for.
+    fn pragma_ask(&mut self) -> (&mut Option<PragmaAsk>, &mut Option<(ProviderId, String)>);
+    fn form_focus(&self, cx: &App) -> FocusHandle;
+    fn send(&mut self, cx: &mut Context<Self>);
+
+    /// Pragma is about to be stored for `name`: open the question unless it is off or answered. True: it is open now.
+    fn ask_pragma(&mut self, name: &str, provider: &ProviderId, model: &str, cx: &mut Context<Self>) -> bool {
+        let target = (provider.clone(), model.to_owned());
+        let store = AppStore::global(cx);
+        let terms = {
+            let s = store.read(cx);
+            s.pragma.settings.ask.then(|| s.pragma_terms(name, provider, model))
+        };
+        let focus = cx.focus_handle();
+        let (ask, agreed) = self.pragma_ask();
+        let Some(terms) = terms.filter(|_| agreed.as_ref() != Some(&target)) else { return false };
+        *ask = Some(PragmaAsk { terms, target, dont_ask: false, focus, pending_focus: true });
+        cx.notify();
+        true
+    }
+
+    fn accept_pragma(&mut self, cx: &mut Context<Self>) {
+        let (ask, agreed) = self.pragma_ask();
+        let Some(ask) = ask.take() else { return };
+        *agreed = Some(ask.target);
+        if ask.dont_ask {
+            AppStore::global(cx).update(cx, |s, cx| s.set_pragma_ask(false, cx)).detach();
+        }
+        cx.notify();
+        self.send(cx);
+    }
+
+    /// Back to the form: nothing is stored, the tick neither.
+    fn refuse_pragma(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        *self.pragma_ask().0 = None;
+        let focus = self.form_focus(cx);
+        window.defer(cx, move |w, cx| w.focus(&focus, cx));
+        cx.notify();
+    }
+
+    /// The question, while it is open.
+    fn render_pragma_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Modal> {
+        let ask = self.pragma_ask().0.as_mut()?;
+        if std::mem::take(&mut ask.pending_focus) {
+            let focus = ask.focus.clone();
+            // The handle sits right before Cancel in the tab order.
+            window.defer(cx, move |w, cx| {
+                w.focus(&focus, cx);
+                w.focus_next(cx);
+            });
+        }
+        let (title, lines, dont_ask, focus) = (ask.terms.title.clone(), ask.terms.lines.clone(), ask.dont_ask, ask.focus.clone());
+        let compact = window.viewport_size().width < px(440.) || window.viewport_size().height < px(420.);
+        let size = if compact { ButtonSize::Md } else { ButtonSize::Lg };
+        let color = cx.theme().colors.text;
+        Some(
+            Modal::new("nav-pragma-terms")
+                .title(title)
+                .icon(PRAGMA_ICON)
+                .on_close(cx.listener(|this, _, window, cx| this.refuse_pragma(window, cx)))
+                .children(lines.into_iter().map(|line| div().w_full().min_w_0().line_height(px(22.)).text_color(color).child(line)))
+                .child(
+                    Checkbox::new("nav-pragma-dont-ask", dont_ask)
+                        .label(PragmaTerms::DONT_ASK)
+                        .on_change(cx.listener(|this, on: &bool, _, cx| {
+                            if let Some(ask) = this.pragma_ask().0.as_mut() {
+                                ask.dont_ask = *on;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div().flex_none().track_focus(&focus).child(
+                                Button::ghost("nav-pragma-cancel", PragmaTerms::CANCEL)
+                                    .size(size)
+                                    .on_click(cx.listener(|this, _, window, cx| this.refuse_pragma(window, cx))),
+                            ),
+                        )
+                        .child(
+                            Button::primary("nav-pragma-accept", PragmaTerms::ACCEPT)
+                                .size(size)
+                                .on_click(cx.listener(|this, _, _, cx| this.accept_pragma(cx))),
+                        ),
+                ),
+        )
+    }
+}
+
+/// [`AppStore::spawn_on`].
+/// What an agent may do in a mode, under the dialog's permission field.
+fn mode_words(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::ReadOnly => "Reads and runs commands that change nothing. Asks before every change.",
+        PermissionMode::WorkspaceWrite => "Can edit workspace files. Risky commands need approval.",
+        PermissionMode::FullAuto => "Runs allowed commands without asking for approval.",
+    }
+}
+
+fn spawn_on(cx: &App) -> Option<bool> { AppStore::global(cx).read(cx).spawn_on() }
+
+/// The rows of the effort picker. Of them only Pragma has a detail that says why it cannot be chosen: it is greyed out then.
+fn effort_options(rows: Vec<(String, &'static str, Option<&'static str>)>) -> Vec<SelectOption> {
+    rows.into_iter()
+        .map(|(value, label, detail)| {
+            let blocked = is_pragma(Some(&value)) && detail.is_some();
+            let o = SelectOption::new(value, label).disabled(blocked);
+            match detail {
+                Some(d) => o.detail(d),
+                None => o,
+            }
+        })
+        .collect()
 }
 
 fn key_options(choices: Vec<KeyChoice>) -> Vec<SelectOption> {
@@ -933,6 +1064,8 @@ fn note_line(text: impl Into<gpui::SharedString>, cx: &App) -> gpui::Div {
 /// summaries, API key and spawning. The dialogs hand it the model they have; it keeps the form.
 struct TuningPanel {
     form: TuningForm,
+    /// Whose tuning this is: the agent's name and bookkeeping (empty for a new agent). They decide about Pragma.
+    who: (String, AgentMeta),
     provider: Option<ProviderId>,
     caps: Option<ModelCaps>,
     effort: Entity<Select>,
@@ -947,7 +1080,7 @@ struct TuningPanel {
 }
 
 impl TuningPanel {
-    fn new(form: TuningForm, provider: Option<ProviderId>, caps: Option<ModelCaps>, cx: &mut Context<Self>) -> Self {
+    fn new(form: TuningForm, who: (String, AgentMeta), provider: Option<ProviderId>, caps: Option<ModelCaps>, cx: &mut Context<Self>) -> Self {
         let effort = cx.new(|cx| Select::new(Vec::new(), cx).field("Effort").placeholder("Not available"));
         let key = cx.new(|cx| Select::new(Vec::new(), cx).field("API key").placeholder("No keys"));
         // Empty unless the agent has a soul; the placeholder is a hint and never a value.
@@ -979,7 +1112,11 @@ impl TuningPanel {
             }),
             cx.subscribe(&effort, |this, _, ev: &SelectEvent, cx| {
                 let SelectEvent::Changed(_, value) = ev;
-                this.form.set_effort(value);
+                // The row is greyed out while something blocks it; a list from before that must not store it either.
+                if !is_pragma(Some(value)) || this.pragma_block(cx).is_none() {
+                    this.form.set_effort(value);
+                }
+                this.sync(cx);
                 cx.notify();
             }),
             cx.subscribe(&key, |this, _, ev: &SelectEvent, cx| {
@@ -991,7 +1128,7 @@ impl TuningPanel {
             cx.observe(&store, |this, _, cx| this.sync(cx)),
         ];
         let soul_seen = form.soul.clone();
-        let mut panel = Self { form, provider, caps, effort, key, soul, soul_seen, advanced_open: false, _subs: subs };
+        let mut panel = Self { form, who, provider, caps, effort, key, soul, soul_seen, advanced_open: false, _subs: subs };
         panel.sync(cx);
         panel
     }
@@ -1011,11 +1148,31 @@ impl TuningPanel {
         cx.notify();
     }
 
+    /// What keeps the agent, as the form has it, off Pragma.
+    fn pragma_block(&self, cx: &App) -> Option<Block> {
+        let spec = AgentSpec {
+            name: self.who.0.clone(),
+            provider: self.provider.clone().unwrap_or(ProviderId::OpenAi),
+            model: String::new(),
+            system_prompt: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            reasoning_effort: None,
+            tuning: AgentTuning { spawn: self.form.spawn.option(), ..Default::default() },
+        };
+        pragma::block(&spec, &self.who.1, self.caps.as_ref().and_then(|c| c.tools), spawn_on(cx))
+    }
+
+    /// Whether the picker lists Pragma (the daemon knows it, or the agent is on it), and what blocks it.
+    fn pragma_offer(&self, cx: &App) -> Option<Option<Block>> {
+        let listed = is_pragma(self.form.effort.as_deref()) || AppStore::global(cx).read(cx).can_pragma();
+        listed.then(|| self.pragma_block(cx))
+    }
+
     /// Bring the two selects in line with the form, the model and the stored keys.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let view = effort_view(self.caps.as_ref(), self.form.effort.as_deref());
-        let options = if view.picker_note.is_some() { Vec::new() } else { effort_options(&view) };
-        let mut changed = sync_select(&self.effort, options, &view.selected, cx);
+        let (rows, selected) = effort_choices(&view, self.pragma_offer(cx));
+        let mut changed = sync_select(&self.effort, effort_options(rows), &selected, cx);
         let store = AppStore::global(cx);
         let choices = {
             let s = store.read(cx);
@@ -1059,11 +1216,16 @@ impl Render for TuningPanel {
         let view = effort_view(caps, self.form.effort.as_deref());
 
         // Effort, Thinking and Fast.
+        let on_pragma = is_pragma(self.form.effort.as_deref());
+        let blocked = if on_pragma { self.pragma_block(cx) } else { None };
         let effort = Field::new("Effort")
-            .when_some(view.picker_note, |f, note| f.hint(note))
-            .when(view.picker_note.is_none() && view.default_level.is_some(), |f| {
-                f.hint(format!("Model default: {}", view.default_level.unwrap_or_default()))
+            .map(|f| match (view.picker_note, view.default_level) {
+                _ if on_pragma => f.hint(PRAGMA_HINT),
+                (Some(note), _) => f.hint(note),
+                (None, Some(level)) => f.hint(format!("Model default: {level}")),
+                (None, None) => f,
             })
+            .error(blocked.map(Block::reason))
             .child(self.effort.clone());
         let (can_switch, reason) = match view.thinking {
             ThinkingControl::Switch => (true, None),
@@ -1250,6 +1412,8 @@ impl Render for TuningPanel {
                 .selected(self.form.spawn.index())
                 .on_select(cx.listener(|this, ix: &usize, _, cx| {
                     this.form.spawn = Tri::ALL.get(*ix).copied().unwrap_or_default();
+                    // Pragma is made of spawned agents.
+                    this.sync(cx);
                     cx.notify();
                 })),
         );
@@ -1313,9 +1477,17 @@ pub struct SpawnAgentDialog {
     post_title: Entity<TextInput>,
     prompt: Entity<TextArea>,
     mode: PermissionMode,
+    ask: Option<PragmaAsk>,
+    agreed: Option<(ProviderId, String)>,
     error: Feedback,
     busy: bool,
     _subs: Vec<Subscription>,
+}
+
+impl AsksPragma for SpawnAgentDialog {
+    fn pragma_ask(&mut self) -> (&mut Option<PragmaAsk>, &mut Option<(ProviderId, String)>) { (&mut self.ask, &mut self.agreed) }
+    fn form_focus(&self, cx: &App) -> FocusHandle { self.tuning.read(cx).effort.focus_handle(cx) }
+    fn send(&mut self, cx: &mut Context<Self>) { self.submit(cx) }
 }
 
 fn category_options(cx: &App) -> Vec<SelectOption> {
@@ -1434,7 +1606,7 @@ impl SpawnAgentDialog {
         fields.fetch(Self::on_model_changed, cx);
         let (target_provider, caps) = fields.target(cx);
         let capabilities = fields.capabilities_block(None, target_provider.clone(), caps.clone(), cx);
-        let tuning = cx.new(|cx| TuningPanel::new(TuningForm::default(), target_provider, caps, cx));
+        let tuning = cx.new(|cx| TuningPanel::new(TuningForm::default(), Default::default(), target_provider, caps, cx));
         follow_spawn_choice(&tuning, &capabilities, cx);
 
         let mut subs = vec![
@@ -1478,6 +1650,8 @@ impl SpawnAgentDialog {
             post_title,
             prompt,
             mode: PermissionMode::WorkspaceWrite,
+            ask: None,
+            agreed: None,
             error: Feedback::default(),
             busy: false,
             _subs: subs,
@@ -1613,7 +1787,7 @@ impl SpawnAgentDialog {
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.ask.is_some() {
             return;
         }
         let form = self.form(cx);
@@ -1638,6 +1812,16 @@ impl SpawnAgentDialog {
                 return;
             }
         };
+        if is_pragma(req.spec.reasoning_effort.as_deref()) {
+            if let Some(block) = pragma::block(&req.spec, &AgentMeta::default(), form.caps.as_ref().and_then(|c| c.tools), spawn_on(cx)) {
+                self.error.show(block.reason().into(), None);
+                cx.notify();
+                return;
+            }
+            if self.ask_pragma(&req.spec.name, &req.spec.provider, &req.spec.model, cx) {
+                return;
+            }
+        }
         self.error.clear();
         self.busy = true;
         cx.notify();
@@ -1661,6 +1845,9 @@ impl SpawnAgentDialog {
 
 impl Render for SpawnAgentDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(question) = self.render_pragma_ask(window, cx) {
+            return question;
+        }
         self.error.focus_once(window, cx);
         let stacked = window.viewport_size().width < px(520.);
         let has_projects = !self.category.read(cx).options().is_empty();
@@ -1671,11 +1858,7 @@ impl Render for SpawnAgentDialog {
             (self.error.field(&self.fields.provider, cx), self.error.field(&self.fields.model, cx)),
             cx,
         );
-        let permissions = match self.mode {
-            PermissionMode::ReadOnly => "Can read files and rooms. Cannot edit files or run commands.",
-            PermissionMode::WorkspaceWrite => "Can edit workspace files. Risky commands need approval.",
-            PermissionMode::FullAuto => "Runs allowed commands without asking for approval.",
-        };
+        let permissions = mode_words(self.mode);
 
         Modal::new("nav-spawn-agent")
             .title("New agent")
@@ -1766,15 +1949,23 @@ pub struct AgentEditDialog {
     tuning: Entity<TuningPanel>,
     /// What the chosen model can do on this agent's route, right after the tuning controls.
     capabilities: Entity<CapabilitiesBlock>,
+    ask: Option<PragmaAsk>,
+    agreed: Option<(ProviderId, String)>,
     error: Feedback,
     busy: bool,
     _subs: Vec<Subscription>,
 }
 
+impl AsksPragma for AgentEditDialog {
+    fn pragma_ask(&mut self) -> (&mut Option<PragmaAsk>, &mut Option<(ProviderId, String)>) { (&mut self.ask, &mut self.agreed) }
+    fn form_focus(&self, cx: &App) -> FocusHandle { self.tuning.read(cx).effort.focus_handle(cx) }
+    fn send(&mut self, cx: &mut Context<Self>) { self.submit(cx) }
+}
+
 impl AgentEditDialog {
     pub fn new(agent: AgentId, cx: &mut Context<Self>) -> Self {
         let store = AppStore::global(cx);
-        let original = store.read(cx).agents.get(&agent).map(|a| a.spec.clone());
+        let (original, meta) = store.read(cx).agents.get(&agent).map(|a| (a.spec.clone(), a.meta.clone())).unzip();
         let spec = original.clone().unwrap_or_else(|| AgentSpec {
             name: String::new(),
             provider: ProviderId::OpenAi,
@@ -1788,7 +1979,7 @@ impl AgentEditDialog {
         fields.fetch(Self::on_model_changed, cx);
         let (provider, caps) = fields.target(cx);
         let capabilities = fields.capabilities_block(original.as_ref().map(|_| agent), provider.clone(), caps.clone(), cx);
-        let tuning = cx.new(|cx| TuningPanel::new(TuningForm::from_spec(&spec), provider, caps, cx));
+        let tuning = cx.new(|cx| TuningPanel::new(TuningForm::from_spec(&spec), (spec.name.clone(), meta.unwrap_or_default()), provider, caps, cx));
         follow_spawn_choice(&tuning, &capabilities, cx);
         let mut subs = vec![wire_input(&fields.model, cx, |t| t.error.clear(), Self::submit)];
         subs.push(cx.subscribe(&fields.model, |this, _, ev: &InputEvent, cx| {
@@ -1805,7 +1996,7 @@ impl AgentEditDialog {
             this.on_model_changed(cx);
         }));
         subs.push(cx.observe(&tuning, |this, tuning, cx| follow_spawn_choice(&tuning, &this.capabilities, cx)));
-        Self { agent, original, fields, tuning, capabilities, error: Feedback::default(), busy: false, _subs: subs }
+        Self { agent, original, fields, tuning, capabilities, ask: None, agreed: None, error: Feedback::default(), busy: false, _subs: subs }
     }
 
     pub fn provider_select(&self) -> &Entity<Select> {
@@ -1866,7 +2057,7 @@ impl AgentEditDialog {
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.ask.is_some() {
             return;
         }
         let Some(original) = self.original.clone() else {
@@ -1894,6 +2085,19 @@ impl AgentEditDialog {
             close_dialog(cx);
             return;
         }
+        // Only a change to Pragma is checked and asked about: an agent that is on it already keeps it without a word.
+        if patch.reasoning_effort.as_ref().is_some_and(|e| is_pragma(e.as_deref())) {
+            if let Some(block) = self.tuning.read(cx).pragma_block(cx) {
+                self.error.show(block.reason().into(), None);
+                cx.notify();
+                return;
+            }
+            let provider = patch.provider.as_ref().unwrap_or(&original.provider);
+            let model = patch.model.as_ref().unwrap_or(&original.model);
+            if self.ask_pragma(&original.name, provider, model, cx) {
+                return;
+            }
+        }
         self.error.clear();
         self.busy = true;
         cx.notify();
@@ -1916,6 +2120,9 @@ impl AgentEditDialog {
 
 impl Render for AgentEditDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(question) = self.render_pragma_ask(window, cx) {
+            return question;
+        }
         self.error.focus_once(window, cx);
         let stacked = window.viewport_size().width < px(520.);
         let store = AppStore::global(cx);
@@ -2330,6 +2537,13 @@ mod tests {
     use super::*;
     use mlc_ui_state::StoreState;
 
+    /// The dialog said that a read-only agent cannot run commands or edit at all.
+    #[test]
+    fn read_only_is_described_as_the_policy_treats_it() {
+        let words = mode_words(PermissionMode::ReadOnly);
+        assert!(words.contains("commands that change nothing") && words.contains("Asks before every change") && !words.contains("Cannot"), "{words}");
+    }
+
     #[gpui::test]
     fn missing_directory_targets_the_path_and_service_errors_stay_global(cx: &mut App) {
         let dialog = cx.new(CategoryDialog::new);
@@ -2558,6 +2772,35 @@ mod tuning_dialogs {
                 soul: None,
             }
         );
+    }
+
+    /// The mock starts agents whatever the settings say, so what keeps this one off Pragma is its own switch.
+    #[gpui::test]
+    fn a_blocked_pragma_row_is_greyed_out_and_cannot_be_chosen(cx: &mut TestAppContext) {
+        let (store, cx) = setup(cx);
+        let dlg = spawn_dialog(cx, &store);
+        choose(cx, &dlg, "openrouter", "anthropic/claude-sonnet-5");
+        let effort = dlg.read_with(cx, |d, cx| d.tuning.read(cx).effort.clone());
+        let row = |cx: &mut VisualTestContext| effort.read_with(cx, |s, _| s.options().iter().find(|o| is_pragma(Some(&o.value))).cloned().expect("mlcd knows Pragma"));
+        assert_eq!((row(cx).disabled, row(cx).detail), (false, None));
+
+        dlg.update(cx, |d, cx| d.edit_tuning(|t, _| t.spawn = Tri::No, cx));
+        cx.run_until_parked();
+        let blocked = row(cx);
+        assert_eq!((blocked.disabled, blocked.detail.as_deref()), (true, Some(Block::SpawnOffForAgent.reason())), "greyed out, with the reason");
+        assert!(effort.read_with(cx, |s, _| s.options().iter().all(|o| o.disabled == is_pragma(Some(&o.value)))), "the levels stay");
+
+        // End goes to the strongest level, not to Pragma.
+        cx.update(|window, cx| window.focus(&effort.focus_handle(cx), cx));
+        cx.simulate_keystrokes("down end enter");
+        assert_eq!(dlg.read_with(cx, |d, cx| d.tuning_form(cx).effort).as_deref(), Some("max"));
+
+        // An agent that is on it when it becomes blocked keeps showing it.
+        dlg.update(cx, |d, cx| d.edit_tuning(|t, _| (t.spawn, t.effort) = (Tri::Yes, Some(pragma::PRAGMA.into())), cx));
+        dlg.update(cx, |d, cx| d.edit_tuning(|t, _| t.spawn = Tri::No, cx));
+        cx.run_until_parked();
+        assert!(row(cx).disabled);
+        assert_eq!(effort.read_with(cx, |s, _| s.selected_value()).as_deref(), Some(pragma::PRAGMA));
     }
 
     #[gpui::test]

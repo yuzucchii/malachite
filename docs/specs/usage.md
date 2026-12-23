@@ -1,8 +1,17 @@
-# Usage that matches how the owner pays (round 3, workstream U)
+# Usage: limits of subscriptions, dollars on API keys
 
-Status: built (2026-12-19), commits `a6065b5..96392ef`. This was the contract every package built against; where the
-code does something else, the section says so ("As built"). Section numbers are stable. §6 lists what was checked live
-and what is still owed. Decisions taken without the owner: DECISIONS 251–262.
+**Built and in use:** everything here. **Not checked against the real providers, and what is missing:** §6.
+
+The code cites the section numbers. Where a paragraph "As built" says something else than the text before it, "As built" is right.
+
+```sh
+mlc usage
+mlc usage cap set --agent @wid 5
+mlc usage pause on --at 80
+mlc usage resume @wid
+mlc usage cancel @wid
+mlc usage refresh
+```
 
 ## 1. What the owner gets
 
@@ -17,7 +26,7 @@ and what is still owed. Decisions taken without the owner: DECISIONS 251–262.
 * **Pause on warning** for subscription agents (off by default): new work for that account waits for the window's
   reset once it reaches the warning level or a set percentage.
 
-## 2. Facts (spike U0, claude 2.1.353, 2026-12-19)
+## 2. What the providers say (seen with claude 2.1.353)
 
 * `claude -p --output-format stream-json --verbose` emits `{"type":"rate_limit_event", ...}` between `assistant`
   and `result`. Fields: `status` (seen: `allowed`; expected `allowed_warning`, `rejected`), `rateLimitType`
@@ -47,7 +56,7 @@ As built (the Claude items come from the CLI SDK documentation read while buildi
 * OpenRouter: on a BYOK request `usage.cost` is only OpenRouter's fee, so `cost_details.upstream_inference_cost` is
   added.
 
-## 3. Contract: `mlc_protocol::usage` (new module, additive; no API_LEVEL bump)
+## 3. Contract: `mlc_protocol::usage`
 
 ```rust
 #[serde(rename_all = "snake_case")] pub enum LimitStatus { Allowed, Warning, Rejected, #[serde(other)] Unknown }
@@ -94,11 +103,11 @@ pub fn format_usd(micro: u64) -> String;   // "$1.24", "$0.003"
 pub fn parse_usd(s: &str) -> Option<u64>;  // "$5", "5.00", "0.5" → micro-dollars
 ```
 
-* `AgentMeta` gains `#[serde(default, skip_serializing_if = "Option::is_none")] hold: Option<UsageHold>` and
-  `#[serde(default, skip_serializing_if = "AgentSpend::is_zero")] spend: AgentSpend`. Every `AgentUpserted` already
-  carries `AgentMeta`, so no new AgentState and older clients are unaffected.
+* `AgentMeta` has `#[serde(default, skip_serializing_if = "Option::is_none")] hold: Option<UsageHold>` and
+  `#[serde(default, skip_serializing_if = "AgentSpend::is_zero")] spend: AgentSpend`. Every `AgentUpserted`
+  carries `AgentMeta`.
 * `mlc_llm::ChatEvent::Meter(UsageMeter)` and `mlc_llm::AgentEvent::Meter(UsageMeter)`.
-* Requests (append at the end of `Request`): `UsageStatus { #[serde(default)] agent: Option<AgentId> }`,
+* Requests: `UsageStatus { #[serde(default)] agent: Option<AgentId> }`,
   `RefreshUsage { #[serde(default)] provider: Option<ProviderId> }`, `ResumeHold { agent: Option<AgentId>, provider:
   Option<ProviderId> }`, `CancelHold { agent, provider }` (same shape), `SetSpendCap { scope: CapScope, micro_usd:
   Option<u64> }` (None clears), `SetPauseOnWarning { on: bool, at_pct: Option<u8> }`. Answers: `Response::Usage(UsageStatus)`
@@ -108,7 +117,7 @@ pub fn parse_usd(s: &str) -> Option<u64>;  // "$5", "5.00", "0.5" → micro-doll
 * `caps::USAGE_V1 = "usage.v1"` in `DAEMON`, `UI_WANTS`, `CLI_WANTS`, with `describe()`.
 * Settings keys (`usage::settings`): `usage.caps` (JSON SpendCaps), `usage.pause_on_warning` (bool),
   `usage.pause_at_pct` (u8), `usage.hold.<provider>.<account>` (JSON UsageHold for provider-wide holds).
-* `mlc-agent` `AgentEnv` gains defaults: `record_meter(ctx, UsageMeter)`, `limit_reached(ctx, HoldRequest{provider,
+* `mlc-agent` `AgentEnv`: `record_meter(ctx, UsageMeter)`, `limit_reached(ctx, HoldRequest{provider,
   until_ms, window, reason}) `, `spend_check(ctx) -> Option<String>`.
 
 As built:
@@ -129,18 +138,20 @@ As built:
 
 * **Long limit = hold.** In the chat loop a `RateLimited` whose `retry_after_ms` is over 120 s, or a `Rejected` meter
   seen this turn, ends the turn Complete with a notice ("Paused: Claude's 5-hour limit. Resumes at 2:00 pm.") and calls
-  `limit_reached`; no retries are burned. Short hints keep the round-2 retry policy. Claude Code: `TurnDone{error}`
+  `limit_reached`; no retries are burned. After a short hint it tries again. Claude Code: `TurnDone{error}`
   after a `Rejected` meter in the same turn becomes a hold, not Failed. Partial output is kept.
 * **Holds live in the daemon.** A limit hold is per provider+account (all subscription agents on that login pause
   together) and is mirrored on each affected agent's `AgentMeta.hold`; a cap hold is per agent. A held agent's
   deliveries are parked (`queued`, bounded 64) with one system notice; nothing fails.
 * **Timer.** One task polls the wall clock at least every 30 s (macOS monotonic time stops during sleep: never one
-  long sleep until T). At `until + 60 s` holds resume, staggered 2 s per agent, posting "The limit reset; continuing."
+  long sleep until T). At `until + 60 s` (at `until` when mlcd chose the time itself, `HoldReason::Other`) holds resume, staggered 2 s per agent, posting "The limit reset; continuing."
   and redelivering queued messages in order. Holds are re-armed at mlcd start and resume at once if T passed. A
   provider that rejects again re-holds; after 3 automatic re-holds the agent waits for the owner. Quiesce wins over
-  resume (resume is deferred while quiesced). A 7-day reset still resumes by itself (owner decision 3).
+  resume (resume is deferred while quiesced; messages kept meanwhile are handed over at `Resume`). A 7-day reset still resumes by itself.
 * **ResumeHold** clears and resumes now (re-holds if the provider still rejects). **CancelHold** clears the hold and
   the auto-continue; queued messages stay posted but are not delivered.
+* **ClearRoom** of a held agent keeps the hold, but the stopped turn is not continued and the erased messages are no
+  longer queued; what waits from another room is still delivered.
 * **Spend.** Per agent: provider cost when reported, else catalog `ModelPrice` × tokens (`estimated = true`).
   Subscription sessions record no dollars (the CLI's `total_cost_usd` is list price; not shown). `spend_check` runs
   before each model step; over the cap → a SpendCap hold with no T. Swarm = the spawn-tree root plus descendants.
@@ -198,17 +209,15 @@ As built:
   (resets 14:00), weekly 90% near the limit (resets Fri 09:00)") with the agents waiting on it, and one for the other
   waiting agents; `mlc agent status` shows a hold as the agent's task.
 
-## 6. Verified / not verified
+## 6. Not checked, and missing
 
-Verified live: the spike U0 above (claude 2.1.353, `rate_limit_event` with `status: allowed` and `unifiedWindows`).
-
-Not verified (unit tests against canned lines and headers only):
+Tested only with canned answers, not with the real provider:
 * Claude's `allowed_warning` and `rejected` events, and the error text of the `result` at a real limit.
-* ChatGPT's `x-codex-*` headers and `codex.rate_limits` event against the live backend this round.
+* ChatGPT's `x-codex-*` headers and `codex.rate_limits` event against the live backend.
 * OpenRouter's `is_byok` / `upstream_inference_cost` on a real BYOK request.
 * A 7-day hold resuming by itself across a Mac sleep (the timer is tested with a moved clock).
 
-Open:
+Missing or wrong today:
 * A Claude Code agent on an API key that hits a limit is held on the subscription account, which also holds the
   subscription's agents; its dollars already go to `api-key`.
 * mlcd accepts a $0 cap (§4).

@@ -25,7 +25,7 @@ struct ParentEnv {
 }
 
 fn child(name: &str, model: &str, status: &str, summary: Option<&str>) -> ChildInfo {
-    ChildInfo { agent: AgentId::new(), name: name.into(), provider: "z-ai".into(), model: model.into(), status: status.into(), summary: summary.map(str::to_string) }
+    ChildInfo { agent: AgentId::new(), name: name.into(), provider: "z-ai".into(), model: model.into(), status: status.into(), summary: summary.map(str::to_string), note: None }
 }
 
 #[async_trait::async_trait]

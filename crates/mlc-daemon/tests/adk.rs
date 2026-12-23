@@ -168,6 +168,26 @@ for line in sys.stdin:
         auth = os.path.dirname(os.environ["GOOGLE_APPLICATION_CREDENTIALS"])
         reply = "adc:%s db:%s other:%s" % (can_read(os.environ["GOOGLE_APPLICATION_CREDENTIALS"]),
             can_read(os.path.join(data, "malachite.db")), can_read(os.path.join(auth, "other-secret.txt")))
+    elif "Task from @" in text and 'task "' in text:
+        name = text.split('task "')[1].split('"')[0]
+        log("briefs.jsonl", name)
+        if name == "broken":
+            call("finish_task", {"summary": "FAILED: there is nothing to look at"}, "adk-f")
+        else:
+            call("write_file", {"path": name + ".txt", "content": "it works\n"}, "adk-w")
+            call("finish_task", {"summary": "Wrote " + name + ".txt."}, "adk-f")
+        reply = "That was my task."
+    elif "ZQPLANZQ" in text:
+        task = lambda n: {"name": n, "goal": "The part called %s is finished." % n,
+            "task": "Do the part called %s of this project as the notes say, and write it into %s.txt; touch no other file." % (n, n),
+            "acceptance": "%s.txt exists and holds the part called %s." % (n, n)}
+        failed = call("run_workflow", {"name": "parts", "goal": "Every part of the project is finished.", "review": {"rounds": 0},
+            "phases": [{"name": "make", "goal": "The parts are made.", "tasks": [task("one"), task("two"), task("broken")]},
+                       {"name": "after", "goal": "The last part is made.", "tasks": [task("three")]}]}, "adk-p")
+        reply = "It did not start." if failed else "It runs."
+    elif "needs you:" in text:
+        failed = call("steer_workflow", {"decide": [{"task": "broken", "do": "skip", "note": "not needed"}]}, "adk-s")
+        reply = "Not decided." if failed else "Decided."
     else:
         reply = "Hello from ADK."
     event({"partial": True, "content": {"role": "model", "parts": [{"text": reply}]}})
@@ -447,5 +467,94 @@ async fn a_sandboxed_runner_reads_its_sign_in_file_and_no_other_secret() {
     let s = lines(&data.join("adk/agents").join(agent.id.to_string()).join("starts.jsonl"));
     let cwd = PathBuf::from(s[0]["cwd"].as_str().unwrap()).canonicalize().unwrap();
     assert_eq!(cwd, agent.workdir.canonicalize().unwrap());
+    daemon.shutdown().await;
+}
+
+/// Like [`serve_bridge`], for many agents: the first line is the id of the agent that `$MLC_BIN` was started for.
+fn serve_bridges(listener: tokio::net::UnixListener, daemon_socket: PathBuf) {
+    use tokio::io::AsyncBufReadExt;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let sock = daemon_socket.clone();
+            tokio::spawn(async move {
+                let (rd, wr) = stream.into_split();
+                let mut rd = tokio::io::BufReader::new(rd);
+                let mut id = String::new();
+                rd.read_line(&mut id).await.unwrap();
+                let agent: AgentId = id.trim().parse().unwrap_or_else(|_| panic!("no agent id: {id:?}"));
+                let client = Client::connect(&sock, "fake-mcp-bridge").await.expect("bridge connects to mlcd");
+                let handler = Arc::new(mlc_claude_code::mcp::DaemonTools { client, agent });
+                let _ = mlc_claude_code::mcp::serve(handler, rd, wr).await;
+            });
+        }
+    });
+}
+
+/// ADK agents run a workflow: the orchestrator starts it and decides about a task that failed with its tools, the workers
+/// write, report and are merged, and the report comes back to the orchestrator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adk_agents_orchestrate_and_work_in_a_workflow() {
+    let _turn = SERIAL.lock().await;
+    let dir = tempfile::Builder::new().prefix("w").tempdir_in(home()).unwrap().keep();
+    let project = dir.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("README.md"), "# demo\n").unwrap();
+    let bridge_sock = dir.join("bridge.sock");
+    let mlc = dir.join("bin/mlc");
+    write_exec(&mlc, &format!("#!/bin/sh\n{{ echo \"$3\"; exec cat; }} | /usr/bin/nc -U '{}'\n", bridge_sock.display()));
+    let data = dir.join("h");
+    write_exec(&data.join("adk/venv/bin/python"), &format!("#!{}\n{RUNNER}", python3().display()));
+    let mut cfg = DaemonConfig::with_data_dir(&data);
+    cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
+    cfg.index_watch = false;
+    cfg.sandbox = false;
+    cfg.allow_network = false;
+    cfg.subzero = false;
+    cfg.chordinator = false;
+    cfg.claude_binary = Some(dir.join("no-claude-here"));
+    cfg.mlc_binary = Some(mlc);
+    cfg.swarm.gather = Duration::from_millis(300);
+    cfg.swarm.apart = Duration::from_millis(50);
+    let daemon = Daemon::start(cfg).await.expect("daemon starts");
+    serve_bridges(tokio::net::UnixListener::bind(&bridge_sock).unwrap(), daemon.socket_path().to_path_buf());
+    let build = BuildInfo { wants: vec![build::caps::PRAGMA_V1.into()], ..build::current("test") };
+    let c = Client::connect_as(daemon.socket_path(), "adk-workflow", Some(build)).await.unwrap();
+    c.call(Request::Subscribe { category: None }).await.unwrap();
+    let mut events = c.events();
+    let Response::Category(cat) = c.call(Request::CreateCategory { name: "demo".into(), root: project }).await.unwrap() else { panic!() };
+    let adk = ProviderId::Hosted("google-adk".into());
+    let spec = AgentSpec {
+        name: "boss".into(),
+        provider: adk.clone(),
+        model: "gemini-3.5-flash".into(),
+        system_prompt: None,
+        permission_mode: PermissionMode::FullAuto,
+        reasoning_effort: Some(PRAGMA.into()),
+        tuning: Default::default(),
+    };
+    let Response::Agent(boss) = c.call(Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await.unwrap() else { panic!() };
+    let m = send_and_finish(&c, &mut events, boss.room, "@boss ZQPLANZQ").await;
+    assert_eq!(text_of(&m), "It runs.", "{:#?}", m.parts);
+
+    let ev = wait_for(&mut events, "the end of the workflow", |e| matches!(e, Event::WorkflowChanged(w) if w.state.is_finished())).await;
+    let Event::WorkflowChanged(w) = ev else { unreachable!() };
+    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (3, 4)), "{w:#?}");
+    assert_eq!(w.task("broken").unwrap().state, TaskState::Skipped);
+    let Response::Agents(agents) = c.call(Request::ListAgents { category: Some(cat.id) }).await.unwrap() else { panic!() };
+    let workers: Vec<&AgentInfo> = agents.iter().filter(|a| a.meta.workflow.is_some()).collect();
+    assert_eq!(workers.len(), 4, "one agent for each task: {workers:#?}");
+    for a in &workers {
+        assert_eq!(a.spec.provider, adk);
+        assert_eq!(lines(&data.join("adk/agents").join(a.id.to_string()).join("briefs.jsonl")).len(), 1, "@{} had its task once", a.spec.name);
+    }
+    for n in ["one", "two", "three"] {
+        let Response::FileContents(f) = c.call(Request::ReadFile { category: cat.id, path: format!("{n}.txt"), branch: Some(boss.branch.clone()), max_bytes: None }).await.unwrap() else { panic!() };
+        assert_eq!(f.text.as_deref(), Some("it works\n"), "{n}");
+    }
+    // It was told of the question and of the end, once each, and its answer to the end closes the matter.
+    wait_for(&mut events, "its answer to the report", |e| matches!(e, Event::MessageFinished { room, .. } if *room == boss.room)).await;
+    let Response::Messages(h) = c.call(Request::History { room: boss.room, before: None, limit: 100 }).await.unwrap() else { panic!() };
+    let told: Vec<String> = h.iter().filter(|m| m.author == Author::System).map(text_of).collect();
+    assert_eq!((told.iter().filter(|t| t.contains("needs you:")).count(), told.iter().filter(|t| t.starts_with("Workflow \"parts\" (")).count()), (1, 1), "{told:#?}");
     daemon.shutdown().await;
 }

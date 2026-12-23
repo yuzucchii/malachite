@@ -1,14 +1,16 @@
 //! Inspect a turn, narrow its steps and jump back to the original content.
 use super::*;
 use gpui::{Div, FontWeight, Hsla};
+use mlc_ui_kit::layout::row;
 use mlc_ui_kit::{Button, ButtonSize, IconButton, Tooltip};
 mod index;
 pub(super) use index::Activity;
 use index::{Filter, Line};
 
-fn row() -> Div {
-    div().flex().items_center().min_w_0()
-}
+/// The steps keep this much of the tab, less in a low pane: the panel of the agent above them gives way.
+const STEPS_MIN: f32 = 150.;
+const STEPS_SHARE: f32 = 0.4;
+
 fn icon(glyph: &'static str) -> Div {
     div()
         .flex_none()
@@ -213,24 +215,32 @@ impl ChatWidget {
             })
     }
 
-    pub(super) fn activity_view(&self, cx: &Context<Self>) -> AnyElement {
+    /// The tab in an area `height` high: the agent's panel, the filters and the steps. The panel is as high as it is where
+    /// the steps have [`STEPS_MIN`] beside it, else it scrolls.
+    pub(super) fn activity_view(&self, height: Pixels, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
-        let area = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .children(self.performance.as_ref().map(|(_, panel)| div().flex_none().w_full().pb(px(8.)).child(panel.clone())))
-            .child(self.activity_controls(cx));
+        let steps_min = (height * STEPS_SHARE).min(px(STEPS_MIN));
+        let area = column()
+            .size_full()
+            .children(self.performance.as_ref().map(|(_, panel)| {
+                div()
+                    .debug_selector(|| "activity-panel".into())
+                    .flex_shrink(1.)
+                    .min_h_0()
+                    .w_full()
+                    .scroll_y("activity-panel")
+                    .child(div().pb(px(8.)).child(panel.clone()))
+            }))
+            .child(self.activity_controls(cx).debug_selector(|| "activity-controls".into()));
         if self.activity.rows.is_empty() {
             let filtered = self.activity.filter != Filter::All;
             return area
                 .child(
-                    div()
+                    column()
                         .flex_1()
-                        .flex()
-                        .flex_col()
+                        .flex_shrink_0()
+                        .min_h(steps_min)
+                        .overflow_hidden()
                         .justify_center()
                         .items_center()
                         .gap(px(10.))
@@ -251,11 +261,11 @@ impl ChatWidget {
                 .into_any_element();
         }
         area.child(
-            list(
-                self.traj_list.clone(),
-                cx.processor(|this, ix, _, cx| this.activity_row(ix, cx)),
-            )
+            list(self.traj_list.clone(), cx.processor(|this, ix, _, cx| this.activity_row(ix, cx)))
+            .guard_scroll(&self.traj_list, "chat-trajectory")
             .flex_1()
+            .flex_shrink_0()
+            .min_h(steps_min)
             .w_full(),
         )
         .into_any_element()

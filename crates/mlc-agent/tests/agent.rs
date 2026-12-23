@@ -53,10 +53,10 @@ async fn plain_reply() {
     assert!(req.system.contains("fn main()"), "repo map injected into the system prompt");
     assert_eq!(req.turns, vec![Turn::user("hi")]);
     // Everything but `delegate` (no subscription CLI in this env), memory (none here), spawning and the web (not
-    // configured here: spawn_agent, ask_child, list_children, fire_child, run_workflow, workflow_status,
+    // configured here: spawn_agent, ask_child, list_children, fire_child, run_workflow, steer_workflow, workflow_status,
     // cancel_workflow, web_search, web_fetch), the nine tools of skills, plans and media (their flags are off here) and
     // `goal_done` (no goal).
-    assert_eq!(req.tools.len(), ALL_TOOLS.len() - 1 - MEMORY_TOOLS.len() - 9 - 9 - 1);
+    assert_eq!(req.tools.len(), ALL_TOOLS.len() - 1 - MEMORY_TOOLS.len() - 10 - 9 - 1);
     assert!(req.tools.iter().all(|t| t.name != "goal_done"));
     assert!(req.tools.iter().all(|t| t.name != "delegate"));
 
@@ -136,6 +136,49 @@ async fn the_last_step_of_a_turn_is_the_report() {
     agent.stop().await;
 }
 
+/// Work that takes hundreds of steps is done in one turn (agents used to stop after 64 and wait to be told to go on).
+/// A message that waits is answered soon all the same.
+#[tokio::test]
+async fn a_long_turn_goes_on_until_a_message_waits() {
+    let mut h = harness();
+    let step = |i: usize| vec![tool_call(&format!("c{i}"), "write_file", json!({"path": "log.txt", "content": format!("{i}")})), done(StopReason::ToolUse)];
+    let report = |t: &str| vec![text(t), done(StopReason::EndTurn)];
+    let mut script: Vec<Vec<ChatEvent>> = (0..150).map(step).collect();
+    script.push(report("All 150 done."));
+    let chat = Arc::new(ScriptedChat::new(script));
+    let opts = AgentOptions { auto_commit: false, ..Default::default() };
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts.clone());
+    agent.user_message("do all of it");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(chat.requests.lock().unwrap().len(), 151);
+    let m = last_agent_message(&h.env);
+    assert!(m.text().contains("All 150 done.") && !m.text().contains("Stopped after"), "{}", m.text());
+    assert!(m.parts.iter().all(|p| !matches!(p, Part::ToolResult { output, .. } if output.contains("[Malachite"))), "no notice while nobody waits");
+    agent.stop().await;
+
+    // The second message comes while the first is worked on, whose script would go on for ever.
+    let mut h = harness();
+    let mut script: Vec<Vec<ChatEvent>> = (0..67).map(step).collect();
+    script.push(report("Got as far as 66."));
+    script.push(report("Here is your answer."));
+    let chat = Arc::new(ScriptedChat::new(script));
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts);
+    agent.user_message("do all of it");
+    agent.user_message("and what about this?");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let reqs = chat.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 69);
+    let result = |r: &ChatRequest| match r.turns.last().and_then(|t| t.content.last()) {
+        Some(Content::ToolResult { output, .. }) => output.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(result(&reqs[64]).contains("a new message waits for you and is your next turn. 3 more steps with tools are left"), "{}", result(&reqs[64]));
+    assert!(result(&reqs[67]).contains("Your next answer is the last one of the turn"), "{}", result(&reqs[67]));
+    assert!(last_agent_message(&h.env).text().contains("Here is your answer."));
+    agent.stop().await;
+}
+
 /// A spawned agent reports with `finish_task`: in the last step of a turn it still runs (and nothing else does).
 #[tokio::test]
 async fn finish_task_still_runs_in_the_last_step() {
@@ -182,6 +225,51 @@ async fn auto_commit_after_turn() {
     let m = last_agent_message(&h.env);
     assert!(matches!(m.parts.iter().rev().find(|p| matches!(p, Part::Commit { .. })), Some(Part::Commit { files_changed: 2, .. })));
     agent.stop().await;
+}
+
+/// A turn the system began ("go on where you stopped") has no request to name the work after: the commit names the files.
+#[tokio::test]
+async fn an_auto_commit_is_not_named_after_a_notice() {
+    let mut h = harness();
+    let write = |id: &str, path: &str| tool_call(id, "write_file", json!({"path": path, "content": "x"}));
+    let chat = Arc::new(ScriptedChat::new(vec![
+        vec![write("c1", "notes/a.md"), done(StopReason::ToolUse)],
+        vec![text("ok"), done(StopReason::EndTurn)],
+        vec![write("c2", "b.txt"), write("c3", "c.txt"), done(StopReason::ToolUse)],
+        vec![text("ok"), done(StopReason::EndTurn)],
+    ]));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat), h.env.clone());
+    for _ in 0..2 {
+        agent.send(AgentCommand::UserMessage { text: "You are back after an interruption. Go on.".into(), author: Author::System, message: None });
+        assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    }
+    let named: Vec<String> = h.env.commits.lock().iter().map(|c| c.message.lines().next().unwrap().to_string()).collect();
+    assert_eq!(named, ["Add notes/a.md", "Add b.txt and 1 more file"]);
+    agent.stop().await;
+}
+
+/// A tool typed as a shell command is no program: the agent is told, the owner is not asked.
+#[tokio::test]
+async fn a_tool_typed_as_a_shell_command_is_named_as_a_tool() {
+    let mut h = harness();
+    for sig in ["vcs_status", "cd && vcs_status", "commit", "my_tool"] {
+        h.env.decide(sig, PolicyDecision::Ask { reason: "unknown command".into(), signature: sig.into() });
+    }
+    let ctx = AgentCtx::from_info(&h.info);
+    for cmd in ["vcs_status", "cd && vcs_status"] {
+        let out = invoke_tool(&*h.env, &ctx, "bash", json!({"command": cmd})).await;
+        assert!(out.is_error && out.output.contains("`vcs_status` is one of your tools, not a shell command"), "{}", out.output);
+        assert!(h.perms.try_recv().is_err(), "nobody is asked");
+    }
+    // A program of that name may exist, and one with another name is asked about as before.
+    for cmd in ["commit", "my_tool"] {
+        let (env, ctx) = (h.env.clone(), ctx.clone());
+        let call = tokio::spawn(async move { invoke_tool(&*env, &ctx, "bash", json!({"command": cmd})).await });
+        let (req, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), h.perms.recv()).await.unwrap().unwrap();
+        assert_eq!(req.signature, cmd);
+        reply.send(PermissionResolution::Denied { reason: None }).unwrap();
+        assert!(call.await.unwrap().is_error);
+    }
 }
 
 async fn permission_flow(allow: bool) {
@@ -325,6 +413,60 @@ async fn stop_during_permission_wait() {
     assert!(h.env.exec_log.lock().is_empty());
 }
 
+/// The owner stops an agent that waits for a permission: the prompt is closed with a denial right after the cancel. The
+/// cancel counts first, so its model is not asked what to do about the denial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denial_after_a_cancel_asks_the_model_nothing() {
+    for _ in 0..20 {
+        let mut h = harness();
+        h.env.decide("make", PolicyDecision::Ask { reason: "unknown".into(), signature: "make".into() });
+        let chat = Arc::new(ScriptedChat::new(vec![vec![tool_call("c1", "bash", json!({"command": "make deploy"})), done(StopReason::ToolUse)], vec![done(StopReason::EndTurn)]]));
+        let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+        agent.user_message("deploy");
+        let (_, reply) = h.perms.recv().await.unwrap();
+        assert!(agent.cancel());
+        let _ = reply.send(PermissionResolution::Denied { reason: Some("stopped".into()) });
+        assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Cancelled);
+        assert_eq!(chat.requests.lock().unwrap().len(), 1);
+        agent.stop().await;
+    }
+}
+
+/// From the moment a message is handed over until its turn ends the agent never looks idle: whoever turns idle agents
+/// off (the online cap, a workflow) would cut the turn. After it, it is at rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_with_a_message_never_looks_idle_before_its_turn_ends() {
+    let mut h = harness();
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(Arc::new(ScriptedChat::echo())), h.env.clone());
+    for i in 0..200 {
+        assert!(agent.at_rest() && !agent.has_pending_input());
+        let turn = agent.turn();
+        agent.user_message(format!("message {i}"));
+        let looks = {
+            let agent = agent.clone();
+            std::thread::spawn(move || {
+                let mut n = 0u32;
+                loop {
+                    // The state first, as those who ask do.
+                    let idle = agent.info().state == AgentState::Idle;
+                    let pending = agent.has_pending_input();
+                    // Its turn was the next one: over once the state reads idle with that turn counted.
+                    if idle && !pending {
+                        return (n, agent.turn());
+                    }
+                    n += 1;
+                }
+            })
+        };
+        assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+        assert_eq!(looks.join().unwrap().1, turn + 1, "it looked idle before its turn began");
+        while !agent.at_rest() {
+            tokio::task::yield_now().await;
+        }
+    }
+    agent.stop().await;
+}
+
 #[tokio::test]
 async fn compaction_trigger() {
     let mut h = harness();
@@ -360,6 +502,7 @@ async fn history_is_loaded_on_first_turn() {
         created_ms: 1,
         parts: vec![Part::Text { text: t.into() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     let trigger = mk(Author::Human, "second question");
     h.env.messages.lock().extend([mk(Author::Human, "first question"), mk(Author::Agent(h.info.id), "first answer"), trigger.clone()]);
@@ -389,6 +532,8 @@ async fn invoke_tool_collaboration_and_index() {
     assert!(!out.is_error, "{}", out.output);
     let out = invoke_tool(env, &ctx, "read_channel", json!({"channel": "#tasks", "thread": "port parser"})).await;
     assert!(out.output.contains("you: parser API changed"), "{}", out.output);
+    let by_title = invoke_tool(env, &ctx, "read_channel", json!({"channel": "Port parser"})).await;
+    assert!(by_title.output.contains("tasks / \"port parser\"") && by_title.output.contains("you: parser API changed"), "a post named as the channel: {}", by_title.output);
     let out = invoke_tool(env, &ctx, "read_channel", json!({"channel": "tasks"})).await;
     assert!(out.is_error && out.output.contains("forum"));
     let out = invoke_tool(env, &ctx, "read_channel", json!({"channel": "nope"})).await;

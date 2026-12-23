@@ -21,6 +21,7 @@ fn msg(category: CategoryId, room: Room, author: Author, t: u64, text: &str) -> 
         created_ms: t,
         parts: vec![Part::Text { text: text.into() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }
 }
 fn agent(category: CategoryId, room: Room) -> AgentInfo {
@@ -142,6 +143,39 @@ fn older_pages_prepend() {
     assert_eq!(s.begin_load_older(room), None);
     let texts: Vec<String> = s.messages(room).iter().map(|m| m.text()).collect();
     assert_eq!(texts, ["0", "1", "2", "3", "4"]);
+}
+
+/// `MessageCut`: a running turn that only made room for others (docs/specs/live-turn.md §3) has as many cuts as before, at a
+/// lower place. That is news; what the client knows already is not.
+#[test]
+fn a_cut_that_only_moved_down_is_applied_and_an_old_one_is_not() {
+    let Fixture { mut s, c, general, .. } = fixture();
+    let room = Room::channel(general.id);
+    let cut = |n, part| Cut { at: Pos { seq: 3, n }, ms: 9, part, offset: 0, open: vec![] };
+    let turn = |seq, n| Message {
+        status: MessageStatus::Streaming,
+        place: Place { seq, cuts: vec![cut(n, 1)] },
+        ..msg(c.id, room, Author::Agent(AgentId::new()), seq, "One.")
+    };
+    let (a, b) = (turn(1, 1), turn(2, 2));
+    let said = Message { place: Place { seq: 3, cuts: vec![] }, ..msg(c.id, room, Author::Human, 3, "hey") };
+    let page = RoomPage { messages: vec![a.clone(), b.clone(), said], ..Default::default() };
+    let event = |m: &Message, keep, cut| Event::MessageCut { id: m.id, category: c.id, room, keep, cut };
+    let live = |s: &StoreState| s.segments(room).iter().filter(|x| x.last && x.pos.n > 0).map(|x| (s.messages(room)[x.msg].id, x.pos.n)).collect::<Vec<_>>();
+    // `a` goes below `b`, then `b` below `a` with the place of its last cut alone: first while the page is on its way ...
+    s.begin_history_load(room);
+    s.apply(&event(&a, 0, cut(3, 1)));
+    s.apply(&event(&b, 0, cut(4, 1)));
+    s.finish_page_load(room, page);
+    assert_eq!(live(&s), [(a.id, 3), (b.id, 4)]);
+    // ... then live.
+    s.apply(&event(&a, 0, cut(5, 1)));
+    s.apply(&event(&b, 0, cut(6, 1)));
+    assert_eq!(live(&s), [(a.id, 5), (b.id, 6)]);
+    let layout = s.history(room).unwrap().layout;
+    s.apply(&event(&b, 0, cut(6, 1)));
+    s.apply(&event(&b, 0, cut(4, 1)));
+    assert_eq!((live(&s), s.history(room).unwrap().layout), (vec![(a.id, 5), (b.id, 6)], layout), "nothing new");
 }
 
 #[test]
@@ -267,7 +301,7 @@ fn invalidate_then_reload_prefers_server() {
     assert_eq!(s.messages(room), &[fresh]);
 }
 
-// ───────────── merges waiting for decisions ─────────────
+// ───────────── merges that wait ─────────────
 
 fn pending(id: &str, into: &str, from: Option<&str>, created_ms: u64) -> PendingMerge {
     PendingMerge {
@@ -299,7 +333,7 @@ fn merges_track_events_and_rooms() {
     s.apply(&Event::MergePending { category: c.id, merge: other.clone() });
     assert_eq!(s.merges_of(c.id).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m2", "m1"]);
     assert_eq!(s.merges_for_room(room).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m1"]);
-    assert!(s.room_needs_attention(room));
+    assert!(!s.room_needs_attention(room), "a merge is not the owner's to settle");
 
     // A merge into the agent's branch (its commit raced) shows there too.
     s.apply(&Event::MergePending { category: c.id, merge: pending("m3", "agent/a", None, 30) });
@@ -315,7 +349,7 @@ fn merges_track_events_and_rooms() {
         decided_ms: 30,
     });
     s.apply(&Event::MergeResolved { category: c.id, merge: decided.clone(), path: "a.rs".into() });
-    assert!(s.pending_merge(c.id, "m1").unwrap().is_ready());
+    assert!(s.merges_of(c.id).iter().any(|m| m.id == "m1" && m.is_ready()));
     let rev = s.revision;
     s.apply(&Event::MergeResolved { category: c.id, merge: decided, path: "a.rs".into() });
     assert_eq!(s.revision, rev);
@@ -324,7 +358,6 @@ fn merges_track_events_and_rooms() {
     s.apply(&Event::MergeFinished { category: c.id, merge: "m1".into(), into: "main".into(), landed: None });
     s.apply(&Event::MergeFinished { category: c.id, merge: "m3".into(), into: "agent/a".into(), landed: None });
     assert!(s.merges_for_room(room).is_empty());
-    assert!(!s.room_needs_attention(room));
     let rev = s.revision;
     s.apply(&Event::MergeFinished { category: c.id, merge: "nope".into(), into: "main".into(), landed: None });
     assert_eq!(s.revision, rev);
@@ -334,56 +367,6 @@ fn merges_track_events_and_rooms() {
     assert_eq!(s.merges_of(c.id).len(), 1);
     s.apply(&Event::CategoryDeleted { id: c.id });
     assert!(s.merges_of(c.id).is_empty());
-}
-
-/// The mock's seeded merge: decide, show the chosen version, finish.
-#[tokio::test]
-async fn mock_merge_decisions() {
-    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
-    let mut rx = src.events();
-    let mut s = StoreState::new();
-    let Response::Categories(cats) = src.call(Request::ListCategories).await.unwrap() else { panic!() };
-    let cat = cats[0].id;
-    let Response::Agents(agents) = src.call(Request::ListAgents { category: None }).await.unwrap() else { panic!() };
-    s.set_agents(None, agents.clone());
-    let Response::PendingMerges(list) = src.call(Request::PendingMerges { category: cat }).await.unwrap() else { panic!() };
-    s.set_merges(cat, list.clone());
-    let m = &list[0];
-    let quill = agents.iter().find(|a| a.spec.name == "Quill").unwrap();
-    assert_eq!(s.merges_for_room(quill.room).len(), 1);
-    assert_eq!(m.undecided().count(), 1);
-    assert!(m.files.iter().any(|f| f.question.is_some()));
-
-    // "Show code" of the proposed combined version.
-    let decided = m.files.iter().find(|f| f.is_decided()).unwrap();
-    let Response::VersionContents(v) = src
-        .call(Request::ShowVersion { category: cat, merge: m.id.clone(), path: decided.path.clone(), candidate: CandidateRef::Decided })
-        .await
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(v.text.unwrap().contains("xargs"));
-
-    // Finishing early fails; choosing the other one ("choose another") emits MergeResolved.
-    assert!(src.call(Request::FinishMerge { category: cat, merge: m.id.clone() }).await.is_err());
-    let waiting = m.undecided().next().unwrap().path.clone();
-    let theirs = m.file(&waiting).unwrap().candidate(CandidateSide::Theirs).unwrap().change.clone().unwrap();
-    let pick = ConflictChoice::Change { change: theirs.id.to_hex()[..8].to_string() };
-    src.call(Request::ResolveFile { category: cat, merge: m.id.clone(), path: waiting.clone(), pick, why: "keep Quill's".into() })
-        .await
-        .unwrap();
-    let Response::Merged { merge: None, .. } = src.call(Request::FinishMerge { category: cat, merge: m.id.clone() }).await.unwrap() else {
-        panic!()
-    };
-    let mut saw_resolved = false;
-    while let Ok(Some(sev)) = tokio::time::timeout(Duration::from_millis(100), rx.next()).await {
-        let SourceEvent::Event(ev) = sev else { continue };
-        saw_resolved |= matches!(&ev, Event::MergeResolved { path, .. } if *path == waiting);
-        s.apply(&ev);
-    }
-    assert!(saw_resolved);
-    assert!(s.merges_of(cat).is_empty(), "MergeFinished removed it");
 }
 
 /// End to end: drive the reducer with MockSource events; it must converge to the mock's history.
@@ -795,6 +778,7 @@ fn with_reasoning(category: CategoryId, room: Room, t: u64, status: MessageStatu
         created_ms: t,
         parts: vec![Part::Reasoning { text: "secret thoughts".into() }, Part::Text { text: "answer".into() }],
         status,
+        place: Default::default(),
     }
 }
 

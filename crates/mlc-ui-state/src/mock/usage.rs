@@ -425,6 +425,7 @@ impl MockInner {
                 created_ms: now,
                 parts: vec![Part::Text { text }],
                 status: MessageStatus::Complete,
+                place: Default::default(),
             };
             self.insert_message(db, msg);
         }

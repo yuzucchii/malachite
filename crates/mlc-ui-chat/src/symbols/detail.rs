@@ -1,4 +1,5 @@
 use super::*;
+use mlc_ui_kit::select::{Piece, SelectText, auto_area, ground};
 
 impl SymbolSearchWidget {
     fn kind_color(kind: SymbolKind, cx: &App) -> Hsla {
@@ -144,17 +145,12 @@ impl SymbolSearchWidget {
             );
         // The signature is highlighted like code of its file (by extension).
         let spans = mlc_ui_kit::highlight(&signature, mlc_ui_kit::fence_language(&hit.path));
-        let code: AnyElement = if spans.is_empty() {
-            signature.clone().into_any_element()
-        } else {
-            StyledText::new(signature.clone())
-                .with_highlights(spans.into_iter().map(|(r, tok)| (r, mlc_ui_kit::highlight::token_style(tok, t))))
-                .into_any_element()
-        };
+        let code = SelectText::new(Piece::code(signature.clone()))
+            .styled(|text| text.with_highlights(spans.into_iter().map(|(r, tok)| (r, mlc_ui_kit::highlight::token_style(tok, t)))));
         let menu_text: SharedString = signature.into();
         let definition = column()
-            .id(ElementId::named_usize("sym-definition", self.visible[ix]))
-            .overflow_y_scroll()
+            .debug_selector(|| "sym-definition".into())
+            .scroll_y(ElementId::named_usize("sym-definition", self.visible[ix]))
             .px(px(2.))
             .py(px(8.))
             .gap(px(8.))
@@ -167,7 +163,7 @@ impl SymbolSearchWidget {
                     .text_color(c.code_text)
                     .line_height(t.metrics.text_sm + px(6.))
                     .on_mouse_down(MouseButton::Right, move |ev, w, cx| show_menu(Surface::Code(menu_text.clone(), false), ev.position, w, cx))
-                    .child(code),
+                    .child(auto_area("sym-signature-text", ground(code))),
             )
             .child(
                 row()
@@ -183,6 +179,7 @@ impl SymbolSearchWidget {
             );
         Some(
             column()
+                .debug_selector(|| "sym-details".into())
                 .mt(px(5.))
                 .border_t_1()
                 .border_color(c.border)

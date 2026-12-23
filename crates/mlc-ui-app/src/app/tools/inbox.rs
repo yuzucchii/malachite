@@ -24,7 +24,7 @@ use gpui::{
 };
 use mlc_protocol::decision::{PromptRef, Recommended};
 use mlc_protocol::{Millis, PermissionId, PermissionScope, PermissionSubject, Request, Room};
-use mlc_ui_kit::{Button, ButtonSize, IconButton, icons};
+use mlc_ui_kit::{Button, ButtonSize, IconButton, ScrollExt as _, icons};
 use mlc_ui_state::{AppStore, QueueJobId, QueueMode, StoreEvent};
 use mlc_ui_theme::{ActiveTheme as _, keys};
 use mlc_ui_workspace::{AnyWidget, Widget, WidgetRegistry};
@@ -292,7 +292,7 @@ impl Inbox {
                         .child(div().font_family(icons::FONT).text_color(c.warning).child(icons::SHIELD))
                         .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(agent.spec.name.clone())),
                 )
-                .when(!p.reason.is_empty(), |d| d.child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(p.reason.clone())))
+                .when(!p.reason.is_empty(), |d| d.child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(p.why())))
                 .child(
                     row()
                         .items_start()
@@ -303,11 +303,10 @@ impl Inbox {
                         .rounded(t.metrics.radius_sm)
                         .child(
                             div()
-                                .id("permission-body")
                                 .flex_1()
                                 .min_w_0()
                                 .pt(px(4.))
-                                .overflow_x_scroll()
+                                .scroll_x("permission-body")
                                 .font_family(t.fonts.mono.clone())
                                 .text_size(t.metrics.text_sm)
                                 .child(request.clone()),

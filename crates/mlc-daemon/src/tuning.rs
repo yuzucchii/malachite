@@ -150,9 +150,13 @@ fn find_model<'a>(models: &'a [ModelInfo], id: &str) -> Option<&'a ModelInfo> {
 /// nearest one (ties to the cheaper), never an error.
 ///
 /// A model we know nothing about keeps what was asked: a provider that is down must not erase a choice. A model that
-/// does not reason gets `None`.
+/// does not reason gets `None`. Pragma stays Pragma on every model: it is the agent's level, not the model's
+/// (whether the agent may be on it is `crate::pragma::refusal`'s to say).
 pub(crate) fn normalize_effort(model: Option<&ModelInfo>, requested: Option<&str>) -> Option<String> {
     let requested = requested.map(|r| r.trim().to_ascii_lowercase()).filter(|r| !r.is_empty());
+    if is_pragma(requested.as_deref()) {
+        return Some(PRAGMA.into());
+    }
     let Some(model) = model else { return requested };
     let caps = &model.caps.reasoning;
     if !caps.supported {
@@ -449,6 +453,7 @@ pub(crate) async fn effective(core: &Arc<Core>, ctx: &AgentCtx) -> EffectiveTuni
         key: tuning.key.clone(),
         route: tuning.route.clone(),
         capabilities: Some(crate::capabilities::for_agent_with(&services, &info, model.as_ref(), may_spawn)),
+        pragma: crate::pragma::turn(core, &info, model.as_ref()),
     }
 }
 
@@ -603,6 +608,10 @@ mod tests {
         assert_eq!(n(&plain, Some("none")), None);
         // Unknown model: the choice is kept (a provider that is down must not erase it).
         assert_eq!(normalize_effort(None, Some("high")).as_deref(), Some("high"));
+        // Pragma is the agent's level: it stays on a model with levels, one without reasoning and an unknown one.
+        for m in [Some(model("m", 1000, None, reasoning(&["low", "high"], true), false)), Some(model("m", 1000, None, ReasoningCaps::none(), false)), None] {
+            assert_eq!(normalize_effort(m.as_ref(), Some(" Pragma ")).as_deref(), Some("pragma"));
+        }
         // Legacy backends: the old flag without caps is "cannot tell".
         let mut old = model("old", 1, None, ReasoningCaps::none(), false);
         old.supports_reasoning = true;

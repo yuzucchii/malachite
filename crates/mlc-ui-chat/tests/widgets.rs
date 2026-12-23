@@ -189,7 +189,7 @@ fn loose_permission_requests_get_a_card(cx: &mut TestAppContext) {
         agent: agent.id,
         category: agent.category,
         subject: PermissionSubject::Tool { name: "WebFetch".into(), input: serde_json::json!({"url": "https://example.com"}) },
-        reason: "unknown tool".into(),
+        reason: "unknown tool `WebFetch`".into(),
         signature: "WebFetch".into(),
         resolution: PermissionResolution::Pending,
         created_ms: 1,
@@ -201,7 +201,8 @@ fn loose_permission_requests_get_a_card(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     let loose = vcx.update(|_, cx| chat.read(cx).loose_permissions(cx));
     assert_eq!(loose.len(), before + 1);
-    assert!(loose.iter().any(|p| p.id == request.id));
+    let shown = loose.iter().find(|p| p.id == request.id).expect("the request");
+    assert_eq!(shown.why(), "unknown tool WebFetch", "a card shows no Markdown marks");
     draw(vcx, &chat);
 
     src.emit(Event::PermissionResolved(PermissionRequest {
@@ -359,6 +360,7 @@ fn chat_widget_ignores_unrelated_store_changes(cx: &mut TestAppContext) {
         created_ms: now_ms(),
         parts: vec![],
         status: MessageStatus::Streaming,
+        place: Default::default(),
     };
     src.emit(Event::MessageCreated(live.clone()));
     vcx.run_until_parked();
@@ -449,55 +451,5 @@ fn restored_tab_applies_to_the_first_selected_room(cx: &mut TestAppContext) {
     store.update(vcx, |s, cx| s.select_room(Some(b), cx));
     vcx.run_until_parked();
     assert_eq!(chat.read_with(vcx, |c, _| (c.room(), c.tab())), (Some(b), ChatTab::Chat), "another room opens on Chat");
-    draw(vcx, &chat);
-}
-
-/// The merge card of the room's agent: show code on request, choose a
-/// version, finish (mock source; docs/VCS_FINGERPRINT_PLAN.md §6).
-#[gpui::test]
-fn merge_card_shows_code_chooses_and_finishes(cx: &mut TestAppContext) {
-    let store = setup(cx);
-    let quill = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Quill").cloned().unwrap());
-    pump(cx, &store, |s| !s.merges_of(quill.category).is_empty());
-    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(quill.room, window, cx));
-    vcx.run_until_parked();
-    let merges = vcx.update(|_, cx| chat.read(cx).merges(cx));
-    assert_eq!(merges.len(), 1);
-    let m = merges[0].clone();
-    assert!(m.involves(&quill.branch));
-    draw(vcx, &chat);
-
-    // Nothing fetched until "Show code" is clicked.
-    assert!(chat.read_with(vcx, |c, _| c.merge_ui().shown.is_empty()));
-    let decided = m.files.iter().find(|f| f.is_decided()).unwrap().path.clone();
-    let key = (m.id.clone(), decided.clone());
-    chat.update(vcx, |c, cx| c.show_code(key.clone(), CandidateRef::Decided, cx));
-    for _ in 0..200 {
-        vcx.run_until_parked();
-        if chat.read_with(vcx, |c, _| matches!(c.merge_ui().shown.get(&key), Some(mlc_ui_chat::merge::ShownCode::Ready(..)))) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let shown = chat.read_with(vcx, |c, _| c.merge_ui().shown.get(&key).cloned());
-    let Some(mlc_ui_chat::merge::ShownCode::Ready(_, v)) = shown else { panic!("{shown:?}") };
-    assert!(v.text.unwrap().contains("xargs"));
-    draw(vcx, &chat);
-    // Clicking again hides it.
-    chat.update(vcx, |c, cx| c.show_code(key.clone(), CandidateRef::Decided, cx));
-    assert!(chat.read_with(vcx, |c, _| c.merge_ui().shown.is_empty()));
-
-    // Choose a version for the waiting file, then finish.
-    let waiting = m.undecided().next().unwrap().path.clone();
-    chat.update(vcx, |c, cx| c.choose_version((m.id.clone(), waiting.clone()), CandidateSide::Ours, cx));
-    pump(vcx, &store, |s| s.pending_merge(quill.category, &m.id).is_some_and(|m| m.is_ready()));
-    draw(vcx, &chat);
-    chat.update(vcx, |c, cx| c.finish_merge(m.id.clone(), cx));
-    pump(vcx, &store, |s| s.merges_of(quill.category).is_empty());
-    vcx.run_until_parked();
-    chat.read_with(vcx, |c, cx| {
-        assert!(c.merges(cx).is_empty());
-        assert_eq!(c.error(), None);
-    });
     draw(vcx, &chat);
 }

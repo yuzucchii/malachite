@@ -4385,6 +4385,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlc-buildstore"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "mlc-protocol",
+ "parking_lot",
+ "rayon",
+ "rmp-serde",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
 name = "mlc-claude-code"
 version = "0.1.0"
 dependencies = [
@@ -4408,17 +4427,23 @@ name = "mlc-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
+ "futures",
  "libc",
  "mlc-adk",
+ "mlc-auth",
  "mlc-claude-code",
  "mlc-client",
+ "mlc-daemon",
+ "mlc-llm",
  "mlc-protocol",
  "mlc-release",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -4441,10 +4466,12 @@ dependencies = [
  "blake3",
  "clap",
  "futures",
+ "ignore",
  "libc",
  "mlc-adk",
  "mlc-agent",
  "mlc-auth",
+ "mlc-buildstore",
  "mlc-claude-code",
  "mlc-client",
  "mlc-index",
@@ -4459,7 +4486,10 @@ dependencies = [
  "mlc-store",
  "mlc-subzero",
  "mlc-vcs",
+ "objc2-core-foundation",
+ "objc2-core-services",
  "parking_lot",
+ "rmp-serde",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4538,6 +4568,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "streaming-iterator",
  "tempfile",
  "thiserror 2.0.21",
@@ -4678,6 +4709,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "imara-diff",
  "libc",
  "mlc-client",
  "mlc-protocol",
@@ -4738,7 +4770,10 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "mlc-ui-kit",
+ "mlc-ui-scroll",
  "mlc-ui-theme",
+ "objc2-core-foundation",
  "pulldown-cmark",
  "serde_json",
  "tempfile",
@@ -4749,6 +4784,7 @@ dependencies = [
 name = "mlc-ui-nav"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui",
  "gpui_platform",
  "mlc-protocol",
@@ -4758,6 +4794,14 @@ dependencies = [
  "mlc-ui-workspace",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "mlc-ui-scroll"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "mlc-ui-scroll",
 ]
 
 [[package]]
@@ -4807,6 +4851,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "mlc-ui-scroll",
  "mlc-ui-theme",
  "serde",
  "serde_json",

@@ -2,6 +2,9 @@
 //! active commit. Expanding history gives the list the entire inspector.
 use super::*;
 
+/// The history keeps the better part of a row, whatever is above it in a low pane.
+const HISTORY_MIN: f32 = 48.;
+
 impl DiffWidget {
     fn selected_index(&self) -> Option<usize> {
         let id = self.selected?;
@@ -215,7 +218,12 @@ impl DiffWidget {
     }
 
     pub(super) fn history(&self, cx: &Context<Self>) -> AnyElement {
-        list(self.log_list.clone(), cx.processor(|this, ix, _, cx| this.commit_row(ix, cx))).w_full().flex_1().min_h_0().into_any_element()
+        list(self.log_list.clone(), cx.processor(|this, ix, _, cx| this.commit_row(ix, cx))).guard_scroll(&self.log_list, "diff-log")
+            .w_full()
+            .flex_1()
+            .flex_shrink_0()
+            .min_h(px(HISTORY_MIN))
+            .into_any_element()
     }
 
     pub(super) fn current(&self, cx: &Context<Self>) -> Option<AnyElement> {

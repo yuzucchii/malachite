@@ -9,8 +9,8 @@ use gpui_platform::application;
 use mlc_ui_kit::{
     Avatar, Badge, Button, ButtonSize, ButtonVariant, Checkbox, Chip, CodeBlock, Collapsible,
     Divider, DotStatus, Field, HighlightedLabel, IconButton, InputEvent, Kbd, Label, ListRow,
-    Markdown, MarkdownDoc, Menu, Modal, SectionHeader, Select, SelectEvent, SelectOption, Spinner,
-    StatusDot, Switch, TabItem, Tabs, TabsVariant, TextArea, TextInput, fuzzy_filter, icons,
+    Markdown, MarkdownDoc, Menu, Modal, ScrollExt, SectionHeader, Select, SelectEvent, SelectOption,
+    Spinner, StatusDot, Switch, TabItem, Tabs, TabsVariant, TextArea, TextInput, fuzzy_filter, icons,
 };
 use mlc_ui_theme::{ActiveTheme, Appearance};
 use std::sync::Arc;
@@ -165,9 +165,8 @@ impl Render for Gallery {
         let matches = fuzzy_filter(&query, ROOMS, |s| s);
 
         div()
-            .id("gallery-root")
             .size_full()
-            .overflow_y_scroll()
+            .scroll_y("gallery-root")
             .bg(c.background)
             .text_color(c.text)
             // UI font plus the Phosphor fallback, so icons in plain text render too.

@@ -1,0 +1,11 @@
+name = "racket"
+title = "Racket"
+checked = "documentation"
+sources = ["https://docs.racket-lang.org/raco/Bytecode_Files.html"]
+
+[[folder]]
+path = "compiled"
+is = "build"
+beside = []
+inside = ["*.zo", "*.dep"]
+again = "raco make compiles it again"

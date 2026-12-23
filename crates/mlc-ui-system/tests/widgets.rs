@@ -269,6 +269,23 @@ fn overlay_clears_the_status_bar(cx: &mut TestAppContext) {
     assert_eq!(cx.debug_bounds("sz-apply-ui"), Some(card));
 }
 
+#[gpui::test]
+fn overlay_card_fits_a_narrow_window(cx: &mut TestAppContext) {
+    let (root, _store, _src, cx) = setup(cx);
+    let overlay = root.read_with(cx, |r, _| r.overlay.clone());
+    assert!(overlay.read_with(cx, |o, _| o.candidate().is_some()), "the seed stages a candidate build");
+    // A window narrower than the card (380 px + margins): the card shrinks to fit instead of
+    // running off the left edge, and its buttons stay on screen.
+    for width in [320., 400., 1200.] {
+        cx.simulate_resize(gpui::size(px(width), px(600.)));
+        cx.run_until_parked();
+        let card = cx.debug_bounds("sz-apply-ui").expect("card rendered");
+        assert!(card.left() >= px(0.) && card.right() <= px(width), "{width}: {card:?} is not inside the window");
+        let apply = cx.debug_bounds("sz-apply-go").expect("apply rendered");
+        assert!(apply.left() >= card.left() && apply.right() <= card.right(), "{width}: {apply:?} is not inside {card:?}");
+    }
+}
+
 /// The processes widget alone in a pane that clips like a dock pane does.
 struct Pane(Entity<ProcessesWidget>);
 
@@ -319,9 +336,12 @@ fn narrow_process_list_drops_columns_and_settles(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(notifies.get(), 0);
 
-    // Wide again: the columns come back.
+    // Wide again: the columns come back. They follow the width in the very frame that has it
+    // (a container query), so the widget never has to render itself a second time to apply them:
+    // this used to assert the opposite (a notify per change of the column set), which was the
+    // one-frame-late measurement.
     cx.simulate_resize(gpui::size(px(1000.), px(700.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("sz-col-lifetime").is_some());
-    assert!(notifies.get() > 0);
+    assert_eq!(notifies.get(), 0, "the columns follow the width without a second render of the widget");
 }

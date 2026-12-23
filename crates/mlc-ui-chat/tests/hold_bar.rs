@@ -161,7 +161,7 @@ fn hold(rec: &Recorder, vcx: &mut VisualTestContext, store: &Entity<AppStore>, a
     settle(vcx, store, |s| s.is_held(agent) == held);
 }
 
-/// A held agent reads "<name> · waiting for ChatGPT's 5-hour limit · resumes at …" in the header, with the Waiting dot,
+/// A held agent reads "<name> · waiting for ChatGPT's 5-hour limit · resumes at …" ("resumes Tue …" past midnight) in the header, with the Waiting dot,
 /// its short state and a meter chip of the window it waits for; without the hold the header is quiet again.
 #[gpui::test]
 fn the_header_says_what_a_held_agent_waits_for(cx: &mut TestAppContext) {
@@ -175,7 +175,7 @@ fn the_header_says_what_a_held_agent_waits_for(cx: &mut TestAppContext) {
     // The hold bar reads the usage status (caps and meters) once, as the store did not yet.
     settle(vcx, &store, |s| s.usage.loaded);
     let status = chat.read_with(vcx, |c, cx| c.header_status(cx)).expect("a held agent has a status");
-    assert!(status.starts_with("Atlas · waiting for ChatGPT's 5-hour limit · resumes at "), "{status}");
+    assert!(status.starts_with("Atlas · waiting for ChatGPT's 5-hour limit · resumes "), "{status}");
     assert!(!status.contains("(in "), "the header has no countdown: {status}");
     assert!(drawn(vcx, HELD), "the held status is drawn");
     assert!(drawn(vcx, METER), "with the meter of the window it waits for");
@@ -197,7 +197,7 @@ fn resume_now_and_cancel_ask_mlcd_and_the_bar_goes_with_the_hold(cx: &mut TestAp
 
     hold(&rec, vcx, &store, atlas.id, Some(limit_hold(2)));
     let text = chat.read_with(vcx, |c, cx| c.hold_bar_text(cx)).expect("a bar for the held agent");
-    assert!(text.starts_with("Waiting for ChatGPT's 5-hour limit · resumes at "), "{text}");
+    assert!(text.starts_with("Waiting for ChatGPT's 5-hour limit · resumes "), "{text}");
     assert!(text.contains("(in 2 h 1 m)"), "the countdown, rounded up to the minute: {text}");
     assert!(text.ends_with(" · 2 messages queued"), "{text}");
     assert!(drawn(vcx, BAR) && drawn(vcx, RESUME) && drawn(vcx, CANCEL));
@@ -238,6 +238,7 @@ fn the_bar_is_never_drawn_with_the_busy_line(cx: &mut TestAppContext) {
         created_ms: now_ms(),
         parts: vec![Part::Text { text: "Looking".into() }],
         status: MessageStatus::Streaming,
+        place: Default::default(),
     };
     rec.mock.emit(Event::MessageCreated(streaming.clone()));
     rec.mock.emit(Event::AgentUpserted(AgentInfo { state: AgentState::Thinking, ..held.clone() }));

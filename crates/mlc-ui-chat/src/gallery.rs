@@ -16,24 +16,30 @@
 //!   Verdicts last for the session.
 //! * Thumbnails are decoded in the background, at most [`TILE_MAX_SIDE`] px per side, only for drawn tiles; the
 //!   least recently drawn go past [`THUMB_BUDGET`] bytes. The viewer decodes one full image at a time.
+//!
+//! What depends on the size of the pane (the columns of the grid, how the image fits, what gives way in a low pane) is
+//! decided while the frame that has this size is laid out (`GalleryWidget::page`), never from the frame before.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, RenderImage, SharedString, Subscription,
-    UniformListScrollHandle, Window, div, prelude::*,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, RenderImage,
+    SharedString, Size, Subscription, UniformListScrollHandle, Window, div, prelude::*,
 };
 use mlc_protocol::attachment::{Attachment, AttachmentId};
 use mlc_protocol::*;
+use mlc_ui_kit::layout::responsive;
 use mlc_ui_kit::{Backdrop, InputEvent, TextInput, icons};
 use mlc_ui_state::{AppStore, MediaItem, StoreEvent, Verdict};
 use mlc_ui_theme::ActiveTheme;
 use mlc_ui_workspace::{KindTraits, Widget};
 use serde_json::{Value, json};
 
+#[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
+mod scroll_tests;
 mod tiles;
 mod viewer;
 
@@ -57,6 +63,8 @@ pub const REJECT_SEND_SELECTOR: &str = "gallery-reject-send";
 pub const SEND_APPROVALS_SELECTOR: &str = "gallery-send-approvals";
 pub const OPEN_ROOM_SELECTOR: &str = "gallery-open-room";
 pub const NEXT_SELECTOR: &str = "gallery-next";
+/// The prompt or message under the viewer's image, which scrolls when it is long.
+pub const CAPTION_SELECTOR: &str = "gallery-caption-text";
 
 /// A thumbnail keeps at most this many pixels per side.
 pub const TILE_MAX_SIDE: u32 = 384;
@@ -203,9 +211,8 @@ pub struct GalleryWidget {
     /// Images that were new when the owner looked: they keep a dot until opened.
     pub(crate) fresh: HashSet<AttachmentId>,
     pub(crate) focus: FocusHandle,
-    /// Width of the grid and size of the viewer's stage, from the last frame.
-    pub(crate) grid_width: Rc<Cell<f32>>,
-    pub(crate) stage: Rc<Cell<(f32, f32)>>,
+    /// Columns of the grid in the pane of the last frame: the keys go by them.
+    pub(crate) columns: usize,
     pub(crate) list: UniformListScrollHandle,
     synced: Option<(u64, u64)>,
     _subscriptions: Vec<Subscription>,
@@ -250,8 +257,7 @@ impl GalleryWidget {
             error: None,
             fresh: HashSet::new(),
             focus: cx.focus_handle(),
-            grid_width: Rc::new(Cell::new(0.)),
-            stage: Rc::new(Cell::new((0., 0.))),
+            columns: 1,
             list: UniformListScrollHandle::new(),
             synced: None,
             _subscriptions: subs,
@@ -567,8 +573,8 @@ impl GalleryWidget {
             match key {
                 "left" => self.move_cursor(-1, cx),
                 "right" => self.move_cursor(1, cx),
-                "up" => self.move_cursor(-(self.columns() as isize), cx),
-                "down" => self.move_cursor(self.columns() as isize, cx),
+                "up" => self.move_cursor(-(self.columns as isize), cx),
+                "down" => self.move_cursor(self.columns as isize, cx),
                 "enter" | "space" => match self.cursor.clone() {
                     Some(id) => {
                         self.show(id, cx);
@@ -613,9 +619,17 @@ impl GalleryWidget {
             Some(p) => p.saturating_add_signed(delta).min(self.visible.len() - 1),
         };
         self.cursor = Some(self.visible[next].clone());
-        self.list.scroll_to_item(next / self.columns(), gpui::ScrollStrategy::Nearest);
+        self.list.scroll_to_item(next / self.columns, gpui::ScrollStrategy::Nearest);
         cx.notify();
         true
+    }
+
+    // ───────────────────────────── drawing ─────────────────────────────
+
+    /// The grid or the viewer in a pane of `size`, the size it has in the frame being drawn.
+    fn page(&mut self, size: Size<Pixels>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        self.columns = columns_for(f32::from(size.width));
+        if self.viewer.is_some() { self.render_viewer(size, cx) } else { self.render_grid(size, window, cx) }
     }
 }
 
@@ -643,9 +657,10 @@ impl Render for GalleryWidget {
         if self.focus.contains_focused(window, cx) && self.new_count(cx) > 0 {
             cx.defer_in(window, |this, _, cx| this.mark_seen(cx));
         }
-        let body = if self.viewer.is_some() { self.render_viewer(window, cx) } else { self.render_grid(cx) };
+        let view = cx.entity();
         let t = cx.theme();
         div()
+            .debug_selector(|| "gallery-root".into())
             .id("gallery")
             .key_context("Gallery")
             .track_focus(&self.focus)
@@ -662,7 +677,7 @@ impl Render for GalleryWidget {
             .font_family(t.fonts.ui.clone())
             .text_color(t.colors.text)
             .text_size(t.metrics.text_base)
-            .child(body)
+            .child(responsive(move |size, window, cx| view.update(cx, |this, cx| this.page(size, window, cx))))
     }
 }
 

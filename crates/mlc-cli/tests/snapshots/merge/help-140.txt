@@ -1,0 +1,40 @@
+ Merging agent/ann-1a2b into main                                                                                            0 of 4 settled
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Keys
+   c              take the current change: the lines of the branch you merge into
+   i              take the incoming change: the lines of the branch you bring in
+   b              take both: the current lines, then the incoming ones
+   e              write the lines yourself: opens the file in $EDITOR with git's conflict markers
+   n p            next and previous conflict, also with the right and left arrow keys
+   u              undo the choice shown, or else the last one you made
+   f              take the whole file from one side, with nothing of the other
+   a              leave this file to the agent
+   q              save and quit: your choices are kept, and nothing is merged yet
+   up down space  scroll, when a conflict is longer than the screen
+
+ Everything between the conflicts is combined already. main does not change before you have seen the result and said yes.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ any key back

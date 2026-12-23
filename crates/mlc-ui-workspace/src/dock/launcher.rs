@@ -596,7 +596,7 @@ impl Dock {
                         count,
                         cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.filter_map(|i| this.launcher_row(i, cx)).collect::<Vec<_>>()),
                     )
-                    .track_scroll(&m.scroll)
+                    .guard_scroll(&m.scroll)
                     .w_full()
                     .h(height),
                 );
@@ -604,7 +604,7 @@ impl Dock {
                 .absolute()
                 .top(px(46.))
                 .left(px(10.))
-                .child(mlc_ui_theme::frost(7, None))
+                .child(mlc_ui_theme::backdrop(7, None))
                 .child(deferred(anchored().snap_to_window_with_margin(px(10.)).child(choices)).priority(8))
                 .into_any_element();
         }
@@ -709,7 +709,7 @@ impl Dock {
                 count,
                 cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.filter_map(|i| this.launcher_row(i, cx)).collect::<Vec<_>>()),
             )
-            .track_scroll(&m.scroll)
+            .guard_scroll(&m.scroll)
             .w_full()
             .h_full()
             .into_any_element()
@@ -778,7 +778,7 @@ impl Dock {
             .when(show_hints, |d| d.child(hints));
         div()
             .absolute()
-            .child(mlc_ui_theme::frost(7, None))
+            .child(mlc_ui_theme::backdrop(7, None))
             .child(
                 deferred(
                     anchored()

@@ -2,9 +2,12 @@
 //! APFS clonefile.
 
 use crate::error::{IoCtx, Result, VcsError};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Write `data` to `path` atomically (tmp file + rename).
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -87,23 +90,84 @@ pub(crate) struct WalkedFile {
 
 /// Walk `root`, honoring `.gitignore`/`.ignore`/`.git/info/exclude`, including hidden
 /// files, skipping `.git` (and `skip_dirs` at the top level). Returns files and symlinks.
+/// A folder that cannot be read is left out: for an agent's working copy use [`walk_all`].
 pub(crate) fn walk(root: &Path) -> Result<Vec<WalkedFile>> {
+    walk_with(root, |_, _| Ok(()))
+}
+
+/// [`walk`] that fails on a folder it cannot read (permissions, too many open files): what is missing from the
+/// answer is really gone, so the caller may record it as deleted. Something that vanished during the walk is gone.
+pub(crate) fn walk_all(root: &Path) -> Result<Vec<WalkedFile>> {
+    walk_with(root, |path, source| Err(VcsError::Io { path, source }))
+}
+
+/// What a working copy records: everything but what its ignore files name.
+fn rules(root: &Path) -> ignore::WalkBuilder {
     let mut b = ignore::WalkBuilder::new(root);
-    b.hidden(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .ignore(true)
-        .parents(false)
-        .require_git(false)
-        .follow_links(false)
-        .filter_entry(|e| e.file_name() != ".git");
+    b.hidden(false).git_ignore(true).git_global(false).git_exclude(true).ignore(true).parents(false).require_git(false).follow_links(false);
+    b
+}
+
+/// Is the file `rel` below `root` there, and left out by the ignore files ([`walk`] does not list it)? A commit then
+/// does not record it, unless the branch has it already.
+pub fn is_ignored(root: &Path, rel: &str) -> bool {
+    let file = root.join(rel);
+    if !file.is_file() {
+        return false;
+    }
+    let mut b = rules(root);
+    let to = file.clone();
+    // Only the folders that lead to it are read.
+    b.filter_entry(move |e| e.file_name() != ".git" && to.starts_with(e.path()));
+    !b.build().flatten().any(|e| e.path() == file)
+}
+
+/// For each of `folders` (paths below `root`, none inside another): a file in it that a commit records because no ignore
+/// file names it. `None`: it holds nothing of the project. What cannot be read counts as such a file.
+pub fn recorded_in(root: &Path, folders: &[&str]) -> Vec<Option<String>> {
+    let tops: HashMap<PathBuf, usize> = folders.iter().enumerate().map(|(i, f)| (root.join(f), i)).collect();
+    let ways: HashSet<PathBuf> = tops.keys().flat_map(|t| t.ancestors().skip(1)).filter(|a| a.starts_with(root)).map(Path::to_path_buf).collect();
+    let tops = Arc::new(tops);
+    let top = |tops: &HashMap<PathBuf, usize>, p: &Path| p.ancestors().find_map(|a| tops.get(a).copied());
+    // One file is enough: the rest of its folder is not read.
+    let known: Arc<Vec<AtomicBool>> = Arc::new(folders.iter().map(|_| AtomicBool::new(false)).collect());
+    let mut b = rules(root);
+    let (t, k) = (tops.clone(), known.clone());
+    b.filter_entry(move |e| {
+        let wanted = || top(&t, e.path()).is_some_and(|i| !k[i].load(Ordering::Relaxed));
+        e.file_name() != ".git" && (ways.contains(e.path()) || wanted())
+    });
+    let mut out = vec![None; folders.len()];
+    for ent in b.build() {
+        let path = match &ent {
+            Ok(e) if e.file_type().is_some_and(|t| !t.is_dir()) => e.path(),
+            Ok(_) => continue,
+            Err(e) if e.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => continue,
+            Err(e) => path_of(e).unwrap_or(root),
+        };
+        if let Some(i) = top(&tops, path)
+            && !known[i].swap(true, Ordering::Relaxed)
+        {
+            out[i] = Some(path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+fn walk_with(root: &Path, unreadable: impl Fn(PathBuf, std::io::Error) -> Result<()>) -> Result<Vec<WalkedFile>> {
+    let mut b = rules(root);
+    b.filter_entry(|e| e.file_name() != ".git");
     let mut out = Vec::new();
     for ent in b.build() {
         let ent = match ent {
             Ok(e) => e,
             Err(err) => {
                 tracing::debug!("walk error: {err}");
+                let path = path_of(&err).unwrap_or(root).to_path_buf();
+                match err.into_io_error() {
+                    Some(e) if e.kind() != std::io::ErrorKind::NotFound => unreadable(path, e)?,
+                    _ => {}
+                }
                 continue;
             }
         };
@@ -120,6 +184,15 @@ pub(crate) fn walk(root: &Path) -> Result<Vec<WalkedFile>> {
         out.push(WalkedFile { rel: rel.replace('\\', "/"), abs, is_symlink: ft.is_symlink() });
     }
     Ok(out)
+}
+
+/// The path a walk error is about.
+fn path_of(e: &ignore::Error) -> Option<&Path> {
+    match e {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => path_of(err),
+        _ => None,
+    }
 }
 
 /// Read a file (or a symlink's target) as blob content.
@@ -255,6 +328,26 @@ pub(crate) fn clone_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Does the file carry extended attributes of its own? macOS itself marks files with where they came from
+/// (`com.apple.provenance`), which means nothing here.
+pub(crate) fn has_own_xattrs(p: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return true };
+        let mut names = [0u8; 256];
+        // SAFETY: valid C string; the kernel writes at most `names.len()` bytes.
+        let n = unsafe { libc::listxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len(), libc::XATTR_NOFOLLOW) };
+        // More names than fit are an error too: that file has its own.
+        usize::try_from(n).map_or(true, |n| names[..n].split(|b| *b == 0).any(|x| !x.is_empty() && x != b"com.apple.provenance"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
 /// Set a file's access and modification times to now (not following symlinks).
 pub(crate) fn touch_now(p: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -277,5 +370,47 @@ mod tests {
         assert_eq!(normalize_rel_path("a//b/./c").unwrap(), "a/b/c");
         assert!(normalize_rel_path("/etc/passwd").is_err());
         assert!(normalize_rel_path("").is_err());
+    }
+
+    #[test]
+    fn a_folder_is_recorded_from_unless_all_of_it_is_ignored() {
+        let t = tempfile::tempdir().unwrap();
+        for (p, text) in [(".gitignore", "target/\nnode_modules/*\n!node_modules/ours\n"), ("target/debug/a", "a"), ("node_modules/x/i.js", "i"), ("web/node_modules/ours", "o"), ("web/node_modules/x/i.js", "i"), ("dist/a.js", "a")] {
+            std::fs::create_dir_all(t.path().join(p).parent().unwrap()).unwrap();
+            std::fs::write(t.path().join(p), text).unwrap();
+        }
+        std::fs::write(t.path().join("web/.gitignore"), "node_modules/*\n!node_modules/ours\n").unwrap();
+        let recorded: Vec<&str> = ["target", "node_modules", "web/node_modules", "dist", "none"].into_iter().filter(|p| recorded_in(t.path(), &[p]) != [None]).collect();
+        assert_eq!(recorded, ["web/node_modules", "dist"]);
+    }
+
+    #[test]
+    fn ignored_files_are_the_ones_the_walk_leaves_out() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        for (p, text) in [(".gitignore", "out/\n*.log\n!keep.log\n"), ("out/a.txt", "a"), ("b.log", "b"), ("keep.log", "k"), ("src/.gitignore", "/gen.rs\n"), ("src/gen.rs", "g"), ("src/lib.rs", "l"), ("gen.rs", "r")] {
+            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            std::fs::write(root.join(p), text).unwrap();
+        }
+        let ignored: Vec<&str> = ["out/a.txt", "b.log", "keep.log", "src/gen.rs", "src/lib.rs", "gen.rs", ".gitignore", "missing.log"].into_iter().filter(|p| is_ignored(root, p)).collect();
+        assert_eq!(ignored, ["out/a.txt", "b.log", "src/gen.rs"]);
+        let walked: std::collections::BTreeSet<String> = walk(root).unwrap().into_iter().map(|f| f.rel).collect();
+        assert!(ignored.iter().all(|p| !walked.contains(*p)) && walked.len() == 5, "{walked:?}");
+    }
+
+    /// A folder holds nothing of the project when an ignore file names it, or when one in it names everything.
+    #[test]
+    fn a_folder_with_something_a_commit_records_says_what() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let files = [".gitignore", "target/debug/app", "web/.gitignore", "web/build/app.js", "env/.gitignore", "env/bin/python", "jvm/build/src/App.java", "jvm/build/x.log", "kept/out/a", "kept/out/b"];
+        for p in files {
+            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            std::fs::write(root.join(p), if p == "env/.gitignore" { "*\n" } else { "" }).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\nkept/out/*\n!kept/out/b\n").unwrap();
+        std::fs::write(root.join("web/.gitignore"), "/build\n").unwrap();
+        let found = recorded_in(root, &["target", "web/build", "env", "jvm/build", "kept/out", "not/there"]);
+        assert_eq!(found, [None, None, None, Some("jvm/build/src/App.java".into()), Some("kept/out/b".into()), None]);
     }
 }

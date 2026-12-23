@@ -7,7 +7,8 @@
 //! What a model offers comes from its data (`ModelInfo::caps`, docs/specs/providers.md
 //! §4, §5, §12): the effort rows are `ReasoningCaps::choices()`, the Thinking
 //! switch exists where a model can be switched off and has no levels, the Fast
-//! switch where `caps.fast` is set. Nothing here lists levels per provider.
+//! switch where `caps.fast` is set. Nothing here lists levels per provider. Where an agent can go to Pragma, the rows are
+//! the stops of the composer's slider (`composer/effort.rs`), and choosing one is the same act.
 //!
 //! What a model can do (docs/specs/capabilities.md §1, §7): each row shows compact capability badges from
 //! `AppStore::resolve_local` (cached, and only for the rows in view): what the model does itself in full colour, what
@@ -18,10 +19,11 @@
 use super::*;
 use gpui::{AnyView, ClickEvent, Hsla, MouseButton, ScrollStrategy, UniformListScrollHandle, relative, uniform_list};
 use mlc_protocol::capability::{Capability, ResolvedCapabilities};
+use mlc_protocol::pragma::{PRAGMA, is_pragma};
 use mlc_protocol::providers as providers_catalog;
 use mlc_protocol::reasoning::{ReasoningCaps, effort_label};
 use mlc_protocol::{ModelInfo, ModelPrice, PermissionMode, ProviderState};
-use mlc_ui_kit::{CapBadge, Chip, Switch, cap_glyph};
+use mlc_ui_kit::{CapBadge, Chip, Switch, UniformListScrollExt, cap_glyph};
 use mlc_ui_state::{CapChip, CapFilter, CapState, ManageAction, ModelAccount, StoreState, capability_words, is_unsupported, matches_capability_word, picker_chips, summary};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -418,6 +420,9 @@ fn carried_effort(m: &ModelInfo, current: Option<&str>) -> Option<String> {
 /// The effort shown on the trigger; empty when the agent runs the model's default.
 fn effort_text(m: Option<&ModelInfo>, effort: Option<&str>) -> String {
     let Some(e) = effort else { return String::new() };
+    if is_pragma(effort) {
+        return effort_label(PRAGMA).to_owned();
+    }
     let value = match m {
         Some(m) => {
             let caps = reasoning_of(m);
@@ -671,6 +676,10 @@ pub(super) fn account<'a>(accounts: &'a [ModelAccount], provider: &ProviderId, p
 
 fn mark(p: &ProviderId, size: f32, cx: &App) -> AnyElement { mlc_ui_kit::provider_mark::provider_mark(&p.mark_key(), &p.display_name(), px(size), cx) }
 
+/// The width of [`account_icon`], and with the badge of an account.
+const MARK: f32 = 22.;
+const ACCOUNT_MARK: f32 = 28.;
+
 /// The provider's mark; with several accounts of it (mock only) a badge names the selected one.
 pub(super) fn account_icon(provider: &ProviderId, selected: Option<&ModelAccount>, accounts: &[ModelAccount], mock: bool, cx: &App) -> Div {
     let c = &cx.theme().colors;
@@ -678,7 +687,7 @@ pub(super) fn account_icon(provider: &ProviderId, selected: Option<&ModelAccount
     row()
         .relative()
         .flex_none()
-        .size(px(if multi { 28. } else { 22. }))
+        .size(px(if multi { ACCOUNT_MARK } else { MARK }))
         .justify_center()
         .child(row().flex_none().when(multi, |i| i.mr(px(5.)).mb(px(4.))).child(provider_icon(provider, 20., cx)))
         .when_some(selected.filter(|_| multi), |r, acc| {
@@ -807,6 +816,7 @@ impl ChatWidget {
         }
         let Some(a) = self.delivery_agent(cx).cloned() else { return };
         self.compose.popover.close();
+        self.compose.effort.close();
         self.assist.dismissed = true;
         let s = self.store.read(cx);
         let list = accounts(s);
@@ -893,7 +903,6 @@ impl ChatWidget {
         };
         let acc = account(&list, &m.provider, preferred).map(|a| a.id);
         let same = m.provider == agent.spec.provider && m.id == agent.spec.model;
-        let effort = if same { agent.spec.reasoning_effort.clone() } else { carried_effort(&m, agent.spec.reasoning_effort.as_deref()) };
         if same {
             // Only the account changes (a local preference).
             self.store.update(cx, |s, cx| s.assign_account(agent.id, acc, cx));
@@ -906,6 +915,10 @@ impl ChatWidget {
             cx.notify();
             return;
         }
+        // Pragma is the agent's level, not the model's: it is not part of the change. mlcd keeps it, or turns it off for a
+        // model that cannot run a swarm and says so in the room.
+        let current = self.effort_of(&agent);
+        let effort = (!is_pragma(current)).then(|| carried_effort(&m, current));
         self.configure(agent.id, m.provider, m.id, effort, Some(acc), cx);
     }
 
@@ -917,7 +930,7 @@ impl ChatWidget {
         id: AgentId,
         provider: ProviderId,
         model: String,
-        effort: Option<String>,
+        effort: Option<Option<String>>,
         account: Option<Option<usize>>,
         cx: &mut Context<Self>,
     ) {
@@ -1019,8 +1032,10 @@ impl ChatWidget {
         cx.notify()
     }
 
-    /// The trigger in the card: provider mark, model, effort and account.
-    pub(super) fn model_trigger(&self, a: &AgentInfo, show_tips: bool, cx: &Context<Self>) -> Stateful<Div> {
+    /// The trigger in the card: provider mark, model, effort (`with_effort`: nothing beside it says it) and account; the
+    /// least width that shows them, with the start of the model's name (narrower, its end is cut off: it never covers what
+    /// is beside it); and what the rest of the name wants, up to a middling one.
+    pub(super) fn model_trigger(&self, a: &AgentInfo, with_effort: bool, show_tips: bool, w: &Window, cx: &Context<Self>) -> (Stateful<Div>, Pixels, Pixels) {
         let t = cx.theme();
         let c = &t.colors;
         let s = self.store.read(cx);
@@ -1030,7 +1045,7 @@ impl ChatWidget {
         let info = s.models.iter().find(|m| m.provider == a.spec.provider && m.id == a.spec.model);
         let name = info.map(|m| m.display_name.as_str()).unwrap_or(&a.spec.model);
         let account = account(&list, &a.spec.provider, s.prefs.agent_accounts.get(&a.id).copied());
-        let effort = effort_text(info, a.spec.reasoning_effort.as_deref());
+        let effort = effort_text(info, self.effort_of(a));
         let fast = fast_on(&a.spec.tuning, info);
         let mut detail = name.to_owned();
         if !effort.is_empty() {
@@ -1043,13 +1058,30 @@ impl ChatWidget {
             detail.push_str(&format!(" · {}", account.label));
         }
         let open = self.compose.picker.is_some();
-        control("model-picker", format!("Choose model and reasoning · {detail}"), cx)
+        let effort = (with_effort && !effort.is_empty()).then(|| if compact && effort == "Extra high" { "XHigh".to_owned() } else { effort });
+        let icon_of_account = account_icon(&a.spec.provider, account, &list, mock, cx);
+        let account = account.filter(|_| !compact);
+        let (side, gap) = (px(if compact { 3. } else { 7. }), px(5.));
+        let text_size = if compact { t.metrics.text_sm } else { t.metrics.text_base };
+        // The name and the account give way first, then the effort; the first letters of the name stay.
+        let letters = (text_size * 2.).min(text_width(name, text_size, FontWeight::SEMIBOLD, w));
+        let least = [
+            Some(px(2.) + side * 2. + px(if multi_account(&a.spec.provider, &list, mock) { ACCOUNT_MARK } else { MARK })),
+            Some(gap + letters),
+            effort.as_ref().map(|effort| gap + text_width(effort, text_size, FontWeight::MEDIUM, w)),
+            fast.then(|| gap + px(14.)),
+            // The rule before the account, and the first letter of its name.
+            account.map(|_| gap + px(7.) + gap + t.metrics.text_sm),
+        ];
+        let least = least.into_iter().flatten().fold(px(0.), |sum, part| sum + part);
+        let more = (text_width(name, text_size, FontWeight::SEMIBOLD, w) - text_size * 2.).clamp(px(0.), px(110.));
+        let button = control("model-picker", format!("Choose model and reasoning · {detail}"), cx)
             .min_w_0()
             .flex_shrink_1()
             .h(px(34.))
-            .px(px(if compact { 3. } else { 7. }))
-            .gap(px(5.))
-            .text_size(if compact { t.metrics.text_sm } else { t.metrics.text_base })
+            .px(side)
+            .gap(gap)
+            .text_size(text_size)
             .when(show_tips, |d| {
                 // The agent's branch is shown here and in the tab strip's room info.
                 let tip = if a.branch.is_empty() { detail } else { format!("{} on branch {} · {detail}", a.spec.name, a.branch) };
@@ -1057,16 +1089,24 @@ impl ChatWidget {
             })
             .aria_expanded(open)
             .when(open, |d| d.bg(c.selected))
-            .child(account_icon(&a.spec.provider, account, &list, mock, cx))
-            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child(name.to_owned()))
-            .when(!effort.is_empty(), |d| {
-                let shown = if compact && effort == "Extra high" { "XHigh".to_owned() } else { effort.clone() };
-                d.child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(c.text_muted).child(shown))
+            .child(icon_of_account.debug_selector(|| "model-icon".into()))
+            .child(
+                div()
+                    .debug_selector(|| "model-name".into())
+                    .flex_shrink(budget::GIVES_WAY)
+                    .min_w(letters)
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text)
+                    .child(name.to_owned()),
+            )
+            .when_some(effort, |d, effort| {
+                d.child(div().debug_selector(|| "model-effort".into()).min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(c.text_muted).child(effort))
             })
             .when(fast, |d| d.child(icon(ic::BOLT).text_color(c.warning).text_size(px(14.))))
-            .when_some(account.filter(|_| !compact), |d, account| {
+            .when_some(account, |d, account| {
                 d.child(div().flex_none().w(px(1.)).h(px(13.)).mx(px(3.)).bg(c.border_strong))
-                    .child(div().min_w_0().max_w(px(96.)).truncate().text_size(t.metrics.text_sm).text_color(c.text_muted).child(account.label.clone()))
+                    .child(div().debug_selector(|| "model-account".into()).flex_shrink(budget::GIVES_WAY).min_w_0().max_w(px(96.)).truncate().text_size(t.metrics.text_sm).text_color(c.text_muted).child(account.label.clone()))
             })
             .on_click(cx.listener(|this, ev: &ClickEvent, w, cx| {
                 let pointer = match ev {
@@ -1074,7 +1114,8 @@ impl ChatWidget {
                     _ => Some(ev.position()),
                 };
                 this.toggle_picker(pointer, w, cx)
-            }))
+            }));
+        (button, least, more)
     }
 
     pub(super) fn picker_view(&self, a: &AgentInfo, w: &Window, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1121,7 +1162,7 @@ impl ChatWidget {
                 .tooltip(Tooltip::text("Favorites · click again for all models"))
                 .on_click(choose_group(Group::Favorites)),
         );
-        let mut rail_accounts = column().id("picker-accounts").flex_1().min_h_0().overflow_y_scroll().gap(px(3.));
+        let mut rail_accounts = column().flex_1().min_h_0().scroll_y("picker-accounts").gap(px(3.));
         for acc in &list {
             let g = Group::Account(acc.id);
             let selected = current.is_some_and(|selected| selected.id == acc.id);
@@ -1188,7 +1229,7 @@ impl ChatWidget {
             })
         } else {
             let list = uniform_list("model-rows", listing.entries.len(), cx.processor(move |this, range, w, cx| this.model_rows(range, narrow, w, cx)))
-                .track_scroll(&p.scroll.0)
+                .guard_scroll(&p.scroll.0)
                 .h_full();
             column().flex_1().min_h_0().pt(px(4.)).child(list)
         };
@@ -1251,6 +1292,7 @@ impl ChatWidget {
         );
         let panel = column()
             .id("model-panel")
+            .debug_selector(|| "model-panel".into())
             .tab_group()
             .role(Role::Dialog)
             .aria_label("Models and reasoning")
@@ -1266,13 +1308,8 @@ impl ChatWidget {
             .text_color(c.text)
             .text_size(t.metrics.text_sm)
             .capture_key_down(cx.listener(Self::picker_keys))
-            .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, w, cx| {
-                // The trigger toggles the picker itself.
-                if ev.button == MouseButton::Left && this.compose.anchor.get().is_some_and(|b| b.contains(&ev.position)) {
-                    return;
-                }
-                this.close_picker(w, cx)
-            }))
+            // Also on the trigger: it is behind the picker's dim, like the rest of the window.
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, w, cx| this.close_picker(w, cx)))
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(div().flex().flex_1().min_h_0().child(rail).child(center).child(self.reasoning(a, p, current, narrow, cx)))
             .child(footer);
@@ -1532,6 +1569,38 @@ impl ChatWidget {
         out
     }
 
+    /// The effort rows: the stops of the slider, with Pragma apart from the model's own levels.
+    fn effort_rows(&self, id: AgentId, options: Vec<effort::EffortOption>, can: bool, narrow: bool, cx: &Context<Self>) -> Vec<AnyElement> {
+        let c = &cx.theme().colors;
+        let metrics = &cx.theme().metrics;
+        let mut rows = Vec::with_capacity(options.len() + 1);
+        for (i, o) in options.into_iter().enumerate() {
+            let (name, fire) = (o.label, o.is_pragma());
+            if fire {
+                rows.push(div().flex_none().h(px(1.)).mx(px(2.)).my(px(5.)).bg(c.border).into_any_element());
+            }
+            let refused = if can { o.blocked } else { Some("Changing the reasoning effort isn't available yet") };
+            rows.push(
+                control(("effort", i), if o.selected { format!("{name} · Selected") } else { name.to_owned() }, cx)
+                    .text_color(c.text)
+                    .h(metrics.control_height() - px(1.))
+                    .aria_selected(o.selected)
+                    .aria_disabled(refused.is_some())
+                    .when(fire, |v| v.child(effort::flame().text_size(px(15.)).text_color(c.warning)))
+                    .child(name)
+                    .child(space())
+                    .when(o.default && !o.selected && !narrow, |v| v.child(div().text_color(c.text_faint).text_size(metrics.text_xs).child("Default")))
+                    .when(o.selected, |v| v.bg(c.hover).font_weight(FontWeight::MEDIUM).child(icon(ic::CHECK).text_size(px(15.)).text_color(c.accent)))
+                    .when_some(refused, |v, why| v.opacity(0.6).tooltip(Tooltip::text(why)))
+                    .when(refused.is_none() && !o.selected, |v| {
+                        v.on_click(cx.listener(move |this, _, w, cx| this.choose_effort(id, o.stored.clone(), w, cx)))
+                    })
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
     fn reasoning(&self, a: &AgentInfo, p: &Picker, current: Option<&ModelAccount>, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let c = &cx.theme().colors;
         let s = self.store.read(cx);
@@ -1553,7 +1622,7 @@ impl ChatWidget {
                 let context = fmt_context(m.context_window);
                 r.child(div().truncate().text_size(metrics.text_xs).text_color(c.text_faint).child(if narrow { context } else { format!("{context} context") }))
             });
-        let mut body = column().id("reasoning").flex_1().min_h_0().overflow_y_scroll().py(px(4.));
+        let mut body = column().flex_1().min_h_0().scroll_y("reasoning").py(px(4.));
         if p.permissions {
             for (i, mode) in [PermissionMode::ReadOnly, PermissionMode::WorkspaceWrite, PermissionMode::FullAuto].into_iter().enumerate() {
                 let label = crate::model::mode_label(mode);
@@ -1591,16 +1660,19 @@ impl ChatWidget {
         } else {
             let faint = |text: &'static str| div().p(px(8.)).text_color(c.text_muted).child(text);
             let note = |text: String| div().px(px(8.)).pb(px(6.)).text_size(metrics.text_xs).text_color(c.text_faint).child(text);
+            // With Pragma among them the choices are rows for every model, so that there is always a way back from it.
+            let options = self.effort_options(a, cx);
+            let pragma = options.iter().any(|o| o.is_pragma());
             match model {
+                None if pragma => {}
                 None => body = body.child(faint("No options for this model.")),
                 Some(m) => {
                     let id = a.id;
-                    let (provider, model_id) = (a.spec.provider.clone(), a.spec.model.clone());
-                    match effort_section(&reasoning_of(m), a.spec.reasoning_effort.as_deref()) {
+                    match effort_section(&reasoning_of(m), self.effort_of(a)) {
                         EffortSection::None => body = body.child(faint("This model doesn't reason.")),
                         EffortSection::Always => body = body.child(faint("Always thinking.")),
                         // A switch-only model: Off and On are one row.
-                        EffortSection::Thinking { on, stored } => {
+                        EffortSection::Thinking { on, stored } if !pragma => {
                             body = body.child(
                                 control("thinking", if on { "Thinking · On" } else { "Thinking · Off" }, cx)
                                     .role(Role::Switch)
@@ -1614,59 +1686,46 @@ impl ChatWidget {
                                     .child(space())
                                     .child(Switch::new("thinking-switch", on))
                                     .when(!can, |v| v.opacity(0.6).tooltip(Tooltip::text("Changing the reasoning effort isn't available yet")))
-                                    .when(can, |v| {
-                                        v.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.configure(id, provider.clone(), model_id.clone(), stored.clone(), None, cx)
-                                        }))
-                                    }),
+                                    .when(can, |v| v.on_click(cx.listener(move |this, _, w, cx| this.choose_effort(id, stored.clone(), w, cx)))),
                             );
                         }
-                        EffortSection::Levels(rows) => {
-                            for (i, r) in rows.into_iter().enumerate() {
-                                let (provider, model_id, name) = (provider.clone(), model_id.clone(), r.label);
-                                body = body.child(
-                                    control(("effort", i), if r.selected { format!("{name} · Selected") } else { name.to_owned() }, cx)
-                                        .text_color(c.text)
-                                        .h(metrics.control_height() - px(1.))
-                                        .aria_selected(r.selected)
-                                        .aria_disabled(!can)
-                                        .child(name)
-                                        .child(space())
-                                        .when(r.default && !r.selected && !narrow, |v| v.child(div().text_color(c.text_faint).text_size(metrics.text_xs).child("Default")))
-                                        .when(r.selected, |v| v.bg(c.hover).font_weight(FontWeight::MEDIUM).child(icon(ic::CHECK).text_size(px(15.)).text_color(c.accent)))
-                                        .when(!can, |v| v.opacity(0.6).tooltip(Tooltip::text("Changing the reasoning effort isn't available yet")))
-                                        .when(can && !r.selected, |v| {
-                                            v.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.configure(id, provider.clone(), model_id.clone(), r.stored.clone(), None, cx)
-                                            }))
-                                        }),
-                                );
-                            }
+                        EffortSection::Levels(rows) if !pragma => {
+                            let rows = rows
+                                .into_iter()
+                                .map(|r| effort::EffortOption { label: r.label, selected: r.selected, default: r.default, stored: r.stored, blocked: None })
+                                .collect();
+                            body = body.children(self.effort_rows(id, rows, can, narrow, cx));
                         }
-                    }
-                    if let Some(fast) = &m.caps.fast {
-                        let on = fast_on(&a.spec.tuning, Some(m));
-                        let agent = a.clone();
-                        body = body
-                            .child(div().flex_none().h(px(1.)).mx(px(2.)).my(px(5.)).bg(c.border))
-                            .child(
-                                control("fast", if on { "Fast · On" } else { "Fast · Off" }, cx)
-                                    .role(Role::Switch)
-                                    .aria_toggled(on.into())
-                                    .aria_disabled(!can)
-                                    .h(metrics.control_height())
-                                    .gap(px(8.))
-                                    .text_color(c.text)
-                                    .child(icon(ic::BOLT).text_size(px(15.)).text_color(if on { c.warning } else { c.text_muted }))
-                                    .child("Fast")
-                                    .child(space())
-                                    .child(Switch::new("fast-switch", on))
-                                    .when(!can, |v| v.opacity(0.6).tooltip(Tooltip::text("Changing the speed isn't available yet")))
-                                    .when(can, |v| v.on_click(cx.listener(move |this, _, _, cx| this.set_speed(&agent, !on, cx)))),
-                            )
-                            .when_some(fast.note.clone().filter(|n| !n.trim().is_empty()), |b, n| b.child(note(n)));
+                        EffortSection::Thinking { .. } | EffortSection::Levels(_) => {}
                     }
                 }
+            }
+            if pragma {
+                body = body.children(self.effort_rows(a.id, options, can, narrow, cx));
+            }
+            if let Some(m) = model
+                && let Some(fast) = &m.caps.fast
+            {
+                let on = fast_on(&a.spec.tuning, Some(m));
+                let agent = a.clone();
+                body = body
+                    .child(div().flex_none().h(px(1.)).mx(px(2.)).my(px(5.)).bg(c.border))
+                    .child(
+                        control("fast", if on { "Fast · On" } else { "Fast · Off" }, cx)
+                            .role(Role::Switch)
+                            .aria_toggled(on.into())
+                            .aria_disabled(!can)
+                            .h(metrics.control_height())
+                            .gap(px(8.))
+                            .text_color(c.text)
+                            .child(icon(ic::BOLT).text_size(px(15.)).text_color(if on { c.warning } else { c.text_muted }))
+                            .child("Fast")
+                            .child(space())
+                            .child(Switch::new("fast-switch", on))
+                            .when(!can, |v| v.opacity(0.6).tooltip(Tooltip::text("Changing the speed isn't available yet")))
+                            .when(can, |v| v.on_click(cx.listener(move |this, _, _, cx| this.set_speed(&agent, !on, cx)))),
+                    )
+                    .when_some(fast.note.clone().filter(|n| !n.trim().is_empty()), |b, n| b.child(note(n)));
             }
         }
         let summary = row()

@@ -361,3 +361,20 @@ fn policy_is_send_sync_and_concurrent() {
     }
     assert!(p.cache_len() <= 18);
 }
+
+/// An agent of a workflow may what its orchestrator is always allowed, as long as that is allowed it; not the other way round.
+#[test]
+fn who_works_for_another_may_what_that_one_may() {
+    let p = Policy::new();
+    let boss = ctx(PermissionMode::WorkspaceWrite);
+    let worker = CommandCtx { agent: AgentId::new(), ..boss.clone() };
+    let asks = |who: &CommandCtx, command: &str| is_ask(&p.check_command(who, command));
+    p.act_for(worker.agent, boss.agent);
+    assert!(asks(&worker, "docker ps"));
+    let [approval] = p.approve(PermissionScope::Agent, boss.agent, boss.category, "docker ps").try_into().unwrap();
+    assert!(!asks(&worker, "docker ps") && p.is_for(&approval, worker.agent));
+    p.approve(PermissionScope::Agent, worker.agent, worker.category, "helm list");
+    assert!(!asks(&worker, "helm list") && asks(&boss, "helm list"));
+    assert!(p.revoke(&approval));
+    assert!(asks(&worker, "docker ps"));
+}

@@ -4,12 +4,16 @@ use crate::Store;
 use crate::categories::touch_thread_on;
 use crate::codec::{self, sql_u64};
 use crate::error::{Result, StoreError};
-use mlc_protocol::{Message, MessageId, MessageStatus, Room};
+use mlc_protocol::{Cut, Message, MessageId, MessageStatus, Place, Pos, Room, RoomPage};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::collections::{BTreeMap, HashMap};
 
-const MSG_COLS: &str = "id, category, channel, thread, author, created_ms, status_json, parts";
+const MSG_COLS: &str = "id, category, channel, thread, author, created_ms, status_json, parts, seq,
+    (SELECT cuts FROM message_cuts WHERE message_cuts.seq = messages.seq)";
 
 fn message_row(r: &Row<'_>) -> rusqlite::Result<Message> {
+    // Cuts only arrange a turn: ones that cannot be read must not hide the message.
+    let cuts = r.get::<_, Option<String>>(9)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     Ok(Message {
         id: codec::id(r, 0)?,
         category: codec::id(r, 1)?,
@@ -18,6 +22,7 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<Message> {
         created_ms: codec::millis(r, 5)?,
         status: codec::json(r, 6)?,
         parts: codec::json(r, 7)?,
+        place: Place { seq: r.get::<_, i64>(8)?.max(0) as u64, cuts },
     })
 }
 
@@ -36,7 +41,45 @@ fn get_message_on(c: &Connection, id: MessageId) -> Result<Option<Message>> {
         .optional()?)
 }
 
-fn write_message(c: &Connection, m: &Message, upsert: bool) -> Result<()> {
+/// Write the row and the cuts of its turn. Returns its `seq`, the place it stands at.
+fn write_message(c: &Connection, m: &Message, upsert: bool) -> Result<u64> {
+    let seq = write_row(c, m, upsert)?;
+    // Never cleared: a turn only moves down, so a copy without cuts does not know of them.
+    if !m.place.cuts.is_empty() {
+        write_cuts(c, seq, m.room, &m.place.cuts)?;
+    }
+    Ok(seq)
+}
+
+fn write_cuts(c: &Connection, seq: u64, room: Room, cuts: &[Cut]) -> Result<()> {
+    let reach = cuts.last().map_or(seq, |c| c.at.seq);
+    c.prepare_cached(
+        "INSERT INTO message_cuts (seq, channel, thread, reach, cuts) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(seq) DO UPDATE SET channel = excluded.channel, thread = excluded.thread, reach = excluded.reach, cuts = excluded.cuts",
+    )?
+    .execute(params![sql_u64(seq), room.channel.to_string(), room.thread.map(|t| t.to_string()), sql_u64(reach), serde_json::to_string(cuts)?])?;
+    Ok(())
+}
+
+/// The cuts of messages copied from another room (`Message::place` = their place there), moved to the same spots between
+/// the copies, which stand at `seqs`. A cut behind a message that was not copied goes behind the last copy before it.
+fn moved_cuts(msgs: &[Message], seqs: &[u64]) -> Vec<Vec<Cut>> {
+    let copies: BTreeMap<u64, u64> = msgs.iter().zip(seqs).map(|(m, seq)| (m.place.seq, *seq)).collect();
+    let mut cuts: Vec<Vec<Cut>> = msgs.iter().map(|m| m.place.cuts.clone()).collect();
+    let mut order: Vec<(Pos, usize, usize)> =
+        cuts.iter().enumerate().flat_map(|(i, v)| v.iter().enumerate().map(move |(k, c)| (c.at, i, k))).collect();
+    order.sort_unstable();
+    let mut behind: HashMap<u64, u32> = HashMap::new();
+    for (at, i, k) in order {
+        let seq = copies.range(..=at.seq).next_back().map_or(seqs[i], |(_, s)| *s).max(seqs[i]);
+        let n = behind.entry(seq).or_default();
+        *n += 1;
+        cuts[i][k].at = Pos { seq, n: *n };
+    }
+    cuts
+}
+
+fn write_row(c: &Connection, m: &Message, upsert: bool) -> Result<u64> {
     let sql = if upsert {
         "INSERT INTO messages (id, category, channel, thread, author, created_ms, status, status_json, parts)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -58,20 +101,39 @@ fn write_message(c: &Connection, m: &Message, upsert: bool) -> Result<()> {
         serde_json::to_string(&m.status)?,
         serde_json::to_string(&m.parts)?,
     ])?;
+    let inserted = c.last_insert_rowid();
     if let Some(th) = m.room.thread {
         touch_thread_on(c, th, m.created_ms)?;
     }
-    Ok(())
+    let seq: i64 = if upsert {
+        c.prepare_cached("SELECT seq FROM messages WHERE id = ?1")?.query_row([m.id.to_string()], |r| r.get(0))?
+    } else {
+        inserted
+    };
+    Ok(seq.max(0) as u64)
 }
 
 impl Store {
     /// Insert a new message. Its category, channel (and thread) must exist.
-    /// Bumps the thread's `updated_ms` when posted in a thread.
-    pub fn insert_message(&self, m: &Message) -> Result<()> { self.write(|c| write_message(c, m, false)) }
+    /// Bumps the thread's `updated_ms` when posted in a thread. Returns its `seq` ([`Place::seq`]).
+    pub fn insert_message(&self, m: &Message) -> Result<u64> { self.write(|c| write_message(c, m, false)) }
+
+    /// [`Store::insert_message`], and in the same transaction the running turns that make way for it: `moved` gets the
+    /// new message's `seq` and gives the turns that changed, which are saved and handed back.
+    pub fn insert_message_moving(&self, m: &Message, moved: impl FnOnce(u64) -> Vec<Message>) -> Result<(u64, Vec<Message>)> {
+        self.write(|c| {
+            let seq = write_message(c, m, false)?;
+            let turns = moved(seq);
+            for t in &turns {
+                write_message(c, t, true)?;
+            }
+            Ok((seq, turns))
+        })
+    }
 
     /// Insert or update a message in place (keeps its position in history).
     /// Used for streaming checkpoints and on finish.
-    pub fn upsert_message(&self, m: &Message) -> Result<()> { self.write(|c| write_message(c, m, true)) }
+    pub fn upsert_message(&self, m: &Message) -> Result<()> { self.write(|c| write_message(c, m, true).map(|_| ())) }
 
     /// Upsert many messages in one transaction (e.g. a throttled checkpoint
     /// of all streaming messages). Order of `msgs` is the insertion order.
@@ -87,12 +149,19 @@ impl Store {
     /// Insert many new messages in one transaction, in order (all or none:
     /// an id that already exists fails the whole batch). Thread `updated_ms`
     /// is bumped as for [`Store::insert_message`].
-    pub fn insert_messages(&self, msgs: &[Message]) -> Result<()> {
+    ///
+    /// For copies of another room: a message's `place` is read as its place there, and its cuts are moved to the same
+    /// spots between the copies. Returns the new places, in the order of `msgs`.
+    pub fn insert_messages(&self, msgs: &[Message]) -> Result<Vec<Place>> {
         self.write(|c| {
-            for m in msgs {
-                write_message(c, m, false)?;
+            let seqs = msgs.iter().map(|m| write_row(c, m, false)).collect::<Result<Vec<u64>>>()?;
+            let places: Vec<Place> = moved_cuts(msgs, &seqs).into_iter().zip(&seqs).map(|(cuts, seq)| Place { seq: *seq, cuts }).collect();
+            for (m, p) in msgs.iter().zip(&places) {
+                if !p.cuts.is_empty() {
+                    write_cuts(c, p.seq, m.room, &p.cuts)?;
+                }
             }
-            Ok(())
+            Ok(places)
         })
     }
 
@@ -187,6 +256,52 @@ impl Store {
             tx.commit()?;
             rows.reverse();
             Ok(rows)
+        })
+    }
+
+    /// A page of a room with the turns that reach into it: what [`RoomPage::of`] gives for the whole room in memory.
+    /// `before` = the [`RoomPage::floor`] of the page after it (exclusive), `None` = the newest page.
+    pub fn room_page(&self, room: Room, before: Option<u64>, limit: u32) -> Result<RoomPage> {
+        if limit == 0 {
+            return Ok(RoomPage::default());
+        }
+        let channel = room.channel.to_string();
+        let thread = room.thread.map(|t| t.to_string());
+        self.read(|c| {
+            let tx = c.unchecked_transaction()?; // one snapshot for the page and what reaches into it
+            let mut messages = tx
+                .prepare_cached(&format!(
+                    "SELECT {MSG_COLS} FROM messages
+                     WHERE channel = ?1 AND thread IS ?2 AND seq < ?3
+                     ORDER BY seq DESC LIMIT ?4"
+                ))?
+                .query_map(params![channel, thread, before.map_or(i64::MAX, sql_u64), limit as i64 + 1], message_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let has_more = messages.len() > limit as usize;
+            messages.truncate(limit as usize);
+            messages.reverse();
+            let Some(first) = messages.first().map(|m| m.place.seq).filter(|_| has_more) else {
+                return Ok(RoomPage { messages, reaching_in: Vec::new(), has_more });
+            };
+            // A turn whose newest segment is above the page has none in it; the others are looked at one by one.
+            let running = if before.is_none() {
+                "UNION SELECT seq FROM messages WHERE status = 'streaming' AND channel = ?1 AND thread IS ?2 AND seq < ?3"
+            } else {
+                ""
+            };
+            let mut reaching_in = tx
+                .prepare_cached(&format!(
+                    "SELECT {MSG_COLS} FROM messages WHERE seq IN (
+                         SELECT seq FROM message_cuts WHERE channel = ?1 AND thread IS ?2 AND reach >= ?3 AND seq < ?3 {running}
+                     ) ORDER BY seq"
+                ))?
+                .query_map(params![channel, thread, sql_u64(first)], message_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            reaching_in.retain(|m| {
+                m.place.cuts.iter().any(|c| c.at.seq >= first && before.is_none_or(|b| c.at.seq < b))
+                    || before.is_none() && m.status == MessageStatus::Streaming
+            });
+            Ok(RoomPage { messages, reaching_in, has_more })
         })
     }
 

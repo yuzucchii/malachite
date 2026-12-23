@@ -142,6 +142,7 @@ pub(crate) async fn delete_category(core: &Arc<Core>, id: CategoryId) -> RpcResu
     if let Err(e) = core.store.delete_setting(&crate::chordinator::marker_key(id)) {
         tracing::debug!("forget the coordinator of category {id}: {e}");
     }
+    crate::builds::forget_project(core, id);
     let dir = core.cfg.category_dir(id);
     tokio::task::spawn_blocking(move || {
         if dir.exists()
@@ -155,6 +156,11 @@ pub(crate) async fn delete_category(core: &Arc<Core>, id: CategoryId) -> RpcResu
 }
 
 pub(crate) fn create_channel(core: &Core, category: CategoryId, name: &str, kind: ChannelKind, topic: Option<String>) -> RpcResult<Channel> {
+    create_channel_as(core, ChannelId::new(), category, name, kind, topic)
+}
+
+/// [`create_channel`] under an id that was written down before.
+pub(crate) fn create_channel_as(core: &Core, id: ChannelId, category: CategoryId, name: &str, kind: ChannelKind, topic: Option<String>) -> RpcResult<Channel> {
     core.category(category)?;
     let name = name.trim().trim_start_matches('#').trim().to_string();
     if name.is_empty() {
@@ -162,7 +168,7 @@ pub(crate) fn create_channel(core: &Core, category: CategoryId, name: &str, kind
     }
     ensure_channel_name_free(core, category, &name, None)?;
     let ch = Channel {
-        id: ChannelId::new(),
+        id,
         category,
         name,
         kind,
@@ -210,23 +216,31 @@ pub(crate) async fn delete_channel(core: &Arc<Core>, id: ChannelId) -> RpcResult
             format!("#{} can't be deleted: it is where {} lives, and every project keeps its coordinator", ch.name, crate::routing::at_name(&a.spec.name)),
         ));
     }
+    let _guard = core.lifecycle.lock().await;
+    let agents = || -> RpcResult<Vec<AgentInfo>> { Ok(core.store.list_agents(Some(ch.category))?.into_iter().filter(|a| a.room.channel == id).collect()) };
+    let ids: Vec<AgentId> = agents()?.iter().map(|a| a.id).collect();
+    core.deny_pending_of(ch.category, &ids, "the channel was deleted");
     core.stop_agents_where(|a| a.room.channel == id).await;
-    let removed: Vec<AgentInfo> = core.store.list_agents(Some(ch.category))?.into_iter().filter(|a| a.room.channel == id).collect();
+    let removed = agents()?;
+    // As for a removed agent or a deleted post: what they had not committed is saved on their branches first.
+    let kept = futures::future::join_all(removed.iter().map(|a| core.discard_agent_files(a))).await;
     core.store.delete_channel(id)?;
     for a in &removed {
-        core.policy.forget_agent(a.id);
-        core.forget_fork_context(a.id);
+        core.forget_agent(a.id);
         core.publish(Event::AgentRemoved { id: a.id, category: ch.category });
-        let dir = a.workdir.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = std::fs::remove_dir_all(dir);
-        });
     }
     core.publish(Event::ChannelDeleted { id, category: ch.category });
+    for (a, k) in removed.iter().zip(kept) {
+        let Some(k) = k else { continue };
+        crate::manage::tell_project(core, ch.category, &k.notice(&a.spec.name));
+    }
     Ok(())
 }
 
-pub(crate) fn create_thread(core: &Core, forum: ChannelId, title: &str, tags: Vec<String>) -> RpcResult<ForumThread> {
+pub(crate) fn create_thread(core: &Core, forum: ChannelId, title: &str, tags: Vec<String>) -> RpcResult<ForumThread> { create_thread_as(core, ThreadId::new(), forum, title, tags) }
+
+/// [`create_thread`] under an id that was written down before.
+pub(crate) fn create_thread_as(core: &Core, id: ThreadId, forum: ChannelId, title: &str, tags: Vec<String>) -> RpcResult<ForumThread> {
     let ch = core.channel(forum)?;
     if ch.kind != ChannelKind::Forum {
         return Err(RpcError::bad_request(format!("#{} is not a forum channel", ch.name)));
@@ -236,7 +250,7 @@ pub(crate) fn create_thread(core: &Core, forum: ChannelId, title: &str, tags: Ve
         return Err(RpcError::bad_request("thread title is empty"));
     }
     let now = now_ms();
-    let th = ForumThread { id: ThreadId::new(), channel: forum, category: ch.category, title, tags, created_ms: now, updated_ms: now };
+    let th = ForumThread { id, channel: forum, category: ch.category, title, tags, created_ms: now, updated_ms: now };
     core.store.insert_thread(&th)?;
     core.publish(Event::ThreadUpserted(th.clone()));
     Ok(th)
@@ -253,14 +267,32 @@ fn expand_tilde(p: PathBuf) -> PathBuf {
 
 // ───────────────────────────── undo ─────────────────────────────
 
-/// `VcsUndo`: move `branch` back to before its last change and return the new head.
+/// The change a person names by its id or the first digits of it, among the steps `branch` took.
+fn step_of(repo: &mlc_vcs::Repo, branch: &str, change: &str) -> RpcResult<ChangesetId> {
+    let want = change.trim().to_ascii_lowercase();
+    if want.len() < 4 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(RpcError::bad_request(format!("`{}` is not the id of a change (at least its first 4 digits)", change.trim())));
+    }
+    let mut hits: Vec<ChangesetId> = repo.oplog(Some(branch), 0).map_err(vcs_err)?.into_iter().map(|e| e.new).filter(|id| id.to_hex().starts_with(&want)).collect();
+    hits.sort_unstable_by_key(|id| id.0);
+    hits.dedup();
+    match hits.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(RpcError::new(ErrorCode::NotFound, format!("{branch} never went to a change `{want}` (`mlc vcs log` lists its changes)"))),
+        _ => Err(RpcError::bad_request(format!("several changes start with `{want}`: give more digits"))),
+    }
+}
+
+/// `VcsUndo`: move `branch` back to before its last change and return the new head. With `change` (`UndoChange`): undo
+/// the step that brought the branch there with a new change, also when more came since
+/// ([`mlc_vcs::Repo::undo_change`]), and tell the agent whose work it was.
 ///
 /// If a live agent works on `branch`, its working copy must follow the new
 /// head. That is only safe while the agent is idle and its working copy is
 /// clean: a dirty copy committed later would be merged with the undone head
 /// and bring the undone change back. So the undo is refused otherwise, and the
 /// working copy is moved to the new head right after.
-pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str) -> RpcResult<ChangesetInfo> {
+pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str, change: Option<String>) -> RpcResult<ChangesetInfo> {
     let rt = core.cat_rt(category)?;
     let agent = core
         .agents
@@ -285,11 +317,19 @@ pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str) -
     }
     let b = branch.to_string();
     let repo = rt.repo.clone();
-    let head = blocking(move || {
-        let head = repo.undo(&b).map_err(vcs_err)?;
+    let (head, undone) = blocking(move || {
+        let mut undone = None;
+        let head = match change {
+            Some(c) => {
+                let id = step_of(&repo, &b, &c)?;
+                undone = Some(repo.changeset(&id).map_err(vcs_err)?);
+                repo.undo_change(&b, &id, Author::Human).map_err(vcs_err)?
+            }
+            None => repo.undo(&b).map_err(vcs_err)?,
+        };
         if head == ChangesetId::NULL {
             // Back to the branch's empty start: there is no changeset to describe.
-            return Ok(ChangesetInfo {
+            let empty = ChangesetInfo {
                 id: ChangesetId::NULL,
                 parents: vec![],
                 author: Author::System,
@@ -297,9 +337,10 @@ pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str) -
                 message: String::new(),
                 created_ms: now_ms(),
                 files_changed: 0,
-            });
+            };
+            return Ok((empty, undone));
         }
-        repo.changeset(&head).map_err(vcs_err)
+        Ok((repo.changeset(&head).map_err(vcs_err)?, undone))
     })
     .await?;
     if let Some(a) = agent {
@@ -309,6 +350,15 @@ pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str) -
         }
         core.touch_agent_index(a.handle.id());
     }
-    tracing::info!("undid the last change on {branch} in category {category}; head is now {}", head.id.short());
+    // The branch moved: whoever follows it (the live widgets of the system category) looks again.
+    if head.id != ChangesetId::NULL {
+        core.publish(Event::Committed { category, changeset: head.clone() });
+    }
+    if let Some(undone) = undone.filter(|_| branch == mlc_vcs::MAIN_BRANCH)
+        && let Err(e) = crate::landing::taken_back(core, category, undone, head.id).await
+    {
+        tracing::warn!("tell an agent that its work was taken off {branch}: {}", e.message);
+    }
+    tracing::info!("undid a change on {branch} in category {category}; head is now {}", head.id.short());
     Ok(head)
 }

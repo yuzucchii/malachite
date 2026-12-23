@@ -232,6 +232,23 @@ fn an_image_gets_a_tile_while_its_message_streams_and_the_tab_counts_it_until_lo
     assert_eq!(g.read_with(vcx, |g, cx| g.title(cx)).as_ref(), "Gallery · malachite");
 }
 
+/// The squares say "transparent": they are behind such pictures only, not around one that is wider than its tile.
+#[gpui::test]
+fn only_a_transparent_picture_has_squares_behind_it(cx: &mut TestAppContext) {
+    let (store, rec) = start(cx, Duration::ZERO);
+    let cat = malachite(&store, cx);
+    let room = channel(&rec, &store, cx, cat, "pictures");
+    let solid = post_image(&rec, cat, room, "solid.png", png(64, 16, [10, 90, 200, 255]), "solid");
+    let clear = post_image(&rec, cat, room, "clear.png", png(64, 16, [10, 90, 200, 80]), "clear");
+    let (g, vcx) = open(cx, json!({ "category": cat.to_string() }));
+    wait_thumbs(&g, vcx, &[solid.clone(), clear.clone()]);
+    draw(vcx);
+    let at = |id: &AttachmentId, vcx: &mut VisualTestContext| g.read_with(vcx, |g, _| g.visible().iter().position(|v| v == id)).unwrap();
+    let (solid, clear) = (at(&solid, vcx), at(&clear, vcx));
+    assert!(bounds(vcx, format!("gallery-checker-{clear}")).is_some());
+    assert!(bounds(vcx, format!("gallery-checker-{solid}")).is_none());
+}
+
 #[gpui::test]
 fn the_viewer_shows_newest_first_with_backdrops_alpha_badges_and_steps(cx: &mut TestAppContext) {
     let (store, rec) = start(cx, Duration::ZERO);

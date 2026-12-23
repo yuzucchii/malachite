@@ -13,10 +13,14 @@
 //!   [`DockEvent::TabMenu`] for the app's tab menu.
 //! * View launcher (Cmd+T, `actions::OpenWidgetPicker`): open or focus a view by kind, drill down
 //!   into its instances and the app's [`WidgetTargets`] (pinned scopes, "Follow selection"), plus
-//!   app-supplied [`LauncherCommands`].
+//!   app-supplied [`LauncherCommands`]. It is modal, like the view switcher and the header editor: what a popup of the
+//!   dock dims takes neither the wheel nor the pointer, and the press that closes the popup does nothing else.
 //! * Sizing: every kind has a minimum size (inactive tabs included); dividers stop at the
 //!   minimums, a split that wouldn't fit becomes a tab instead, and the dock scrolls when the
 //!   window is smaller than the whole tree's minimum.
+//! * Scrolling (`docs/specs/scroll.md`): the dock is then the outermost scroll container of every widget. It is made with
+//!   `mlc_ui_scroll`, the crate the widgets take from the kit, so one wheel event moves one container: the widget under the
+//!   pointer first, and the dock when that has nothing left to scroll. A row of tabs that does not fit pans.
 //! * [`WidgetDrag::View`] lets other widgets (the sidebar, forum posts, agent rows) drag a
 //!   destination into the dock: it focuses a matching tab or opens a new one there.
 //! * Resource discipline: only the active tab of each pane holds a live widget. Hidden tabs
@@ -29,9 +33,14 @@
 //!   the field is ignored.) The whole pane header (grip, title, empty part) is a drag handle for the
 //!   widget (`WidgetDrag::Pane`; a ghost of its real size follows the cursor, the original stays
 //!   dimmed). A drag over a pane has exactly four targets, its left, right, upper and lower half;
-//!   strips along the dock's edge dock it as a full-length strip. A double click on the empty
-//!   header maximizes, four always-visible arrows pull the widget one step (`Layout::pull`), and
-//!   every divider has a 12 px grab area, keyboard resizing and double-click equalize.
+//!   strips along the dock's edge dock it as a full-length strip. A fullscreen button in the header
+//!   fills the dock with a pane (a double click on the empty header does too, when the person asks
+//!   for it), four arrows pull the widget one step (`Layout::pull`), and every divider has a 12 px
+//!   grab area, keyboard resizing and double-click equalize.
+//! * The pane header is customizable ([`PaneHeaderPrefs`]: which buttons, in which order, what a
+//!   double click does; `Dock::set_header_prefs`, the "Customize header" editor and
+//!   [`DockEvent::HeaderPrefsChanged`]) and collapses by priority (arrows, widget tools, grip, open
+//!   view, fullscreen) so no control ever overlaps another or leaves the header at any width.
 //! * [`layout`]: the pure tree logic (no GPUI), unit-tested.
 //!
 //! ```ignore
@@ -58,7 +67,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use dock::{
-    Dock, DockEvent, DropZone, LauncherCommand, LauncherCommands, TabGhost, WidgetDrag, WidgetTarget, WidgetTargets, matches_target,
+    Dock, DockEvent, DropZone, HeaderButton, LauncherCommand, LauncherCommands, PaneHeaderPrefs, TabGhost, WidgetDrag, WidgetTarget,
+    WidgetTargets, header_preview, matches_target,
 };
 pub use layout::{
     Axis, Direction, Layout, Node, PaneId, PlacementStyle, Pull, SplitId, SplitNode, TabsNode, TreeSnapshot,

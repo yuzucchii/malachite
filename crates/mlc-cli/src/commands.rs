@@ -9,6 +9,7 @@ use crate::{chat, daemon, mcp, out, out_json, outln, subzero, update, version};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::subzero::SzClient;
 use mlc_client::{Client, ClientError};
+use mlc_protocol::plural;
 use mlc_protocol::subzero::{SzRequest, SzResponse};
 use mlc_protocol::*;
 use serde_json::json;
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 // `mlc vcs status` and `mlc vcs commit`. A path attribute because `lib.rs` is not this package's to edit.
 #[path = "vcs.rs"]
-mod vcs;
+pub(crate) mod vcs;
 
 // `mlc usage`, and the waiting state in `mlc agent ls|status` and `mlc status`. A path attribute for the same reason.
 #[path = "usage.rs"]
@@ -36,6 +37,19 @@ pub struct Ctx {
     pub autostart: bool,
     /// Deadline / idle / `--for` of this run.
     pub clock: Clock,
+}
+
+/// What the CLI says about itself when it connects: it follows running turns (`Event::MessageCut`)
+/// and a look at the disk (`Event::StorageChanged`). Not part of
+/// `mlc version`'s own list, so an older mlcd is not called degraded for lacking it.
+fn hello_build() -> BuildInfo {
+    let mut b = version::this_build();
+    for cap in [build::caps::LIVE_TURN_V1, build::caps::STORAGE_V1] {
+        if !b.wants.iter().any(|w| w == cap) {
+            b.wants.push(cap.to_string());
+        }
+    }
+    b
 }
 
 impl Ctx {
@@ -58,7 +72,7 @@ impl Ctx {
     /// sub-zero to enable or restart the `mlcd` daemon and wait for it. The
     /// sub-zero connection is released as soon as mlcd answers.
     pub async fn client(&self, sz: SzClient) -> Result<Client> {
-        match Client::connect_as(&self.socket, daemon::CLIENT_NAME, Some(version::this_build())).await {
+        match Client::connect_as(&self.socket, daemon::CLIENT_NAME, Some(hello_build())).await {
             Ok(c) => {
                 version::warn_compat(&c);
                 Ok(c)
@@ -99,6 +113,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
         // Downloading a release or waiting for a probation takes longer than a one-shot command may.
         Cmd::Update { cmd } => update::kind(cmd),
         Cmd::Adk { cmd } => crate::adk::kind(cmd),
+        Cmd::Merge(a) => crate::merge::kind(a, cli.json),
+        Cmd::Storage(a) => crate::storage::kind(a),
         other => lifetime::kind_of(other),
     };
     ctx.clock.arm(kind);
@@ -137,6 +153,10 @@ async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
                 "{} `mlc providers enable-api` is for a person to run, not an agent. Tell the person the Vertex AI API is off.",
                 red("error:")
             );
+            Ok(2)
+        }
+        Cmd::Storage(a) if crate::storage::owners(&a) && crate::adk::in_agent() => {
+            eprintln!("{} this is for a person to decide, not an agent. Tell the person what `mlc storage` shows.", red("error:"));
             Ok(2)
         }
         cmd => {
@@ -223,9 +243,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
             if ctx.json {
                 out_json(&v);
             } else {
-                for a in &v {
-                    outln(&auth_line(a));
-                }
+                auth_lines(&v).iter().for_each(|l| outln(l));
             }
             Ok(0)
         }
@@ -290,7 +308,9 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         Cmd::Policy { cmd } => crate::policy::run(ctx, c, cmd).await,
         Cmd::Goal { cmd } => crate::goal::run(ctx, c, cmd).await,
         Cmd::Nudge { cmd } => crate::nudge::run(ctx, c, cmd).await,
+        Cmd::Storage(a) => crate::storage::run(ctx, c, a).await,
         Cmd::Watch { cmd } => crate::watch::run(ctx, c, cmd).await,
+        Cmd::Merge(a) => crate::merge::run(ctx, c, a).await,
         Cmd::Search {
             project,
             query,
@@ -397,10 +417,10 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
                 out_json(&s);
             } else {
                 outln(&format!(
-                    "{}  {} files · {} symbols · {} · indexed {}{}",
+                    "{}  {} · {} · {} · indexed {}{}",
                     bold(&cat.name),
-                    s.files,
-                    s.symbols,
+                    plural(s.files as usize, "file"),
+                    plural(s.symbols as usize, "symbol"),
                     bytes(s.bytes),
                     ago(s.last_indexed_ms, now_ms()),
                     if refresh {
@@ -720,8 +740,8 @@ async fn cmd_status(ctx: &Ctx, sz: SzClient) -> Result<i32> {
             ))
         }
     ));
-    for a in &auth {
-        s.push_str(&auth_line(a));
+    for l in auth_lines(&auth) {
+        s.push_str(&l);
         s.push('\n');
     }
     for l in usage::status_lines(usage_status.as_ref(), &agents, now_ms(), usage::Zone::Local) {
@@ -825,7 +845,7 @@ async fn cmd_login(
             if ctx.json {
                 out_json(&v)
             } else {
-                v.iter().for_each(|a| outln(&auth_line(a)))
+                auth_lines(&v).iter().for_each(|l| outln(l))
             }
             return Ok(0);
         }
@@ -1343,6 +1363,10 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
             let cat = resolve_category(c, &a.project).await?;
             let provider = parse_provider(&a.provider).map_err(|e| anyhow!(e))?;
             let mode = parse_mode(&a.mode).map_err(|e| anyhow!(e))?;
+            let pragma = is_pragma(a.effort.as_deref());
+            if pragma {
+                crate::watch::need(c, build::caps::PRAGMA_V1)?;
+            }
             let model = match a.model {
                 Some(m) => m,
                 None => models(c, Some(provider.clone()))
@@ -1389,7 +1413,7 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                 model,
                 system_prompt: a.system,
                 permission_mode: mode,
-                reasoning_effort: a.effort,
+                reasoning_effort: if pragma { Some(PRAGMA.into()) } else { a.effort },
                 tuning,
             };
             let info = match c
@@ -1404,16 +1428,18 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                 Response::Agent(i) => i,
                 other => return Err(unexpected(&other)),
             };
+            if pragma {
+                crate::agentx::pragma_notice();
+            }
             let rr = locate_room(c, info.room).await.ok();
             if ctx.json {
                 out_json(&info);
             } else {
                 outln(&format!(
-                    "spawned {} ({}) · {} {} · {} · in {} · branch {}",
+                    "spawned {} ({}) · {} · {} · in {} · branch {}",
                     name_color(&info.spec.name),
                     dim(&format!("ag_{}", info.id)),
-                    info.spec.provider,
-                    info.spec.model,
+                    agent_model(&info.spec),
                     mode_name(info.spec.permission_mode),
                     bold(
                         &rr.as_ref()
@@ -1463,7 +1489,7 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                     let mut row = vec![
                         format!("{} {}", usage::agent_dot(a), name_color(&a.spec.name)),
                         dim(&format!("ag_{}", a.id)),
-                        format!("{} {}", a.spec.provider, a.spec.model),
+                        agent_model(&a.spec),
                         usage::agent_state(a, now, usage::Zone::Local),
                         mode_name(a.spec.permission_mode).to_string(),
                         labels.get(&a.room).cloned().unwrap_or_default(),
@@ -1531,6 +1557,7 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                     } else {
                         name_color(&e.agent.spec.name)
                     };
+                    let name = if is_pragma(e.agent.spec.reasoning_effort.as_deref()) { format!("{name} {}", dim("· Pragma")) } else { name };
                     let state = lifecycle_colored(e);
                     let state = usage::lifecycle_state(e, &state, now, usage::Zone::Local).unwrap_or(state);
                     let task = usage::hold_task(e, now, usage::Zone::Local).map(|t| yellow(&t)).unwrap_or_else(|| status_task(e));
@@ -1729,7 +1756,7 @@ async fn cmd_perm(ctx: &Ctx, c: &Client, cmd: PermCmd) -> Result<i32> {
                     "{} allowed {} ({})",
                     green("✓"),
                     subject_summary(&p.subject),
-                    scope_name(scope)
+                    scope_words(scope)
                 ));
             }
         }
@@ -1855,9 +1882,9 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                     yellow(&e.id.short()),
                     dim(&ago(e.created_ms, now)),
                     names.author(&e.author),
-                    truncate(e.message.lines().next().unwrap_or(""), 72),
+                    headline(&e.message, 72),
                     merge,
-                    dim(&format!("[{}] {} files", e.branch, e.files_changed)),
+                    dim(&format!("[{}] {}", e.branch, plural(e.files_changed as usize, "file"))),
                 ));
             }
             if entries.is_empty() {
@@ -1940,7 +1967,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             };
             if ctx.json {
                 out_json(&json!({ "head": head, "conflicts": conflicts, "merge": waiting }));
-            } else if conflicts.is_empty() {
+            } else if waiting.is_none() {
                 outln(&format!(
                     "merged {} into {} → {}",
                     bold(&branch),
@@ -1950,33 +1977,34 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             } else {
                 // The merge waits for a decision per file; `target` did not move.
                 outln(&yellow(&format!(
-                    "merging {} into {} waits for a decision on {} file(s); {} is unchanged:",
+                    "merging {} into {} waits for a decision on {}; {} is unchanged:",
                     bold(&branch),
                     bold(&target),
-                    conflicts.len(),
+                    plural(conflicts.len(), "file"),
                     bold(&target)
                 )));
                 for f in &conflicts {
                     outln(&format!("  {} {f}", paint("1;31", "C")));
                 }
-                if let Some(id) = waiting {
-                    outln(&dim(&format!(
-                        "the merge waits as {id}; decide with: mlc vcs conflicts {project}"
-                    )));
-                }
+                outln(&dim(&format!(
+                    "settle it with: mlc merge {}{} --project {}",
+                    vcs::word(&branch),
+                    if target == "main" { String::new() } else { format!(" --into {}", vcs::word(&target)) },
+                    vcs::word(&project),
+                )));
                 return Ok(2);
             }
         }
-        VcsCmd::Undo { project, branch } => {
+        VcsCmd::Undo { project, branch, change } => {
             let cat = resolve_category(c, &project).await?;
             let b = branch.clone().unwrap_or_else(|| "main".into());
-            let head = match c
-                .call(Request::VcsUndo {
-                    category: cat.id,
-                    branch,
-                })
-                .await?
-            {
+            let what = change.as_ref().map_or_else(|| "the last change".to_string(), |c| format!("change {c}"));
+            let (category, project_name, named) = (cat.id, cat.name, change.is_some());
+            let request = match change {
+                Some(change) => Request::UndoChange { category, branch, change },
+                None => Request::VcsUndo { category, branch },
+            };
+            let head = match c.call(request).await? {
                 Response::Undone { head } => head,
                 other => return Err(unexpected(&other)),
             };
@@ -1984,16 +2012,19 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 out_json(&head);
             } else if head.id == ChangesetId::NULL {
                 outln(&format!(
-                    "undid the last change on {}; it has no changes now",
+                    "undid {what} on {}; it has no changes now",
                     bold(&b)
                 ));
             } else {
                 outln(&format!(
-                    "undid the last change on {} → {}  {}",
+                    "undid {what} on {} → {}  {}",
                     bold(&b),
                     yellow(&head.id.short()),
-                    truncate(head.message.lines().next().unwrap_or(""), 72)
+                    headline(&head.message, 72)
                 ));
+                if named {
+                    outln(&dim(&format!("Bring it back: {}", vcs::undo_command(&project_name, &b, &head.id))));
+                }
             }
         }
         VcsCmd::Deleted { project } => {
@@ -2021,7 +2052,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                         Some(cs) => format!(
                             "{}  {}",
                             yellow(&cs.id.short()),
-                            truncate(cs.message.lines().next().unwrap_or(""), 60)
+                            headline(&cs.message, 60)
                         ),
                         None => dim("no changes"),
                     };

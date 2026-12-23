@@ -38,7 +38,7 @@ pub(crate) fn claude_backend(cfg: &DaemonConfig) -> ClaudeCodeBackend {
     let mut deny = mlc_policy::secret_dirs();
     deny.push(cfg.auth_dir());
     deny.push(cfg.db_path());
-    b.sandbox(cfg.sandbox && mlc_policy::sandbox::sandbox_available() && std::env::var("MLC_CLAUDE_SANDBOX").map(|v| v != "0").unwrap_or(true))
+    b.sandbox(cfg.enclosed())
         .deny_paths(deny)
         .deny_sockets(vec![cfg.socket.clone()])
 }

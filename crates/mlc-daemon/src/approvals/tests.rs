@@ -120,7 +120,7 @@ fn every_prompt_recommends_an_option() {
     // Asked in Workspace-write, allowed in Full-auto: Allow once.
     assert_eq!(rec(cmd("docker ps")), Recommended::AllowOnce);
     // Strict (asked even in Full-auto): Deny.
-    assert!(matches!(rec(cmd("ln -s \"$X/y\" z")), Recommended::Deny { .. }));
+    assert!(matches!(rec(cmd("ln -s \"$X\" z")), Recommended::Deny { .. }));
     assert!(matches!(rec(PermissionSubject::WriteOutside { path: "/etc/hosts".into() }), Recommended::Deny { .. }));
     assert!(matches!(rec(PermissionSubject::Network { host: "example.com".into() }), Recommended::Deny { .. }));
     assert!(matches!(rec(PermissionSubject::Tool { name: "schedule_add".into(), input: json!({}) }), Recommended::Deny { .. }));
@@ -174,9 +174,9 @@ async fn a_timeout_takes_the_recommended_option() {
     f.set(settings::APPROVALS_DETACH_AFTER, json!("never")).await.unwrap();
     f.set(settings::APPROVALS_TIMEOUT, json!("30 minutes")).await.unwrap();
     let ask = f.ask("docker ps");
-    let strict = f.ask("ln -s \"$X/y\" z");
+    let strict = f.ask("ln -s \"$X\" z");
     let a = f.pending_card("docker ps").await;
-    let s = f.pending_card("ln -s \"$X/y\" z").await;
+    let s = f.pending_card("ln -s \"$X\" z").await;
     assert!(a.deadline_ms.is_some_and(|d| d >= now_ms() + 29 * MIN));
     crate::plans::ask_user(&f.core, &f.ctx, form()).unwrap();
     let plan = crate::plans::submit_plan(&f.core, &f.ctx, plan_input()).await.unwrap();
@@ -192,8 +192,8 @@ async fn a_timeout_takes_the_recommended_option() {
     assert!(stored.decided_by_timeout && matches!(stored.resolution, PermissionResolution::Allowed { .. }));
     assert!(f.core.store.get_permission(s.id).unwrap().unwrap().decided_by_timeout);
     // A timeout's denial is never remembered: the same request makes a new card.
-    let again = f.ask("ln -s \"$X/y\" z");
-    f.pending_card("ln -s \"$X/y\" z").await;
+    let again = f.ask("ln -s \"$X\" z");
+    f.pending_card("ln -s \"$X\" z").await;
     again.abort();
 
     let ds = f.decisions();
@@ -309,8 +309,9 @@ async fn a_call_still_waiting_detaches_and_a_later_allow_runs_it_once() {
     // The card stays open with nobody waiting.
     let card = f.pending_card("docker ps").await;
     f.core.resolve_permission(card.id, PermissionResolution::Allowed { scope: PermissionScope::Once }).unwrap();
-    assert!(f.room_text().iter().any(|t| t == "The owner allowed `docker ps`; run it now."), "{:?}", f.room_text());
-    assert_eq!(f.notices(), vec!["The owner allowed `docker ps`; run it now.".to_string()], "kept for the agent (offline here)");
+    assert!(f.room_text().iter().any(|t| t == "The owner allowed `docker ps`; the agent runs it if its task still needs it."), "{:?}", f.room_text());
+    let told = "The owner allowed a call you were waiting for. If your task still needs it, run it now exactly as it was; if not, do nothing and do not repeat finished work.";
+    assert_eq!(f.notices(), vec![format!("{told}\n```\ndocker ps\n```")], "kept for the agent (offline here)");
     // One use: the same call passes at once, without a card; the next one asks again.
     let (res, _) = f.ask("docker ps").await.unwrap();
     assert!(matches!(res, PermissionResolution::Allowed { scope: PermissionScope::Once }));
@@ -334,7 +335,27 @@ async fn a_held_call_the_owner_denies_is_told_and_the_timeout_says_so() {
     let (res, _) = f.ask("docker images").await.unwrap();
     assert!(matches!(res, PermissionResolution::Denied { reason: Some(ref r) } if r.starts_with("HELD:")));
     assert_eq!(sweep(&f.core, now_ms() + 31 * MIN).await, 1);
-    assert_eq!(f.notices(), vec!["The owner didn't answer within 30 minutes, so the harness chose: **Allow once**. The owner allowed `docker images`; run it now.".to_string()]);
+    assert_eq!(f.notices(), vec!["The owner didn't answer within 30 minutes, so the harness chose: **Allow once**. The owner allowed a call you were waiting for. If your task still needs it, run it now exactly as it was; if not, do nothing and do not repeat finished work.\n```\ndocker images\n```".to_string()]);
+}
+
+/// The answer may come hours later: the agent reads the whole call, not the first 80 characters of it, and two cards of
+/// one minute have two numbers.
+#[tokio::test]
+async fn a_late_answer_names_the_whole_call_and_every_card_has_its_own_number() {
+    let f = fx();
+    f.set(settings::APPROVALS_DETACH_AFTER, json!("1 second")).await.unwrap();
+    let long = format!("docker run --rm {} image:latest build", "-v /a/long/path:/work ".repeat(8).trim());
+    let (one, two) = tokio::join!(f.ask(&long), f.ask("docker images"));
+    let card_of = |r: PermissionResolution| match r {
+        PermissionResolution::Denied { reason: Some(r) } => r.split("(card #").nth(1).unwrap().split(')').next().unwrap().to_string(),
+        other => panic!("{other:?}"),
+    };
+    let numbers = [card_of(one.unwrap().0), card_of(two.unwrap().0)];
+    assert_ne!(numbers[0], numbers[1]);
+    let card = f.pending_card(&long).await;
+    assert!(card.id.to_string().to_lowercase().ends_with(&numbers[0]), "{numbers:?} {}", card.id);
+    f.core.resolve_permission(card.id, PermissionResolution::Allowed { scope: PermissionScope::Once }).unwrap();
+    assert!(f.notices()[0].contains(&long), "{:?}", f.room_text());
 }
 
 #[tokio::test]
@@ -356,4 +377,20 @@ async fn approving_the_next_plan_ahead_is_used_once() {
         assert_eq!(crate::plans::submit_plan(&f.core, &f.ctx, plan_input()).await.unwrap().state, ReplyState::Done);
     }
     assert_eq!(f.core.store.get_setting(&key).unwrap(), Some(json!("always")));
+}
+
+/// Whoever shows a setting hears that somebody wrote it; a refused one is no change, and a value is not said.
+#[tokio::test]
+async fn a_written_setting_is_told() {
+    let f = fx();
+    let mut bus = f.core.bus.subscribe();
+    f.set("agents.spawn.enabled", json!(false)).await.unwrap();
+    assert!(f.set("agents.pragma.max_parallel", json!("many")).await.is_err());
+    let mut told = Vec::new();
+    while let Ok(ev) = bus.try_recv() {
+        if let Event::SettingChanged { key } = ev {
+            told.push(key);
+        }
+    }
+    assert_eq!(told, ["agents.spawn.enabled"]);
 }

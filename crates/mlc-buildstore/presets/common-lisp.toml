@@ -1,0 +1,25 @@
+name = "common-lisp"
+title = "Common Lisp"
+covers = ["Lisp", "ASDF", "Quicklisp", "Qlot", "SBCL"]
+checked = "documentation"
+sources = [
+  "https://asdf.common-lisp.dev/asdf.html",
+  "https://www.quicklisp.org/beta/",
+  "https://github.com/fukamachi/qlot",
+]
+project = ["*.asd", "qlfile"]
+
+[[folder]]
+path = ".qlot"
+is = "dependencies"
+beside = ["qlfile"]
+again = "qlot install fetches it again"
+again_needs = ["qlfile.lock"]
+
+[[cache]]
+name = "compiled files (ASDF)"
+places = ["~/.cache/common-lisp"]
+
+[[cache]]
+name = "libraries (Quicklisp)"
+places = ["~/quicklisp/dists"]

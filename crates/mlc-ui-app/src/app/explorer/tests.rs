@@ -274,6 +274,71 @@ fn the_branch_picker_lists_a_branch_and_previews_from_it(cx: &mut TestAppContext
     restored.read_with(cx, |e, _| assert!(e.branch.is_none() && matches!(e.listing, Listing::Ready)));
 }
 
+/// A preview that was opened at a line is read on from there. Somebody commits: the file is read again, and the line at the
+/// top of the view stays there, also when lines came in above it and others changed below it. A line chosen from the outline is still gone to.
+#[gpui::test]
+fn a_commit_does_not_move_the_preview_that_is_read(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let added = Arc::new(AtomicUsize::new(0));
+    let above = added.clone();
+    let source = TestSource::new("mock", move |r| match r {
+        Request::ReadFile { .. } => {
+            let new = (0..above.load(Ordering::SeqCst)).map(|i| format!("new {i}\n"));
+            let changed = |i| if i == 290 { format!(", with {} above", above.load(Ordering::SeqCst)) } else { String::new() };
+            let text: String = new.chain((1..=300).map(|i| format!("line {i}{}\n", changed(i)))).collect();
+            Some(Ok(Response::FileContents(FileContents { path: "notes.txt".into(), branch: None, size: text.len() as u64, text: Some(text), truncated: false })))
+        }
+        _ => None,
+    });
+    let store = init_store(source.clone(), cx);
+    let id = project(&store, "malachite", cx);
+    let (explorer, cx) = open(&store, json!({ "category": id.to_string() }), cx);
+    cx.simulate_resize(gpui::size(px(500.), px(500.)));
+    explorer.update(cx, |e, cx| e.open_preview("notes.txt".into(), Some(200), cx));
+    pump_view(cx, |cx| explorer.read_with(cx, |e, _| e.preview.as_ref().is_some_and(|p| matches!(p.body, Body::Text(_)))));
+    cx.run_until_parked();
+    let scroll = explorer.read_with(cx, |e, _| e.preview.as_ref().unwrap().scroll.clone());
+    // The text of the line at the top of the view, and how far it is scrolled out of it.
+    let top = |cx: &mut VisualTestContext| {
+        let (ix, offset) = scroll.0.borrow().base_handle.logical_scroll_top();
+        explorer.read_with(cx, |e, _| {
+            let Some(Preview { body: Body::Text(code), .. }) = &e.preview else { panic!("no text") };
+            (code.line(ix).unwrap().0.to_owned(), offset)
+        })
+    };
+    let opened: usize = top(cx).0.trim_start_matches("line ").parse().unwrap();
+    assert!((170..200).contains(&opened), "it opened at line 200, in the middle: {opened}");
+    let middle = scroll.0.borrow().base_handle.bounds().center();
+    cx.simulate_event(gpui::ScrollEvent { position: middle, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(1507.))), ..Default::default() });
+    let reading = top(cx);
+    assert!(reading.0.trim_start_matches("line ").parse::<usize>().unwrap() < opened - 50, "{reading:?}");
+
+    let reads = |source: &TestSource| source.requests(|r| matches!(r, Request::ReadFile { .. })).len();
+    for lines in [0, 7, 2] {
+        let before = reads(&source);
+        added.store(lines, Ordering::SeqCst);
+        source.mock.emit(mlc_protocol::Event::Committed {
+            category: id,
+            changeset: mlc_protocol::ChangesetInfo {
+                id: ChangesetId([before as u8; 32]),
+                parents: vec![],
+                author: mlc_protocol::Author::Human,
+                branch: MAIN.into(),
+                message: "a commit".into(),
+                created_ms: mlc_protocol::now_ms(),
+                files_changed: 1,
+            },
+        });
+        pump_view(cx, |cx| reads(&source) > before && explorer.read_with(cx, |e, _| e.preview.as_ref().is_some_and(|p| p._task.is_none())));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(top(cx), reading, "with {lines} new lines above");
+    }
+    explorer.update(cx, |e, cx| e.go_to_line(250, cx));
+    cx.run_until_parked();
+    assert_ne!(top(cx), reading);
+}
+
 #[gpui::test]
 fn keyboard_and_menus(cx: &mut TestAppContext) {
     let source = TestSource::new("mock", |_| None);
@@ -478,4 +543,33 @@ fn open_in_terminal_is_off_on_a_branch(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
+}
+
+/// The lines of a previewed file are selected and copied as they are in the file: tabs, the end of a line that is shown
+/// cut, lines that are not on screen, no line numbers.
+#[gpui::test]
+fn a_file_is_copied_as_it_is(cx: &mut TestAppContext) {
+    use mlc_ui_kit::select::probe::*;
+    let long = "x".repeat(5000);
+    let file: String = format!("fn first() {{\n\tlet a = 1;\n\n}}\n// {long}\n") + &(0..200).map(|i| format!("\tline {i}\n")).collect::<String>();
+    let answer = file.clone();
+    let source = TestSource::new("mock", move |request| match request {
+        Request::ReadFile { path, .. } => Some(Ok(Response::FileContents(FileContents { path: path.clone(), branch: None, text: Some(answer.clone()), size: 10, truncated: false }))),
+        _ => None,
+    });
+    let store = init_store(source, cx);
+    let id = project(&store, "malachite", cx);
+    let (explorer, cx) = open(&store, json!({ "category": id.to_string() }), cx);
+    explorer.update(cx, |e, cx| e.open_preview("src/a.rs".into(), None, cx));
+    pump_view(cx, |cx| explorer.read_with(cx, |e, _| e.preview.as_ref().is_some_and(|p| matches!(p.body, Body::Text(_)))));
+    let (from, to) = (before(cx, "first"), behind(cx, "let"));
+    drag(cx, from, to);
+    assert_eq!(copied(cx), "first() {\n\tlet");
+    // The number belongs to its line.
+    let line = place(cx, "let a");
+    clicks(cx, gpui::point(px(30.), line.center().y), 3);
+    assert_eq!(copied(cx), "\tlet a = 1;");
+    clicks(cx, line.center(), 1);
+    press(cx, "a");
+    assert_eq!(copied(cx), file.trim_end_matches('\n'));
 }

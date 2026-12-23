@@ -18,7 +18,7 @@
 //! * [`assets`] embeds the fonts and the brand marks (`include_bytes!`): sub-zero stages only the
 //!   binary, nothing is read from disk. [`init`] loads the fonts once per `App`.
 //! * [`keys::label`] spells shortcuts in the platform's notation ("⌘⇧P" on macOS).
-//! * [`frost`] dims (and, with the `frost-blur` feature, blurs) the window under a popup; [`Translucency`]
+//! * [`frost`] dims (and, with the `frost-blur` feature, blurs) the window under a popup, [`backdrop`] also blocks it; [`Translucency`]
 //!   makes the pane surfaces see-through over the window vibrancy (the module doc of `frost` has the why).
 //! * [`Theme::desktop_for`] applies zoom and high contrast; [`Theme::frame`] tints the window frame
 //!   over the OS blur.
@@ -38,7 +38,7 @@ pub fn dialog_bounds(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
     )
 }
 mod frost;
-pub use frost::{Floors, ReduceEffects, Translucency, frost, refresh_surfaces, shade_for};
+pub use frost::{Floors, ReduceEffects, Translucency, backdrop, frost, refresh_surfaces, shade_for};
 
 use gpui::{App, Global, Hsla, Pixels, SharedString, px, rgb, rgba};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -543,6 +543,29 @@ impl Theme {
     }
 }
 
+/// Colors of parts that stand beside each other in a chart, as (dark theme, light theme), in the order to use them.
+/// Neighbours in this order stay apart also for people who see red and green alike (Machado's simulation of protanopia
+/// and deuteranopia, distance in OKLab at least 11 of 100). The bar in Settings → Storage uses them.
+const SERIES: [(u32, u32); 9] = [
+    (0x338ced, 0x257de0), // blue
+    (0xe76624, 0xe9661f), // orange
+    (0x00a888, 0x00a888), // aqua
+    (0xd28e05, 0xe09a00), // yellow
+    (0xe24d8b, 0xe8609a), // magenta
+    (0x9887ef, 0x6a4ce2), // violet
+    (0x0aac23, 0x1f8f2f), // green
+    (0x45bfe0, 0x0a9cc4), // sky
+    (0xeb6263, 0xe0393b), // red
+];
+
+impl Theme {
+    /// Colors for the parts of a chart, first to last. There is no tenth: what is left over is one part in a grey.
+    pub fn series(&self) -> [Hsla; SERIES.len()] {
+        let dark = self.appearance == Appearance::Dark;
+        SERIES.map(|(dark_shade, light_shade)| c(if dark { dark_shade } else { light_shade }))
+    }
+}
+
 /// Which control asked for a context menu (see [`control_menu`]).
 #[derive(Clone)]
 pub enum Control {
@@ -552,6 +575,8 @@ pub enum Control {
     Tab,
     /// A code block: its text, and whether it is a diff.
     Code(gpui::SharedString, bool),
+    /// Selected text that has no menu of its own around it.
+    Text,
 }
 /// The handler behind [`ControlMenu`].
 pub type ControlMenuFn = dyn Fn(Control, gpui::Point<Pixels>, &mut gpui::Window, &mut App);
@@ -721,6 +746,16 @@ mod tests {
                             assert!(ratio >= 3.0, "{name} on {bg:?} + {overlay:?} in {appearance:?}: {ratio}");
                         }
                     }
+                }
+            }
+        }
+    }
+    #[test]
+    fn chart_colors_stand_out_from_the_cards_they_are_on() {
+        for t in [Theme::dark(), Theme::light()] {
+            for (i, color) in t.series().into_iter().enumerate() {
+                for bg in [t.colors.background, t.colors.surface] {
+                    assert!(contrast(color, bg) >= 2.2, "{i} on {bg:?} in {:?}: {}", t.appearance, contrast(color, bg));
                 }
             }
         }

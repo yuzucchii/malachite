@@ -92,6 +92,7 @@ pub(crate) async fn fire_child(core: &Arc<Core>, ctx: &AgentCtx, child: &str, re
         model: fired.spec.model.clone(),
         status: "fired".into(),
         summary: fired.meta.fired.as_ref().map(|f| format!("let go: {}", f.reason)),
+        note: None,
     })
 }
 

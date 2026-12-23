@@ -1,0 +1,51 @@
+name = "xcode"
+title = "Xcode"
+covers = ["Objective-C", "Objective-C++", "CocoaPods", "Carthage"]
+checked = "run"
+checked_with = "xcodebuild of Xcode 27.3; CocoaPods and Carthage from their documentation, 2026-12-22" # tests/tools.rs
+sources = [
+  "https://keith.github.io/xcode-man-pages/xcodebuild.1.html",
+  "https://guides.cocoapods.org/using/using-cocoapods.html",
+  "https://guides.cocoapods.org/terminal/commands.html",
+  "https://raw.githubusercontent.com/Carthage/Carthage/master/Documentation/Artifacts.md",
+]
+note = "Without -derivedDataPath Xcode builds into its own folder in ~/Library, for all projects."
+project = ["*.xcodeproj", "*.xcworkspace"]
+
+[[folder]]
+path = "*"
+is = "build"
+beside = []
+inside = ["ModuleCache.noindex"]
+unless = ["Package.swift"]
+speed = ["Index.noindex", "CompilationCache.noindex", "SDKStatCaches.noindex", "Logs"]
+results = ["Build/Products/*/*.app/**", "Build/Products/*/*.framework/**", "Build/Products/*/*.xcframework/**", "Build/Products/*/*.appex/**", "Build/Products/*/*.bundle/**", "Build/Products/*/*.a"]
+programs = ["Build/Products/*/*"]
+again = "xcodebuild builds it again"
+
+[[folder]]
+path = "Pods"
+is = "dependencies"
+beside = ["Podfile"]
+again = "pod install fetches it again"
+
+[[folder]]
+path = "Carthage/Build"
+is = "dependencies"
+beside = ["Cartfile", "Cartfile.resolved"]
+again = "carthage bootstrap builds it again"
+
+[[folder]]
+path = "Carthage/Checkouts"
+is = "dependencies"
+beside = ["Cartfile", "Cartfile.resolved"]
+again = "carthage bootstrap fetches it again"
+
+[[cache]]
+name = "derived data of all projects"
+places = ["~/Library/Developer/Xcode/DerivedData"]
+
+[[cache]]
+name = "downloaded pods"
+places = ["~/Library/Caches/CocoaPods"]
+clean = "pod cache clean --all"

@@ -108,6 +108,7 @@ fn world() -> World {
             text: "the flaky test is in parser.rs".into(),
         }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }];
     World {
         merges: std::sync::Mutex::new(vec![fake_merge(&agent)]),
@@ -201,7 +202,8 @@ fn fake_merge_answer(w: &World, req: Request) -> Result<Response, RpcError> {
                 ConflictChoice::Change { change } => Some(ConflictPick::Side {
                     side: f.candidate_by_change(&change).map_err(RpcError::bad_request)?.side,
                 }),
-                ConflictChoice::Combined { .. } => Some(ConflictPick::Combined),
+                ConflictChoice::Draft { .. } | ConflictChoice::ToAgent => None,
+                ConflictChoice::Combined { .. } | ConflictChoice::Parts { .. } | ConflictChoice::File { .. } => Some(ConflictPick::Combined),
             };
             f.decision = pick.map(|pick| ConflictDecision { pick, result: CandidateKind::File, by: Author::Human, why, decided_ms: now_ms() });
             Ok(Response::PendingMerge(merges[i].clone()))
@@ -257,6 +259,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
     while let Ok(Some(frame)) = read_frame::<_, ClientFrame>(&mut rd).await {
         let id = frame.id;
         let mut after: Vec<Event> = vec![];
+        let asks_who = matches!(frame.request, Request::PostMessage { .. });
         let result: Result<Response, RpcError> = match frame.request {
             Request::Hello { .. } => Ok(Response::Hello {
                 protocol_version: PROTOCOL_VERSION,
@@ -346,7 +349,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                     PolicyDecision::Allow
                 }))
             }
-            Request::SendMessage { room, text } => {
+            Request::SendMessage { room, text } | Request::PostMessage { room, text, .. } => {
                 let human = Message {
                     id: MessageId::new(),
                     category: w.cat.id,
@@ -355,6 +358,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                     created_ms: now_ms(),
                     parts: vec![Part::Text { text: text.clone() }],
                     status: MessageStatus::Complete,
+                    place: Default::default(),
                 };
                 after.push(Event::MessageCreated(human.clone()));
                 if text == "deploy" {
@@ -385,6 +389,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                         created_ms: now_ms(),
                         parts: vec![],
                         status: MessageStatus::Streaming,
+                        place: Default::default(),
                     };
                     let d = |delta: PartDelta| Event::MessageDelta {
                         id: reply.id,
@@ -419,7 +424,11 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                         status: MessageStatus::Complete,
                     });
                 }
-                Ok(Response::Message(human))
+                let route = RouteOutcome::DefaultAgent { agent: w.agent.id, name: w.agent.spec.name.clone() };
+                Ok(match asks_who {
+                    true => Response::Posted(PostResult { message: human, mentions: vec![], route }),
+                    false => Response::Message(human),
+                })
             }
             Request::ResolvePermission {
                 id,
@@ -450,11 +459,16 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                                 },
                             }],
                             status: MessageStatus::Complete,
+                            place: Default::default(),
                         }));
                         Ok(Response::Ok)
                     }
                     _ => Err(RpcError::not_found("permission")),
                 }
+            }
+            Request::UndoChange { branch, change, .. } => {
+                let branch = branch.unwrap_or_else(|| "main".into());
+                Ok(Response::Undone { head: fake_change(&branch, &format!("undo {change}")) })
             }
             Request::VcsUndo { branch, .. } => {
                 let branch = branch.unwrap_or_else(|| "main".into());
@@ -1165,6 +1179,8 @@ async fn vcs_undo_deleted_and_recover() {
         "{}",
         o.stdout
     );
+    let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "--change", "4f2a"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "undid change 4f2a on main → abababababab  undo 4f2a\nBring it back: mlc vcs undo demo --change abababababab\n"), "{}", o.stderr);
     let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "fresh"]).await;
     assert_eq!(o.code, 1);
     assert!(
@@ -1275,7 +1291,7 @@ async fn vcs_merge_decisions() {
          every file is decided; land it with: mlc vcs finish demo\n"
     );
     let o = mlc(dir.path(), &sock, &["vcs", "pick", "demo", "notes.txt", "none"]).await;
-    assert_eq!(o.stdout, "notes.txt waits for a decision again\n1 file(s) still wait for a decision\n");
+    assert_eq!(o.stdout, "notes.txt waits for a decision again\n1 file still waits for a decision\n");
     let o = mlc(dir.path(), &sock, &["--json", "vcs", "pick", "demo", "notes.txt", "target", "--merge", "0123"]).await;
     let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
     assert_eq!(v["files"][0]["decision"]["pick"], serde_json::json!({"kind": "side", "side": "ours"}));
@@ -1445,7 +1461,7 @@ async fn chat_answers_permissions_inline() {
             .contains("? coder wants to run `./deploy.sh`")
     );
     stdin.write_all(b"a\n").await.unwrap();
-    wait_for(&buf, "allowed (category)").await;
+    wait_for(&buf, "allowed (always, in this project)").await;
     wait_for(&buf, "  deployed").await;
     stdin.write_all(b"/quit\n").await.unwrap();
     let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())

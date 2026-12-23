@@ -1,0 +1,17 @@
+name = "julia"
+title = "Julia"
+checked = "documentation"
+sources = [
+  "https://docs.julialang.org/en/v1/manual/environment-variables/",
+  "https://pkgdocs.julialang.org/v1/api/",
+]
+note = "Packages and compiled code are in the shared depot, not in the project."
+project = ["Project.toml", "JuliaProject.toml"]
+
+[[cache]]
+name = "packages and compiled code"
+places = ["~/.julia"]
+env = "JULIA_DEPOT_PATH"
+agents = "julia"
+value = "{}:"
+clean = "julia -e 'using Pkg; Pkg.gc()'"

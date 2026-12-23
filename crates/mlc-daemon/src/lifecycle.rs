@@ -11,8 +11,8 @@
 //!   (or materialized from its branch); the backend process starts with the
 //!   next message. `deliver` hands it the message that mentioned it.
 //! * **Off** (`AgentOff`, `StopAgent`) stops the actor (record, working copy
-//!   and branch stay), releases what sub-zero tracks for it and its per-task
-//!   build dir and sandbox tmp. A busy agent needs `confirm_busy` (its turn is
+//!   and branch stay), releases what sub-zero tracks for it and its sandbox
+//!   tmp; what becomes of its builds is the owner's choice (`crate::builds`). A busy agent needs `confirm_busy` (its turn is
 //!   cancelled cleanly); `@chordinator` is refused.
 //! * **Cap** (`agents.max_online`, default 8; the built-in `@chordinator` is
 //!   not counted): bringing one more agent online turns off the least recently
@@ -39,7 +39,7 @@ use mlc_protocol::mention;
 use mlc_protocol::*;
 use mlc_store::Store;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Is this the built-in coordinator (never turned off, not counted by the cap)?
@@ -58,6 +58,9 @@ fn at(info: &AgentInfo) -> String { format!("@{}", mention::handle(&info.spec.na
 #[derive(Default)]
 pub(crate) struct Activity {
     inner: Mutex<HashMap<AgentId, (Millis, Lifecycle)>>,
+    /// Agents the online cap turned off, or mlcd did not bring back when it started, and nobody has turned on, or off by
+    /// hand, since.
+    evicted: Mutex<HashSet<AgentId>>,
 }
 
 impl Activity {
@@ -99,7 +102,23 @@ impl Activity {
     }
 
     /// The agent is gone (removed): drop its entry.
-    pub fn forget(&self, id: AgentId) { self.inner.lock().remove(&id); }
+    pub fn forget(&self, id: AgentId) {
+        self.inner.lock().remove(&id);
+        self.set_evicted(id, false);
+    }
+
+    pub fn set_evicted(&self, id: AgentId, evicted: bool) {
+        let mut all = self.evicted.lock();
+        if evicted {
+            all.insert(id);
+        } else {
+            all.remove(&id);
+        }
+    }
+
+    /// Is it off because the online cap needed its place or mlcd did not bring it back, not because a person turned it off?
+    /// (Asked with `Core::lifecycle` free or held: the cap marks what it turns off before it lets go of that lock.)
+    pub fn was_evicted(&self, id: AgentId) -> bool { self.evicted.lock().contains(&id) }
 
     /// The agent was used (turned on, spawned) now.
     pub fn touch(&self, store: &Store, id: AgentId) {
@@ -118,17 +137,20 @@ fn persist(store: &Store, id: AgentId, ms: Millis) {
 }
 
 impl Core {
-    /// The online cap (`agents.max_online`, at least 1).
+    /// The online cap (`agents.max_online`, at least 1). A number the owner set counts everybody. The default leaves an
+    /// agent out that only waits for its workflow: it holds as many as a workflow runs at once by default, and one of
+    /// those places would go to the agent that has nothing to do until they are done.
     pub(crate) fn max_online(&self) -> usize {
+        let default = || DEFAULT_MAX_ONLINE as usize + crate::workflow::waiting_orchestrators(self);
         match self.store.get_setting(MAX_ONLINE_SETTING) {
-            Ok(Some(v)) => match v.as_u64().filter(|n| *n >= 1) {
+            Ok(Some(v)) if !v.is_null() => match v.as_u64().filter(|n| *n >= 1) {
                 Some(n) => n.min(10_000) as usize,
                 None => {
                     tracing::warn!("setting {MAX_ONLINE_SETTING} is not a whole number of at least 1: {v}");
-                    DEFAULT_MAX_ONLINE as usize
+                    default()
                 }
             },
-            _ => DEFAULT_MAX_ONLINE as usize,
+            _ => default(),
         }
     }
 
@@ -193,16 +215,17 @@ impl Core {
     }
 
     /// Agents with a running actor that count against the cap (not
-    /// built-in; online or in error), excluding `except`, each with whether
-    /// it may be evicted (idle or in error, nothing waiting in its mailbox).
-    fn counted_online(&self, except: Option<AgentId>) -> Vec<(AgentInfo, bool)> {
+    /// built-in, not at work for a workflow, whose own limits count; online or in error), excluding `except`, each with whether
+    /// it may be evicted (idle or in error, nothing waiting in its mailbox,
+    /// no request of its parent open: that one may wait for a limit).
+    pub(crate) fn counted_online(&self, except: Option<AgentId>) -> Vec<(AgentInfo, bool)> {
         let rts: Vec<_> = self.agents.read().values().cloned().collect();
         rts.iter()
             .filter(|rt| rt.handle.is_alive() && Some(rt.handle.id()) != except)
             .map(|rt| (rt.handle.info(), rt.handle.has_pending_input()))
-            .filter(|(i, _)| (i.state.lifecycle().is_online() || i.state.lifecycle() == Lifecycle::Error) && !is_builtin(i))
+            .filter(|(i, _)| (i.state.lifecycle().is_online() || i.state.lifecycle() == Lifecycle::Error) && !is_builtin(i) && !crate::workflow::room::works(self, i))
             .map(|(i, pending)| {
-                let evictable = !pending && i.state.lifecycle() != Lifecycle::Busy;
+                let evictable = !pending && i.state.lifecycle() != Lifecycle::Busy && !crate::spawn::has_requests(i.id);
                 (i, evictable)
             })
             .collect()
@@ -253,6 +276,7 @@ impl Core {
             if self
                 .agent_rt(info.id)
                 .is_some_and(|rt| rt.handle.has_pending_input() || rt.handle.info().state.lifecycle() == Lifecycle::Busy)
+                || crate::spawn::has_requests(info.id)
             {
                 continue;
             }
@@ -265,6 +289,7 @@ impl Core {
                 tracing::warn!("evict agent {:?}: {e}", info.id);
                 continue;
             }
+            self.activity.set_evicted(info.id, true);
             tracing::info!("agent {} ({:?}) evicted (online cap {cap})", info.spec.name, info.id);
             evicted.push(info.id);
         }
@@ -283,12 +308,18 @@ impl Core {
         Ok(())
     }
 
-    /// The per-task build dir and sandbox `$TMPDIR` of an agent (at the end of
-    /// a task and when it goes offline; recreated on first use). Its working
-    /// copy and branch stay.
-    pub(crate) async fn release_task_dirs(&self, ctx: &AgentCtx) {
-        let dirs = [self.cfg.target_dir(ctx.category, ctx.agent), crate::env::sandbox_tmp(&self.cfg, ctx)];
+    /// The sandbox `$TMPDIR` and `run_code` scratchpad of an agent go (at the end of
+    /// a task and when it goes offline; recreated on first use), and its builds
+    /// come to rest (`crate::builds`). Its working copy and branch stay.
+    pub(crate) async fn release_task_dirs(self: &Arc<Self>, ctx: &AgentCtx) {
+        let mut dirs = vec![crate::env::sandbox_tmp(&self.cfg, ctx)];
+        let workdir = ctx.workdir.clone();
         let _ = blocking(move || {
+            // Only real folders: a scratchpad that is a link belongs to somebody else.
+            let real = |p: &str| std::fs::symlink_metadata(workdir.join(p)).is_ok_and(|m| m.is_dir());
+            if real(mlc_agent::SCRATCH_DIR) && real(mlc_agent::SCRATCH_CODE_DIR) {
+                dirs.push(workdir.join(mlc_agent::SCRATCH_CODE_DIR));
+            }
             for d in dirs {
                 match std::fs::remove_dir_all(&d) {
                     Ok(()) => {}
@@ -299,6 +330,7 @@ impl Core {
             Ok(())
         })
         .await;
+        crate::builds::rest(self, ctx).await;
     }
 
     /// `AgentOn`: bring an agent online (start it if offline, restart it if in
@@ -324,6 +356,7 @@ impl Core {
         };
         let state = self.effective_state(&info);
         if state.lifecycle().is_online() {
+            self.activity.set_evicted(info.id, false);
             self.clear_denials(info.id);
             if let Some(m) = &message {
                 self.deliver_existing(&info, m);
@@ -335,7 +368,7 @@ impl Core {
             self.fail(&info, &error);
             return Err(RpcError::new(ErrorCode::Unavailable, format!("{} can't come online: {error}", info.spec.name)));
         }
-        let evicted = if is_builtin(&info) {
+        let evicted = if is_builtin(&info) || crate::workflow::room::works(self, &info) {
             Vec::new()
         } else {
             match self.make_room(Some(info.id)).await {
@@ -357,6 +390,7 @@ impl Core {
             return Err(RpcError::new(ErrorCode::Unavailable, format!("{} can't come online: {error}", stored.spec.name)));
         }
         self.activity.touch(&self.store, info.id);
+        self.activity.set_evicted(info.id, false);
         let info = self.agent_info(info.id)?;
         // A person bringing it online clears what it was told no to, and hands it the answers it was owed (skills spec §7, §8.4).
         self.clear_denials(info.id);
@@ -365,6 +399,27 @@ impl Core {
             self.deliver_existing(&info, m);
         }
         Ok(AgentSwitch { status: self.status_entry(&info), outcome: SwitchOutcome::Done { evicted } })
+    }
+
+    /// Bring an agent in error whose actor is gone back for the message that was kept for it
+    /// ([`crate::usage::keep`]). When that does not work `room`, where it was written, is told why.
+    pub(crate) fn revive(&self, id: AgentId, room: Room) {
+        let Some(core) = self.handle() else { return };
+        tokio::spawn(async move {
+            let why = match core.agent_on(&AgentRef::Id { id }, None).await {
+                Ok(AgentSwitch { outcome: SwitchOutcome::Refused { reason }, .. }) => reason,
+                // (Somebody else may have brought it back just before the message was kept.)
+                Ok(_) => return crate::usage::came_online(&core, id),
+                Err(e) => e.message,
+            };
+            let Ok(info) = core.agent_info(id) else { return };
+            if core.is_shutting_down() {
+                return;
+            }
+            let at = at(&info);
+            let text = format!("{at} could not be brought back: {why}. The message is kept: {at} gets it when it is back. Another message to it tries again, and so does `/agent on {at}`.");
+            core.publish(Event::MessageCreated(text_message(info.category, room, Author::System, &text)));
+        });
     }
 
     /// `AgentOff`: take an agent offline (see the module docs).
@@ -376,6 +431,10 @@ impl Core {
             return Ok(AgentSwitch { status: self.status_entry(&info), outcome: SwitchOutcome::Refused { reason } });
         }
         let entry = self.status_entry(&info);
+        // Off by hand from here on, also when the cap had turned it off before.
+        if entry.lifecycle != Lifecycle::Busy || confirm_busy {
+            self.activity.set_evicted(info.id, false);
+        }
         match entry.lifecycle {
             Lifecycle::Offline => return Ok(AgentSwitch { status: entry, outcome: SwitchOutcome::Unchanged }),
             Lifecycle::Busy if !confirm_busy => {

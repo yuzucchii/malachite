@@ -1,0 +1,13 @@
+name = "pascal"
+title = "Pascal"
+covers = ["Free Pascal", "Lazarus", "Delphi"]
+checked = "documentation"
+sources = ["https://wiki.freepascal.org/IDE_Window:_Compiler_Options", "https://wiki.freepascal.org/File_extensions"]
+note = "Lazarus' backup folder holds older versions of the source: it is left alone."
+project = ["*.lpi", "*.lpk"]
+
+[[folder]]
+path = "lib"
+is = "build"
+inside = ["*-darwin", "*-linux", "*-win32", "*-win64", "*-freebsd"]
+again = "lazbuild makes it again"

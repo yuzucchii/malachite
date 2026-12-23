@@ -61,7 +61,7 @@ fn at_name(name: &str) -> String { format!("@{}", handle(name)) }
 
 /// A complete system message holding `text`, written now.
 fn system_notice(category: CategoryId, room: Room, text: String) -> Message {
-    Message { id: MessageId::new(), category, room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete }
+    Message { id: MessageId::new(), category, room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete, place: Default::default() }
 }
 
 /// What an `UpdateAgent` changed, in mlcd's words (`manage::change_notice`;
@@ -72,7 +72,11 @@ fn change_notice(before: &AgentSpec, after: &AgentSpec) -> Option<String> {
         out.push(format!("This agent is now called {} (it was {}).", at_name(&after.name), at_name(&before.name)));
     }
     if before.provider != after.provider || before.model != after.model || before.reasoning_effort != after.reasoning_effort {
-        let effort = after.reasoning_effort.as_ref().map(|e| format!(" with {e} reasoning effort")).unwrap_or_default();
+        let effort = match after.reasoning_effort.as_deref() {
+            None => String::new(),
+            e if is_pragma(e) => " with Pragma on".to_string(),
+            Some(e) => format!(" with {e} reasoning effort"),
+        };
         out.push(format!("It now uses {}/{}{effort}.", after.provider, after.model));
     }
     if before.provider != after.provider {
@@ -228,13 +232,8 @@ impl MockInner {
         let agent = db.agents.remove(index);
         db.turns.remove(&id);
         db.agentic.last_active.remove(&id);
-        if let Some((reply, _)) = db.running.remove(&id)
-            && let Some(m) = Self::find_message(db, agent.room, reply)
-            && m.status == MessageStatus::Streaming
-        {
-            m.status = MessageStatus::Cancelled;
-            m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
-            self.emit(Event::MessageFinished { id: reply, category: agent.category, room: agent.room, status: MessageStatus::Cancelled });
+        if let Some((reply, _)) = db.running.remove(&id) {
+            self.end_turn(db, agent.room, reply, MessageStatus::Cancelled);
         }
         if let Some(branches) = db.branches.get_mut(&agent.category) {
             for b in branches.iter_mut().filter(|b| b.owner == Some(id)) {
@@ -304,16 +303,34 @@ impl MockInner {
             None if provider_changed => spec.model = self.default_model(&spec.provider),
             None => {}
         }
+        let asks_pragma = patch.reasoning_effort.as_ref().is_some_and(|e| is_pragma(e.as_deref()));
         if let Some(effort) = patch.reasoning_effort {
             spec.reasoning_effort = effort.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
         }
         if let Some(t) = patch.tuning {
             spec.tuning = t;
         }
+        // Like mlcd: refused where the agent cannot be on Pragma, and a change that takes it away says so.
+        let mut pragma_off = None;
+        if is_pragma(spec.reasoning_effort.as_deref()) {
+            let models = super::seed::models(self.seed == MockSeed::Showcase);
+            let tools = models.iter().find(|m| m.provider == spec.provider && m.id == spec.model).and_then(|m| m.caps.tools);
+            match mlc_protocol::pragma::block(&spec, &a.meta, tools, None) {
+                None => {}
+                Some(why) if asks_pragma => return Err(rpc_err(ErrorCode::BadRequest, why.reason())),
+                Some(why) => {
+                    spec.reasoning_effort = None;
+                    pragma_off = Some(format!("Pragma is off: {}", why.reason()));
+                }
+            }
+        }
         if a.spec == spec {
             return Ok(a);
         }
-        let notice = change_notice(&a.spec, &spec);
+        let mut notice = change_notice(&a.spec, &spec);
+        if let Some(off) = pragma_off {
+            notice = Some(notice.map_or(off.clone(), |n| format!("{n} {off}")));
+        }
         let entry = db.agents.iter_mut().find(|x| x.id == id).expect("found");
         entry.spec = spec;
         let a = entry.clone();
@@ -451,7 +468,7 @@ impl MockInner {
                 other => other,
             };
             let status = if m.status == MessageStatus::Streaming { MessageStatus::Complete } else { m.status.clone() };
-            let copy = Message { id: MessageId::new(), category: dest_category, room: dest, author, created_ms: m.created_ms, parts, status };
+            let copy = Message { id: MessageId::new(), category: dest_category, room: dest, author, created_ms: m.created_ms, parts, status, place: Default::default() };
             self.insert_message(db, copy);
             copied += 1;
         }

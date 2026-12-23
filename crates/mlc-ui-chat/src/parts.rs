@@ -5,20 +5,17 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, Role, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, Pixels, Role, SharedString, Window, div, prelude::*, px};
 use mlc_protocol::decision::Recommended;
 use mlc_protocol::usage::HoldReason;
 use mlc_protocol::*;
 use mlc_ui_kit::{
     Avatar, BusyLine, Button, ButtonSize, ButtonVariant, Chip, CodeBlock, Collapsible, CopyButton, IconButton, Label, LabelColor, Markdown,
-    MarkdownDoc, Spinner, Tooltip, icons,
+    MarkdownDoc, Spinner, Tooltip, icons, select,
 };
 use mlc_ui_theme::{ActiveTheme, color_for};
 
 use crate::model::{self, StatusRow};
-
-/// Horizontal padding of blocks drawn outside the prose column's rows (merge cards).
-pub const ROW_PX: f32 = 16.;
 
 /// Debug selector of the hover "Copy message" button (`VisualTestContext::debug_bounds`).
 pub const MESSAGE_COPY_SELECTOR: &str = "message-copy";
@@ -26,8 +23,15 @@ pub const MESSAGE_COPY_SELECTOR: &str = "message-copy";
 /// Hover group of a message row: its actions show while the row is hovered.
 const TEXT_ROW_GROUP: &str = "chat-text-row";
 
-fn glyph(icon: &'static str) -> gpui::Div {
+pub(crate) fn glyph(icon: &'static str) -> gpui::Div {
     div().flex_none().font_family(icons::FONT).text_size(px(16.)).child(icon)
+}
+
+/// How wide `text` is on one line, in the font in effect where this is called (while a page is laid out).
+pub(crate) fn text_width(text: &str, size: Pixels, weight: FontWeight, w: &Window) -> Pixels {
+    let mut run = w.text_style().to_run(text.len());
+    run.font.weight = weight;
+    w.text_system().shape_line(SharedString::from(text.to_owned()), size, &[run], None).width
 }
 
 pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -47,11 +51,13 @@ pub fn content_row(child: impl IntoElement) -> gpui::Div {
     div().w_full().min_w_0().py(px(3.)).child(child)
 }
 
+/// Who speaks, and since when. `continued`: a turn that began further up and goes on here, below what others said since.
 pub fn header(
     name: &str,
     author: Author,
     created_ms: Millis,
     model_name: Option<String>,
+    continued: bool,
     actions: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
@@ -102,7 +108,7 @@ pub fn header(
                 .flex_none()
                 .text_color(c.text_faint)
                 .text_size(t.metrics.text_xs)
-                .child(model::clock_time(created_ms)),
+                .child(if continued { format!("{} · continued", model::clock_time(created_ms)) } else { model::clock_time(created_ms) }),
         )
         .child(div().flex_1().min_w_0())
         .children(actions)
@@ -183,7 +189,7 @@ pub fn with_copy(row: gpui::Div, id: ElementId, copy: Option<(ElementId, SharedS
     row.id(ElementId::NamedChild(Arc::new(id), "row".into()))
         .relative()
         .group(TEXT_ROW_GROUP)
-        .child(
+        .child(select::solid(
             div()
                 .absolute()
                 .top(px(0.))
@@ -195,7 +201,7 @@ pub fn with_copy(row: gpui::Div, id: ElementId, copy: Option<(ElementId, SharedS
                 .invisible()
                 .group_hover(TEXT_ROW_GROUP, |s| s.visible())
                 .child(CopyButton::new(copy_id, raw).tooltip("Copy message").debug_name(MESSAGE_COPY_SELECTOR)),
-        )
+        ))
         .into_any_element()
 }
 
@@ -241,7 +247,7 @@ pub fn reasoning(id: ElementId, body: &str, streaming: bool, open: bool, on_togg
                     .text_size(t.metrics.text_sm)
                     .text_color(c.text_muted)
                     .line_height((t.metrics.text_sm * 1.6).round())
-                    .child(body.to_string()),
+                    .child(select::words("body", body.to_string())),
             )
             .when_some(preview.filter(|p| !p.is_empty()), |col, p| {
                 col.header_end(
@@ -267,12 +273,15 @@ pub struct ToolView<'a> {
     /// `(output, is_error)`.
     pub result: Option<(&'a str, bool)>,
     pub running: bool,
+    /// Its result is on the way, but the turn has gone on below: neither a spinner nor "No result".
+    pub settling: bool,
     pub open: bool,
 }
 
 /// Use one vocabulary in the transcript and in the tool history.
 pub fn tool_label(name: &str) -> &str {
-    match name {
+    match model::own_tool(name) {
+        "run_code" => "Code",
         "search_symbols" | "Grep" | "grep" => "Search",
         "Glob" | "glob" => "Find files",
         "edit_file" | "Edit" => "Edit",
@@ -280,16 +289,23 @@ pub fn tool_label(name: &str) -> &str {
         "read_file" | "Read" => "Read",
         "bash" | "Bash" | "shell" | "exec_command" => "Run",
         "run_tests" => "Run tests",
-        other => other,
+        "merge_branch" => "Merge",
+        "merge_conflicts" => "Merge conflicts",
+        "show_version" => "Show version",
+        "resolve_conflict" => "Settle conflict",
+        "finish_merge" => "Finish merge",
+        _ => name,
     }
 }
 
 pub fn tool_icon(name: &str) -> &'static str {
-    match name {
+    match model::own_tool(name) {
+        "run_code" => icons::CODE,
         "search_symbols" | "Grep" | "grep" | "Glob" | "glob" => icons::SEARCH,
         "edit_file" | "Edit" | "Write" | "write_file" => icons::PENCIL,
         "read_file" | "Read" => icons::FILE,
         "bash" | "Bash" | "shell" | "exec_command" | "run_tests" => icons::TERMINAL,
+        "merge_branch" | "merge_conflicts" | "show_version" | "resolve_conflict" | "finish_merge" => icons::BRANCH,
         _ => icons::TOOL,
     }
 }
@@ -363,7 +379,7 @@ fn tool_output(id: ElementId, output: &str, error: bool, cx: &App) -> CodeBlock 
 
 pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElement {
     let c = &cx.theme().colors;
-    let summary = model::tool_input_summary(v.name, v.input);
+    let summary = model::tool_summary(v.name, v.input, v.result.map(|(output, _)| output));
     let (state, status): (&str, AnyElement) = match (v.running, v.result) {
         (true, _) => (
             "running",
@@ -373,6 +389,7 @@ pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElem
         ),
         (false, Some((_, false))) => ("completed", glyph(icons::CHECK).text_color(c.success).into_any_element()),
         (false, Some((_, true))) => ("failed", glyph(icons::ERROR).text_color(c.danger).into_any_element()),
+        (false, None) if v.settling => ("done", div().into_any_element()),
         (false, None) => ("no result", Label::faint("No result").small().into_any_element()),
     };
     let description = format!("{} · {summary} · {state}", tool_label(v.name));
@@ -383,11 +400,11 @@ pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElem
         .on_toggle(move |o, w, cx| on_toggle(o, w, cx))
         .header_end(status);
     if v.open {
-        let input = serde_json::to_string_pretty(v.input).unwrap_or_default();
+        let (lang, input) = tool_input(v.name, v.input);
         disclosure = disclosure.child(
             CodeBlock::new(ElementId::NamedChild(Arc::new(v.id.clone()), "in".into()), input)
                 .embedded()
-                .lang("Input")
+                .lang(lang)
                 .max_height(px(220.)),
         );
         if let Some((output, error)) = v.result {
@@ -395,6 +412,20 @@ pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElem
         }
     }
     tool_frame(disclosure, matches!(v.result, Some((_, true))), v.first, v.last, cx)
+}
+
+/// What an opened call shows as its input: a program as code, anything else as its JSON.
+fn tool_input(name: &str, input: &serde_json::Value) -> (String, String) {
+    let paths = |key: &str| input.get(key).and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|p| p.as_str()).map(str::to_string).collect::<Vec<_>>());
+    match model::program_of(name, input) {
+        Some((lang, code)) => (lang.to_string(), code.to_string()),
+        // What a landing changes, a file per line (the card's reason says which branch goes where).
+        None if model::own_tool(name) == "merge_branch" && paths("files").is_some() => {
+            let gone = paths("removed").unwrap_or_default().into_iter().map(|p| format!("{p} (removed)"));
+            ("Files".to_string(), paths("files").unwrap_or_default().into_iter().chain(gone).collect::<Vec<_>>().join("\n"))
+        }
+        None => ("Input".to_string(), serde_json::to_string_pretty(input).unwrap_or_default()),
+    }
 }
 
 pub fn orphan_result(id: ElementId, output: &str, is_error: bool, open: bool, on_toggle: ToggleHandler, cx: &App) -> AnyElement {
@@ -727,13 +758,13 @@ pub fn permission_card(
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(Label::new(name.clone()).mono().small())
+            .child(Label::new(tool_label(name).to_string()).mono().small())
             .child(
-                CodeBlock::new(
-                    SharedString::from(format!("perm-tool-{id}")),
-                    serde_json::to_string_pretty(input).unwrap_or_default(),
-                )
-                .lang("json")
+                CodeBlock::new(SharedString::from(format!("perm-tool-{id}")), tool_input(name, input).1)
+                .lang(match tool_input(name, input).0 {
+                    kind if kind == "Input" => "json".to_string(),
+                    kind => kind,
+                })
                 .max_height(px(180.)),
             )
             .into_any_element(),
@@ -863,7 +894,7 @@ pub fn permission_card(
                                 .text_size(t.metrics.text_sm)
                                 .text_color(c.text_muted)
                                 .line_height((t.metrics.text_sm * 1.5).round())
-                                .child(request.reason.clone()),
+                                .child(select::words("reason", request.why())),
                         )
                     })
                     .when(pending && actionable && (note.holding || note.repeats > 0), |d| {
@@ -942,7 +973,7 @@ pub struct Busy {
     pub started_ms: u64,
     /// Tokens written so far, estimated from the text while the turn runs.
     pub tokens: u64,
-    /// `thinking with high effort`, `running bash`, ...
+    /// `thinking with high effort`, `thinking on Pragma`, `running bash`, ...
     pub note: Option<String>,
 }
 
@@ -963,6 +994,7 @@ impl Busy {
             Some(AgentState::RunningTool { name }) => Some(format!("running {name}")),
             Some(AgentState::AwaitingPermission { .. }) => Some("waiting for permission".to_string()),
             Some(AgentState::Thinking) => Some(match effort.map(str::trim).filter(|e| !e.is_empty() && *e != "none") {
+                e if mlc_protocol::pragma::is_pragma(e) => "thinking on Pragma".to_string(),
                 Some(e) => format!("thinking with {e} effort"),
                 None => "thinking".to_string(),
             }),
@@ -1003,7 +1035,7 @@ pub fn status(id: ElementId, status: &StatusRow, busy: &Busy, cx: &App) -> AnyEl
                         .child(glyph(icons::ERROR).text_color(c.danger))
                         .child(Label::new("This turn failed").color(LabelColor::Danger).bold().small()),
                 )
-                .when(!error.is_empty(), |d| d.child(Label::muted(error.clone()).small())),
+                .when(!error.is_empty(), |d| d.child(Label::muted(error.clone()).small().selectable(id))),
         )
         .into_any_element(),
         StatusRow::Cancelled => content_row(
@@ -1188,6 +1220,7 @@ pub fn empty(loading: bool, error: Option<&str>, topic: Option<&str>, cx: &App) 
         Label::new(format!("Could not load messages: {e}"))
             .color(LabelColor::Danger)
             .small()
+            .selectable("chat-history-error")
             .into_any_element()
     } else {
         div()
@@ -1233,6 +1266,15 @@ mod summary_tests {
         assert_eq!(summary_turns("Compacted 99999999999 earlier turns"), Some(None), "overflow does not panic");
     }
 
+    /// The card of a landing shows what would change, not the JSON of a call.
+    #[test]
+    fn a_landing_card_lists_its_files() {
+        let input = serde_json::json!({"branch": "agent/ann", "into": "main", "files": ["a.rs", "b.rs"], "removed": ["c.rs"]});
+        assert_eq!(tool_input("merge_branch", &input), ("Files".to_string(), "a.rs\nb.rs\nc.rs (removed)".to_string()));
+        assert_eq!(model::tool_input_summary("mcp__malachite__merge_branch", &input), "agent/ann into main");
+        assert_eq!(tool_input("merge_branch", &serde_json::json!({"branch": "@ann"})).0, "Input");
+    }
+
     #[test]
     fn the_summary_line_names_turns_and_tokens() {
         assert_eq!(summary_line(Some(12), 1834), "Earlier turns summarized: 12 turns -> ~1.8k tokens");
@@ -1255,6 +1297,7 @@ mod busy_tests {
             created_ms: 1234,
             parts: vec![Part::Text { text: "x".repeat(4000) }, Part::Reasoning { text: "y".repeat(400) }],
             status: MessageStatus::Streaming,
+            place: Default::default(),
         };
         let b = Busy::of(&m, Some(&AgentState::Thinking), Some("high"));
         assert_eq!((b.started_ms, b.tokens), (1234, 1100));
@@ -1262,5 +1305,20 @@ mod busy_tests {
         assert_eq!(Busy::of(&m, Some(&AgentState::Thinking), Some("none")).note.as_deref(), Some("thinking"));
         assert_eq!(Busy::of(&m, Some(&AgentState::RunningTool { name: "bash".into() }), None).note.as_deref(), Some("running bash"));
         assert_eq!(Busy::of(&m, None, None).note, None);
+    }
+
+    #[test]
+    fn a_program_is_shown_as_code_under_its_title() {
+        let input = serde_json::json!({"title": "Crop the left wing", "language": "python", "code": "import sys\nprint(1)\n"});
+        for name in ["run_code", "mcp__malachite__run_code"] {
+            assert_eq!((tool_label(name), tool_icon(name)), ("Code", icons::CODE));
+            assert_eq!(model::tool_input_summary(name, &input), "Crop the left wing");
+            assert_eq!(tool_input(name, &input), ("python".to_string(), "import sys\nprint(1)\n".to_string()));
+        }
+        let again = serde_json::json!({"language": "python", "file": ".scratch/code/a.py"});
+        assert_eq!(model::tool_input_summary("run_code", &again), ".scratch/code/a.py");
+        assert_eq!(tool_input("run_code", &again).0, "Input");
+        assert_eq!(tool_label("mcp__other__thing"), "mcp__other__thing");
+        assert_eq!(tool_label("bash"), "Run");
     }
 }

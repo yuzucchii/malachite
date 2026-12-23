@@ -104,6 +104,11 @@ async fn script(core: &Arc<Core>, ctx: &AgentCtx, rec: &SkillRecord, inv: &Skill
         Ok(p) => p,
         Err(e) => return Ok(ToolReply::error(format!("skill `{}` command `{}` was not run: {e}", rec.entry.name, inv.command))),
     };
+    // It works in the agent's copy like a command does.
+    let _uses = match crate::builds::enter(core, ctx, path, Some(&ctx.workdir)).await {
+        Ok(u) => u,
+        Err(e) => return Ok(ToolReply::error(format!("skill `{}` command `{}` was not run: {e:#}", rec.entry.name, inv.command))),
+    };
     let used_network = plan.network;
     let result = plan.run().await;
     core.touch_agent_index(ctx.agent);

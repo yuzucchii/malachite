@@ -1,0 +1,24 @@
+name = "zig"
+title = "Zig"
+checked = "documentation"
+sources = ["https://ziglang.org/learn/build-system/", "https://ziglang.org/download/0.13.0/release-notes.html"]
+note = "zig-out is where the project installs its results: it is left alone."
+project = ["build.zig"]
+
+[[folder]]
+path = ".zig-cache"
+is = "cache"
+again = "zig build makes it again"
+
+[[folder]]
+path = "zig-cache"
+is = "cache"
+again = "zig build makes it again"
+
+[[folder]]
+path = "zig-out"
+is = "result"
+
+[[cache]]
+name = "shared build cache"
+places = ["~/.cache/zig"]

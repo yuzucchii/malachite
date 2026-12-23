@@ -12,6 +12,7 @@
 //! a project (no key: follow the selection), `"hidden"` shows dotfiles and a
 //! pinned widget keeps its `"branch"`.
 mod code;
+mod select;
 mod tree;
 
 use std::cell::Cell;
@@ -22,13 +23,18 @@ use std::time::Duration;
 
 use gpui::{
     AnchoredPositionMode, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollStrategy, SharedString, StyledText,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollStrategy, SharedString,
     Subscription, Task, UniformListScrollHandle, Window, anchored, deferred, div, point, prelude::*, px, uniform_list,
 };
 use mlc_protocol::files::{FileContents, FileEntry, MAX_READ_FILE_LIMIT};
 use mlc_protocol::{CategoryId, ChangesetId, GrepHit, Request, Response, SymbolHit, SymbolKind};
 use mlc_ui_chat::{DiffWidget, SymbolSearchWidget, effective_category};
-use mlc_ui_kit::{Button, ButtonSize, CopyButton, IconButton, InputEvent, ListScrollbar, Menu, Select, SelectEvent, SelectOption, TextInput, icons as ic};
+use mlc_ui_kit::scroll::keep_top_row;
+use mlc_ui_kit::{
+    Button, ButtonSize, CopyButton, IconButton, InputEvent, ListScrollbar, Menu, Select, SelectEvent, SelectOption, TextInput,
+    UniformListScrollExt as _, icons as ic,
+};
+use mlc_ui_kit::select::{SelectText, ground, unit};
 use mlc_ui_state::{AppStore, ManageAction, Surface, is_unsupported, show_menu};
 use mlc_ui_theme::{ActiveTheme as _, Control, keys};
 use mlc_ui_workspace::{AnyWidget, Widget, WidgetRegistry};
@@ -502,18 +508,28 @@ impl Explorer {
         cx.notify();
     }
 
-    /// (Re)read the previewed file from the shown branch.
+    /// (Re)read the previewed file from the shown branch. Read for the first time, it is shown at its line.
     fn load_preview(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(preview)) = (self.category(), self.preview.as_mut()) else { return };
         let path = preview.path.clone();
         let branch = self.branch.clone();
+        // What is shown now stays until this reading is there (a newer one takes its place).
+        let shown = if let Body::Text(code) = &preview.body { Some(code.clone()) } else { None };
         let task = self.store.update(cx, |s, cx| s.read_file(id, path.clone(), branch, Some(PREVIEW_LIMIT), cx));
         preview._task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
+            let mut changes = None;
             let body = match result {
                 Ok(FileContents { text: Some(text), truncated, size, .. }) => {
                     let lang_path = path.clone();
-                    Body::Text(Arc::new(cx.background_spawn(async move { Code::new(&lang_path, text, truncated, size) }).await))
+                    let read = cx.background_spawn(async move {
+                        let code = Code::new(&lang_path, text, truncated, size);
+                        let changes = shown.map(|old| (old.lines.len(), old.changes(&code)));
+                        (Arc::new(code), changes)
+                    });
+                    let code;
+                    (code, changes) = read.await;
+                    Body::Text(code)
                 }
                 Ok(FileContents { size, .. }) => Body::Binary(size),
                 Err(e) if is_unsupported(&e) => Body::Failed(NO_READ_FILE.into()),
@@ -521,8 +537,11 @@ impl Explorer {
             };
             let _ = this.update(cx, |this, cx| {
                 let Some(preview) = this.preview.as_mut().filter(|p| p.path == path) else { return };
-                if let (Body::Text(_), Some(line)) = (&body, preview.line) {
-                    preview.scroll.scroll_to_item_strict(line.saturating_sub(1) as usize, ScrollStrategy::Center);
+                match (changes, &body, preview.line) {
+                    // The file was read again (somebody committed): the line at the top of the view stays there.
+                    (Some((lines, changes)), ..) => keep_top_row(&preview.scroll, lines, |top| Some(changes.place(top))),
+                    (None, Body::Text(_), Some(line)) => preview.scroll.scroll_to_item_strict(line.saturating_sub(1) as usize, ScrollStrategy::Center),
+                    _ => {}
                 }
                 preview.body = body;
                 preview._task = None;
@@ -622,7 +641,7 @@ impl Explorer {
                 .gap(px(6.))
                 .text_size(t.metrics.text_xs)
                 .text_color(if notice.error { c.danger } else { c.warning })
-                .child(div().flex_1().min_w_0().child(notice.text.clone()))
+                .child(div().flex_1().min_w_0().child(mlc_ui_kit::select::words("text", notice.text.clone())))
                 .child(tool("dismiss-notice", ic::CLOSE, "Dismiss").on_click(cx.listener(|this, _, _, cx| {
                     this.notice = None;
                     cx.notify();
@@ -1079,7 +1098,7 @@ impl Explorer {
                 None => menu.disabled_item("Open in terminal (main only)"),
             };
         }
-        div().absolute().child(mlc_ui_theme::frost(7, None)).child(
+        div().absolute().child(mlc_ui_theme::backdrop(7, None)).child(
             deferred(anchored().position_mode(AnchoredPositionMode::Window).position(pos).snap_to_window_with_margin(px(10.)).child(menu))
                 .priority(8),
         )
@@ -1094,9 +1113,9 @@ impl Explorer {
         let marked = preview.line == Some(ix as u32 + 1);
         let digits = code.lines.len().max(1).ilog10() + 1;
         let gutter = (t.metrics.text_xs * (digits.max(2) as f32 * 0.64)).round() + px(16.);
-        let text: SharedString = if line.is_empty() { " ".into() } else { line.to_owned().into() };
-        let styled = StyledText::new(text).with_highlights(spans.into_iter().map(|(r, token)| (r, mlc_ui_kit::highlight::token_style(token, t))));
-        div()
+        let text = SelectText::new(code.piece(ix, line))
+            .styled(|text| text.with_highlights(spans.into_iter().map(|(r, token)| (r, mlc_ui_kit::highlight::token_style(token, t)))));
+        let row = div()
             .flex()
             .w_full()
             .when(marked, |d| d.bg(c.accent_subtle))
@@ -1113,8 +1132,8 @@ impl Explorer {
                     .text_color(if marked { c.accent } else { c.text_muted })
                     .child((ix + 1).to_string()),
             )
-            .child(div().flex_none().pl(px(10.)).pr(px(12.)).whitespace_nowrap().text_color(c.code_text).child(styled))
-            .into_any_element()
+            .child(div().flex_none().pl(px(10.)).pr(px(12.)).whitespace_nowrap().text_color(c.code_text).child(text));
+        unit(preview.unit_key(ix), ix, ground(row)).into_any_element()
     }
 
     fn outline_row(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
@@ -1208,7 +1227,7 @@ impl Explorer {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_outline(cx))),
             )
             .when_some(match &preview.body {
-                Body::Text(code) => Some(code.text.clone()),
+                Body::Text(code) => Some(code.source.clone()),
                 _ => None,
             }, |d, text| d.child(CopyButton::new("copy-file-contents", text).tooltip("Copy file contents")))
             .child(tool("file-actions", ic::MORE, "File actions").on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
@@ -1236,16 +1255,16 @@ impl Explorer {
                 .min_h_0()
                 .child(
                     uniform_list("file-outline-list", symbols.len(), cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|ix| this.outline_row(ix, cx)).collect::<Vec<_>>()))
-                        .track_scroll(&preview.outline_scroll)
+                        .guard_scroll(&preview.outline_scroll)
                         .with_decoration(ListScrollbar::new(cx.entity_id(), &preview.outline_scroll))
                         .size_full(),
                 )
                 .into_any_element(),
             (None, Body::Loading) => message("Loading…".into(), c.text_muted).into_any_element(),
-            (None, Body::Failed(e)) => message(e.clone(), c.danger).into_any_element(),
+            (None, Body::Failed(e)) => div().p(px(20.)).text_center().text_color(c.danger).child(mlc_ui_kit::select::words("file-error", e.clone())).into_any_element(),
             (None, Body::Binary(size)) => message(format!("Binary file ({size} bytes)."), c.text_muted).into_any_element(),
             (None, Body::Text(code)) => {
-                let menu = Control::Code(code.text.clone(), false);
+                let menu = Control::Code(code.source.clone(), false);
                 div()
                     .id("file-code")
                     .flex_1()
@@ -1260,15 +1279,17 @@ impl Explorer {
                     .text_size(t.metrics.text_sm)
                     .line_height(t.metrics.text_sm + px(8.))
                     .on_mouse_down(MouseButton::Right, move |ev, w, cx| mlc_ui_theme::control_menu(menu.clone(), ev.position, w, cx))
-                    .child(
+                    .child(self.selectable_code(
+                        &preview.scroll,
                         uniform_list("file-code-lines", code.lines.len(), cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|ix| this.code_row(ix, cx)).collect::<Vec<_>>()))
-                            .track_scroll(&preview.scroll)
+                            .guard_scroll(&preview.scroll)
                             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                             .with_width_from_item(Some(code.widest))
                             .with_decoration(ListScrollbar::new(cx.entity_id(), &preview.scroll))
                             .py(px(6.))
                             .size_full(),
-                    )
+                        cx,
+                    ))
                     .into_any_element()
             }
         };
@@ -1404,7 +1425,7 @@ impl Render for Explorer {
             d.child(
                 div().flex().flex_1().min_h_0().mx(px(-6.)).child(
                     uniform_list("file-list", self.rows.len(), cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|i| this.row(i, cx)).collect::<Vec<_>>()))
-                        .track_scroll(&self.scroll)
+                        .guard_scroll(&self.scroll)
                         .with_decoration(ListScrollbar::new(cx.entity_id(), &self.scroll))
                         .size_full(),
                 ),

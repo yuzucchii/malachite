@@ -45,6 +45,12 @@ pub trait Widget: Render {
     fn toolbar(&self) -> Option<AnyView> {
         None
     }
+    /// A light view the dock draws over the widget, on the same area. The dock caches the widget, and a view that notifies
+    /// wakes only the views around it: an animation here moves without the widget being built again for each frame. It
+    /// must let events through. Default: none.
+    fn overlay(&self) -> Option<AnyView> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +62,7 @@ struct WidgetVTable {
     focus_handle: fn(&AnyView, &App) -> Option<FocusHandle>,
     closable: fn(&AnyView, &App) -> bool,
     toolbar: fn(&AnyView, &App) -> Option<AnyView>,
+    overlay: fn(&AnyView, &App) -> Option<AnyView>,
 }
 
 fn entity<W: Widget>(view: &AnyView) -> Entity<W> {
@@ -75,6 +82,7 @@ impl WidgetVTable {
             focus_handle: |v, cx| entity::<W>(v).read(cx).focus_handle(cx),
             closable: |v, cx| entity::<W>(v).read(cx).closable(cx),
             toolbar: |v, cx| entity::<W>(v).read(cx).toolbar(),
+            overlay: |v, cx| entity::<W>(v).read(cx).overlay(),
         }
     }
 }
@@ -140,6 +148,11 @@ impl AnyWidget {
     /// The widget's tab-strip toolbar (see [`Widget::toolbar`]).
     pub fn toolbar(&self, cx: &App) -> Option<AnyView> {
         (self.vtable.toolbar)(&self.view, cx)
+    }
+
+    /// The view drawn over the widget (see [`Widget::overlay`]).
+    pub fn overlay(&self, cx: &App) -> Option<AnyView> {
+        (self.vtable.overlay)(&self.view, cx)
     }
 
     /// `{kind, state}` for persistence.

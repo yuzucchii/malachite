@@ -6,10 +6,12 @@
 use crate::format::{format_bytes, format_cores, state_label, truncate};
 use crate::glyph;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, SharedString, Subscription, Window, div, px};
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, ScrollHandle, SharedString, Subscription, Window, div, px,
+};
 use mlc_protocol::subzero::{DaemonInfo, RestartPolicy};
 use mlc_ui_kit::panel;
-use mlc_ui_kit::{Button, ButtonSize, IconButton, Switch, icons};
+use mlc_ui_kit::{Button, ButtonSize, IconButton, ScrollExt, Switch, icons};
 use mlc_ui_state::{AppStore, SubzeroLink};
 use mlc_ui_theme::{ActiveTheme, Theme};
 use mlc_ui_workspace::Widget;
@@ -19,6 +21,8 @@ pub struct DaemonsWidget {
     store: Entity<AppStore>,
     daemons: Vec<DaemonInfo>,
     link: SubzeroLink,
+    /// Here and not in the element, so that the widget keeps its place when it fills the dock and comes back.
+    scroll: ScrollHandle,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -39,7 +43,7 @@ impl DaemonsWidget {
                 cx.notify();
             }
         });
-        Self { store, daemons, link, focus: cx.focus_handle(), _sub: sub }
+        Self { store, daemons, link, scroll: ScrollHandle::new(), focus: cx.focus_handle(), _sub: sub }
     }
 
     /// Daemons currently listed (sorted by name).
@@ -74,6 +78,7 @@ impl DaemonsWidget {
         let copy = path.clone();
         div()
             .id(SharedString::from(format!("sz-daemon-{name}")))
+            .debug_selector(move || format!("sz-daemon-card-{ix}"))
             .flex()
             .flex_none()
             .flex_col()
@@ -81,6 +86,7 @@ impl DaemonsWidget {
             .when(ix > 0, |el| el.pt(px(12.)).border_t_1().border_color(c.border))
             .child(
                 div()
+                    .debug_selector(move || format!("sz-daemon-head-{ix}"))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -96,32 +102,54 @@ impl DaemonsWidget {
                     ),
             )
             .when_some(d.header.description.clone(), |el, desc| {
-                el.child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(desc))
+                el.child(div().debug_selector(move || format!("sz-daemon-desc-{ix}")).text_size(t.metrics.text_sm).text_color(c.text_muted).child(desc))
             })
             .child(
+                // One line when it fits; when the card is narrow the Restart button wraps below the
+                // status instead of being squeezed (or pushed out of the card) by the text.
                 div()
+                    .debug_selector(move || format!("sz-daemon-status-{ix}"))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .text_size(t.metrics.text_xs)
                     .text_color(c.text_muted)
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(status.1))
-                    .child(div().flex_none().text_color(status.1).child(status.0))
-                    .child(div().flex_none().text_color(c.text_faint).child("·"))
-                    .child(div().flex_none().child(format!("{} restart{}", d.restarts, if d.restarts == 1 { "" } else { "s" })))
-                    .child(div().flex_none().text_color(c.text_faint).child("·"))
-                    .child(div().flex_1().min_w_0().truncate().child(limits.join(" · ")))
                     .child(
-                        Button::subtle(SharedString::from(format!("sz-daemon-restart-{name}")), "Restart")
-                            .icon(icons::REFRESH)
-                            .size(ButtonSize::Sm)
-                            .disabled(!d.enabled)
-                            .tooltip(if d.enabled { "Restart the daemon" } else { "Enable the daemon first" })
-                            .on_click(move |_, _, cx| s2.update(cx, |s, cx| s.daemon_restart(n2.clone(), cx)).detach()),
+                        // The longest piece of text: it ends in an ellipsis before it can leave the card.
+                        div().debug_selector(move || format!("sz-daemon-state-{ix}")).min_w_0().truncate().text_color(status.1).child(status.0),
+                    )
+                    .child(div().flex_none().text_color(c.text_faint).child("·"))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("sz-daemon-restarts-{ix}"))
+                            .flex_none()
+                            .child(format!("{} restart{}", d.restarts, if d.restarts == 1 { "" } else { "s" })),
+                    )
+                    .child(div().flex_none().text_color(c.text_faint).child("·"))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("sz-daemon-limits-{ix}"))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(limits.join(" · ")),
+                    )
+                    .child(
+                        div().debug_selector(move || format!("sz-daemon-restart-{ix}")).flex_none().child(
+                            Button::subtle(SharedString::from(format!("sz-daemon-restart-{name}")), "Restart")
+                                .icon(icons::REFRESH)
+                                .size(ButtonSize::Sm)
+                                .disabled(!d.enabled)
+                                .tooltip(if d.enabled { "Restart the daemon" } else { "Enable the daemon first" })
+                                .on_click(move |_, _, cx| s2.update(cx, |s, cx| s.daemon_restart(n2.clone(), cx)).detach()),
+                        ),
                     ),
             )
             .child(
                 div()
+                    .debug_selector(move || format!("sz-daemon-path-{ix}"))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -168,9 +196,10 @@ impl Render for DaemonsWidget {
             SubzeroLink::Unavailable(r) => Some(format!("sub-zero not connected: {r}")),
         };
         panel::body(cx)
-            .id("sz-daemons")
+            .debug_selector(|| "sz-daemons".into())
             .track_focus(&self.focus)
-            .overflow_y_scroll()
+            .scroll_y("sz-daemons")
+            .track_scroll(&self.scroll)
             .child(panel::context(summary, cx))
             .when_some(notice, |d, n| {
                 d.child(
@@ -185,7 +214,9 @@ impl Render for DaemonsWidget {
                         .child(div().flex_1().min_w_0().child(n)),
                 )
             })
-            .child(div().id("sz-daemons-list").flex().flex_none().flex_col().gap(px(12.)).children(cards))
+            .child(
+                div().id("sz-daemons-list").debug_selector(|| "sz-daemons-list".into()).flex().flex_none().flex_col().gap(px(12.)).children(cards),
+            )
             .when(self.daemons.is_empty(), |d| {
                 d.child(
                     div()

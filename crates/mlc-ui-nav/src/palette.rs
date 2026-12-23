@@ -14,7 +14,7 @@ use gpui::{
     Action, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Global, ScrollStrategy, SharedString,
     Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use mlc_ui_kit::{Badge, HighlightedLabel, InputEvent, Kbd, ListRow, Modal, TextInput, Tooltip, icons, panel};
+use mlc_ui_kit::{Badge, HighlightedLabel, InputEvent, Kbd, ListRow, Modal, TextInput, Tooltip, UniformListScrollExt, icons, panel};
 use mlc_ui_state::AppStore;
 use mlc_ui_theme::ActiveTheme;
 use mlc_ui_workspace::{Widget, WidgetRegistry};
@@ -320,7 +320,7 @@ impl CommandPalette {
                 range.map(|ix| this.result_row(ix, cx)).collect::<Vec<_>>()
             }),
         )
-        .track_scroll(&self.scroll)
+        .guard_scroll(&self.scroll)
         .with_decoration(crate::ProjectScrollbar::new(cx.entity_id(), &self.scroll))
         .flex_1()
         .min_h_0()
@@ -384,6 +384,7 @@ impl CommandPalette {
             })
             .when(item.unread > 0, |d| d.child(Badge::count(item.unread as usize)));
         div()
+            .debug_selector(|| format!("palette-row-{ix}"))
             .flex_none()
             .w_full()
             .px(px(panel::INSET))

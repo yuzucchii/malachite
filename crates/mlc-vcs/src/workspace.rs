@@ -12,7 +12,14 @@
 //! `clonefile(2)` clone of its entry in the shared fingerprint cache
 //! (`crate::fpcache`, plan §4), copied where cloning is not possible. Moving
 //! a working copy to another change re-links only the paths whose contents
-//! changed.
+//! changed. A large file an agent commits becomes the entry itself, as a clone
+//! of the agent's own file, so the next working copy shares its blocks with it.
+//!
+//! **Put away** ([`WorkspaceHandle::put_away`]). A working copy whose every
+//! file is saved on its branch can be moved out of the way to free its disk
+//! space. The state file stays and says so; opening the workspace again lays
+//! the files out from the branch, and what `delete_file` kept can still be
+//! restored.
 //!
 //! **Merges that wait for a decision** (`docs/VCS_FINGERPRINT_PLAN.md` §5.1).
 //! No conflict markers are ever written into a working copy:
@@ -60,6 +67,10 @@ const MAILBOX: usize = 64;
 /// when the entry was recorded (guards against same-tick modifications).
 const RACY_NS: i64 = 2_000_000_000;
 
+/// A committed file of at least this size becomes the shared entry of its contents. Below it, the entry costs more
+/// time at the commit than the blocks are worth.
+const SHARE_COMMITTED: usize = 64 * 1024;
+
 pub(crate) struct ActorEntry {
     branch: String,
     tx: mpsc::WeakSender<Msg>,
@@ -75,8 +86,26 @@ enum Msg {
     Restore { path: String, from: Option<ChangesetId>, reply: oneshot::Sender<Result<Vec<String>>> },
     SyncFrom { branch: String, author: Author, reply: oneshot::Sender<Result<MergeOutcome>> },
     Head(oneshot::Sender<Result<ChangesetId>>),
+    PutAway { to: PathBuf, unsaved: UnsavedIn, reply: oneshot::Sender<Result<PutAway>> },
     Panic(oneshot::Sender<Result<()>>),
     Close(oneshot::Sender<Result<()>>),
+}
+
+/// Given the folder of a working copy (where it is, then where it was moved) and what its base records, names the files
+/// that are saved nowhere (one per folder is enough). See [`WorkspaceHandle::put_away`].
+pub type UnsavedIn = Box<dyn Fn(&Path, &dyn Fn(&str) -> bool) -> Vec<String> + Send>;
+
+/// What [`WorkspaceHandle::put_away`] did. Everything but `Gone` left the working copy as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PutAway {
+    /// The working copy is at the place it was moved to and the actor has stopped.
+    Gone,
+    /// These files have changes that are not committed.
+    Uncommitted(Vec<String>),
+    /// Its last commit is not on its branch (a merge waits for a decision).
+    NotOnBranch,
+    /// These files are left out by the ignore rules, so no commit has them.
+    Unsaved(Vec<String>),
 }
 
 impl Msg {
@@ -89,6 +118,7 @@ impl Msg {
             }
             Msg::SyncFrom { reply, .. } => drop(reply.send(Err(e))),
             Msg::Head(r) => drop(r.send(Err(e))),
+            Msg::PutAway { reply, .. } => drop(reply.send(Err(e))),
             Msg::Panic(r) | Msg::Close(r) => drop(r.send(Err(e))),
         }
     }
@@ -191,6 +221,16 @@ impl WorkspaceHandle {
         self.call(Msg::Head).await
     }
 
+    /// Move the working copy to `to` (on the same volume, not there yet) if nothing in it would be lost: no uncommitted
+    /// change, its last commit on its branch, and `unsaved` finds no file outside history. All of it is checked before the
+    /// move and again after it, so a file written meanwhile brings the working copy back. What is at `to` when the process
+    /// dies in between was not checked to the end: whoever finds it moves it back. After [`PutAway::Gone`] the actor
+    /// stops; the next [`Repo::workspace`] for the same place lays the files out from the branch again.
+    pub async fn put_away(&self, to: &Path, unsaved: UnsavedIn) -> Result<PutAway> {
+        let to = to.to_path_buf();
+        self.call(|reply| Msg::PutAway { to, unsaved, reply }).await
+    }
+
     /// Persist state and stop the actor. Other handles get `ActorClosed` afterwards.
     pub async fn close(&self) -> Result<()> {
         match self.call(Msg::Close).await {
@@ -219,7 +259,7 @@ struct DirEntry {
     recorded_ns: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct StateFile {
     branch: String,
     workdir: PathBuf,
@@ -237,6 +277,40 @@ struct StateFile {
     /// edits of the working copy; kept until the next commit.
     #[serde(default)]
     abandoned: Option<ChangesetId>,
+    /// The working copy was put away ([`WorkspaceHandle::put_away`]), or is being laid out: a file that is missing in it
+    /// comes, and does not count as deleted. Written only when it is so, and last: the Malachite before it reads no list
+    /// that is longer than it knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    away: bool,
+}
+
+/// A working copy on trial at another place: it goes back unless it is said to stay there, also when the check panics.
+struct Moved {
+    home: PathBuf,
+    to: PathBuf,
+    stays: bool,
+}
+
+impl Moved {
+    fn to(home: &Path, to: &Path) -> Result<Moved> {
+        std::fs::rename(home, to).at(home)?;
+        Ok(Moved { home: home.to_path_buf(), to: to.to_path_buf(), stays: false })
+    }
+
+    fn back(&mut self) -> Result<()> {
+        self.stays = true;
+        std::fs::rename(&self.to, &self.home).at(&self.to)
+    }
+}
+
+impl Drop for Moved {
+    fn drop(&mut self) {
+        if !self.stays
+            && let Err(e) = self.back()
+        {
+            tracing::error!("workspace {}: cannot be moved back: {e}", self.home.display());
+        }
+    }
 }
 
 struct ActorState {
@@ -292,6 +366,17 @@ pub(crate) fn live_bases(repo: &Repo) -> Vec<ChangesetId> {
 fn now_ns() -> i64 {
     fsutil::now_ns() as i64
 }
+
+/// The metadata of `abs` (links not followed); `None` when nothing is there (or its folder is a file now).
+fn metadata_if_there(abs: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(abs) {
+        Ok(md) => Ok(Some(md)),
+        Err(e) if is_gone(&e) => Ok(None),
+        Err(e) => Err(VcsError::Io { path: abs.to_path_buf(), source: e }),
+    }
+}
+
+fn is_gone(e: &std::io::Error) -> bool { matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) }
 
 fn dir_entry(md: &std::fs::Metadata, hash: ObjectId, recorded_ns: i64) -> DirEntry {
     DirEntry {
@@ -358,10 +443,11 @@ async fn supervise(initial: ActorState, mut rx: mpsc::Receiver<Msg>, restarts: A
                     .unwrap_or_else(|e| Err(VcsError::Other(e.to_string()))),
                 None => Ok(()),
             };
+            stop_taking(&mut rx);
             let _ = reply.send(r);
             break;
         }
-        let st = match state.take() {
+        let mut st = match state.take() {
             Some(s) => s,
             None => {
                 let (r, b, w) = (repo.clone(), branch.clone(), workdir.clone());
@@ -379,14 +465,18 @@ async fn supervise(initial: ActorState, mut rx: mpsc::Receiver<Msg>, restarts: A
                 }
             }
         };
-        match tokio::task::spawn_blocking(move || {
-            let mut st = st;
-            st.handle(msg);
-            st
-        })
-        .await
-        {
-            Ok(st) => state = Some(st),
+        let handled = tokio::task::spawn_blocking(move || {
+            let gone = st.handle(msg);
+            (st, gone)
+        });
+        match handled.await {
+            Ok((st, None)) => state = Some(st),
+            // There is nothing left to act on.
+            Ok((_, Some(reply))) => {
+                stop_taking(&mut rx);
+                let _ = reply.send(Ok(PutAway::Gone));
+                break;
+            }
             Err(e) => {
                 restarts.fetch_add(1, Ordering::Relaxed);
                 tracing::error!("workspace actor for {} crashed: {e}; restarting from disk", workdir.display());
@@ -400,6 +490,15 @@ async fn supervise(initial: ActorState, mut rx: mpsc::Receiver<Msg>, restarts: A
     repo.inner.actors.remove_if(&workdir, |_, e| e.tx.upgrade().is_none());
 }
 
+/// From here on [`open`] starts a new actor instead of attaching to this one. Before the answer to whoever ended it: they
+/// may open it again at once.
+fn stop_taking(rx: &mut mpsc::Receiver<Msg>) {
+    rx.close();
+    while let Ok(late) = rx.try_recv() {
+        late.fail(VcsError::ActorClosed);
+    }
+}
+
 impl ActorState {
     fn load_or_create(repo: Repo, branch: String, workdir: PathBuf) -> Result<ActorState> {
         let head = repo.head(&branch)?;
@@ -409,18 +508,21 @@ impl ActorState {
             .and_then(|b| rmp_serde::from_slice::<StateFile>(&b).ok())
             .filter(|s| s.branch == branch && s.workdir == workdir);
         let exists = workdir.exists();
-        let mut st = if let (Some(saved), true) = (saved, exists) {
+        let empty = !exists || std::fs::read_dir(&workdir).map(|mut d| d.next().is_none()).unwrap_or(false);
+        let away = saved.as_ref().is_some_and(|s| s.away);
+        let laid_out = exists && !away;
+        let trash_of = |saved: HashMap<String, (EntryKind, ObjectId, bool)>| -> HashMap<String, FileMeta> {
+            saved.into_iter().map(|(k, (kind, hash, exec))| (k, FileMeta::new(kind, hash, exec))).collect()
+        };
+        let mut st = if let (Some(saved), true) = (&saved, laid_out) {
+            let saved = saved.clone();
             let base_tree = repo.tree_of(&saved.base)?;
             ActorState {
                 base_files: tree_ops::flatten(&repo.inner.store, &base_tree)?,
                 base: saved.base,
                 base_tree,
                 dirstate: saved.dirstate,
-                trash: saved
-                    .trash
-                    .into_iter()
-                    .map(|(k, (kind, hash, exec))| (k, FileMeta::new(kind, hash, exec)))
-                    .collect(),
+                trash: trash_of(saved.trash),
                 moves: saved.moves,
                 waiting: saved.waiting,
                 abandoned: saved.abandoned,
@@ -430,15 +532,14 @@ impl ActorState {
                 state_path: sp,
             }
         } else {
-            let empty = !exists
-                || std::fs::read_dir(&workdir).map(|mut d| d.next().is_none()).unwrap_or(false);
             let base_tree = repo.tree_of(&head)?;
             let mut st = ActorState {
                 base_files: FlatTree::new(),
                 base: head,
                 base_tree,
                 dirstate: HashMap::new(),
-                trash: HashMap::new(),
+                // What was deleted before the working copy went away can still be restored.
+                trash: saved.map(|s| trash_of(s.trash)).unwrap_or_default(),
                 moves: BTreeMap::new(),
                 waiting: None,
                 abandoned: None,
@@ -447,7 +548,9 @@ impl ActorState {
                 workdir,
                 state_path: sp,
             };
-            if empty {
+            if empty || away {
+                // Written down first: interrupted, it goes on the next time.
+                st.persist_as(true)?;
                 st.materialize()?;
             } else {
                 // Adopt an existing directory: status will hash everything once.
@@ -460,7 +563,9 @@ impl ActorState {
         Ok(st)
     }
 
-    fn persist(&self) -> Result<()> {
+    fn persist(&self) -> Result<()> { self.persist_as(false) }
+
+    fn persist_as(&self, away: bool) -> Result<()> {
         let sf = StateFile {
             branch: self.branch.clone(),
             workdir: self.workdir.clone(),
@@ -470,30 +575,31 @@ impl ActorState {
             moves: self.moves.clone(),
             waiting: self.waiting.clone(),
             abandoned: self.abandoned,
+            away,
         };
         let data = rmp_serde::to_vec(&sf).map_err(|e| VcsError::Other(e.to_string()))?;
         fsutil::atomic_write(&self.state_path, &data)
     }
 
-    /// Materialize `base` into the (missing or empty) workdir: every file is
-    /// a clone of its entry in the shared fingerprint cache
+    /// Materialize `base` into the workdir, where nothing is or only a part:
+    /// every file is a clone of its entry in the shared fingerprint cache
     /// (`crate::fpcache`), so it shares disk blocks with every other copy.
+    /// What is there stays.
     fn materialize(&mut self) -> Result<()> {
         let repo = self.repo.clone();
         let _busy = repo.porcelain_op();
         let wd = self.workdir.clone();
-        if wd.exists() {
-            let _ = std::fs::remove_dir(&wd);
-        }
         std::fs::create_dir_all(&wd).at(&wd)?;
         let flat = tree_ops::flatten(&repo.inner.store, &self.base_tree)?;
-        let files: Vec<(&str, FileMeta)> = flat.iter().map(|(p, m)| (p.as_str(), *m)).collect();
+        // (Below a file where a folder would be, nothing is missing: somebody put it there.)
+        let missing = |p: &str| std::fs::symlink_metadata(wd.join(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let files: Vec<(&str, FileMeta)> = flat.iter().filter(|(p, _)| missing(p)).map(|(p, m)| (p.as_str(), *m)).collect();
         repo.place_files(&wd, &files, false)?;
         let now = now_ns();
         self.dirstate.clear();
-        for (path, m) in &flat {
+        for (path, m) in files {
             if let Ok(md) = std::fs::symlink_metadata(wd.join(path)) {
-                self.dirstate.insert(path.clone(), dir_entry(&md, m.hash, now));
+                self.dirstate.insert(path.to_string(), dir_entry(&md, m.hash, now));
             }
         }
         self.base_files = flat;
@@ -501,7 +607,9 @@ impl ActorState {
     }
 
     /// If the branch head moved away from our base (someone merged into us,
-    /// or a crash happened mid-commit), follow it when that is safe.
+    /// or a crash happened mid-commit), follow it when that is safe: no file
+    /// has both an uncommitted edit and a different change on the branch.
+    /// Uncommitted edits of other files stay as they are.
     fn reconcile(&mut self) -> Result<()> {
         if let Some(m) = &self.waiting {
             if self.repo.merge_is_pending(m) {
@@ -531,11 +639,31 @@ impl ActorState {
         if tree_ops::same_files(&working, &head_files) {
             self.set_base(head, head_tree, head_files);
             self.persist()?;
-        } else if tree_ops::same_files(&working, &self.base_files) {
+        } else if tree_ops::same_files(&working, &self.base_files) || self.carries(&working, &head_files) {
             self.transition(head)?;
             self.persist()?;
         }
         Ok(())
+    }
+
+    /// Can the uncommitted edits in `working` stay as they are when the base
+    /// becomes `head`?
+    fn carries(&self, working: &FlatTree, head: &FlatTree) -> bool {
+        let same = |a: Option<&FileMeta>, b: Option<&FileMeta>| match (a, b) {
+            (Some(a), Some(b)) => a.same_content(b),
+            (None, None) => true,
+            _ => false,
+        };
+        let edited: Vec<&String> = working
+            .keys()
+            .chain(self.base_files.keys().filter(|p| !working.contains_key(*p)))
+            .filter(|p| !same(working.get(*p), self.base_files.get(*p)))
+            .collect();
+        edited.iter().all(|p| {
+            let (w, b, h) = (working.get(*p), self.base_files.get(*p), head.get(*p));
+            // The branch has the edit already, or left the file (and the place of a new one) alone.
+            same(w, h) || (same(b, h) && (w.is_none() || !tree_ops::blocked(head, p)))
+        })
     }
 
     /// The merge `base` (a commit off the branch) waited on was abandoned:
@@ -582,7 +710,10 @@ impl ActorState {
         let changes = tree_ops::diff_trees(store, from_tree, &to_tree)?;
         for (path, _, after) in &changes {
             if after.is_none() {
-                fsutil::remove_entry(&self.workdir, path)?;
+                // A folder where the file was is an uncommitted edit: it stays.
+                if !self.workdir.join(path).is_dir() {
+                    fsutil::remove_entry(&self.workdir, path)?;
+                }
                 self.dirstate.remove(path);
             }
         }
@@ -601,16 +732,18 @@ impl ActorState {
     }
 
     /// Snapshot of the working copy as `path → file` (using the dirstate to
-    /// avoid re-hashing unchanged files).
+    /// avoid re-hashing unchanged files). A file missing from it is gone: one
+    /// that is there and cannot be read (permissions, too many open files) is
+    /// an error, or the next commit would delete it for everybody.
     fn working_files(&mut self) -> Result<FlatTree> {
         let now = now_ns();
-        let mut walked = fsutil::walk(&self.workdir)?;
+        let mut walked = fsutil::walk_all(&self.workdir)?;
         let seen: HashSet<String> = walked.iter().map(|f| f.rel.clone()).collect();
         // Tracked files that the ignore rules hide are still part of the working copy.
         for path in self.base_files.keys() {
             if !seen.contains(path) {
                 let abs = self.workdir.join(path);
-                if let Ok(md) = std::fs::symlink_metadata(&abs)
+                if let Some(md) = metadata_if_there(&abs)?
                     && (md.is_file() || md.file_type().is_symlink())
                 {
                     walked.push(WalkedFile { rel: path.clone(), abs, is_symlink: md.file_type().is_symlink() });
@@ -620,7 +753,7 @@ impl ActorState {
         let mut out = FlatTree::new();
         let mut rehash: Vec<(WalkedFile, std::fs::Metadata)> = Vec::new();
         for f in walked {
-            let Ok(md) = std::fs::symlink_metadata(&f.abs) else { continue };
+            let Some(md) = metadata_if_there(&f.abs)? else { continue };
             let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
             let exec = !f.is_symlink && fsutil::is_exec(&md);
             if let Some(d) = self.dirstate.get(&f.rel) {
@@ -637,17 +770,21 @@ impl ActorState {
             }
             rehash.push((f, md));
         }
-        let hashed: Vec<(String, FileMeta, DirEntry)> = rehash
+        let hashed: Vec<Option<(String, FileMeta, DirEntry)>> = rehash
             .into_par_iter()
-            .filter_map(|(f, md)| {
-                let data = fsutil::read_content(&f.abs, f.is_symlink).ok()?;
+            .map(|(f, md)| {
+                let data = match fsutil::read_content(&f.abs, f.is_symlink) {
+                    Ok(d) => d,
+                    Err(VcsError::Io { source, .. }) if is_gone(&source) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
                 let hash = ObjectId::compute(ObjectKind::Blob, &data);
                 let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
                 let exec = !f.is_symlink && fsutil::is_exec(&md);
-                Some((f.rel, FileMeta::new(kind, hash, exec), dir_entry(&md, hash, now)))
+                Ok(Some((f.rel, FileMeta::new(kind, hash, exec), dir_entry(&md, hash, now))))
             })
-            .collect();
-        for (rel, m, d) in hashed {
+            .collect::<Result<_>>()?;
+        for (rel, m, d) in hashed.into_iter().flatten() {
             out.insert(rel.clone(), m);
             self.dirstate.insert(rel, d);
         }
@@ -673,7 +810,8 @@ impl ActorState {
         Ok((working, changes))
     }
 
-    fn handle(&mut self, msg: Msg) {
+    /// `Some`: the working copy was put away. The answer is the supervisor's to give, once it takes no more messages.
+    fn handle(&mut self, msg: Msg) -> Option<oneshot::Sender<Result<PutAway>>> {
         match msg {
             Msg::Status(r) => {
                 let _ = r.send(self.status(false));
@@ -699,11 +837,61 @@ impl ActorState {
             Msg::Head(r) => {
                 let _ = r.send(Ok(self.base));
             }
+            Msg::PutAway { to, unsaved, reply } => {
+                let r = self.put_away(&to, &unsaved);
+                if matches!(r, Ok(PutAway::Gone)) {
+                    return Some(reply);
+                }
+                let _ = reply.send(r);
+            }
             Msg::Panic(_r) => panic!("injected workspace actor panic"),
             Msg::Close(r) => {
                 let _ = r.send(self.persist());
             }
         }
+        None
+    }
+
+    fn put_away(&mut self, to: &Path, unsaved: &UnsavedIn) -> Result<PutAway> {
+        self.reconcile()?;
+        if self.waiting.is_some() || !self.repo.is_ancestor(&self.base, &self.repo.head(&self.branch)?)? {
+            return Ok(PutAway::NotOnBranch);
+        }
+        let stays = self.may_go(unsaved)?;
+        if stays != PutAway::Gone {
+            return Ok(stays);
+        }
+        // Written down first: a crash after the move finds the folder missing and the reason for it.
+        self.persist_as(true)?;
+        let home = self.workdir.clone();
+        let mut moved = match Moved::to(&home, to) {
+            Ok(m) => m,
+            Err(e) => {
+                self.persist()?;
+                return Err(e);
+            }
+        };
+        // Nobody finds it under its name now: what is there is what would go.
+        self.workdir = to.to_path_buf();
+        let found = self.may_go(unsaved);
+        self.workdir = home;
+        if matches!(found, Ok(PutAway::Gone)) {
+            moved.stays = true;
+        } else {
+            moved.back()?;
+            self.persist()?;
+        }
+        found
+    }
+
+    /// `Gone`: history has everything in the working copy, so it may go.
+    fn may_go(&mut self, unsaved: &UnsavedIn) -> Result<PutAway> {
+        let (_, changes) = self.changes_vs_base()?;
+        if !changes.is_empty() {
+            return Ok(PutAway::Uncommitted(changes.into_iter().map(|(path, ..)| path).collect()));
+        }
+        let files = unsaved(&self.workdir, &|path| self.base_files.contains_key(path));
+        Ok(if files.is_empty() { PutAway::Gone } else { PutAway::Unsaved(files) })
     }
 
     fn status(&mut self, with_diff: bool) -> Result<Vec<FileChange>> {
@@ -766,6 +954,7 @@ impl ActorState {
         let _ticket = store.write_ticket();
         let mut w = store.writer();
         let mut map: BTreeMap<String, Option<FileMeta>> = BTreeMap::new();
+        let mut large: Vec<(ObjectId, PathBuf)> = Vec::new();
         for (path, _, after) in &changes {
             match after {
                 None => {
@@ -784,6 +973,9 @@ impl ActorState {
                     let hash = w.put(ObjectKind::Blob, &data)?;
                     if hash != m.hash {
                         self.dirstate.remove(path);
+                    }
+                    if m.kind == EntryKind::File && data.len() >= SHARE_COMMITTED {
+                        large.push((hash, abs));
                     }
                     map.insert(path.clone(), Some(FileMeta { hash, version: None, ..*m }));
                 }
@@ -808,6 +1000,7 @@ impl ActorState {
         }
         drop(w);
         let assigned: HashMap<String, Option<ObjectId>> = versions.assigned.into_iter().collect();
+        large.par_iter().for_each(|(fp, file)| repo.fp_cache().adopt(fp, file));
         match repo.inner.refs.cas(&self.branch, self.base, id, "commit", message) {
             Ok(()) => {
                 self.adopt_commit(id, tree, map, &assigned);
@@ -976,10 +1169,10 @@ impl ActorState {
         if items.is_empty() {
             return Err(VcsError::NotFound(rel));
         }
+        let files: Vec<(&str, FileMeta)> = items.iter().map(|(p, m)| (p.as_str(), *m)).collect();
+        repo.place_files(&self.workdir, &files, true)?;
         let mut restored = Vec::new();
-        for (p, m) in items {
-            let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
-            fsutil::write_entry(&self.workdir.join(&p), &data, m.exec, m.kind == EntryKind::Symlink)?;
+        for (p, _) in items {
             self.trash.remove(&p);
             self.dirstate.remove(&p);
             restored.push(p);
@@ -1018,4 +1211,43 @@ fn collect_files(abs: &Path, rel: &str, out: &mut Vec<(String, PathBuf, bool)>) 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a workspace wrote down before working copies could be put away. The Malachite that came before reads it still,
+    /// when the owner goes back to it: without it, it would forget what was deleted and which merge is waited for.
+    #[derive(Deserialize)]
+    struct Before {
+        branch: String,
+        _workdir: PathBuf,
+        _base: ChangesetId,
+        dirstate: HashMap<String, DirEntry>,
+        trash: HashMap<String, (EntryKind, ObjectId, bool)>,
+        #[serde(default)]
+        _moves: BTreeMap<String, String>,
+        #[serde(default)]
+        _waiting: Option<String>,
+        #[serde(default)]
+        _abandoned: Option<ChangesetId>,
+    }
+
+    #[tokio::test]
+    async fn the_version_before_reads_what_a_workspace_wrote_down() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, wd) = (t.path().join("project"), t.path().join("work/a"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a"), "a").unwrap();
+        let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+        repo.import_dir(&src, "main", Author::Human, "import").unwrap();
+        let ws = repo.workspace("main", &wd).await.unwrap();
+        std::fs::write(wd.join("b"), "b").unwrap();
+        ws.delete_file("b").await.unwrap();
+        ws.close().await.unwrap();
+        let written = std::fs::read(state_path(&repo, &absolutize(&wd).unwrap())).unwrap();
+        let read: Before = rmp_serde::from_slice(&written).unwrap();
+        assert_eq!((read.branch.as_str(), read.dirstate.len(), read.trash.len()), ("main", 1, 1));
+    }
 }

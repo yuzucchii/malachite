@@ -11,6 +11,8 @@
 //! * **The timer**: one task looks at the wall clock at least every 30 s (the monotonic clock stops while the Mac
 //!   sleeps, so never one long sleep until the reset) and resumes holds at `until + 60 s`, 2 s apart per agent.
 //!   Quiesce wins: nothing resumes while mlcd waits to restart.
+//! * **Early resets** (`early`): a reading that shows room in the window an account waits for ends the wait at once, and
+//!   an account that waits is asked now and then, so that somebody sees it.
 //! * **Caps** (`caps`): per agent, per swarm (a spawn tree), and a default.
 //!
 //! The clock is the wall clock plus an offset that only the tests move ([`testing`]).
@@ -23,7 +25,7 @@ use mlc_agent::HoldRequest;
 use mlc_protocol::keys::DEFAULT_KEY;
 use mlc_protocol::lifecycle::Lifecycle;
 use mlc_protocol::reasoning::ModelPrice;
-use mlc_protocol::usage::{AgentUsage, CostSource, HoldReason, MeterSource, SUBSCRIPTION, SpendCaps, UsageHold, UsageMeter, UsageReport, UsageStatus};
+use mlc_protocol::usage::{AgentUsage, CostSource, HoldReason, MeterSource, SUBSCRIPTION, SpendCaps, UsageHold, UsageMeter, UsageReport, UsageStatus, UsageWindow};
 use mlc_protocol::*;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,9 +35,10 @@ use std::time::Duration;
 
 mod book;
 mod caps;
+mod early;
 mod holds;
 
-pub(crate) use holds::{came_online, park};
+pub(crate) use holds::{came_online, conversation_cleared, goes_on, keep, park, resume_quiesced, withdraw};
 
 /// A provider account: the provider and [`SUBSCRIPTION`] or the key slot.
 type Key = (ProviderId, String);
@@ -83,10 +86,16 @@ struct Inner {
     resumed: HashMap<Key, (u64, u8)>,
     /// A pause-on-warning the owner ended: not placed again for that account before this time (the window's reset).
     dismissed: HashMap<Key, u64>,
+    /// When each waiting account was last asked whether it still has to wait ([`early`]).
+    looked: HashMap<Key, u64>,
+    /// Accounts that are being asked now.
+    looking: HashSet<Key>,
     /// The active key slot of each API-key provider (forgotten when its keys change).
     slots: HashMap<ProviderId, String>,
     /// What the last `AgentUpserted` of each agent said.
     seen: HashMap<AgentId, Seen>,
+    /// Agents that used tokens on an API key whose price nobody told: their dollars are missing in every sum.
+    unpriced: HashSet<AgentId>,
     /// Turns and tokens for the timer task to book.
     pending: VecDeque<Pending>,
     caps: Option<SpendCaps>,
@@ -177,11 +186,10 @@ fn pinned_key(info: &AgentInfo, provider: &ProviderId) -> Option<String> {
 }
 
 /// Tell clients about an agent's new meta (hold, spend).
-fn publish_agent(core: &Core, agent: AgentId) {
-    if let Ok(info) = core.agent_info(agent) {
-        core.publish(Event::AgentUpserted(info));
-    }
-}
+fn publish_agent(core: &Core, agent: AgentId) { core.publish_meta(agent) }
+
+/// It used tokens on an API key, and what they cost is not known (since mlcd started).
+pub(crate) fn unpriced(core: &Core, agent: AgentId) -> bool { inner(core).unpriced.contains(&agent) }
 
 fn agent_exists(core: &Core, agent: AgentId) -> bool { matches!(core.store.get_agent(agent), Ok(Some(_))) }
 
@@ -259,8 +267,10 @@ async fn book_pending(core: &Arc<Core>) {
                 if let Some(r) = report {
                     core.publish(Event::UsageChanged(r));
                 }
-                if let Some(m) = micro.filter(|m| *m > 0) {
-                    add_spend(core, agent, m, true).await;
+                match micro {
+                    Some(0) => {}
+                    Some(m) => add_spend(core, agent, m, true).await,
+                    None => drop(inner(core).unpriced.insert(agent)),
                 }
             }
         }
@@ -339,15 +349,16 @@ pub(crate) async fn record_meter(core: &Arc<Core>, agent: AgentId, meter: UsageM
             if let Some(r) = report {
                 core.publish(Event::UsageChanged(r));
             }
-            if let Some((m, src)) = cost.filter(|c| c.0 > 0) {
-                add_spend(core, agent, m, src == CostSource::Estimate).await;
+            match cost {
+                Some((0, _)) => {}
+                Some((m, src)) => add_spend(core, agent, m, src == CostSource::Estimate).await,
+                None if !is_subscription(&provider) && input_tokens.saturating_add(output_tokens) > 0 => drop(inner(core).unpriced.insert(agent)),
+                None => {}
             }
         }
         UsageMeter::Windows { windows } => {
-            let report = book::merge_windows(&mut inner(core), key.clone(), windows, now(core));
-            if let Some(r) = report {
-                core.publish(Event::UsageChanged(r));
-            }
+            book_windows(core, &key, windows.clone());
+            early::read(core, &key, &windows, None);
             check_pause(core, &key).await;
         }
         UsageMeter::Unknown { note, .. } => {
@@ -356,6 +367,14 @@ pub(crate) async fn record_meter(core: &Arc<Core>, agent: AgentId, meter: UsageM
                 core.publish(Event::UsageChanged(r));
             }
         }
+    }
+}
+
+/// The windows of a subscription as the provider just gave them: booked, and told to clients when they are news.
+fn book_windows(core: &Core, key: &Key, windows: Vec<UsageWindow>) {
+    let report = book::merge_windows(&mut inner(core), key.clone(), windows, now(core));
+    if let Some(r) = report {
+        core.publish(Event::UsageChanged(r));
     }
 }
 
@@ -377,6 +396,7 @@ pub(crate) async fn limit_reached(core: &Arc<Core>, agent: AgentId, req: HoldReq
             let mut hold = UsageHold::new(req.provider, account, HoldReason::Other, now(core));
             hold.until_ms = req.until_ms;
             hold.window = req.window;
+            hold.note = req.note;
             holds::hold_agent(core, agent, hold);
         }
     }
@@ -497,7 +517,7 @@ async fn set_pause(core: &Arc<Core>, on: bool, at_pct: Option<u8>) -> RpcResult<
         for key in paused {
             list.extend(holds::end_account(core, &key, true));
         }
-        holds::spawn_resumes(core, list, true);
+        holds::spawn_resumes(core, list, holds::Ended::Owner);
     }
     Ok(())
 }
@@ -553,8 +573,9 @@ fn status(core: &Arc<Core>, agent: Option<AgentId>) -> RpcResult<UsageStatus> {
 }
 
 /// `RefreshUsage`: OpenRouter's `/key` (credits left and the limit) is the one endpoint asked; the other providers'
-/// numbers come with their turns.
+/// numbers come with their turns. A subscription whose agents wait is asked in the background whether they still have to.
 async fn refresh(core: &Arc<Core>, provider: Option<ProviderId>) -> RpcResult<()> {
+    early::look(core, provider.as_ref(), true);
     if !provider.as_ref().is_none_or(|p| *p == ProviderId::OpenRouter) {
         return Ok(());
     }
@@ -632,7 +653,8 @@ async fn tick(core: &Arc<Core>) -> Duration {
                 list.push(a);
             }
         }
-        holds::spawn_resumes(core, list, false);
+        holds::spawn_resumes(core, list, holds::Ended::Reset);
+        early::look(core, None, false);
     }
     book_pending(core).await;
     let now = self::now(core);
@@ -672,7 +694,7 @@ pub mod testing {
     /// What `AgentEnv::limit_reached` does for `agent` (its own provider).
     pub async fn limit_reached(d: &DaemonHandle, agent: AgentId, until_ms: Option<u64>, window: Option<&str>, reason: HoldReason) {
         let Ok(info) = d.core.agent_info(agent) else { return };
-        let req = HoldRequest { provider: info.spec.provider, until_ms, window: window.map(str::to_string), reason };
+        let req = HoldRequest { provider: info.spec.provider, until_ms, window: window.map(str::to_string), reason, note: None };
         super::limit_reached(&d.core, agent, req).await;
     }
 

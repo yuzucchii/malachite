@@ -1,7 +1,9 @@
 //! Agent identities stay compact. Only attention requests and the chosen inspector
 //! use extra height. GPUI's variable-height list creates the visible rows.
-use super::model::{spawned_by, toggle_collapsed};
+use super::model::{SwarmRow, spawned_by, toggle_collapsed};
 use super::*;
+use mlc_protocol::pragma::is_pragma;
+use mlc_ui_kit::layout::{column as stack, row as line};
 
 /// The trailing action of a row (package U6: fire). `None` leaves the row as it is. Rendered as the last child of
 /// the identity line, so a wide action never pushes the identity off the card.
@@ -23,6 +25,9 @@ fn preset_icon(preset: GuardrailPreset) -> &'static str {
 
 /// Thinking as one short phrase; `None` when the model's default applies.
 fn effort_text(effort: Option<&str>) -> Option<String> {
+    if is_pragma(effort) {
+        return Some("Pragma".into());
+    }
     Some(match effort? {
         "none" => "thinking off".into(),
         "on" => "thinking on".into(),
@@ -37,13 +42,6 @@ fn sentence_case(s: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
-}
-
-fn line() -> gpui::Div {
-    div().flex().items_center().min_w_0()
-}
-fn stack() -> gpui::Div {
-    div().flex().flex_col().min_w_0()
 }
 
 fn heading(title: &'static str, count: usize, first: bool, cx: &App) -> gpui::Div {
@@ -65,29 +63,78 @@ fn heading(title: &'static str, count: usize, first: bool, cx: &App) -> gpui::Di
         )
 }
 
+/// The color of an activity; the heading above a family has that of its most urgent member, not of the parent alone.
+fn tone(activity: AgentActivity, cx: &App) -> gpui::Hsla {
+    let c = &cx.theme().colors;
+    match activity {
+        AgentActivity::Waiting => c.warning,
+        AgentActivity::Error => c.danger,
+        AgentActivity::Busy => c.accent,
+        _ => c.text_muted,
+    }
+}
+
 impl AgentsWidget {
     /// One agent as a tile of the grid or card view (no section headings, no indentation).
     pub(super) fn render_tile(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
+        if let Some(swarm) = self.rows.get(ix).and_then(|row| row.swarm.as_ref()) {
+            return self.swarm_card(ix, swarm, focused, cx).border_color(cx.theme().colors.border).into_any_element();
+        }
         match self.build_card(ix, focused, Some(self.view), cx) {
-            Some((card, ..)) => card.into_any_element(),
+            Some(card) => card.into_any_element(),
             None => div().into_any_element(),
         }
     }
 
-    pub(super) fn render_row(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
-        let Some((card, row, section_color)) = self.build_card(ix, focused, None, cx) else {
-            return div().into_any_element();
+    /// Item `ix` of the list: a heading, an agent, or the agents of a workflow.
+    pub(super) fn render_item(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
+        let Some((item, ix)) = self.items.get(ix).map(|(item, row)| (item, *row)) else { return div().into_any_element() };
+        let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
+        if matches!(item, Item::Heading(_)) {
+            let Some((title, count)) = row.section else { return div().into_any_element() };
+            return heading(title, count, ix == 0, cx).when(row.swarm.is_none(), |d| d.text_color(tone(row.group, cx))).into_any_element();
+        }
+        let card = match &row.swarm {
+            Some(swarm) => self.swarm_card(ix, swarm, focused, cx),
+            None => match self.build_card(ix, focused, None, cx) {
+                Some(card) => card,
+                None => return div().into_any_element(),
+            },
         };
-        stack()
+        // Children sit under their parent.
+        stack().w_full().pb(px(4.)).child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(card)).into_any_element()
+    }
+
+    /// The one row of a workflow's agents: "csv-reports: 23 agents, 18 at work"; a click lists them.
+    fn swarm_card(&self, ix: usize, swarm: &SwarmRow, focused: bool, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let t = cx.theme();
+        let c = &t.colors;
+        let (hover, accent) = (c.hover, c.accent);
+        let id = swarm.id.clone();
+        line()
+            .id(SharedString::from(format!("agents-swarm-{id}")))
+            .debug_selector(move || format!("agents-swarm-{id}"))
+            .role(gpui::Role::Button)
+            .aria_label(format!("{}, {}", swarm.label, if swarm.open { "expanded" } else { "collapsed" }))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.border_color(accent))
             .w_full()
-            .pb(px(4.))
-            .when_some(
-                row.section.filter(|_| self.sort == AgentSort::Activity),
-                |d, (title, count)| d.child(heading(title, count, ix == 0, cx).text_color(section_color)),
-            )
-            // Children sit under their parent; headings only ever belong to top-level rows.
-            .child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(card))
-            .into_any_element()
+            .min_w_0()
+            .flex_none()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(8.))
+            .rounded(t.metrics.radius)
+            .border_1()
+            .border_color(if focused && ix == self.cursor { accent } else { gpui::transparent_black() })
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .text_color(if swarm.working { c.text } else { c.text_muted })
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_swarm(ix, cx)))
+            .child(glyph(if swarm.open { icons::CARET_DOWN } else { icons::CARET_RIGHT }, 14.))
+            .child(glyph(icons::PROCESS_TREE, 16.))
+            .child(div().flex_1().min_w_0().truncate().child(swarm.label.clone()))
     }
 
     /// The agent's card. `tile`: `Some(Grid)` is the compact tile (identity, state and requests only),
@@ -98,7 +145,7 @@ impl AgentsWidget {
         focused: bool,
         tile: Option<ItemView>,
         cx: &Context<Self>,
-    ) -> Option<(gpui::Stateful<gpui::Div>, &PanelRow, gpui::Hsla)> {
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         let row = self.rows.get(ix)?;
         let state = self.store.read(cx);
         let a = state.agents.get(&row.id)?;
@@ -106,18 +153,10 @@ impl AgentsWidget {
         let c = &cx.theme().colors;
         let selected = state.selected_room == Some(a.room);
         let expanded = self.expanded == Some(a.id) && !compact;
-        let tone = |activity| match activity {
-            AgentActivity::Waiting => c.warning,
-            AgentActivity::Error => c.danger,
-            AgentActivity::Busy => c.accent,
-            _ => c.text_muted,
-        };
         // An agent on hold waits (for a limit's reset, the owner or a raised cap): never Idle, Error or Offline.
         let activity = row.activity.held(a);
         let held = row.requests.is_empty() && crate::status::shown_hold(a).is_some();
-        let heading_color = tone(activity);
-        // The heading above a family describes its most urgent member, not the parent alone.
-        let section_color = tone(row.group);
+        let status_color = tone(activity, cx);
         let id = a.id;
         let room = a.room;
         let pending = row
@@ -135,7 +174,7 @@ impl AgentsWidget {
             agent_state_long(&a.state)
         };
         let hover = c.hover;
-        let list = self.list.clone();
+        let (list, item) = (self.list.clone(), self.item_of(ix));
         let card = stack()
             .id(SharedString::from(format!("agent-card-{id}")))
             .debug_selector(|| format!("agent-card-{id}"))
@@ -169,7 +208,7 @@ impl AgentsWidget {
             })
             .on_key_down(move |ev, w, cx| {
                 if context_key(ev) {
-                    let position = menu_anchor(list.bounds_for_item(ix), list.viewport_bounds());
+                    let position = menu_anchor(list.bounds_for_item(item), list.viewport_bounds());
                     mlc_ui_state::show_menu(mlc_ui_state::Surface::Agent(id), position, w, cx);
                 }
             })
@@ -226,7 +265,7 @@ impl AgentsWidget {
                         .gap(px(7.))
                         .ml(px(46.))
                         .text_size(cx.theme().metrics.text_xs)
-                        .text_color(heading_color)
+                        .text_color(status_color)
                         .child(glyph(
                             match activity {
                                 AgentActivity::Error => icons::WARNING,
@@ -247,7 +286,7 @@ impl AgentsWidget {
             .when(!compact, |d| d.child(self.badges(row, a, expanded, cx)))
             .children(pending)
             .when(expanded, |d| d.child(self.inspector(a, cx)));
-        Some((card, row, section_color))
+        Some(card)
     }
 
     /// Folding control for parents, then what the agent was told to be: who spawned it, its guardrail preset,
@@ -321,7 +360,13 @@ impl AgentsWidget {
         let fast = (tuning.speed == Some(Speed::Fast)).then(|| {
             chip("fast", Some(icons::FAST), "Fast".into(), "Fast mode: the provider's quicker tier".into(), c.accent)
         });
-        let think = effort.map(|e| chip("think", Some(icons::BRAIN), e.clone(), format!("Reasoning: {e}"), c.text_muted));
+        let think = effort.map(|e| {
+            if is_pragma(a.spec.reasoning_effort.as_deref()) {
+                chip("think", Some(crate::dialogs::PRAGMA_ICON), e, "Pragma: plans in phases and runs a swarm of agents for each one".into(), c.warning)
+            } else {
+                chip("think", Some(icons::BRAIN), e.clone(), format!("Reasoning: {e}"), c.text_muted)
+            }
+        });
         let parent = spawned.map(|s| chip("spawned", Some(icons::ROBOT), s.clone(), s, c.text_muted));
         // "N skills" (with how many wait for the owner): opens the Skills panel pinned to this agent.
         let summary = state.shelf_summary(id);
@@ -354,7 +399,7 @@ impl AgentsWidget {
 
     /// Keeps the keyboard cursor on the row that was folded.
     fn reset_cursor_to(&mut self, id: AgentId) {
-        if let Some(i) = self.rows.iter().position(|r| r.id == id) {
+        if let Some(i) = self.rows.iter().position(|r| r.id == id && r.swarm.is_none()) {
             self.cursor = i;
         }
     }
@@ -469,7 +514,9 @@ impl AgentsWidget {
                     .gap(px(8.))
                     .child(glyph(icons::ROBOT, 16.))
                     .child(div().flex_1().min_w_0().truncate().child(model_label(store, a).to_owned()))
-                    .when_some(a.spec.reasoning_effort.clone(), |d, effort| d.child(effort)),
+                    .when_some(a.spec.reasoning_effort.clone(), |d, effort| {
+                        if is_pragma(Some(&effort)) { d.child(div().text_color(c.warning).child("Pragma")) } else { d.child(effort) }
+                    }),
             )
             // What it can do and who does each part, as one line of badges (each with its sentence).
             .child(line().gap(px(8.)).child(glyph(icons::CAPABILITY, 16.)).child(crate::capabilities::AgentCaps::new(id)))

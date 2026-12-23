@@ -528,8 +528,12 @@ pub mod timeout_text {
     pub fn held(what: &str, card: &str) -> String {
         format!("HELD: waiting for the owner to approve `{what}` (card {card}). Don't ask again; you'll get a message when it is answered. Keep working on other parts.")
     }
-    /// Delivered when the owner allows a held call later.
-    pub fn allowed_later(what: &str) -> String { format!("The owner allowed `{what}`; run it now.") }
+    /// Said in the room when the owner allows a held call later.
+    pub fn allowed_later(what: &str) -> String { format!("The owner allowed `{what}`; the agent runs it if its task still needs it.") }
+    /// What the agent is told then: the whole call, because the answer may come hours later and after a compaction.
+    pub fn allowed_call(what: &str) -> String {
+        format!("The owner allowed a call you were waiting for. If your task still needs it, run it now exactly as it was; if not, do nothing and do not repeat finished work.\n{what}")
+    }
     /// The card chip with a deadline: "If you don't answer by 4:12 pm (27 min): **Allow once**".
     pub fn chip(by: &str, left: &str, label: &str) -> String { format!("If you don't answer by {by} ({left}): **{label}**") }
     /// The card chip without a deadline.

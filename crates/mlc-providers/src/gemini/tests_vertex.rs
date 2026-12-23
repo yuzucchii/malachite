@@ -7,7 +7,7 @@ use super::*;
 use mlc_auth::MemoryTokenStore;
 use mlc_llm::Turn;
 use mlc_protocol::providers::{ProviderKind, ReasoningDialect};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

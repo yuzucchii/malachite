@@ -336,12 +336,9 @@ fn posted_in(core: &Core, category: CategoryId, ids: &[AttachmentId]) -> Vec<Att
             let Ok(page) = core.history(room, before, limit) else { break };
             budget = budget.saturating_sub(page.len());
             for m in &page {
-                for p in &m.parts {
-                    if let Part::Attachment { attachment } = p
-                        && ids.contains(&attachment.id)
-                        && !found.contains(&attachment.id)
-                    {
-                        found.push(attachment.id.clone());
+                for a in m.parts.iter().flat_map(Part::files) {
+                    if ids.contains(&a.id) && !found.contains(&a.id) {
+                        found.push(a.id.clone());
                     }
                 }
             }
@@ -357,7 +354,8 @@ fn posted_in(core: &Core, category: CategoryId, ids: &[AttachmentId]) -> Vec<Att
     found
 }
 
-/// An agent's inbox: the files it was sent, where its backend can open them, outside its working copy.
+/// An agent's inbox: the files it was sent, where its backend can open them, outside its working copy. Copies of
+/// attachments lie in it, and one folder for each time another agent sent it files ([`crate::send_files`]).
 pub(crate) fn inbox(core: &Core, category: CategoryId, agent: AgentId) -> PathBuf {
     core.cfg.category_dir(category).join("inbox").join(agent.to_string())
 }
@@ -421,7 +419,8 @@ pub(crate) fn materialize(core: &Core, category: CategoryId, agent: AgentId, a: 
     Ok(file)
 }
 
-/// Remove inbox files unused for [`INBOX_MAX_AGE`] (once per inbox and process).
+/// Remove copies of attachments unused for [`INBOX_MAX_AGE`] (once per inbox and process). The folders other agents sent
+/// stay as long as the agent: nothing would copy them again.
 fn sweep_inbox(inbox: &Path) {
     static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     {

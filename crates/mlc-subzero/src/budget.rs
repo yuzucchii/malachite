@@ -36,6 +36,9 @@ pub const DEFAULT_GPU_MEM: u64 = 12 << 30;
 /// RAM reserved for mlcd + UI before agents are split.
 pub const CORE_RESERVE_MEM: u64 = 1536 << 20;
 pub const CORE_RESERVE_CPU: f32 = 1.0;
+/// An agent's memory share is a limit only while the whole tree uses more than this much of its budget: with 40 agents
+/// a share is a few hundred MB, and one build above it does no harm while the Mac has room.
+pub const SHARES_COUNT_ABOVE: f64 = 0.85;
 /// Smallest per-agent share, however many agents are live.
 pub const MIN_SHARE_MEM: u64 = 256 << 20;
 pub const MIN_SHARE_CPU: f32 = 0.5;
@@ -148,6 +151,8 @@ pub struct Violation {
     pub over: f32,
     /// Heaviest process of that owner for this resource (enforcement target).
     pub worst: ProcKey,
+    /// Only an agent's share of the cores: the process runs at a lower priority while it lasts and is never ended for it.
+    pub soft: bool,
 }
 
 fn over_mem(used: u64, share: u64) -> Option<f32> {
@@ -197,6 +202,10 @@ fn heaviest<'a>(cands: impl Iterator<Item = &'a OwnerUsage>, res: Resource) -> O
 /// (attributed to the heaviest owner). CPU must stay over for `sustain_samples`
 /// consecutive calls before it counts (callers keep the counter map).
 ///
+/// An agent's shares give way to the Mac: its memory share counts only while the whole tree is over
+/// [`SHARES_COUNT_ABOVE`] of its budget, and its share of the cores only lowers priority ([`Violation::soft`]). The
+/// budgets of core owners, their pool and the whole tree always count.
+///
 /// At most one violation per (owner, resource); when several checks fire for
 /// the same pair the largest `over` is kept. Sorted by owner tag, Mem before Cpu.
 pub fn violations(
@@ -205,22 +214,26 @@ pub fn violations(
     cpu_strikes: &mut HashMap<ProcOwner, u32>,
     sustain_samples: u32,
 ) -> Vec<Violation> {
-    // (owner, resource) -> over
-    let mut found: Vec<(ProcOwner, Resource, f32)> = Vec::new();
-    let mut add = |owner: &ProcOwner, res: Resource, over: f32| {
-        match found.iter_mut().find(|(o, r, _)| o == owner && *r == res) {
-            Some(e) => e.2 = e.2.max(over),
-            None => found.push((owner.clone(), res, over)),
+    // (owner, resource) -> over, soft
+    let mut found: Vec<(ProcOwner, Resource, f32, bool)> = Vec::new();
+    let mut add = |owner: &ProcOwner, res: Resource, over: f32, soft: bool| {
+        match found.iter_mut().find(|(o, r, ..)| o == owner && *r == res) {
+            Some(e) => (e.2, e.3) = (e.2.max(over), e.3 && soft),
+            None => found.push((owner.clone(), res, over, soft)),
         }
     };
 
     // Per owner.
+    let tight = usage.mem_bytes as f64 > usage.budget.mem_bytes as f64 * SHARES_COUNT_ABOVE;
     for u in &usage.per_owner {
-        if let Some(o) = over_mem(u.mem_bytes, u.share.mem_bytes) {
-            add(&u.owner, Resource::Mem, o);
+        let core = is_core(&u.owner);
+        if (core || tight)
+            && let Some(o) = over_mem(u.mem_bytes, u.share.mem_bytes)
+        {
+            add(&u.owner, Resource::Mem, o, false);
         }
         if let Some(o) = strike(cpu_strikes, &u.owner, over_cpu(u.cpu_cores, u.share.cpu_cores), sustain_samples) {
-            add(&u.owner, Resource::Cpu, o);
+            add(&u.owner, Resource::Cpu, o, !core);
         }
     }
 
@@ -242,12 +255,12 @@ pub fn violations(
         if let Some(o) = over_mem(used_mem, pool_mem)
             && let Some(h) = heaviest(core.iter().copied(), Resource::Mem)
         {
-            add(&h.owner, Resource::Mem, o);
+            add(&h.owner, Resource::Mem, o, false);
         }
         if let Some(o) = strike(cpu_strikes, &pool_key, over_cpu(used_cpu, pool_cpu), sustain_samples)
             && let Some(h) = heaviest(core.iter().copied(), Resource::Cpu)
         {
-            add(&h.owner, Resource::Cpu, o);
+            add(&h.owner, Resource::Cpu, o, false);
         }
     } else {
         cpu_strikes.remove(&pool_key);
@@ -257,13 +270,13 @@ pub fn violations(
     if let Some(o) = over_mem(usage.mem_bytes, usage.budget.mem_bytes)
         && let Some(h) = heaviest(usage.per_owner.iter(), Resource::Mem)
     {
-        add(&h.owner, Resource::Mem, o);
+        add(&h.owner, Resource::Mem, o, false);
     }
     let tree_key = tree_strike_key();
     if let Some(o) = strike(cpu_strikes, &tree_key, over_cpu(usage.cpu_cores, usage.budget.cpu_cores), sustain_samples)
         && let Some(h) = heaviest(usage.per_owner.iter(), Resource::Cpu)
     {
-        add(&h.owner, Resource::Cpu, o);
+        add(&h.owner, Resource::Cpu, o, false);
     }
 
     // Forget counters of owners that are gone.
@@ -271,9 +284,9 @@ pub fn violations(
 
     let mut out: Vec<Violation> = found
         .into_iter()
-        .filter_map(|(owner, resource, over)| {
+        .filter_map(|(owner, resource, over, soft)| {
             let worst = worst_of(procs, &owner, resource)?;
-            Some(Violation { owner, resource, over, worst })
+            Some(Violation { owner, resource, over, worst, soft })
         })
         .collect();
     out.sort_by_key(|v| (v.owner.tag(), v.resource == Resource::Cpu));
@@ -608,6 +621,7 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].resource, Resource::Cpu);
         assert!((v[0].over - 0.5).abs() < 1e-4);
+        assert!(!v[0].soft, "six cores are more than the whole tree may use");
         assert_eq!(v[0].worst.pid, 1); // tie → lowest key
         // Keeps firing while over.
         assert_eq!(run(&hot, &mut strikes).len(), 1);
@@ -696,6 +710,60 @@ mod tests {
         let v = violations(&u, &refs(&procs), &mut HashMap::new(), 10);
         assert_eq!(v.len(), 1);
         assert!((v[0].over - 2.0).abs() < 1e-4, "{}", v[0].over);
+    }
+
+    /// Forty agents, 400 MB each, on a Mac with 32 GB; the first builds with 1.5 GB more and four cores.
+    fn swarm_with_a_build() -> (Vec<ProcOwner>, Vec<ProcInfo>) {
+        let owners: Vec<ProcOwner> = (0..40).map(|_| ProcOwner::Agent(AgentId::new())).collect();
+        let mut procs: Vec<ProcInfo> = owners.iter().enumerate().map(|(i, o)| proc_(100 + i as u32, o.clone(), 400 * MIB, 0.05)).collect();
+        procs.push(proc_(500, owners[0].clone(), 1536 * MIB, 4.0));
+        (owners, procs)
+    }
+
+    #[test]
+    fn a_build_in_a_big_swarm_is_left_alone_while_the_mac_has_room() {
+        let (h, b) = (hw(10, 32 * GIB), budget(10.0, 28 * GIB));
+        let (owners, procs) = swarm_with_a_build();
+        let u = usage(&h, &b, &refs(&procs));
+        let me = u.per_owner.iter().find(|x| x.owner == owners[0]).unwrap();
+        assert!(me.mem_bytes > me.share.mem_bytes && me.cpu_cores > me.share.cpu_cores, "over both shares");
+        let mut strikes = HashMap::new();
+        for _ in 0..50 {
+            let v = violations(&u, &refs(&procs), &mut strikes, 10);
+            assert!(v.iter().all(|v| v.soft && v.resource == Resource::Cpu && v.worst.pid == 500), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn shares_count_again_when_the_tree_is_nearly_full() {
+        let (owners, procs) = swarm_with_a_build();
+        let used: u64 = procs.iter().map(|p| p.mem_bytes).sum();
+        let of = |fill: f64| {
+            let b = budget(10.0, (used as f64 / fill) as u64);
+            let mut u = usage(&hw(10, 32 * GIB), &b, &refs(&procs));
+            // The others are within theirs, whatever the budget.
+            u.per_owner.iter_mut().filter(|x| x.owner != owners[0]).for_each(|x| x.share.mem_bytes = GIB);
+            violations(&u, &refs(&procs), &mut HashMap::new(), 100)
+        };
+        assert!(of(0.80).is_empty());
+        let v = of(0.90);
+        assert_eq!(v.iter().map(|v| (v.owner.clone(), v.resource, v.worst.pid, v.soft)).collect::<Vec<_>>(), vec![(owners[0].clone(), Resource::Mem, 500, false)]);
+        // Full: the heaviest, share or not.
+        let v = of(1.10);
+        assert_eq!(v.iter().map(|v| (v.worst.pid, v.soft)).collect::<Vec<_>>(), vec![(500, false)]);
+    }
+
+    #[test]
+    fn the_whole_tree_and_core_owners_are_never_soft() {
+        let a = ProcOwner::Agent(AgentId::new());
+        let b = budget(4.0, 16 * GIB);
+        // The agent is over its share and the tree over all cores: the second counts.
+        let procs = vec![proc_(1, a, MIB, 5.0)];
+        let v = violations(&usage(&hw(4, 32 * GIB), &b, &refs(&procs)), &refs(&procs), &mut HashMap::new(), 1);
+        assert_eq!(v.iter().map(|v| (v.resource, v.soft)).collect::<Vec<_>>(), vec![(Resource::Cpu, false)]);
+        let procs = vec![proc_(2, ProcOwner::Daemon("mlcd".into()), 2 * GIB, 2.0)];
+        let v = violations(&usage(&hw(4, 32 * GIB), &b, &refs(&procs)), &refs(&procs), &mut HashMap::new(), 1);
+        assert_eq!(v.iter().map(|v| (v.resource, v.soft)).collect::<Vec<_>>(), vec![(Resource::Mem, false), (Resource::Cpu, false)]);
     }
 
     #[test]

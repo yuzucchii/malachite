@@ -84,6 +84,7 @@ impl AgentEnv for CountEnv {
             created_ms: now_ms(),
             parts: vec![Part::Text { text: text.into() }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         })
     }
     async fn vcs_status(&self, _: &AgentCtx) -> Result<Vec<FileChange>> { Ok(vec![]) }

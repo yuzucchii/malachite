@@ -7,10 +7,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, div, prelude::*};
+use gpui::{Context, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, div, prelude::*, px, size};
+use mlc_protocol::{AgentId, Event};
 use mlc_ui_kdl::{KdlLibrary, KdlWidget, RNode};
+use mlc_ui_kit::sweep::Rig;
+use mlc_ui_kit::test_scene::{pause, wheel};
 use mlc_ui_state::{AppStore, MockOptions, MockSource};
-use mlc_ui_workspace::{Widget, WidgetRegistry};
+use mlc_ui_workspace::{Dock, LayoutSnapshot, TreeSnapshot, Widget, WidgetRegistry, WidgetSnapshot};
 use serde_json::Value;
 
 struct Root {
@@ -38,6 +41,10 @@ fn write(dir: &Path, name: &str, text: &str) { std::fs::write(dir.join(name), te
 
 fn setup(cx: &mut TestAppContext, dir: &Path, watch: bool) -> (Entity<AppStore>, Entity<KdlLibrary>) {
     let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+    setup_on(cx, src, dir, watch)
+}
+
+fn setup_on(cx: &mut TestAppContext, src: MockSource, dir: &Path, watch: bool) -> (Entity<AppStore>, Entity<KdlLibrary>) {
     let dir = dir.to_path_buf();
     let (store, lib) = cx.update(|cx| {
         mlc_ui_theme::init(cx);
@@ -311,4 +318,139 @@ fn icon_is_registered_and_follows_reload(cx: &mut TestAppContext) {
     assert!(!traits.hidden_from_launcher);
     let (w, cx) = open(cx, "kdl:a");
     assert_eq!(cx.update(|_, cx| w.read(cx).icon(cx)).as_deref(), Some("★"));
+}
+
+// ───────────────────────────── scrolling (docs/specs/scroll.md) ─────────────────────────────
+
+/// Every scroll container of this crate takes part in scroll arbitration.
+#[test]
+fn no_raw_scroll_containers() {
+    mlc_ui_kit::scroll::lint::assert_no_raw_scrollers(env!("CARGO_MANIFEST_DIR"));
+}
+
+/// Where the button with this number is (the buttons are what a test can find in a widget).
+fn button(cx: &mut VisualTestContext, n: usize) -> f32 {
+    let selector: &'static str = ["kdl-btn-0", "kdl-btn-1", "kdl-btn-2"][n];
+    f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("`{selector}` not rendered")).top())
+}
+
+/// A widget longer than any pane, with a box in it that scrolls by itself.
+const LOG: &str = r#"
+    button "Above" on-click="open_widget x"
+    col height=120 scroll=#true {
+        button "In the box" on-click="open_widget x"
+        list bind="rooms" { list bind="$.rooms" { text "{title}" } }
+    }
+    button "Below" on-click="open_widget x"
+    list bind="rooms" { list bind="$.rooms" { text "{title}" } }
+"#;
+
+#[gpui::test]
+fn a_box_that_scrolls_moves_alone_and_the_widget_gets_the_wheel_at_its_end(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "log.kdl", LOG);
+    setup(cx, dir.path(), false);
+    let (_, cx) = open(cx, "kdl:log");
+    cx.simulate_resize(size(px(300.), px(400.)));
+    let start = [0, 1, 2].map(|n| button(cx, n));
+    assert_eq!(start[2] - start[1], 124., "the box is 120 px tall, however much there is below it");
+    // How far the button above, the one in the box and the one below moved.
+    let moved = |cx: &mut VisualTestContext| [0, 1, 2].map(|n| button(cx, n) - start[n]);
+    let over = (150., start[1] + 60.);
+
+    cx.simulate_event(wheel(over.0, over.1, -30.));
+    assert_eq!(moved(cx), [0., -30., 0.], "only the box moves");
+    for _ in 0..20 {
+        cx.simulate_event(wheel(over.0, over.1, -200.));
+    }
+    let end = moved(cx)[1];
+    assert!(end < -300., "the box is at its end ({end})");
+    assert_eq!(moved(cx), [0., end, 0.], "the rest of the flick does not leak into the widget");
+    pause(cx);
+    cx.simulate_event(wheel(over.0, over.1, -30.));
+    assert_eq!(moved(cx), [-30., end - 30., -30.], "a new flick at the end moves the widget with everything in it");
+}
+
+struct DockHost(Entity<Dock>);
+
+impl Render for DockHost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.0.clone())
+    }
+}
+
+/// In a dock that is itself too small there are three scroll containers in each other: the box, the widget, the dock.
+#[gpui::test]
+fn a_box_in_a_widget_in_a_dock_that_scrolls_take_the_wheel_in_turn(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "log.kdl", LOG);
+    setup(cx, dir.path(), false);
+    let layout = LayoutSnapshot::new(TreeSnapshot::tabs(vec![WidgetSnapshot::kind("kdl:log")]));
+    let (host, vcx) = cx.add_window_view(|window, cx| DockHost(cx.new(|cx| Dock::from_snapshot(layout, window, cx))));
+    let header = host.read_with(vcx, |h, cx| format!("dock-header:{}", h.0.read(cx).active_pane().0));
+    let mut rig = Rig::new(vcx);
+    rig.resize(300., 120.);
+    let tops = |rig: &mut Rig<'_>| [header.as_str(), "kdl-btn-0", "kdl-btn-1"].map(|name| rig.region(name).unwrap_or_else(|| panic!("`{name}` not rendered")).top());
+    let start = tops(&mut rig);
+    // How far the pane, the widget in it and the box in that are from where they started, each without what carried it.
+    let moved = |rig: &mut Rig<'_>| {
+        let [pane, widget, inside] = tops(rig);
+        [pane - start[0], (widget - start[1]) - (pane - start[0]), (inside - start[2]) - (widget - start[1])]
+    };
+    let flick = |rig: &mut Rig<'_>, dy: f32| {
+        for _ in 0..20 {
+            rig.cx.simulate_event(wheel(150., 110., dy));
+        }
+        pause(rig.cx);
+        moved(rig)
+    };
+    let [pane, widget, inside] = flick(&mut rig, -200.);
+    assert!(inside < -300. && widget == 0. && pane == 0., "first the box: {inside}, {widget}, {pane}");
+    let one = flick(&mut rig, -1.);
+    assert_eq!(one, [0., -20., inside], "then the widget, step by step");
+    let [pane, widget, box_end] = flick(&mut rig, -200.);
+    assert!(widget < -300. && pane == 0. && box_end == inside, "to its end: {box_end}, {widget}, {pane}");
+    let end = flick(&mut rig, -200.);
+    assert!(end[0] < -10. && end[1] == widget && end[2] == inside, "and last the dock: {end:?}");
+}
+
+/// New data (an agent more in a list) must not throw the reader back to the top.
+#[gpui::test]
+fn a_scrolled_widget_stays_where_it_is_when_the_data_changes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = r#"
+        button "Above" on-click="open_widget x"
+        list bind="agents" {
+            row {
+                dot color="{status}" tooltip="{status}"
+                text "{name}" tooltip="{room_title}"
+            }
+        }
+        col height=120 scroll=#true {
+            button "In the box" on-click="open_widget x"
+            list bind="rooms" { list bind="$.rooms" { text "{title}" } }
+        }
+        list bind="rooms" { list bind="$.rooms" { text "{title}" } }
+    "#;
+    write(dir.path(), "team.kdl", file);
+    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+    let (store, _) = setup_on(cx, src.clone(), dir.path(), false);
+    let (w, cx) = open(cx, "kdl:team");
+    cx.simulate_resize(size(px(300.), px(400.)));
+    let start = [button(cx, 0), button(cx, 1)];
+    let inside = start[1] + 60.;
+    cx.simulate_event(wheel(150., inside, -40.));
+    pause(cx);
+    cx.simulate_event(wheel(150., 20., -30.));
+    assert_eq!([button(cx, 0) - start[0], button(cx, 1) - start[1]], [-30., -70.], "the box and the widget are scrolled");
+
+    let mut agent = store.read_with(cx, |s, _| s.agents.values().next().unwrap().clone());
+    agent.id = AgentId::new();
+    agent.spec.name = "Newcomer".into();
+    src.emit(Event::AgentUpserted(agent));
+    cx.run_until_parked();
+    assert!(widget_texts(&w, cx).contains(&"Newcomer".to_string()), "one row more");
+    assert_eq!(button(cx, 0) - start[0], -30., "the widget is where it was");
+    let row = button(cx, 1) - start[1] + 70.;
+    assert!((15.0..=30.0).contains(&row), "and so is the box: only the new row above pushed it down ({row})");
 }

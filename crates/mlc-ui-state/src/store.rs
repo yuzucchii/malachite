@@ -80,6 +80,8 @@ pub enum StoreEvent {
     Error(String),
     /// The delivery queue changed ([`AppStore::queue_revision`] moved).
     QueueChanged,
+    /// Somebody wrote this setting, here or elsewhere. What the store keeps of the settings follows by itself.
+    SettingChanged(String),
     /// Somebody (the agents panel, a menu) asks for the Skills panel of this agent: the app shows it.
     ShowSkills(AgentId),
 }
@@ -139,17 +141,6 @@ fn apply_sz_response(state: &mut StoreState, r: &SzResponse) -> bool {
     })
 }
 
-/// The answer to [`AppStore::finish_merge`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FinishedMerge {
-    /// The target's head afterwards (unchanged when the merge waits again).
-    pub head: ChangesetId,
-    /// Files waiting again, if the target moved meanwhile.
-    pub conflicts: Vec<String>,
-    /// The id under which the merge waits again.
-    pub waiting: Option<String>,
-}
-
 /// `expect!(Response::X(v) => v)` builds a `Response -> Result<T, String>` mapper.
 macro_rules! expect {
     ($pat:pat => $e:expr) => {
@@ -158,6 +149,29 @@ macro_rules! expect {
             other => Err(unexpected(other)),
         }
     };
+}
+
+/// An answered history request: the messages alone, or (`live-turn.v1`) with the turns that reach into the page.
+enum HistoryPage {
+    Flat(Vec<Message>),
+    Room(RoomPage),
+}
+
+impl HistoryPage {
+    fn of(r: Response) -> Result<Self, String> {
+        match r {
+            Response::Messages(m) => Ok(HistoryPage::Flat(m)),
+            Response::RoomPage(p) => Ok(HistoryPage::Room(p)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    fn into_messages(self) -> Vec<Message> {
+        match self {
+            HistoryPage::Flat(m) => m,
+            HistoryPage::Room(p) => p.into_messages(),
+        }
+    }
 }
 
 impl AppStore {
@@ -228,6 +242,7 @@ impl AppStore {
         let mut refetch_subzero = false;
         let mut connected = false;
         let mut services_changed = false;
+        let mut settings: Vec<String> = Vec::new();
         let mut refresh: Vec<(Room, MessageId)> = Vec::new();
         for ev in batch {
             match ev {
@@ -253,6 +268,9 @@ impl AppStore {
                     }
                     self.queue_observe(&ev, cx);
                     services_changed |= crate::capabilities::event_changes_services(&ev);
+                    if let Event::SettingChanged { key } = ev {
+                        settings.push(key);
+                    }
                 }
             }
         }
@@ -264,6 +282,16 @@ impl AppStore {
         // A key, a sign-in or the catalog changed: what Malachite provides may have too (`refetch_all` asks anyway).
         if services_changed && !refetch {
             self.refresh_harness_services(cx);
+        }
+        // Written elsewhere, or here: what holds is asked for either way.
+        if !refetch && settings.iter().any(|k| crate::capabilities::setting_changes_services(k)) {
+            self.capability_settings(cx).detach();
+        }
+        if !refetch && settings.iter().any(|k| mlc_protocol::pragma::PragmaSettings::KEYS.contains(&k.as_str())) {
+            self.refresh_pragma_settings(cx).detach();
+        }
+        for key in settings {
+            cx.emit(StoreEvent::SettingChanged(key));
         }
         // A new connection (the batch may also have lost it again: then the
         // next one probes).
@@ -394,6 +422,13 @@ impl AppStore {
         self.refresh_usage_status(cx).detach();
         // Quiet too: goals, nudges and watches (an mlcd without watch.v1 is not asked).
         self.refresh_watches(cx).detach();
+        // Pragma's settings and the running workflows (an mlcd without pragma.v1 is not asked).
+        self.refresh_pragma_settings(cx).detach();
+        self.refresh_workflows(cx).detach();
+        // Disk space only when somebody looked at it before: asking makes mlcd count.
+        if self.state.storage.status.is_some() {
+            self.refresh_storage(false, cx).detach();
+        }
         // Quiet: an mlcd without keys answers "unsupported" and `can_manage_keys` turns false.
         let providers = self.refresh_providers(self.state.providers.include_non_chat, cx);
         // Quiet too. An mlcd without `capabilities.v1` is not asked: its services are estimated from the keys, so
@@ -624,13 +659,18 @@ impl AppStore {
             return;
         }
         cx.notify();
-        let fut = self.source.call(Request::History { room, before: None, limit: HISTORY_PAGE });
+        let fut = self.source.call(self.newest_page(room, self.state.reload_limit(room)));
+        let epoch = self.state.connection_epoch();
         cx.spawn(async move |this, cx| {
-            let res = fut.await.and_then(expect!(Response::Messages(m) => m));
+            let res = fut.await.and_then(HistoryPage::of);
             let _ = this.update(cx, |s, cx| {
                 if !s.is_room_kept(room) {
                     // Released while loading: drop the placeholder and the page.
                     s.state.evict_room(room);
+                    return;
+                }
+                if s.state.connection_epoch() != epoch {
+                    // Asked before this connection was made: every room is loaded again for it (`refetch_all`).
                     return;
                 }
                 if s.state.history(room).is_none_or(|h| h.load != crate::state::LoadState::Loading) {
@@ -639,7 +679,11 @@ impl AppStore {
                 }
                 match res {
                     Ok(page) => {
-                        for id in s.state.finish_history_load(room, page, HISTORY_PAGE) {
+                        let refetch = match page {
+                            HistoryPage::Flat(page) => s.state.finish_history_load(room, page, HISTORY_PAGE),
+                            HistoryPage::Room(page) => s.state.finish_page_load(room, page),
+                        };
+                        for id in refetch {
                             s.refetch_message(room, id, cx);
                         }
                     }
@@ -651,13 +695,30 @@ impl AppStore {
         .detach();
     }
 
+    /// The request for the newest messages of `room`, running turns that began earlier included when the daemon can.
+    fn newest_page(&self, room: Room, limit: u32) -> Request {
+        if self.state.live_turns() { Request::RoomPage { room, before: None, limit } } else { Request::History { room, before: None, limit: HISTORY_PAGE } }
+    }
+
+    /// The newest messages of `room`, read from the server without touching the state (the queue checks replies with it).
+    pub(crate) fn read_newest(&self, room: Room) -> impl Future<Output = Result<Vec<Message>, String>> + 'static {
+        let page = self.source.call(self.newest_page(room, HISTORY_PAGE));
+        async move { page.await.and_then(HistoryPage::of).map(HistoryPage::into_messages) }
+    }
+
     /// Replace message `id` of `room` with the server's copy (used for
     /// streamed messages whose live content may have raced a history load).
     pub fn refetch_message(&mut self, room: Room, id: MessageId, cx: &mut Context<Self>) {
-        let before = self.state.refetch_cursor(room, id);
-        let fut = self.source.call(Request::History { room, before, limit: REFRESH_PAGE });
+        let seq = self.state.message(room, id).map_or(0, |m| m.place.seq);
+        let request = if self.state.live_turns() && seq > 0 {
+            // Exactly this message, however far above the loaded page it began.
+            Request::RoomPage { room, before: Some(seq + 1), limit: 1 }
+        } else {
+            Request::History { room, before: self.state.refetch_cursor(room, id), limit: REFRESH_PAGE }
+        };
+        let fut = self.source.call(request);
         cx.spawn(async move |this, cx| {
-            match fut.await.and_then(expect!(Response::Messages(m) => m)) {
+            match fut.await.and_then(HistoryPage::of).map(HistoryPage::into_messages) {
                 Ok(page) => {
                     let _ = this.update(cx, |s, cx| {
                         let before = s.state.revision;
@@ -676,18 +737,26 @@ impl AppStore {
     /// Load the page before the oldest loaded message. Resolves to the number of
     /// messages added (0 when nothing more / already loading).
     pub fn load_older(&mut self, room: Room, cx: &mut Context<Self>) -> Task<Result<usize, String>> {
-        let Some(before) = self.state.begin_load_older(room) else { return Task::ready(Ok(0)) };
+        let floor = if self.state.live_turns() { self.state.begin_load_older_page(room) } else { None };
+        let request = match floor {
+            Some(floor) => Request::RoomPage { room, before: Some(floor), limit: HISTORY_PAGE },
+            None => match self.state.begin_load_older(room) {
+                Some(before) => Request::History { room, before: Some(before), limit: HISTORY_PAGE },
+                None => return Task::ready(Ok(0)),
+            },
+        };
         cx.notify();
-        let fut = self.source.call(Request::History { room, before: Some(before), limit: HISTORY_PAGE });
+        let fut = self.source.call(request);
         cx.spawn(async move |this, cx| {
-            let res = fut.await.and_then(expect!(Response::Messages(m) => m));
+            let res = fut.await.and_then(HistoryPage::of);
             this.update(cx, |s, cx| {
                 if s.state.history(room).is_none_or(|h| !h.loading_older) {
                     // Cleared, evicted or reloaded meanwhile: the page is outdated.
                     return Ok(0);
                 }
                 let out = match res {
-                    Ok(page) => Ok(s.state.finish_load_older(room, page, HISTORY_PAGE)),
+                    Ok(HistoryPage::Flat(page)) => Ok(s.state.finish_load_older(room, page, HISTORY_PAGE)),
+                    Ok(HistoryPage::Room(page)) => Ok(s.state.finish_load_older_page(room, floor.unwrap_or_default(), page)),
                     Err(e) => {
                         s.state.fail_load_older(room, e.clone());
                         Err(e)
@@ -982,16 +1051,17 @@ impl AppStore {
         self.update_agent(id, AgentPatch { name: Some(name), ..Default::default() }, cx)
     }
 
-    /// Switch an agent's model: provider, model and reasoning effort (`None` clears it).
+    /// Switch an agent's model: provider, model and reasoning effort (`Some(None)` clears it; `None` leaves it as it is, and
+    /// mlcd says so when the new model cannot have it).
     pub fn configure_agent(
         &mut self,
         id: AgentId,
         provider: ProviderId,
         model: String,
-        reasoning_effort: Option<String>,
+        reasoning_effort: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<AgentInfo, String>> {
-        self.update_agent(id, AgentPatch { name: None, provider: Some(provider), model: Some(model), reasoning_effort: Some(reasoning_effort), tuning: Default::default() }, cx)
+        self.update_agent(id, AgentPatch { name: None, provider: Some(provider), model: Some(model), reasoning_effort, tuning: Default::default() }, cx)
     }
 
     /// Remove an agent (stopped, record and working copy deleted; its branch
@@ -1210,67 +1280,6 @@ impl AppStore {
             }
             res
         })
-    }
-
-    /// Merge `branch` into `into` (default "main"). Returns `(new head, conflicted paths)`.
-    pub fn merge(&mut self, category: CategoryId, branch: String, into: Option<String>, cx: &mut Context<Self>) -> Task<Result<(ChangesetId, Vec<String>), String>> {
-        self.request(Request::Merge { category, branch, into }, cx, expect!(Response::Merged { head, conflicts, .. } => (head, conflicts)), |_, _, _| {})
-    }
-
-    // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
-
-    /// Refetch the waiting merges of a category (also kept fresh by events).
-    pub fn pending_merges(&mut self, category: CategoryId, cx: &mut Context<Self>) -> Task<Result<Vec<PendingMerge>, String>> {
-        self.request(Request::PendingMerges { category }, cx, expect!(Response::PendingMerges(v) => v), move |s, v, _| {
-            s.state.set_merges(category, v.clone())
-        })
-    }
-
-    /// Decide (or, with [`ConflictChoice::Undecided`], undecide) one file of a waiting merge.
-    pub fn resolve_file(
-        &mut self,
-        category: CategoryId,
-        merge: String,
-        path: String,
-        pick: ConflictChoice,
-        why: String,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<PendingMerge, String>> {
-        self.request(Request::ResolveFile { category, merge, path, pick, why }, cx, expect!(Response::PendingMerge(m) => m), move |s, m, _| {
-            s.state.upsert_merge(category, m.clone())
-        })
-    }
-
-    /// Contents of one version of a file in a waiting merge ("Show code";
-    /// fetched on request only, never kept in the state).
-    pub fn show_version(
-        &mut self,
-        category: CategoryId,
-        merge: String,
-        path: String,
-        candidate: CandidateRef,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<VersionContents, String>> {
-        self.request(Request::ShowVersion { category, merge, path, candidate }, cx, expect!(Response::VersionContents(v) => v), |_, _, _| {})
-    }
-
-    /// Land a merge whose files are all decided. When the target moved
-    /// meanwhile, the merge may wait again under a new id
-    /// ([`FinishedMerge::waiting`]) for the files listed.
-    pub fn finish_merge(&mut self, category: CategoryId, merge: String, cx: &mut Context<Self>) -> Task<Result<FinishedMerge, String>> {
-        let id = merge.clone();
-        self.request(
-            Request::FinishMerge { category, merge },
-            cx,
-            expect!(Response::Merged { head, conflicts, merge } => FinishedMerge { head, conflicts, waiting: merge }),
-            move |s, _, _| s.state.remove_merge(category, &id),
-        )
-    }
-
-    /// Abandon a waiting merge; its target is left as it is.
-    pub fn abort_merge(&mut self, category: CategoryId, merge: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
-        let id = merge.clone();
-        self.request(Request::AbortMerge { category, merge }, cx, expect!(Response::Ok => ()), move |s, _, _| s.state.remove_merge(category, &id))
     }
 
     /// Export `branch` (default "main") to the project's git repo. Resolves to the raw response.
@@ -1528,7 +1537,7 @@ pub(crate) fn surface_noun(target: &Surface) -> &'static str {
         Surface::Symbol(..) => "a symbol",
         Surface::Change(_) => "a change",
         Surface::Code(..) | Surface::Editor => "code",
-        Surface::Workspace | Surface::Create | Surface::Tab | Surface::Layout | Surface::Providers | Surface::Settings(_) => "this",
+        Surface::Workspace | Surface::Create | Surface::Tab | Surface::Text | Surface::Layout | Surface::Providers | Surface::Settings(_) => "this",
     }
 }
 

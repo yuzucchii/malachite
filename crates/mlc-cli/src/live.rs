@@ -22,7 +22,10 @@ pub struct LiveRenderer {
     /// Agents of `room_agents` that can no longer answer.
     silent: HashSet<AgentId>,
     msgs: HashMap<MessageId, Message>,
+    /// The message whose lines are at the bottom of the output.
     current: Option<MessageId>,
+    /// Running turns of which something was printed: below other output they go on as "(continued)".
+    begun: HashSet<MessageId>,
     line_start: bool,
     seg: Seg,
     shown_perms: HashSet<PermissionId>,
@@ -47,6 +50,7 @@ impl LiveRenderer {
             silent: HashSet::new(),
             msgs: HashMap::new(),
             current: None,
+            begun: HashSet::new(),
             line_start: true,
             seg: Seg::None,
             shown_perms: HashSet::new(),
@@ -142,13 +146,15 @@ impl LiveRenderer {
                 self.agent_msgs_seen += 1;
             }
             self.msgs.insert(m.id, m.clone());
+            self.begun.insert(m.id);
         }
     }
 
-    /// End any partial line (call before printing something else).
+    /// End any partial line (call before printing something else). A running turn goes on under a new header.
     pub fn flush_line(&mut self) -> String {
         let mut out = String::new();
         self.break_line(&mut out);
+        self.current = None;
         out
     }
 
@@ -215,6 +221,13 @@ impl LiveRenderer {
                 room,
                 status,
             } if self.in_scope(room, *category) => (true, self.on_finished(*id, status)),
+            Event::MessageCut { id, category, room, keep, cut } if self.in_scope(room, *category) => {
+                // Nothing to print: the newcomer ends the line, and the turn's next output comes below it.
+                if let Some(m) = self.msgs.get_mut(id) {
+                    m.place.apply_cut(*keep, cut);
+                }
+                (true, String::new())
+            }
             Event::PermissionRequested(p) if self.perm_in_scope(p) => (true, self.on_perm(p)),
             Event::PermissionResolved(p) if self.perm_in_scope(p) => (true, self.on_perm(p)),
             Event::AgentUpserted(a) => {
@@ -238,10 +251,9 @@ impl LiveRenderer {
                     _ if !was_in => {
                         self.break_line(&mut out);
                         out.push_str(&dim(&format!(
-                            "· {} joined ({} {}, {})",
+                            "· {} joined ({}, {})",
                             a.spec.name,
-                            a.spec.provider,
-                            a.spec.model,
+                            agent_model(&a.spec),
                             mode_name(a.spec.permission_mode)
                         )));
                         out.push('\n');
@@ -323,6 +335,46 @@ impl LiveRenderer {
         self.current = Some(m.id);
     }
 
+    /// Put a running turn at the bottom again: its header and the tool calls that are still open.
+    fn resume(&mut self, out: &mut String, m: &Message) {
+        if !self.begun.contains(&m.id) {
+            self.header(out, m);
+            return;
+        }
+        self.break_line(out);
+        let ms = m.place.cuts.last().map_or_else(now_ms, |c| c.ms);
+        out.push_str(&format!("{} {}{}\n", dim(&clock(ms)), self.names.author(&m.author), dim(CONTINUED)));
+        self.current = Some(m.id);
+        for i in open_calls(m) {
+            self.render_part(out, &m.parts[i]);
+        }
+    }
+
+    /// Whether `delta` shows anything that is worth putting its turn at the bottom again.
+    fn worth_resuming(&self, m: &Message, delta: &PartDelta) -> bool {
+        match delta {
+            PartDelta::Text { text, .. } | PartDelta::Reasoning { text, .. } => !text.trim().is_empty(),
+            PartDelta::Push { part } => match part {
+                Part::Text { text } | Part::Reasoning { text } => !text.trim().is_empty(),
+                Part::Permission { request } => self.perm_is_news(request),
+                Part::Usage { .. } => false,
+                // The result of a call that stays above (the one that posted the newcomer) says nothing new.
+                Part::ToolResult { call_id, .. } => {
+                    let is_call = |p: &Part| matches!(p, Part::ToolCall { call_id: c, .. } if c == call_id);
+                    !m.parts.iter().any(is_call) || open_calls(m).into_iter().any(|i| is_call(&m.parts[i]))
+                }
+                _ => true,
+            },
+            PartDelta::Replace { part: Part::Permission { request }, .. } => self.perm_is_news(request),
+            PartDelta::Replace { .. } => false,
+        }
+    }
+
+    /// Whether [`Self::perm_text`] would print anything.
+    fn perm_is_news(&self, p: &PermissionRequest) -> bool {
+        !self.resolved_perms.contains(&p.id) && (p.resolution != PermissionResolution::Pending || !self.shown_perms.contains(&p.id))
+    }
+
     fn render_part(&mut self, out: &mut String, part: &Part) {
         match part {
             Part::Text { text } => self.emit(out, text, Seg::Text),
@@ -355,6 +407,10 @@ impl LiveRenderer {
             let text = m.text();
             if let Some(pos) = self.own_texts.iter().position(|t| *t == text) {
                 self.own_texts.remove(pos);
+                if self.interactive {
+                    // It stands where it was typed: a running turn goes on below it.
+                    return self.flush_line();
+                }
                 return out;
             }
         }
@@ -375,6 +431,9 @@ impl LiveRenderer {
             }
             if let Some(slot) = self.msgs.get_mut(&m.id) {
                 slot.parts = m.parts.clone();
+            }
+            if !m.parts.is_empty() {
+                self.begun.insert(m.id);
             }
         } else {
             self.break_line(&mut out);
@@ -411,21 +470,32 @@ impl LiveRenderer {
             PartDelta::Reasoning { index, .. } => *index >= nparts || !same_kind(*index, false),
             _ => true,
         };
+        let mut resumed = false;
         if self.current != Some(id) {
+            if !self.worth_resuming(m, delta) {
+                if let Some(m) = self.msgs.get_mut(&id) {
+                    m.apply(delta);
+                }
+                return out;
+            }
             let m = m.clone();
-            self.header(&mut out, &m);
+            resumed = self.begun.contains(&id);
+            self.resume(&mut out, &m);
         }
+        self.begun.insert(id);
         match delta {
             PartDelta::Text { text, .. } => {
                 if new_part {
                     self.break_line(&mut out);
                 }
+                let text = if resumed { continuation(text) } else { text };
                 self.emit(&mut out, text, Seg::Text);
             }
             PartDelta::Reasoning { text, .. } => {
                 if new_part {
                     self.break_line(&mut out);
                 }
+                let text = if resumed { continuation(text) } else { text };
                 self.emit(&mut out, text, Seg::Reasoning);
             }
             PartDelta::Push { part } => self.render_part(&mut out, part),
@@ -454,12 +524,13 @@ impl LiveRenderer {
         }
         if let Some(l) = status_line(status) {
             if self.current != Some(id) {
-                self.header(&mut out, &m);
+                self.resume(&mut out, &m);
             }
             self.line(&mut out, &l);
-        } else {
+        } else if self.current == Some(id) {
             self.break_line(&mut out);
         }
+        self.begun.remove(&id);
         if self.current == Some(id) {
             self.current = None;
         }
@@ -532,6 +603,25 @@ impl LiveRenderer {
     }
 }
 
+/// The tool calls of `m` that wait for their result, without those its last cut left above.
+fn open_calls(m: &Message) -> Vec<usize> {
+    let answered: HashSet<&str> =
+        m.parts.iter().filter_map(|p| if let Part::ToolResult { call_id, .. } = p { Some(call_id.as_str()) } else { None }).collect();
+    let cut = m.place.cuts.last();
+    let below = |i: usize| cut.is_none_or(|c| i >= c.part || c.open.contains(&i));
+    let open = |(i, p): (usize, &Part)| match p {
+        Part::ToolCall { call_id, .. } if !answered.contains(call_id.as_str()) && below(i) => Some(i),
+        _ => None,
+    };
+    m.parts.iter().enumerate().filter_map(open).collect()
+}
+
+/// Text that goes on right under a header: without the line breaks or the space that separated it from what is above.
+fn continuation(text: &str) -> &str {
+    let rest = text.trim_start_matches('\n');
+    if rest.len() < text.len() { rest } else { text.trim_start_matches(' ') }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +669,7 @@ mod tests {
             created_ms: now_ms(),
             parts,
             status,
+            place: Default::default(),
         }
     }
 
@@ -744,7 +835,7 @@ mod tests {
             ..req.clone()
         };
         let s = r.on_event(&Event::PermissionResolved(done.clone()));
-        assert_eq!(s, "  ✓ run `docker ps` · allowed (category)\n");
+        assert_eq!(s, "  ✓ run `docker ps` · allowed (always, in this project)\n");
         assert!(r.pending_permission().is_none());
         assert_eq!(r.on_event(&Event::PermissionResolved(done)), "");
         // other agents' permissions are out of scope

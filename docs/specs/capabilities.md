@@ -1,8 +1,16 @@
-# Capabilities per model (round 3, workstream C)
+# What a model can do, and who fills the gaps
 
-Status: built (2026-12-19), commits `a6065b5..96392ef`. This was the contract every package built against; where the
-code does something else, the section says so ("As built"). Section numbers are stable: code and reports cite them
-(`capabilities.md §3`). §10 describes the surfaces as built; §11 lists what was checked live and what is still owed.
+**Built and in use:** everything here. **Not checked against the real providers, and what is missing:** §11.
+
+The code cites the section numbers. A paragraph "As built" says more exactly what the code does; it wins over the text before it.
+
+```sh
+mlc capabilities custom:mock:mock       # one model, in full
+mlc capabilities --agent @wid           # as this agent gets it
+mlc models custom:mock --detail         # a line per model
+mlc helpers                             # who describes pictures, hears audio, reads PDFs
+mlc media tools                         # converters on this Mac
+```
 
 ## 1. What the owner gets
 
@@ -23,7 +31,7 @@ code does something else, the section says so ("As built"). Section numbers are 
   shows them too.
 * Text in and text out are universal and are not listed.
 
-## 2. Contract: `mlc_protocol::capability` (new module, additive)
+## 2. Contract: `mlc_protocol::capability`
 
 ```rust
 /// Order of `ALL` is the display order everywhere (UI, CLI, prompt line).
@@ -127,7 +135,7 @@ All fields `#[serde(default)]`; `Default` = nothing available.
 ### 2.3 What a route can carry: `pub fn carries(provider: &ProviderId) -> Carries`
 
 `Carries { image: bool, file: bool, audio: bool }`: whether Malachite's request encoder for that provider sends that
-kind of input (this wave adds the encoders, §5). Native input needs the model fact AND the route.
+kind of input (§5). Native input needs the model fact AND the route.
 
 | Provider | image | file (PDF) | audio |
 |---|---|---|---|
@@ -189,7 +197,7 @@ Rules of `resolve` (pure, no I/O, deterministic; it runs in the UI for hundreds 
 6. **ImageOut**: fact true → Native; else `image_maker` set and `spawn` → `Malachite{tool: "spawn_agent", via: label}`;
    else Unavailable (fix: "Add a key for an image model" when `image_maker` is None, "Allow spawning in Settings →
    Agents" when only `spawn` is false).
-7. **AudioOut**: fact true → Native; else `Unavailable{fix: None}` (speech arrives with workstream V).
+7. **AudioOut**: fact true → Native; else `Unavailable{fix: None}` (speech is planned: `docs/specs/round3-plan.md`, V).
 8. **Reasoning**, **StructuredOutput**: fact true → Native; else `Unavailable{fix: None}`. (Display only; no tool.)
 9. **WebSearch**: fact true → Native; else `web_search` set → `Malachite{tool: "web_search", via: name}`; else
    `Unavailable{fix: "Add a Brave Search or Firecrawl key in Settings → Keys"}`.
@@ -199,14 +207,14 @@ Rules of `resolve` (pure, no I/O, deterministic; it runs in the UI for hundreds 
 
 `source` = the fact's source when a fact was used; `assumed` only per rule 2.
 
-As built: the fix of rule 6 says "Allow spawning in Settings → Agents", but that page has no spawning switch (the
+The fix of rule 6 says "Allow spawning in Settings → Agents", but that page has no spawning switch (the
 switches are the setting `agents.spawn.enabled`, an agent's "May spawn agents" under Tuning, and the spawn depth). The
 CLI names the real fix, and the agent dialogs do when their own "May spawn agents" is the cause; the inspector still
-links to the Agents page. Open (§11).
+links to the Agents page.
 
 ## 3. Facts: where they come from
 
-* **Catalog** (OpenRouter rows, `mlc-providers/src/catalog.rs`): modalities as today, plus `params` (the subset of
+* **Catalog** (OpenRouter rows, `mlc-providers/src/catalog.rs`): modalities and `params` (the subset of
   `supported_parameters` Malachite cares about: tools, tool_choice, parallel_tool_calls, structured_outputs,
   response_format, web_search_options, reasoning, strict_tool_schemas). `structured_outputs` or `response_format` →
   `StructuredOutput` fact (Catalog). `web_search_options` and the `web_search` price are NOT a native WebSearch fact:
@@ -256,8 +264,7 @@ same input (it is part of the cached prompt prefix):
   the tool for Malachite rows (for `external`, Claude Code's own tool names: "Read", "WebSearch", "WebFetch").
   Native rows name no tool unless `via` is a tool name.
 * "Cannot" lists the Unavailable ones among the same capabilities, in short words.
-* When ImageIn is Unavailable the line ends with "Never describe an image nobody looked at." (this replaces the fixed
-  "You cannot see images" line in `mlc-agent/prompts/method.md`).
+* When ImageIn is Unavailable the line ends with "Never describe an image nobody looked at.".
 * Tools, Reasoning, StructuredOutput, AudioOut are never in the line. A model with Tools Unavailable gets
   "- You have no tools: answer with text or the file you make."
 
@@ -277,14 +284,14 @@ As built:
 
 ## 5. Input media (the routes `Native` and `read_file` rely on)
 
-* `mlc_llm::Content::Media(MediaInput)` (additive; user turns only). `MediaInput { mime, name, data: MediaData,
+* `mlc_llm::Content::Media(MediaInput)` (user turns only). `MediaInput { mime, name, data: MediaData,
   #[serde(default)] tokens: u32 }`; `MediaData(Arc<[u8]>)` serializes as base64 and its `Debug` prints only the size.
   `estimate_content_tokens`/`estimate_turn_tokens` count media by `tokens` (else 1,600), never by base64 length.
 * `AgentSession::send_with_media(text, Vec<MediaInput>)` (default: `send(text)`), `AgentSessionConfig.extra_read_dirs`.
 * Limits in `mlc_protocol::media`: `MAX_INPUT_IMAGE_EDGE` 1568, `MAX_INPUT_IMAGE_PIXELS` 1,150,000,
   `MAX_INPUT_IMAGE_BYTES` 3,750,000, `MAX_INPUT_MEDIA_PER_REQUEST` 8, `MAX_INPUT_MEDIA_BYTES_PER_REQUEST` 12 MiB,
   `MAX_NATIVE_PDF_PAGES` 100, `MAX_NATIVE_PDF_BYTES` 20 MiB, `MAX_AUDIO_SECONDS` 420, `PDF_TEXT_INLINE_CHARS` 30,000.
-* Image-making (media) models take larger input images (DECISIONS 270): `MAX_INPUT_IMAGE_EDGE_MEDIA` 2048 and
+* Image-making (media) models take larger input images : `MAX_INPUT_IMAGE_EDGE_MEDIA` 2048 and
   `MAX_INPUT_IMAGE_PIXELS_MEDIA` 4,000,000, chosen by `media::input_image_limits(makes_media)`. The daemon applies them
   in `perceive::image_limits` (used by `service::prepare`, `perceive/image.rs` `prepare_image_within`); every other
   model keeps 1568 px / 1.15 MP.
@@ -296,7 +303,8 @@ As built:
   turn), else through the helper (description, extracted text or transcript, naming who made it), else the answer
   says plainly that nobody can look at it. Attachments reach agents with a handle (`attachment:att_<12hex>`) and,
   for Claude Code, a materialized path under `<data>/categories/<cat>/inbox/<agent>/` (outside the working copy).
-  Old media from earlier turns becomes a short note; it is never re-sent.
+  Old media from earlier turns becomes a short note; only a request that was not finished brings its files again, and a
+  model that only makes images sees its last picture again (skills.md §11).
 * The daemon's perception service: `sips` resizes/converts images, `osascript -l JavaScript` + PDFKit extracts PDF
   text (scanned pages are rendered to PNG for the vision route), `textutil` reads office files, `afconvert`/`ffmpeg`
   normalize audio. Every process is tagged, in its own process group and reported to sub-zero. Results are cached by
@@ -316,9 +324,14 @@ As built:
 * `read_file` gains `question` (what to look for in an image or audio file) and `pages` (a PDF page range). It
   refuses a file over 200 MB by its size, before reading it. Claude Code is offered `read_file` over MCP too: it reads
   attachments, audio and office files its own Read cannot; its MCP description says so.
+* A turn may look at any number of files (`perceive::make_room`): when the files a step opened do not
+  fit into the next request, older ones become notes that say how to look again, those of tools first and what a person
+  attached last, down to half the limits at once (each change costs the provider's prompt cache). What does not fit
+  into one step is not shown and is read in the next one; the helper is not asked for it.
 * Text attachments delivered in a message share 24,000 characters (each keeps at least 4,000).
 * Files: an attachment is marked for its category by an empty file `<data>/attachments/categories/<cat>/<64hex>`.
   Claude Code's copies are `<12hex>-<name>` in the inbox folder above (mode 0700), swept after 30 days.
+  Folders `from-<sender>-<n>` beside them are files other agents sent (agentic-ui.md, "Files between agents"); they stay.
 * Perception: `osascript` runs under its own narrow Seatbelt profile; every tool runs with
   `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and a 30 s timeout. The cache is `<data>/perceive/cache/<2hex>/<64hex>.json`,
   at most 256 MB, entries up to 4 MB, kept 30 days, collected every 10 minutes. The daemon cleans extracted text;
@@ -337,9 +350,9 @@ As built:
 * `capabilities.file_text`: `"extract"` (default) | `"off"`.
 
 As built:
+* Auto prefers `google-cloud` (the Google sign-in), then the two Google key rows, then Google through OpenRouter (gemini.md §5).
 * Auto picks, among models that read the kind natively on their own route, answer in text and make no media (not
-  the mock, not a `:free` variant): tier 0 Google Flash direct (Vertex, AI Studio), 1 `google/*flash*` on
-  OpenRouter, 2 other OpenRouter models, 3 other providers, 4 the `claude` CLI; then price (input + output per
+  the mock, not a `:free` variant): Google Flash first in that order, then other OpenRouter models, other providers, the `claude` CLI; then price (input + output per
   million; unknown is dearest), then the cheaper family (haiku/lite/mini before pro/opus), provider and id. The
   ChatGPT sign-in and the `claude` CLI never carry audio, so they are never the audio helper.
 * `HelperChoice` reads leniently: `null` or an unreadable value is Auto, `"none"` is Off. `SetSetting` refuses a
@@ -387,7 +400,7 @@ As built:
 * Claude Code: `ListTools`/`InvokeTool` for the agent drop `suppressed_tools()` (no `mcp__malachite__web_search` /
   `web_fetch` while WebSearch/WebFetch are native). Its native **WebSearch** is allowed without a card; its native
   **WebFetch** is allowed for `https` URLs whose host is a public name or public IP, and asks (card) for anything
-  else (http, localhost, `.local`, private or link-local IPs). DECISIONS records this.
+  else (http, localhost, `.local`, private or link-local IPs). 
 
 As built:
 * Chat loop refusal: "Not run: `web_search` is not offered to you. Your model searches the web by itself (always
@@ -404,22 +417,17 @@ As built:
   was approved; the card's signature is `WebFetch`, so one approval covers every address. WebSearch is allowed
   without a card. The Chordinator is still refused both (it is started without them).
 
-## 9. Decisions taken without the owner (logged in DECISIONS.md 238–250 and 262)
+## 9. Choices
 
 * "Native" means native on Malachite's route, not "the vendor can do it somewhere".
 * Web search is two capabilities (search, reading pages); the UI may show them as one "Web" chip.
-* Provider server-side search (Anthropic web_search, OpenAI Responses web_search, Gemini google_search, OpenRouter's
-  web plugin) is not wired in this round: it costs per call and needs citation plumbing. Those models use Brave or
-  Firecrawl through Malachite.
-* Vision/audio helper default is Auto (§6); the owner can set Off.
-* PDF text uses macOS PDFKit via `osascript` (no new dependency, nothing to install).
+* The providers' own search on their servers (Anthropic, OpenAI, Gemini, OpenRouter's web plugin) is not used: it costs per call. Those models use
+  Brave or Firecrawl through Malachite.
+* The helpers are chosen automatically (§6); the owner can choose or turn them off.
+* PDF text uses macOS PDFKit via `osascript`: nothing to install.
 * Structured output is shown (Native/Unavailable) but drives no tool.
-* Builders inherit the session's model (Opus), not Sonnet: the owner asked for this round to be perfect.
-* Taken while building (DECISIONS records each): the prompt line's fallbacks and naming (§4), lenient decoding (§2),
-  SVG as text, the perception sandbox and cache (§5), the Auto tiers (§6), the Chordinator's rows (§7), the WebFetch
-  rule and `read_file` for Claude Code (§8), the badge looks (§10).
 
-## 10. Surfaces as built
+## 10. In the app
 
 * Kit `CapBadge` (by slug, no protocol dependency): Native filled, Malachite an outline in the info colour,
   Unavailable dashed and struck through; the word is in the full badge, and the compact square has a tooltip and an
@@ -443,14 +451,9 @@ As built:
   (`Surface::Settings(page)`), so a fix links straight to its page.
 * An mlcd without `capabilities.v1` gets the store's estimate everywhere, captioned "estimated".
 
-## 11. Verified / not verified
+## 11. Not checked, and missing
 
-Verified live:
-* The `claude` CLI 2.1.353 takes a stream-json image block (a red PNG answered "Red"; `live_claude.rs`, run by hand).
-* The perception tools on this Mac (`sips`, PDFKit through `osascript`, `textutil`, `afconvert`) in the daemon's
-  tests; `ffmpeg` only where installed.
-
-Not verified (unit tests against canned bodies only; check before relying on them):
+Tested only with canned answers, not with the real provider:
 * Gemini: `inlineData` next to a `functionResponse` in the same user turn.
 * Anthropic: an image or PDF inside a `tool_result`, and `text/plain` document blocks.
 * ChatGPT (Codex): `input_file` with a PDF.
@@ -460,17 +463,15 @@ Not verified (unit tests against canned bodies only; check before relying on the
 * The Claude Code helper route (the `claude` CLI as the vision helper) has no test.
 * UI: layouts are checked by bounds in GPUI tests, not by pixels.
 
-Open:
+Missing or wrong today:
 * The fix "Allow spawning in Settings → Agents" names a page with no spawning switch (§2.4).
 * The inspector's "told" preview (mlc-ui-chat `inspector/capabilities.rs`) still counts `read_file` as unavailable
   to Claude Code, which is now offered it over MCP, so the preview can differ from the real line.
 * `MAX_NATIVE_PDF_BYTES` (20 MiB) is above the per-request limit (12 MiB), so the smaller one always wins.
 * xAI and Mistral file input are not facts yet (no row says so).
 * The WebFetch name check cannot stop DNS rebinding between the check and Claude Code's own fetch.
-* No event tells the UI that a setting changed; it refreshes on its own writes and on reconnect.
-* CLAUDE.md's command list does not name `mlc capabilities`, `mlc helpers` or `mlc usage` yet.
 
-## 12. Background removal: `remove_background` (DECISIONS 271–273, 281)
+## 12. Background removal: `remove_background` 
 
 Image models return opaque pictures (Gemini cannot make transparency), and an agent's sandbox refuses `osascript`, so
 the daemon cuts subjects out for it with Apple Vision. Cap `media.cutout`.

@@ -226,4 +226,19 @@ fn the_owners_mlc_commands_are_refused_with_an_instead_line() {
     // Reading the ADK status is not refused outright.
     let ws = ctx(PermissionMode::FullAuto);
     assert!(!matches!(p.check_command(&ws, "mlc adk status"), PolicyDecision::Deny { .. }));
+    // What goes from the disk is the owner's decision; looking is anybody's.
+    for cmd in ["mlc storage clean --yes", "mlc storage --refresh clean --builds", "mlc storage auto on"] {
+        assert!(deny_reason(p.check_command(&ws, cmd)).contains("the owner's commands. Instead: "), "{cmd}");
+    }
+    for cmd in ["mlc storage builds set smallest", "mlc storage builds delete @ada --yes", "mlc --json storage builds compress"] {
+        assert!(deny_reason(p.check_command(&ws, cmd)).contains("the owner's choice. Instead: "), "{cmd}");
+    }
+    assert!(deny_reason(p.check_command(&ws, "mlc storage languages remove rust")).contains("Instead: "));
+    let looks = [
+        "mlc storage", "mlc storage of builds", "mlc storage clean --dry-run", "mlc storage auto",
+        "mlc storage builds", "mlc storage builds estimate", "mlc storage languages", "mlc storage languages show rust", "mlc storage languages add kc.toml",
+    ];
+    for cmd in looks {
+        assert!(!matches!(p.check_command(&ws, cmd), PolicyDecision::Deny { .. }), "{cmd}");
+    }
 }

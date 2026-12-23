@@ -5,10 +5,13 @@
 //! [`ConflictFile`] has a decision. People see every version of a file as
 //! the change that made it (author, message, time: [`ConflictCandidate::change`]),
 //! never as contents: file contents travel only in answer to
-//! `Request::ShowVersion` ("show code").
+//! `Request::ShowVersion` ("show code") and `Request::ConflictParts` (a file
+//! conflict by conflict).
 //!
-//! Requests: `PendingMerges`, `Conflicts`, `ResolveFile`, `ShowVersion`,
-//! `FinishMerge`, `AbortMerge`. Events: `MergePending`, `MergeResolved`,
+//! Requests: `PendingMerges`, `Conflicts`, `ConflictParts`, `ResolveFile`,
+//! `ShowVersion`, `VersionText`, `MergeResult`, `FinishMerge`, `AbortMerge`,
+//! and `SettleMerge`, which leaves the rest to an agent. `MergeableBranches`
+//! says what could be merged and how it would go. Events: `MergePending`, `MergeResolved`,
 //! `MergeFinished`.
 
 use crate::ids::ChangesetId;
@@ -83,7 +86,8 @@ pub struct ConflictDecision {
     pub decided_ms: Millis,
 }
 
-/// A question the deciding agent left for a person (the intents contradict).
+/// A question an agent left for a person. Agents settle merges themselves now, so none is written any more; stored
+/// ones stay readable.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConflictQuestion {
     pub by: Author,
@@ -182,6 +186,23 @@ pub enum CandidateRef {
     Decided,
 }
 
+/// Answer to `Request::SettleMerge`: who settles the merge, and where it stands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MergeSettling {
+    /// The agent that has it now.
+    pub agent: crate::ids::AgentId,
+    pub name: String,
+    /// The branch the finished merge lands on.
+    pub into: String,
+    /// The merge the agent is deciding (the given one, or the one that took its place on the agent's branch).
+    /// `None`: nothing was left to decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
+    /// `into`'s new head when nothing was left to decide and it landed at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<ChangesetInfo>,
+}
+
 /// A decision for a conflicted file (`Request::ResolveFile`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "pick")]
@@ -194,6 +215,115 @@ pub enum ConflictChoice {
     Combined { text: String },
     /// Take the decision back: the file waits again.
     Undecided,
+    /// Settle each conflict of the file on its own: one pick per conflict of
+    /// [`ConflictParts`], in order. Everything between them stays as merged.
+    /// Needs `caps::MERGE_SETTLE_V1`.
+    Parts { picks: Vec<PartPick> },
+    /// What a person has chosen so far, a place per conflict of [`ConflictParts`]. The file keeps waiting, and the
+    /// choices are there when they go on ([`ConflictParts::picks`]). With a pick at every place it is `Parts`.
+    Draft { picks: Vec<Option<PartPick>> },
+    /// The person will leave this file to the agent that settles the merge. It keeps waiting ([`ConflictParts::to_agent`]).
+    ToAgent,
+    /// The contents of this file on the Mac mlcd runs on, read once: the way for contents that are no text.
+    File { path: std::path::PathBuf },
+}
+
+/// What one conflict of a file becomes ([`ConflictChoice::Parts`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "take")]
+pub enum PartPick {
+    /// The target's lines.
+    Ours,
+    /// The incoming lines.
+    Theirs,
+    /// The target's lines, then the incoming ones.
+    Both,
+    /// These lines instead (empty: none).
+    Text { text: String },
+}
+
+/// One stretch of a file two sides changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ConflictPart {
+    /// Settled: the same on both sides, or changed by one of them only.
+    Same { text: String },
+    /// Both sides changed these lines, differently.
+    Conflict {
+        ours: String,
+        theirs: String,
+        /// The lines both started from; `None` when they share no version.
+        ancestor: Option<String>,
+        /// First line of the stretch in the target's file and in the incoming one (from 1).
+        ours_line: u32,
+        theirs_line: u32,
+    },
+}
+
+/// A conflicted file, conflict by conflict (answer to `Request::ConflictParts`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictParts {
+    pub path: String,
+    /// The whole file, in order. Empty when it cannot be taken apart (`whole`).
+    pub parts: Vec<ConflictPart>,
+    /// Why the file can only be decided as a whole ("binary file", "one side deleted it").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<String>,
+    /// What was chosen per conflict, a place for each (`None`: still open). All empty when the file was decided as a
+    /// whole. Empty when it cannot be taken apart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<Option<PartPick>>,
+    /// The person leaves the file to the agent that settles the merge ([`ConflictChoice::ToAgent`]).
+    #[serde(default)]
+    pub to_agent: bool,
+}
+
+impl ConflictParts {
+    /// How many conflicts the file has.
+    pub fn conflicts(&self) -> usize { self.parts.iter().filter(|p| matches!(p, ConflictPart::Conflict { .. })).count() }
+
+    /// Can the file take `given` picks, one per conflict? `Err` says why not.
+    pub fn takes(&self, given: usize) -> Result<(), String> {
+        if let Some(why) = &self.whole {
+            return Err(format!("{} can only be decided as a whole: {why}", self.path));
+        }
+        let n = self.conflicts();
+        if given != n {
+            return Err(format!("{} has {n} conflict(s), but {given} pick(s) were given", self.path));
+        }
+        Ok(())
+    }
+
+    /// The file with each conflict settled by the pick at its place.
+    pub fn assemble(&self, picks: &[PartPick]) -> Result<String, String> {
+        self.takes(picks.len())?;
+        let mut picks = picks.iter();
+        let mut out = String::new();
+        // Lines stay lines: a side without a newline at its end (the end of its file) gets one when more follows, the
+        // one the file uses.
+        let mut add = |text: &str| {
+            if !text.is_empty() && !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(if out.contains("\r\n") || text.contains("\r\n") { "\r\n" } else { "\n" });
+            }
+            out.push_str(text);
+        };
+        for p in &self.parts {
+            match p {
+                ConflictPart::Same { text } => add(text),
+                ConflictPart::Conflict { ours, theirs, .. } => match picks.next() {
+                    Some(PartPick::Ours) => add(ours),
+                    Some(PartPick::Theirs) => add(theirs),
+                    Some(PartPick::Both) => {
+                        add(ours);
+                        add(theirs);
+                    }
+                    Some(PartPick::Text { text }) => add(text),
+                    None => {}
+                },
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// One version's contents (answer to `Request::ShowVersion`).
@@ -213,8 +343,56 @@ pub struct VersionContents {
     pub truncated: bool,
 }
 
-/// Max bytes of text a `ShowVersion` answer carries.
+/// Largest file a project can have, in bytes: neither an import nor a decision takes a larger one.
+pub const MAX_PROJECT_FILE: u64 = 256 << 20;
+
+/// Max bytes of text a `ShowVersion` answer carries. `Request::VersionText` has the rest.
 pub const MAX_VERSION_TEXT: usize = 1024 * 1024;
+
+/// Max bytes of text in one answer to `Request::VersionText` (escaped, they still fit a frame).
+pub const MAX_VERSION_PIECE: usize = 8 * 1024 * 1024;
+
+/// A branch with work another one does not have (answer to `Request::MergeableBranches`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MergeableBranch {
+    pub branch: String,
+    /// The agent working on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::ids::AgentId>,
+    /// Its newest change.
+    pub last: ChangesetInfo,
+    /// The files it changed since the two had the same state, sorted. Empty for a branch with nothing new that was asked
+    /// for by name and has a `note`.
+    pub files: Vec<String>,
+    /// Those that would need a decision now. Empty: it merges cleanly.
+    pub conflicts: Vec<String>,
+    /// How many places in them ask for a choice (a text file can have several).
+    #[serde(default)]
+    pub places: usize,
+    /// A person left this merge to the branch's agent, which is settling it: the merge that waits on its branch
+    /// (`Request::SettleMerge`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settling: Option<String>,
+    /// The target had the work and somebody undid it there: this change did, and undoing it brings the work back (merging
+    /// does nothing). Only looked up when one branch was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_off: Option<crate::ids::ChangesetId>,
+    /// What is not in the branch yet, in a sentence ("@ann has 1 file it has not committed"). Only looked up when one
+    /// branch was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// A `merge_branch` call or its permission card in a few words: "agent/ann into main", or what the call names of it.
+pub fn merge_branch_line(input: &serde_json::Value) -> String {
+    let given = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    match (given("branch"), given("into")) {
+        (Some(b), Some(into)) => format!("{b} into {into}"),
+        (Some(b), None) => b.to_string(),
+        (None, Some(into)) => format!("into {into}"),
+        (None, None) => String::new(),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -231,6 +409,15 @@ mod tests {
             created_ms: 1,
             files_changed: 1,
         }
+    }
+
+    #[test]
+    fn a_merge_reads_as_a_line() {
+        let line = |v| merge_branch_line(&v);
+        assert_eq!(line(serde_json::json!({"branch": "agent/ann", "into": "main", "files": ["a"]})), "agent/ann into main");
+        assert_eq!(line(serde_json::json!({"branch": "@ann"})), "@ann");
+        assert_eq!(line(serde_json::json!({"into": "main"})), "into main");
+        assert_eq!(line(serde_json::json!({})), "");
     }
 
     #[test]
@@ -253,7 +440,47 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_put_together_from_its_picks() {
+        let conflict = |o: &str, t: &str| ConflictPart::Conflict {
+            ours: o.into(),
+            theirs: t.into(),
+            ancestor: None,
+            ours_line: 1,
+            theirs_line: 1,
+        };
+        let same = |t: &str| ConflictPart::Same { text: t.into() };
+        let p = ConflictParts {
+            path: "f".into(),
+            parts: vec![conflict("a\n", "b\n"), same("mid\n"), conflict("x", "y\n")],
+            whole: None,
+            picks: vec![],
+            to_agent: false,
+        };
+        assert_eq!(p.conflicts(), 2);
+        assert_eq!(p.assemble(&[PartPick::Theirs, PartPick::Ours]).unwrap(), "b\nmid\nx");
+        assert_eq!(p.assemble(&[PartPick::Both, PartPick::Both]).unwrap(), "a\nb\nmid\nx\ny\n");
+        assert_eq!(p.assemble(&[PartPick::Text { text: String::new() }, PartPick::Text { text: "xy".into() }]).unwrap(), "mid\nxy");
+        assert!(p.assemble(&[PartPick::Ours]).unwrap_err().contains("2 conflict(s)"));
+        // A newline that has to be added is one of the file's own.
+        let crlf = ConflictParts { parts: vec![same("top\r\n"), conflict("x", "y")], ..p };
+        assert_eq!(crlf.assemble(&[PartPick::Both]).unwrap(), "top\r\nx\r\ny");
+        let whole = ConflictParts { path: "i.png".into(), parts: vec![], whole: Some("binary file".into()), picks: vec![], to_agent: false };
+        assert!(whole.assemble(&[]).unwrap_err().contains("binary file"));
+    }
+
+    #[test]
     fn wire_shapes() {
+        let c = ConflictChoice::Parts { picks: vec![PartPick::Both, PartPick::Text { text: "t".into() }] };
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            serde_json::json!({"pick": "parts", "picks": [{"take": "both"}, {"take": "text", "text": "t"}]})
+        );
+        let c = ConflictChoice::Draft { picks: vec![None, Some(PartPick::Ours)] };
+        assert_eq!(serde_json::to_value(&c).unwrap(), serde_json::json!({"pick": "draft", "picks": [null, {"take": "ours"}]}));
+        assert_eq!(serde_json::to_value(ConflictChoice::ToAgent).unwrap(), serde_json::json!({"pick": "to_agent"}));
+        // An answer from before choices were kept.
+        let p: ConflictParts = serde_json::from_value(serde_json::json!({"path": "x", "parts": []})).unwrap();
+        assert!(p.picks.is_empty() && !p.to_agent);
         let c = ConflictChoice::Side { side: CandidateSide::Theirs };
         assert_eq!(serde_json::to_value(&c).unwrap(), serde_json::json!({"pick": "side", "side": "theirs"}));
         let r = CandidateRef::Decided;

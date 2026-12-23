@@ -55,7 +55,6 @@ pub mod caps {
     pub const AGENTS_TUNING_V1: &str = "agents.tuning.v1";
     /// An editable soul for every agent.
     pub const SOULS_V1: &str = "souls.v1";
-    /// Workflows: phases (waves) of agents with a purpose and a goal each.
     /// Humans commit to the version control themselves (`mlc vcs commit -m`).
     pub const VCS_HUMAN_V1: &str = "vcs.human.v1";
 
@@ -100,20 +99,45 @@ pub mod caps {
     /// `Request::ImportT3`: T3 Code history into forums (`crate::history`).
     pub const IMPORT_T3: &str = "import.t3";
 
+    /// Pragma and the workflow engine (docs/specs/pragma.md): `reasoning_effort = "pragma"` is stored and works,
+    /// `StartWorkflow` / `ListWorkflows` / `CancelWorkflow` answer, `WorkflowStatus::waiting`. A UI without it in the
+    /// daemon hides the Pragma stop; `Event::WorkflowChanged` is sent only to clients whose `Hello` lists it.
+    pub const PRAGMA_V1: &str = "pragma.v1";
+    /// Running turns stay the newest entry of their room (docs/specs/live-turn.md): `Message::place`,
+    /// `Request::RoomPage`, and `Event::MessageCut`, which is sent only to clients whose `Hello` lists this capability.
+    pub const LIVE_TURN_V1: &str = "live-turn.v1";
+    /// The build store (docs/specs/build-store.md): `Request::Builds`, `Request::Languages` and the `storage.builds.*`
+    /// settings.
+    pub const BUILDS_V1: &str = "builds.v1";
+
+    /// Merges settled by agents and by hunks: `Request::SettleMerge`, `Request::ConflictParts` with
+    /// `ConflictChoice::Parts`, `Request::UndoChange`; and what `mlc merge` needs: `Request::MergeableBranches`,
+    /// `MergeResult`, `VersionText`, `ConflictChoice::Draft` / `ToAgent` / `File`.
+    pub const MERGE_SETTLE_V1: &str = "merge.settle.v1";
+    /// `send_files`: agents send each other files; `Part::FilesSent` (docs/specs/agentic-ui.md).
+    pub const FILES_SEND_V1: &str = "files.send.v1";
+    /// Disk space (`crate::storage`): `Storage`, `StorageDetail`, `PlanCleaning`, `CleanStorage`, and
+    /// `Event::StorageChanged`, which is sent only to clients whose `Hello` lists this capability.
+    pub const STORAGE_V1: &str = "storage.v1";
+    /// `Event::SettingChanged`, which is sent only to clients whose `Hello` lists this capability.
+    pub const SETTING_CHANGED_V1: &str = "setting-changed.v1";
+
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] = &[
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
         CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1, GOOGLE_SIGNIN_V1,
-        ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1, IMPORT_T3,
+        ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1, PRAGMA_V1, LIVE_TURN_V1, MERGE_SETTLE_V1, FILES_SEND_V1, STORAGE_V1, BUILDS_V1,
+        SETTING_CHANGED_V1, IMPORT_T3,
     ];
     /// Everything sub-zero provides (in its `Hello`).
     pub const SUBZERO: &[&str] = &[SCHEDULE_ONCE_V1];
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
     pub const UI_WANTS: &[&str] = &[
         MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, CAPABILITIES_V1, USAGE_V1, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1,
+        PRAGMA_V1, LIVE_TURN_V1, STORAGE_V1, BUILDS_V1, SETTING_CHANGED_V1,
     ];
     /// What the CLI uses.
-    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1];
+    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1, PRAGMA_V1, MERGE_SETTLE_V1, BUILDS_V1];
 
     /// What a capability is, in words for a person (`None`: not one this build knows). The id stays in the
     /// message beside it: it is what a bug report and a search need.
@@ -142,6 +166,13 @@ pub mod caps {
             GOOGLE_SIGNIN_V1 => "Google sign-in for Gemini",
             ADK_AGENTS_V1 => "agents run by Google's ADK",
             GOOGLE_ENABLE_API_V1 => "turning the Vertex AI API on",
+            PRAGMA_V1 => "Pragma and swarms in phases",
+            LIVE_TURN_V1 => "running turns below newer messages",
+            MERGE_SETTLE_V1 => "settling merges conflict by conflict, or by an agent",
+            FILES_SEND_V1 => "files from one agent to another",
+            STORAGE_V1 => "disk space and cleaning",
+            BUILDS_V1 => "compressing builds nobody uses",
+            SETTING_CHANGED_V1 => "seeing a setting change that was made elsewhere",
             _ => return None,
         })
     }

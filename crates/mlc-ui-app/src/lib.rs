@@ -33,10 +33,15 @@ pub use layout::{LAYOUT_SETTING, default_layout, parse_saved_layout};
 
 /// The data source of `malachite-ui --mock`: the showcase seed (226 demo
 /// projects: the default demo's two plus a 224-project library), or no
-/// projects at all with `--empty`. Tests build their own `MockSource::new()` /
+/// projects at all with `--empty`. The showcase's demo workflow plays by itself. Tests build their own `MockSource::new()` /
 /// `with_options` instead.
 pub fn mock_source(empty: bool) -> MockSource {
-    if empty { MockSource::empty() } else { MockSource::showcase() }
+    if empty {
+        return MockSource::empty();
+    }
+    let showcase = MockSource::showcase();
+    showcase.play_demo();
+    showcase
 }
 
 /// Initialise all UI globals on `source`: theme, kit, workspace, the global
@@ -77,6 +82,7 @@ fn install_globals(cx: &mut App) {
     cx.set_global(ControlMenu(std::rc::Rc::new(|control, position, window, cx| match control {
         Control::Editor => app::show_context_menu(Surface::Editor, position, window, cx),
         Control::Code(text, diff) => app::show_context_menu(Surface::Code(text, diff), position, window, cx),
+        Control::Text => app::show_context_menu(Surface::Text, position, window, cx),
         // Raised while the dock is being updated: open the menu afterwards.
         Control::Tab => window.defer(cx, move |window, cx| app::show_context_menu(Surface::Tab, position, window, cx)),
     })));

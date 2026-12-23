@@ -1,6 +1,6 @@
 use super::*;
 use gpui::{Global, WeakEntity};
-use mlc_ui_kit::{Field, Modal};
+use mlc_ui_kit::{Field, Modal, ScrollExt};
 use std::cell::RefCell;
 
 impl AgentsWidget {
@@ -65,23 +65,23 @@ impl AgentsWidget {
                     div()
                         .text_size(t.metrics.text_xs)
                         .text_color(c.text_muted)
-                        .child(p.reason.clone()),
+                        .child(p.why()),
                 )
             })
             .child(
                 div()
-                    .id(SharedString::from(format!("request-{id}")))
+                    .debug_selector(|| format!("request-{id}"))
                     .min_w_0()
                     .bg(c.background.opacity(0.64))
                     .p(px(9.))
                     .rounded(px(8.))
                     .max_h(px(112.))
-                    .overflow_y_scroll()
+                    .scroll_y(SharedString::from(format!("request-{id}")))
                     .font_family(t.fonts.mono.clone())
                     .line_height(t.metrics.text_xs * 1.55)
                     .text_size(t.metrics.text_xs)
                     .text_color(c.text)
-                    .child(body),
+                    .child(div().debug_selector(|| format!("request-text-{id}")).child(body)),
             )
             .child(
                 div()

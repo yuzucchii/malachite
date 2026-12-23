@@ -11,6 +11,7 @@
 //!   once when a pointer press ends and 300 ms after the last keyboard step. A write that fails puts the control
 //!   back to the saved value and says so in one line (an mlcd that cannot do it is not a crash).
 //! * The writes belong to the store, not to the dialog: closing the dialog within the 300 ms still saves.
+//! * The "Pragma" section below the card is its own entity (`pragma_settings.rs`).
 //! * Nothing here is mock-specific: `GetSetting` / `SetSetting` are generic in the mock source too.
 
 use std::cell::Cell;
@@ -19,7 +20,8 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, div, px};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Slider, Switch, icons as ic};
+use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, ScrollExt as _, Slider, Switch, icons as ic};
+use mlc_protocol::tuning::settings::{COMPACT_ENABLED, COMPACT_THRESHOLD};
 use mlc_ui_state::{COMPACT_THRESHOLD_RANGE, CompactionSettings, is_unsupported};
 use mlc_ui_theme::ActiveTheme as _;
 
@@ -121,6 +123,29 @@ impl MalachiteRoot {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Somebody wrote a setting, here or elsewhere. What was moved here and is not stored yet stays as it is shown.
+    pub(super) fn agents_setting_changed(&mut self, key: &str, cx: &mut Context<Self>) {
+        if ![COMPACT_ENABLED, COMPACT_THRESHOLD].contains(&key) || !self.settings.as_ref().is_some_and(|d| d.agents.load == Load::Ready) {
+            return;
+        }
+        let task = self.store.update(cx, |s, cx| s.compaction_settings(cx));
+        cx.spawn(async move |this, cx| {
+            let Ok(now) = task.await else { return };
+            let _ = this.update(cx, |root, cx| {
+                let Some(ui) = root.settings.as_mut().map(|d| &mut d.agents).filter(|ui| ui.load == Load::Ready) else { return };
+                if ui.enabled == ui.saved.enabled {
+                    ui.enabled = now.enabled;
+                }
+                if ui.threshold == ui.saved.threshold {
+                    ui.threshold = now.threshold;
+                }
+                ui.saved = now;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The slider moved (a drag, a click or a key): show it now, save later.
@@ -377,17 +402,17 @@ impl MalachiteRoot {
         });
 
         stack()
-            .id("agents-body")
             .debug_selector(|| "settings-page:agents".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("agents-body")
             .px(px(inset))
             .py(px(PAGE_VERTICAL))
             .gap(px(SECTION_GAP))
             .child(page_heading("Agents & context", "How agents keep long conversations within what the model can read.", cx))
             .child(section("Auto-compaction", card, cx))
             .children(note)
+            .children(self.pragma_section(d, cx))
             .into_any_element()
     }
 }

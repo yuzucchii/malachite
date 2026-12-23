@@ -1,0 +1,11 @@
+name = "lua"
+title = "Lua"
+covers = ["LuaRocks"]
+checked = "documentation"
+sources = ["https://raw.githubusercontent.com/luarocks/luarocks/main/docs/luarocks_init.md"]
+project = ["*.rockspec"]
+
+[[folder]]
+path = "lua_modules"
+is = "dependencies"
+again = "luarocks installs it again"

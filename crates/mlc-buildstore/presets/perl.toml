@@ -1,0 +1,38 @@
+name = "perl"
+title = "Perl"
+covers = ["Carton", "cpanm"]
+checked = "run"
+checked_with = "perl 5.34.1 (ExtUtils::MakeMaker); Carton and Dist::Zilla from their documentation, 2026-12-22" # tests/tools.rs
+sources = [
+  "https://metacpan.org/pod/ExtUtils::MakeMaker",
+  "https://metacpan.org/pod/Carton",
+  "https://metacpan.org/dist/App-cpanminus/view/bin/cpanm",
+  "https://metacpan.org/pod/Dist::Zilla::Dist::Builder",
+]
+project = ["Makefile.PL", "Build.PL", "cpanfile", "dist.ini"]
+
+[[folder]]
+path = "blib"
+is = "build"
+beside = ["Makefile.PL", "Build.PL"]
+again = "make builds it again"
+
+[[folder]]
+path = "local"
+is = "dependencies"
+beside = ["cpanfile"]
+inside = ["lib/perl5"]
+again = "carton install fetches it again"
+again_needs = ["cpanfile.snapshot"]
+
+[[folder]]
+path = ".build"
+is = "build"
+beside = ["dist.ini"]
+again = "dzil build makes it again"
+
+[[cache]]
+name = "downloads and builds (cpanm)"
+places = ["~/.cpanm"]
+env = "PERL_CPANM_HOME"
+agents = "cpanm"

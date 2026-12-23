@@ -8,6 +8,14 @@
 //!   per turn, inspect a message);
 //! * `chat/composer.rs`: commands, mentions, notices, pending attachments (C4);
 //! * `chat/attachments.rs`: attachment rendering and saving (C5).
+//!
+//! # Layout
+//!
+//! The widget is a container query (`mlc_ui_kit::layout::responsive`): [`ChatWidget::page`] builds everything for the size
+//! layout gives the pane in the frame being drawn. That size alone picks the densities ([`COMPACT_WIDTH`],
+//! [`COMPACT_HEIGHT`]) and what each part of the column keeps in a short pane (`chat/budget.rs`); a popup is built once the
+//! box it hangs from is laid out (`chat/composer/hang.rs`). Nothing is measured in one frame and applied in the next, so no
+//! frame is drawn for one size with the layout of another. `chat/layout_tests.rs` sweeps all of it.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -15,24 +23,28 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, FollowMode, IntoElement,
-    ListAlignment, ListOffset, ListState, Pixels, Render, SharedString, Subscription, Window, div, list, prelude::*, px,
+    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable, FollowMode, IntoElement,
+    ListAlignment, ListOffset, ListState, Pixels, Render, SharedString, Size, Stateful, Subscription, Window, div, list, prelude::*, px,
 };
 use mlc_protocol::*;
+use mlc_ui_kit::layout::{column, responsive};
+use mlc_ui_kit::scroll::AtStart;
 use mlc_ui_kit::{
-    Button, Chip, DotStatus, InputEvent, Label, MarkdownDoc, StatusDot, TextArea, TextInput, Tooltip, icons,
+    Button, Chip, DotStatus, EffortFire, InputEvent, Label, ListScrollExt as _, MarkdownDoc, ScrollExt, StatusDot, TextArea, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, LoadState, RoomInterest, StoreState};
 use mlc_ui_theme::{ActiveTheme, keys};
 use mlc_ui_workspace::Widget;
 use serde_json::{Value, json};
 
-use crate::merge::{self, FileKey, ShownCode};
+use crate::merge;
 use crate::model::{self, PartRow, Row, RowKind, ToolStatus, TrajectoryEntry, TrajectoryKind};
 use crate::parts::{self, part_id};
 
 // Attachment rows and saving (C5).
 mod attachments;
+// What each part of the column keeps in a pane that is too short for all of them.
+mod budget;
 // Cards for plans, questions and skill grants above the composer (package U2, docs/specs/skills.md section 14).
 mod decisions;
 // The full-window image viewer (package U1).
@@ -41,12 +53,28 @@ mod lightbox;
 mod media;
 // Agentic composer: `/` commands, `@` autocomplete, mention notices, attachments (C4).
 mod composer;
+#[cfg(test)]
+mod fire_tests;
+#[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
+mod workflow_tests;
+#[cfg(test)]
+mod scroll_tests;
+// The line of files one agent sent another.
+mod sent_files;
+#[cfg(test)]
+mod select_tests;
+// Selecting text across rows.
+mod select;
 // Status and the Chat / Trajectory toggle, shown in the dock's tab strip.
 mod toolbar;
 // The activity view of the Trajectory tab.
 mod trajectory;
 // Message rows.
 mod transcript;
+// The running workflow of an agent on Pragma, above the composer (docs/specs/pragma.md section 8).
+mod workflow_card;
 pub use attachments::{
     ActionNote, AttachmentRender, AUDIO_SELECTOR, FileState, IMAGE_SELECTOR, RICH_SELECTOR, SaveState, TEXT_SELECTOR, TEXT_TOGGLE_SELECTOR,
     VIDEO_SELECTOR, download_selector,
@@ -65,10 +93,13 @@ pub use decisions::logic::{
     FormDraft, GrantDraft, PermissionGroup, PlanDraft, badge_label, dedupe_permissions, grantable_tool, is_pending_twin, pending_badge, remembered_denial,
     typed_matches,
 };
+pub use workflow_card::{WORKFLOW_CANCEL_SELECTOR, WORKFLOW_CARD_SELECTOR, WORKFLOW_STOP_SELECTOR, WORKFLOW_WORKS_FOR_SELECTOR};
 pub use toolbar::{AUTONOMY_CARD_SELECTOR, AUTONOMY_PAUSE_SELECTOR, GOAL_CHIP_SELECTOR, NUDGE_CHIP_SELECTOR, ROOM_INFO_SELECTOR};
 
 /// Debug selector of the "Jump to latest" pill.
 pub const JUMP_SELECTOR: &str = "chat-jump-to-latest";
+/// Debug selector prefix of the transcript's rows: `"{ROW_SELECTOR}-{index}"`, for the rows in view (tests only).
+pub const ROW_SELECTOR: &str = "chat-row";
 /// Debug selector of the "Follow the selection" button of a deleted pinned room.
 pub const UNPIN_SELECTOR: &str = "chat-unpin";
 
@@ -76,6 +107,15 @@ pub const UNPIN_SELECTOR: &str = "chat-unpin";
 const COMPACT_WIDTH: f32 = 530.;
 /// Below this height the composer area tightens its padding.
 const COMPACT_HEIGHT: f32 = 410.;
+/// The transcript's end counts as in view up to this far below its lower edge.
+const END_SLACK: f32 = 24.;
+/// Loose permission requests take at most this share of the pane, and scroll.
+const LOOSE_SHARE: f32 = 0.28;
+/// Debug selector of the line that names the terminal command for a merge that waits.
+pub const MERGE_SELECTOR: &str = "chat-merge";
+/// What waits for the owner keeps this much in a short pane: a bar, or the head of a card.
+const WAITING_BAR: f32 = 40.;
+const WAITING_CARD: f32 = 84.;
 
 /// Which tab of the chat widget is visible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,6 +148,9 @@ pub struct ChatWidget {
     /// Keeps `room`'s history loaded while this widget lives.
     interest: Option<RoomInterest>,
     tab: ChatTab,
+    /// The room as it is drawn, running turns going on below what others said meanwhile (`StoreState::segments`), and the
+    /// `RoomHistory::layout` it was made from: what a turn writes at its end leaves it as it is.
+    segments: (Option<u64>, Vec<timeline::Segment>),
     rows: Vec<Row>,
     trajectory: Vec<TrajectoryEntry>,
     list: ListState,
@@ -116,7 +159,7 @@ pub struct ChatWidget {
     synced_room_rev: Option<Option<u64>>,
     /// `StoreState::meta_revision` last rendered (title, agent, permissions).
     synced_meta: Option<u64>,
-    /// Markdown per text part, validated by the text's (length, hash).
+    /// Markdown per text part or piece of one ([`model::slice_ix`]), validated by the text's (length, hash).
     md_cache: HashMap<(MessageId, usize), (TextKey, Arc<MarkdownDoc>)>,
     /// Parts whose collapsible (reasoning / tool) is expanded.
     open_parts: HashSet<(MessageId, usize)>,
@@ -125,10 +168,10 @@ pub struct ChatWidget {
     streaming_reasoning: HashMap<MessageId, Vec<usize>>,
     /// Permission requests with a resolution in flight.
     resolving: HashSet<PermissionId>,
-    /// Merge cards: open "choose another" lists, shown code, requests in flight.
-    merge_ui: merge::MergeUi,
     /// Plan, question and skill-grant cards: what is typed into them, answers in flight (`chat/decisions.rs`).
     cards: decisions::CardUi,
+    /// The card of the running workflow: what is folded, its clock, a cancel in flight (`chat/workflow_card.rs`).
+    workflow: workflow_card::WorkflowUi,
     composer: Entity<TextInput>,
     /// Suggestions, command answers, mention notices, pending attachments.
     assist: composer::Assist,
@@ -142,15 +185,22 @@ pub struct ChatWidget {
     performance: Option<(AgentId, Entity<crate::inspector::PerformancePanel>)>,
     /// Rendered by the dock in the tab strip ([`Widget::toolbar`]).
     toolbar: Entity<toolbar::ChatToolbar>,
-    /// The pane is narrower than [`COMPACT_WIDTH`].
+    /// The flames of the effort slider, drawn by the dock over this widget ([`Widget::overlay`]); `None` outside of a dock,
+    /// where they burn inside the slider ([`Self::docked`]).
+    fire: Option<Entity<EffortFire>>,
+    /// The pane is narrower than [`COMPACT_WIDTH`]. Like the next one it is the pane of the frame being drawn:
+    /// [`Self::page`] sets both before anything is built from them.
     compact_header: bool,
     /// The pane is shorter than [`COMPACT_HEIGHT`].
     compact_height: bool,
-    /// The transcript's end is in view (following the tail or scrolled to
-    /// it). `false` shows "Jump to latest". Updated after layout, only on change.
+    /// The transcript's end is in view (following the tail or scrolled to it). `false` shows "Jump to latest" and takes
+    /// the next steps away. Updated after layout, only on change (see [`away_from_end`]).
     following_tail: bool,
     error: Option<String>,
     placeholder: String,
+    /// How often the widget was built (the counters of `perf` are shared by the tests of a binary).
+    #[cfg(test)]
+    pages: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -230,6 +280,7 @@ impl ChatWidget {
             room: None,
             interest: None,
             tab: ChatTab::Chat,
+            segments: Default::default(),
             rows: Vec::new(),
             trajectory: Vec::new(),
             list,
@@ -240,8 +291,8 @@ impl ChatWidget {
             open_parts: HashSet::new(),
             streaming_reasoning: HashMap::new(),
             resolving: HashSet::new(),
-            merge_ui: merge::MergeUi::default(),
             cards: Default::default(),
+            workflow: Default::default(),
             composer,
             assist: Default::default(),
             compose,
@@ -249,16 +300,26 @@ impl ChatWidget {
             activity: Default::default(),
             performance: None,
             toolbar,
+            fire: None,
             compact_header: false,
             compact_height: false,
             following_tail: true,
             error: None,
             placeholder: String::new(),
+            #[cfg(test)]
+            pages: 0,
             _subscriptions: subs,
         };
         this.sync(cx);
         this.init_assist(cx);
         this
+    }
+
+    /// For a host that draws [`Widget::overlay`]: the flames of the effort slider burn there, so that this widget is not
+    /// built again for each of their frames.
+    pub fn docked(mut self, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        self.fire = Some(cx.new(|cx| EffortFire::layer(composer::PANEL_PRIORITY + 1, window, cx)));
+        self
     }
 
     /// The room currently shown.
@@ -346,7 +407,6 @@ impl ChatWidget {
             self.open_parts.clear();
             self.streaming_reasoning.clear();
             self.resolving.clear();
-            self.merge_ui = merge::MergeUi::default();
             self.cards.clear();
             self.attachments.clear(cx);
             let category = room.and_then(|r| self.store.read(cx).category_of_room(r));
@@ -377,6 +437,7 @@ impl ChatWidget {
             self.refresh_placeholder(cx);
         }
         let queue_changed = self.sync_queue(cx);
+        let workflow_changed = self.sync_workflow(meta_changed || room_changed, cx);
         if meta_changed && !room_changed {
             // The empty transcript shows the channel's topic.
             if let Some(ix) = self.rows.iter().position(|r| matches!(r.kind, RowKind::Empty)) {
@@ -387,12 +448,10 @@ impl ChatWidget {
             // Drop resolutions that the store already reflects.
             let s = self.store.read(cx);
             self.resolving.retain(|id| s.permissions.contains_key(id));
-            let live: HashSet<String> = room.map(|r| s.merges_for_room(r).into_iter().map(|m| m.id.clone()).collect()).unwrap_or_default();
-            self.merge_ui.retain(&live);
             self.sync_cards(cx);
         }
         if !room_changed && self.synced_room_rev == Some(room_rev) {
-            return meta_changed || queue_changed;
+            return meta_changed || queue_changed || workflow_changed;
         }
         self.synced_room_rev = Some(room_rev);
 
@@ -401,12 +460,20 @@ impl ChatWidget {
             Some(r) => {
                 let msgs = s.messages(r);
                 self.reindex_finished_parts(msgs);
-                let top = s.history(r).filter(|h| h.load == LoadState::Loaded && !msgs.is_empty()).map(|h| (h.has_more, h.loading_older));
+                let history = s.history(r);
+                let top = history.filter(|h| h.load == LoadState::Loaded && !msgs.is_empty()).map(|h| (h.has_more, h.loading_older));
                 crate::perf::ROW_REBUILDS.bump();
                 crate::perf::MESSAGES_SCANNED.add(msgs.len() as u64);
-                (model::build_rows(msgs, top), model::extract_trajectory(msgs))
+                let layout = history.map(|h| h.layout);
+                if room_changed || self.segments.0 != layout {
+                    self.segments = (layout, s.segments(r));
+                }
+                (model::segment_rows(msgs, &self.segments.1, top), model::extract_trajectory(msgs, &self.segments.1))
             }
-            None => (Vec::new(), Vec::new()),
+            None => {
+                self.segments = Default::default();
+                (Vec::new(), Vec::new())
+            }
         };
 
         if room_changed {
@@ -415,22 +482,10 @@ impl ChatWidget {
             self.activity = Default::default();
             self.activity.rebuild(&trajectory, &self.traj_list, true);
         } else {
-            if let Some((range, count)) = model::row_splice(&self.rows, &new_rows) {
-                let prefix = range.start;
-                let top = self.list.logical_scroll_top();
-                let keep_in_view = model::prepend_anchor(&self.rows, &range, count, top.item_ix);
-                self.list.splice(range, count);
-                if let Some(ix) = keep_in_view {
-                    self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
-                }
-                let changed: Vec<usize> = (0..prefix).filter(|&i| self.rows[i].version != new_rows[i].version).collect();
-                for i in changed {
-                    self.list.remeasure_items(i..i + 1);
-                }
-            } else {
-                for i in model::changed_rows(&self.rows, &new_rows) {
-                    self.list.remeasure_items(i..i + 1);
-                }
+            let edits = model::row_edits(&self.rows, &new_rows);
+            edits.apply(&self.list, AtStart::KeepRow);
+            for i in model::changed_rows(&self.rows, &new_rows, &edits) {
+                self.list.remeasure_items(i..i + 1);
             }
             // Only when the steps changed (a streaming text delta leaves them as they are).
             if trajectory != self.trajectory {
@@ -440,7 +495,7 @@ impl ChatWidget {
         // Forget markdown of messages that are gone.
         if self.md_cache.len() > 4 * new_rows.len() + 64 {
             let live: HashSet<(MessageId, usize)> =
-                new_rows.iter().filter_map(|r| if let model::RowKey::Part(m, p) = r.key { Some((m, p)) } else { None }).collect();
+                new_rows.iter().filter_map(|r| if let model::RowKey::Part(m, ..) = r.key { Some((m, model::slice_ix(r.slice.as_ref()?))) } else { None }).collect();
             self.md_cache.retain(|k, _| live.contains(k));
         }
         self.rows = new_rows;
@@ -449,7 +504,8 @@ impl ChatWidget {
     }
     /// The store drops a message's reasoning parts when it finishes, which
     /// shifts the indices of the parts after them: carry the expanded state
-    /// of those parts over.
+    /// of those parts over, and the rows they are (they keep their heights
+    /// and the reader's place).
     fn reindex_finished_parts(&mut self, msgs: &[Message]) {
         let mut streaming: HashMap<MessageId, Vec<usize>> = HashMap::new();
         for m in msgs.iter().filter(|m| m.status == MessageStatus::Streaming) {
@@ -480,6 +536,15 @@ impl ChatWidget {
                 let shift = removed.iter().filter(|&&r| r < ix).count();
                 self.open_parts.insert((id, ix - shift));
             }
+            for row in &mut self.rows {
+                if let model::RowKey::Part(m, ix, _) = &mut row.key
+                    && *m == id
+                {
+                    // The dropped ones are no part of it any more.
+                    let shift = removed.iter().filter(|&&r| r < *ix).count();
+                    *ix = if removed.contains(ix) { usize::MAX - *ix } else { *ix - shift };
+                }
+            }
         }
     }
 
@@ -495,6 +560,16 @@ impl ChatWidget {
         doc
     }
 
+    /// The message that stands last in `room`: the newest one, or a turn that went on below it.
+    fn latest_message<'a>(&self, room: Room, cx: &'a App) -> Option<&'a Message> {
+        let msgs = self.store.read(cx).messages(room);
+        let drawn = self.rows.last().filter(|_| self.room == Some(room)).and_then(|r| match r.kind {
+            RowKind::Header { msg_ix, .. } | RowKind::Part { msg_ix, .. } | RowKind::Status { msg_ix, .. } => msgs.get(msg_ix),
+            RowKind::Top { .. } | RowKind::Empty => None,
+        });
+        drawn.or(msgs.last())
+    }
+
     fn agent(&self, cx: &App) -> Option<AgentInfo> {
         let r = self.room?;
         self.store.read(cx).agent_in_room(r).cloned()
@@ -503,7 +578,9 @@ impl ChatWidget {
     fn is_busy(&self, cx: &App) -> bool {
         let Some(r) = self.room else { return false };
         let s = self.store.read(cx);
-        s.messages(r).iter().rev().take(8).any(|m| m.status == MessageStatus::Streaming)
+        // A running turn stands at the end, however many messages came after it began.
+        matches!(self.rows.last().map(|r| &r.kind), Some(RowKind::Status { status: model::StatusRow::Streaming, .. }))
+            || s.messages(r).iter().rev().take(8).any(|m| m.status == MessageStatus::Streaming)
             || s.agent_in_room(r).is_some_and(|a| matches!(a.state, AgentState::Thinking | AgentState::RunningTool { .. }))
     }
 
@@ -597,7 +674,7 @@ impl ChatWidget {
         } else {
             self.open_parts.remove(&key);
         }
-        if let Some(ix) = self.rows.iter().position(|r| r.key == model::RowKey::Part(key.0, key.1)) {
+        if let Some(ix) = self.rows.iter().position(|r| matches!(r.key, model::RowKey::Part(m, p, _) if (m, p) == key)) {
             // Expanding a row is user-driven: keep the viewport where it is.
             // A bottom-aligned list may hold an implicit end anchor: anchor on
             // the opened row so it grows downwards and its toggle stays in reach.
@@ -616,8 +693,8 @@ impl ChatWidget {
     fn reveal_part(&mut self, msg: MessageId, part: Option<usize>, cx: &mut Context<Self>) {
         // Grouped messages can lack a header; human headers are spacing only.
         let ix = self.rows.iter().position(|r| match (r.key, part) {
-            (model::RowKey::Part(m, p), Some(want)) => m == msg && p == want,
-            (model::RowKey::Header(m), None) | (model::RowKey::Part(m, _), None) | (model::RowKey::Status(m), None) => m == msg,
+            (model::RowKey::Part(m, p, _), Some(want)) => m == msg && p == want,
+            (model::RowKey::Header(m, _), None) | (model::RowKey::Part(m, ..), None) | (model::RowKey::Status(m), None) => m == msg,
             _ => false,
         });
         self.tab = ChatTab::Chat;
@@ -634,11 +711,15 @@ impl ChatWidget {
 
     // ───────────────────────────── rendering ─────────────────────────────
 
-    fn mode_chip(&self, agent: &AgentInfo, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    fn mode_icon(mode: PermissionMode) -> &'static str { if mode == PermissionMode::ReadOnly { icons::LOCK } else { icons::SPARK } }
+
+    /// The permission mode of the room's agent: with its name, or (in a narrow pane) its icon alone.
+    fn mode_chip(&self, agent: &AgentInfo, id: &'static str, named: bool, cx: &Context<Self>) -> AnyElement {
         let mode = agent.spec.permission_mode;
-        let mut chip = Chip::new(model::mode_label(mode))
+        let icon = Self::mode_icon(mode);
+        let chip = if named { Chip::new(model::mode_label(mode)).icon(icon) } else { Chip::new(icon) };
+        let mut chip = chip
             .id(id)
-            .icon(if mode == PermissionMode::ReadOnly { icons::LOCK } else { icons::SPARK })
             .icon_end(icons::CHEVRON_DOWN)
             .tooltip(format!("Permission mode: {} (click to cycle)", model::mode_label(mode)))
             .on_click(cx.listener(|this, _, _, cx| this.cycle_permission_mode(cx)));
@@ -684,16 +765,15 @@ impl ChatWidget {
         parts::PermissionNote { repeats, holding }
     }
 
-    /// Cards for [`Self::loose_permissions`], in a capped, scrolling panel so a
-    /// burst of requests cannot push the composer out of the pane.
-    fn render_loose_permissions(&self, column_width: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Cards for [`Self::loose_permissions`], in a scrolling panel of at most `max_height`, so that a burst of requests
+    /// leaves the transcript its place.
+    fn render_loose_permissions(&self, column_width: Pixels, max_height: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
         let loose = self.loose_permissions(cx);
         if loose.is_empty() {
             return None;
         }
         let entity = cx.entity().downgrade();
         let mut col = div()
-            .id("pending-permissions")
             .debug_selector(|| "chat-loose".into())
             .flex_none()
             .flex()
@@ -703,8 +783,8 @@ impl ChatWidget {
             .min_w_0()
             .max_w(column_width)
             .min_h_0()
-            .max_h(gpui::relative(0.28))
-            .overflow_y_scroll()
+            .max_h(max_height)
+            .scroll_y("pending-permissions")
             .pt(px(4.));
         for group in dedupe_permissions(loose) {
             let request = group.request;
@@ -728,155 +808,15 @@ impl ChatWidget {
         Some(col.into_any_element())
     }
 
-    // ───────────────────────────── merges waiting for decisions ─────────────────────────────
-
-    /// Merges waiting for decisions that concern this room's agent's branch, oldest first.
-    pub fn merges(&self, cx: &App) -> Vec<PendingMerge> {
-        let Some(room) = self.room else { return Vec::new() };
-        self.store.read(cx).merges_for_room(room).into_iter().cloned().collect()
-    }
-
-    /// State of the merge cards (open lists, shown code, requests in flight).
-    pub fn merge_ui(&self) -> &merge::MergeUi { &self.merge_ui }
-
-    fn merge_category(&self, cx: &App) -> Option<CategoryId> { self.store.read(cx).category_of_room(self.room?) }
-
-    /// Open or close the "Choose another" list of a decided file.
-    pub fn toggle_choosing(&mut self, key: FileKey, cx: &mut Context<Self>) {
-        if !self.merge_ui.choosing.remove(&key) {
-            self.merge_ui.choosing.insert(key);
-        }
-        cx.notify();
-    }
-
-    /// Keep the version on `side` for a file (a person's decision; no why needed).
-    pub fn choose_version(&mut self, key: FileKey, side: CandidateSide, cx: &mut Context<Self>) {
-        let Some(category) = self.merge_category(cx) else { return };
-        if !self.merge_ui.busy_files.insert(key.clone()) {
-            return;
-        }
-        cx.notify();
-        let (merge, path) = key.clone();
-        let task = self.store.update(cx, |s, cx| s.resolve_file(category, merge, path, ConflictChoice::Side { side }, String::new(), cx));
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.merge_ui.busy_files.remove(&key);
-                match res {
-                    Ok(_) => {
-                        this.merge_ui.choosing.remove(&key);
-                        // What was shown as "the chosen code" is stale now.
-                        if this.merge_ui.shown.get(&key).is_some_and(|s| *s.which() == CandidateRef::Decided) {
-                            this.merge_ui.shown.remove(&key);
-                        }
-                    }
-                    Err(e) => this.error = Some(format!("Could not choose that version: {e}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// "Show code": fetch one version of a file (only now), or hide it if shown.
-    pub fn show_code(&mut self, key: FileKey, which: CandidateRef, cx: &mut Context<Self>) {
-        if self.merge_ui.shown.get(&key).is_some_and(|s| *s.which() == which) {
-            self.merge_ui.shown.remove(&key);
-            cx.notify();
-            return;
-        }
-        let Some(category) = self.merge_category(cx) else { return };
-        self.merge_ui.shown.insert(key.clone(), ShownCode::Loading(which.clone()));
-        cx.notify();
-        let (merge, path) = key.clone();
-        let task = self.store.update(cx, |s, cx| s.show_version(category, merge, path, which.clone(), cx));
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |this, cx| {
-                // Ignore answers for something no longer asked for.
-                if this.merge_ui.shown.get(&key).is_some_and(|s| *s == ShownCode::Loading(which.clone())) {
-                    let shown = match res {
-                        Ok(v) => ShownCode::Ready(which, v),
-                        Err(e) => ShownCode::Failed(which, e),
-                    };
-                    this.merge_ui.shown.insert(key, shown);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Land a merge whose files are all decided.
-    pub fn finish_merge(&mut self, merge: String, cx: &mut Context<Self>) { self.merge_action(merge, true, cx) }
-
-    /// Abandon a waiting merge.
-    pub fn abandon_merge(&mut self, merge: String, cx: &mut Context<Self>) { self.merge_action(merge, false, cx) }
-
-    fn merge_action(&mut self, merge: String, finish: bool, cx: &mut Context<Self>) {
-        let Some(category) = self.merge_category(cx) else { return };
-        if !self.merge_ui.busy_merges.insert(merge.clone()) {
-            return;
-        }
-        cx.notify();
-        let id = merge.clone();
-        let (finishing, abandoning) = if finish {
-            (Some(self.store.update(cx, |s, cx| s.finish_merge(category, merge, cx))), None)
-        } else {
-            (None, Some(self.store.update(cx, |s, cx| s.abort_merge(category, merge, cx))))
-        };
-        cx.spawn(async move |this, cx| {
-            // `Some(files)`: the merge waits again for these files.
-            let res: Result<Option<String>, String> = match (finishing, abandoning) {
-                (Some(t), _) => t.await.map(|f| f.waiting.map(|_| f.conflicts.join(", "))),
-                (_, Some(t)) => t.await.map(|_| None),
-                (None, None) => Ok(None),
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.merge_ui.busy_merges.remove(&id);
-                match res {
-                    Ok(None) => {}
-                    Ok(Some(files)) => this.error = Some(format!("The target changed meanwhile; the merge waits again for: {files}")),
-                    Err(e) => this.error = Some(format!("Could not {} the merge: {e}", if finish { "finish" } else { "abandon" })),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn render_merges(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let merges = self.merges(cx);
-        if merges.is_empty() {
+    /// The terminal command for a merge that waits on this agent's branch. While the agent works there is nothing to say: it
+    /// settles its merges itself.
+    fn render_merge(&self, cx: &App) -> Option<Div> {
+        let merges = self.store.read(cx).merges_for_room(self.room?);
+        if merges.is_empty() || self.is_busy(cx) {
             return None;
         }
-        let weak = cx.entity().downgrade();
-        let (w1, w2, w3, w4, w5) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
-        let actions = merge::MergeActions {
-            toggle_choosing: Rc::new(move |k, _, cx| {
-                let _ = w1.update(cx, |this, cx| this.toggle_choosing(k, cx));
-            }),
-            choose: Rc::new(move |(k, side), _, cx| {
-                let _ = w2.update(cx, |this, cx| this.choose_version(k, side, cx));
-            }),
-            show_code: Rc::new(move |(k, which), _, cx| {
-                let _ = w3.update(cx, |this, cx| this.show_code(k, which, cx));
-            }),
-            finish: Rc::new(move |m, _, cx| {
-                let _ = w4.update(cx, |this, cx| this.finish_merge(m, cx));
-            }),
-            abandon: Rc::new(move |m, _, cx| {
-                let _ = w5.update(cx, |this, cx| this.abandon_merge(m, cx));
-            }),
-        };
-        let s = self.store.read(cx);
-        let names = |a: Author| s.author_name(a);
-        let cards: Vec<merge::MergeCard> = merges.iter().map(|m| merge::card(m, &names)).collect();
-        let mut col = div().id("chat-merge-cards").flex_none().flex().flex_col().gap(px(6.)).max_h(px(420.)).overflow_y_scroll();
-        for c in &cards {
-            col = col.child(merge::render(c, &self.merge_ui, &actions, cx));
-        }
-        Some(col.into_any_element())
+        let (words, command) = merge::waiting(&merges)?;
+        Some(merge::command_line(MERGE_SELECTOR, words, command, cx))
     }
 
     /// Body without a room: a first-run hint when there is no project yet.
@@ -884,15 +824,7 @@ impl ChatWidget {
         let s = self.store.read(cx);
         let first_run = s.connection.is_connected() && s.categories.is_empty();
         let t = cx.theme();
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(6.))
-            .px(px(18.))
-            .text_center()
+        let words = div()
             .child(
                 div()
                     .font_family(icons::FONT)
@@ -908,22 +840,14 @@ impl ChatWidget {
                     "Open a channel or post from Projects.".to_string()
                 })
                 .small(),
-            )
-            .into_any_element()
+            );
+        centered(words, "chat-no-room")
     }
 
     /// The body for a restored pin whose room was deleted.
     fn render_deleted(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(6.))
-            .px(px(18.))
-            .text_center()
+        let words = div()
             .child(div().font_family(icons::FONT).text_color(t.colors.text_muted).text_size(px(28.)).child(icons::TRASH))
             .child(Label::new("This conversation was deleted").bold().size(t.metrics.text_lg))
             .child(Label::muted("Its channel or post is gone. This tab was pinned to it.").small())
@@ -935,8 +859,8 @@ impl ChatWidget {
                             .on_click(cx.listener(|this, _, _, cx| this.set_pinned_room(None, cx))),
                     ),
                 ),
-            )
-            .into_any_element()
+            );
+        centered(words, "chat-deleted")
     }
 
     /// The "Jump to latest" pill over the bottom of the transcript.
@@ -966,6 +890,8 @@ impl ChatWidget {
                     .bg(c.elevated)
                     .shadow_sm()
                     .cursor_pointer()
+                    // A press on it is not one on the text behind it.
+                    .block_mouse_except_scroll()
                     .hover(move |d| d.bg(hover))
                     .text_size(t.metrics.text_xs)
                     .text_color(c.text)
@@ -982,17 +908,27 @@ impl ChatWidget {
     }
 }
 
+/// `words` in the middle of the transcript's place; in a pane that is too low for them they scroll.
+fn centered(words: Div, id: &'static str) -> AnyElement {
+    let words = words.flex().flex_col().min_h_full().items_center().justify_center().gap(px(6.)).px(px(18.)).text_center();
+    div().flex_1().min_h_0().scroll_y(id).child(words.debug_selector(move || id.into())).into_any_element()
+}
+
 /// Whether the transcript's end is out of view: not following the tail and
 /// the last row's bottom is below the viewport (or the row was not laid out
 /// since it arrived). Read after layout.
-fn away_from_end(list: &ListState) -> bool {
+///
+/// `offered` is the height of what is on screen only while the end is in view (the next steps): it took that much from the
+/// transcript, and the answer must be the one there would be without it. Else the two chase each other: the end is out of
+/// view, the steps go, the transcript is higher, the end is in view, the steps are back, and so on in every frame.
+fn away_from_end(list: &ListState, offered: Pixels) -> bool {
     let n = list.item_count();
     if n == 0 || list.is_following_tail() || list.is_scrolled_to_end() == Some(true) {
         return false;
     }
     let viewport = list.viewport_bounds();
     match list.bounds_for_item(n - 1) {
-        Some(last) => last.bottom() > viewport.bottom() + px(24.),
+        Some(last) => last.bottom() > viewport.bottom() + offered + px(END_SLACK),
         None => list.logical_scroll_top().item_ix < n - 1,
     }
 }
@@ -1020,14 +956,38 @@ fn pinned_room_absent(s: &StoreState, pin: Room) -> bool {
     }
 }
 
-impl Render for ChatWidget {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::perf::CHAT_RENDERS.bump();
-        // Cheap no-op when nothing changed; covers renders before the first observe.
-        self.sync(cx);
-        if self.list.is_following_tail() {
-            // Following again (e.g. after a send) means the end is in view.
-            self.following_tail = true;
+impl ChatWidget {
+    /// What waits for the owner between the transcript and the box (cards, loose permission requests), under it the
+    /// running workflow and the line of a merge that waits, with the least height that says so (see `budget::Shown`).
+    fn render_waiting(&mut self, column_width: Pixels, pane_height: Pixels, cx: &mut Context<Self>) -> Option<(Div, f32)> {
+        let loose_max = pane_height * LOOSE_SHARE;
+        let merge = self.render_merge(cx).map(|line| div().flex_none().w_full().max_w(column_width).child(line));
+        let cards = self.render_pending_cards(column_width, cx);
+        let loose = self.render_loose_permissions(column_width, loose_max, cx);
+        let floor = match (loose.is_some(), cards.is_some(), merge.is_some()) {
+            (true, ..) => WAITING_CARD.min(f32::from(loose_max)),
+            (_, true, _) => WAITING_BAR,
+            (.., true) => merge::LINE,
+            _ => 0.,
+        };
+        let (workflow, workflow_floor) = self.render_workflow(column_width, pane_height, cx).unzip();
+        let floor = floor.max(workflow_floor.unwrap_or(0.));
+        (floor > 0.).then(|| (column().w_full().items_center().children(cards).children(loose).children(workflow).children(merge), floor))
+    }
+
+    /// The whole widget for a pane of `size`, the size this frame draws it in.
+    ///
+    /// The column under the title: the transcript, which takes what the rest leaves, then what waits for the owner, what
+    /// was said about the last message, and the box. In a pane that is too short for all of it they give way, and scroll, in
+    /// the order and down to the floors of `chat/budget.rs`, which always fit the pane: the box stays in it.
+    fn page(&mut self, size: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        #[cfg(test)]
+        {
+            self.pages += 1;
+        }
+        (self.compact_header, self.compact_height) = (size.width < px(COMPACT_WIDTH), size.height < px(COMPACT_HEIGHT));
+        if let Some(fire) = &self.fire {
+            fire.update(cx, |fire, _| fire.clear());
         }
         let t = cx.theme();
         let bg = t.colors.background;
@@ -1038,63 +998,62 @@ impl Render for ChatWidget {
         let agent = self.agent(cx);
         let busy = self.is_busy(cx);
         let transcript = self.room.is_some() && self.tab == ChatTab::Chat;
-        if self.tab == ChatTab::Trajectory {
-            match &agent {
-                Some(a) if self.performance.as_ref().is_none_or(|(id, _)| *id != a.id) => {
-                    let id = a.id;
-                    self.performance = Some((id, cx.new(|cx| crate::inspector::PerformancePanel::new(id, cx))));
-                }
-                None => self.performance = None,
-                _ => {}
-            }
-        }
         let body: AnyElement = if self.pin_deleted {
             self.render_deleted(cx)
         } else if self.room.is_none() {
             self.render_no_room(cx)
         } else {
             match self.tab {
-                ChatTab::Chat => list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
-                    .flex_1()
-                    .w_full()
-                    .into_any_element(),
-                ChatTab::Trajectory => self.activity_view(cx),
+                ChatTab::Chat => {
+                    let rows = list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
+                        .guard_scroll(&self.list, "chat-transcript")
+                        .flex_1()
+                        .w_full();
+                    self.selectable_transcript(rows, cx).into_any_element()
+                }
+                ChatTab::Trajectory => {
+                    let chat = cx.entity();
+                    responsive(move |size, _, cx| chat.update(cx, |this, cx| this.activity_view(size.height, cx))).flex_1().into_any_element()
+                }
             }
         };
         let jump = (transcript && !self.following_tail).then(|| self.render_jump_to_latest(cx));
-        let merges = self.render_merges(cx).map(|m| div().flex_none().w_full().max_w(column_width).child(m));
-        let loose = self.render_loose_permissions(column_width, cx);
-        let pending_cards = self.render_pending_cards(column_width, cx);
-        let composer = self.render_composer(agent.as_ref(), busy, window, cx);
+        let waiting = self.render_waiting(column_width, size.height, cx);
+        let place = composer::Pane {
+            width: (size.width - gutter * 2.).max(px(0.)).min(column_width),
+            height: size.height,
+            waiting: waiting.as_ref().map_or(0., |(_, floor)| *floor),
+        };
+        let composer::Composer { notes, card, floors, offered } = self.render_composer(agent.as_ref(), busy, place, window, cx);
         // The image viewer (U1): a window-wide overlay while open.
         let lightbox = self.render_lightbox(window, cx);
         // The review panel of a waiting plan, question or skill grant: a window-sized overlay while open.
         let review = self.render_review(window, cx);
 
-        // After layout: the pane's size picks the compact modes, and the list's
-        // scroll state shows or hides "Jump to latest". Re-render only on change.
-        let shown = (self.compact_header, self.compact_height, self.following_tail);
+        // Whether the transcript's end is in view is known only once it is laid out: "Jump to latest" and the next steps
+        // follow in the next frame. Nothing else waits for a measurement.
+        let following = self.following_tail;
         let list_state = self.list.clone();
         let weak = cx.entity().downgrade();
         div()
-            .on_children_prepainted(move |bounds: Vec<Bounds<Pixels>>, w, cx| {
-                let Some(pane) = bounds.first() else { return };
-                let at_end = !transcript || !away_from_end(&list_state);
-                let now = (pane.size.width < px(COMPACT_WIDTH), pane.size.height < px(COMPACT_HEIGHT), at_end);
-                if now != shown {
+            .on_children_prepainted(move |_: Vec<Bounds<Pixels>>, w, cx| {
+                let at_end = !transcript || !away_from_end(&list_state, offered);
+                if at_end != following {
                     let weak = weak.clone();
                     w.defer(cx, move |_, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            (this.compact_header, this.compact_height, this.following_tail) = now;
+                            this.following_tail = at_end;
                             cx.notify();
                         });
                     });
                 }
             })
             .id("chat-content")
+            .debug_selector(|| "chat-root".into())
             .size_full()
             .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             // The pane's corners (the dock rounds panes by `radius_lg`).
@@ -1119,21 +1078,61 @@ impl Render for ChatWidget {
                 }
             }))
             .child(
-                div()
+                column()
                     .px(gutter)
                     .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
                     .items_center()
-                    .child(div().debug_selector(|| "chat-transcript".into()).relative().flex_1().min_h(px(120.)).flex().flex_col().w_full().max_w(column_width).child(body).children(jump))
-                    .children(merges)
-                    .children(pending_cards)
-                    .children(loose)
-                    .child(div().debug_selector(|| "chat-composer".into()).flex_none().min_w_0().w_full().max_w(column_width).child(composer)),
+                    .child(
+                        div()
+                            .debug_selector(|| "chat-transcript".into())
+                            .relative()
+                            .flex_1()
+                            .min_h(px(floors.transcript))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .max_w(column_width)
+                            .child(body)
+                            .children(jump),
+                    )
+                    .children(waiting.map(|(parts, _)| {
+                        div()
+                            .debug_selector(|| "chat-waiting".into())
+                            .flex_shrink(budget::GIVES_WAY)
+                            .min_h(px(floors.waiting))
+                            .w_full()
+                            .scroll_y("chat-waiting")
+                            .child(parts.flex_none())
+                    }))
+                    .children(notes)
+                    .child(card),
             )
             .children(lightbox)
             .children(review)
+    }
+}
+
+impl Render for ChatWidget {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::perf::CHAT_RENDERS.bump();
+        // Cheap no-op when nothing changed; covers renders before the first observe.
+        self.sync(cx);
+        if self.list.is_following_tail() {
+            // Following again (e.g. after a send) means the end is in view.
+            self.following_tail = true;
+        }
+        if self.tab == ChatTab::Trajectory {
+            match self.agent(cx).map(|a| a.id) {
+                Some(id) if self.performance.as_ref().is_none_or(|(shown, _)| *shown != id) => {
+                    self.performance = Some((id, cx.new(|cx| crate::inspector::PerformancePanel::new(id, cx))));
+                }
+                None => self.performance = None,
+                _ => {}
+            }
+        }
+        let chat = cx.entity();
+        responsive(move |size, window, cx| chat.update(cx, |this, cx| this.page(size, window, cx)))
     }
 }
 
@@ -1145,6 +1144,8 @@ impl Widget for ChatWidget {
     fn kind(&self) -> SharedString { crate::CHAT_KIND.into() }
 
     fn toolbar(&self) -> Option<AnyView> { Some(self.toolbar.clone().into()) }
+
+    fn overlay(&self) -> Option<AnyView> { self.fire.clone().map(Into::into) }
 
     /// The post's title for forum posts, else the room title ("#general").
     fn title(&self, cx: &App) -> SharedString {
@@ -1207,7 +1208,7 @@ fn text_key(text: &str) -> TextKey {
 pub fn rows_for(state: &StoreState, room: Room) -> Vec<Row> {
     let msgs = state.messages(room);
     let top = state.history(room).filter(|h| h.load == LoadState::Loaded && !msgs.is_empty()).map(|h| (h.has_more, h.loading_older));
-    model::build_rows(msgs, top)
+    model::segment_rows(msgs, &state.segments(room), top)
 }
 
 #[cfg(test)]
@@ -1366,6 +1367,7 @@ mod tests {
                 created_ms: now_ms(),
                 parts: vec![Part::Text { text: format!("message {i}\n\nwith a second paragraph") }],
                 status: MessageStatus::Complete,
+                place: Default::default(),
             }));
         }
         pump(vcx, &store, |s| s.messages(room).len() >= before + 30);

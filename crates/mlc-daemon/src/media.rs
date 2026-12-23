@@ -172,6 +172,20 @@ pub(crate) fn refuse_location(core: &Core, wreal: &Path, real: &Path) -> Option<
 /// Open the regular file at `real` for reading without following a link at the end, then check what the descriptor
 /// really is: a regular file whose own path is still inside the working copy. Reads at most `max` bytes.
 pub(crate) fn read_regular(core: &Core, wreal: &Path, real: &Path, shown: &str, max: u64) -> Result<Vec<u8>, String> {
+    let (f, meta) = open_regular(core, wreal, real, shown)?;
+    if meta.len() > max {
+        return Err(too_big(shown, meta.len(), max));
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    f.take(max + 1).read_to_end(&mut data).map_err(|e| format!("can't read {shown}: {e}"))?;
+    if data.len() as u64 > max {
+        return Err(too_big(shown, data.len() as u64, max));
+    }
+    Ok(data)
+}
+
+/// The file of [`read_regular`], open and checked, with its metadata.
+pub(crate) fn open_regular(core: &Core, wreal: &Path, real: &Path, shown: &str) -> Result<(std::fs::File, std::fs::Metadata), String> {
     use std::os::unix::fs::OpenOptionsExt;
     // O_NONBLOCK keeps a fifo from hanging the open; it is a no-op for a regular file.
     let f = std::fs::OpenOptions::new()
@@ -201,15 +215,7 @@ pub(crate) fn read_regular(core: &Core, wreal: &Path, real: &Path, shown: &str, 
             return Err(format!("{shown} is {why}"));
         }
     }
-    if meta.len() > max {
-        return Err(too_big(shown, meta.len(), max));
-    }
-    let mut data = Vec::with_capacity(meta.len() as usize);
-    f.take(max + 1).read_to_end(&mut data).map_err(|e| format!("can't read {shown}: {e}"))?;
-    if data.len() as u64 > max {
-        return Err(too_big(shown, data.len() as u64, max));
-    }
-    Ok(data)
+    Ok((f, meta))
 }
 
 fn too_big(name: &str, size: u64, max: u64) -> String {
@@ -222,6 +228,9 @@ fn size_cap(core: &Core) -> u64 { attachments::max_bytes(core).min(HARD_MAX_BYTE
 
 /// `send_media`: validate, sniff and store a file of the working copy. The tool layer posts the part.
 pub(crate) async fn send_media(core: &Arc<Core>, ctx: &AgentCtx, req: SendMediaInput) -> ToolReply {
+    if let Err(e) = crate::builds::reach(core, ctx, &ctx.workdir.join(req.path.trim())).await {
+        return ToolReply::error(format!("{e:#}"));
+    }
     let (core, ctx) = (core.clone(), ctx.clone());
     match tokio::task::spawn_blocking(move || send_media_blocking(&core, &ctx, &req)).await {
         Ok(r) => r,
@@ -258,18 +267,22 @@ pub(crate) fn store_workspace_file(core: &Core, ctx: &AgentCtx, path: &str, name
     if let Some(why) = refuse_location(core, &wreal, &real).or_else(|| core.is_secret(&cand).then_some("a credential location")) {
         return Err(format!("{path} is {why}; only files of your own working copy can be sent"));
     }
-    let max = size_cap(core);
-    let data = read_regular(core, &wreal, &real, path, max)?;
+    let data = read_regular(core, &wreal, &real, path, size_cap(core))?;
     if data.is_empty() {
         return Err(format!("{path} is empty"));
     }
     let want = name.map(|n| att::clean_name(n, "")).filter(|n| !n.is_empty());
     let own = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let name = att::clean_name(want.as_deref().unwrap_or(&own), "file");
+    store_bytes(core, ctx.category, want.as_deref().unwrap_or(&own), data)
+}
+
+/// Store the content of a file as an attachment of `category`; answers as [`store_workspace_file`] does. Blocking.
+pub(crate) fn store_bytes(core: &Core, category: CategoryId, name: &str, data: Vec<u8>) -> Result<(Attachment, Option<String>), String> {
+    let name = att::clean_name(name, "file");
     let (mime, name, renamed) = decide(&name, &data[..data.len().min(att::SNIFF_BYTES)]);
-    let a = attachments::add_as(&attachments::dir(core), AttachmentSource::Bytes { name, data }, max, Some(&mime)).map_err(|e| e.message)?;
+    let a = attachments::add_as(&attachments::dir(core), AttachmentSource::Bytes { name, data }, size_cap(core), Some(&mime)).map_err(|e| e.message)?;
     // Its handle works for the category's agents at once, without a search of the messages.
-    attachments::remember(&attachments::dir(core), ctx.category, &a.id);
+    attachments::remember(&attachments::dir(core), category, &a.id);
     Ok((a, renamed))
 }
 
@@ -352,6 +365,11 @@ pub(crate) async fn convert_media(core: &Arc<Core>, ctx: &AgentCtx, req: Convert
 pub(crate) async fn convert_with(core: &Arc<Core>, ctx: &AgentCtx, req: ConvertInput, tools: MediaTools) -> ToolReply {
     if ctx.mode == PermissionMode::ReadOnly {
         return ToolReply::error("you are in read-only mode: convert_media writes a new file");
+    }
+    for path in [&req.input, &req.output] {
+        if let Err(e) = crate::builds::reach(core, ctx, &ctx.workdir.join(path.trim())).await {
+            return ToolReply::error(format!("{e:#}"));
+        }
     }
     let (c, x) = (core.clone(), ctx.clone());
     let prep = match tokio::task::spawn_blocking(move || prepare(&c, &x, &req, &tools)).await {
@@ -585,6 +603,7 @@ pub(crate) fn post_parts(core: &Core, ctx: &AgentCtx, parts: Vec<Part>) -> Messa
         created_ms: mlc_protocol::now_ms(),
         parts,
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     core.publish(Event::MessageCreated(msg.clone()));
     msg

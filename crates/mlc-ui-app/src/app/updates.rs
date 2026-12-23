@@ -29,7 +29,7 @@ use gpui::{
 use mlc_protocol::build::Compat;
 use mlc_protocol::subzero::{ReleaseInfo, ReleaseStatus, SUBZERO_PROTOCOL_VERSION, SzRequest, SzResponse, UiBuild, UiOrigin};
 use mlc_protocol::{ApplyWhen, BuildInfo, Millis, ReleaseSummary, Request, Response, UpdateOutcome, UpdatePhase, UpdateStatus, now_ms};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Markdown, icons as ic};
+use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Markdown, ScrollExt as _, icons as ic};
 use mlc_ui_state::{AppStore, StoreState};
 use mlc_ui_theme::{ActiveTheme as _, Colors};
 
@@ -618,11 +618,10 @@ impl MalachiteRoot {
         let drain = st.settings.as_ref().map(|x| x.drain_minutes).unwrap_or(10);
 
         let mut body = stack()
-            .id("updates-body")
             .debug_selector(|| "settings-page:updates".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("updates-body")
             .px(px(inset))
             .py(px(PAGE_VERTICAL))
             .gap(px(SECTION_GAP))
@@ -948,7 +947,7 @@ impl MalachiteRoot {
             .text_size(t.metrics.text_sm)
             .text_color(t.colors.danger)
             .child(glyph(ic::WARNING).text_size(px(16.)))
-            .child(div().flex_1().min_w_0().child(text))
+            .child(div().flex_1().min_w_0().child(mlc_ui_kit::select::words(selector, text)))
     }
 
     /// The notes of a release, with what it changes.
@@ -982,12 +981,11 @@ impl MalachiteRoot {
             )
             .child(
                 div()
-                    .id("updates-notes")
+                    .scroll_y("updates-notes")
                     .debug_selector(|| "updates:notes".into())
                     .role(Role::Group)
                     .aria_label(format!("Release notes for {}", release.version))
                     .max_h(px(240.))
-                    .overflow_y_scroll()
                     .px(px(ROW_INSET))
                     .py(px(12.))
                     .border_t_1()

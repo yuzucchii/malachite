@@ -66,6 +66,12 @@
 //! center, end, between), `wrap=#true`, `scroll=#true` (vertical), `grow=#true`
 //! (take the free space), `width` / `height` (px).
 //!
+//! The widget scrolls as a whole. A box that scrolls inside it needs a
+//! `height` (or `scroll=#false` on the `widget` node and `grow=#true` on the
+//! box): without one it gets only the room the rest of the widget leaves. The
+//! wheel moves one of them at a time, the box until it is at its end, then the
+//! widget.
+//!
 //! Style properties: `color` (text), `bg`, `border` (1 px border), `rounded=#true`,
 //! `size` (`xs` `sm` `base` `lg` `xl` or px), `weight` (normal, medium,
 //! semibold, bold), `mono=#true`, `truncate=#true` (one line with "…"),

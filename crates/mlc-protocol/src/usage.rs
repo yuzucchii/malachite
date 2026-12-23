@@ -38,6 +38,22 @@ pub const MAX_QUEUED: usize = 64;
 pub const TURNS_WINDOW_MS: u64 = 5 * 60 * 60 * 1000;
 /// Posted when a hold ends by itself.
 pub const RESUMED_NOTICE: &str = "The limit reset; continuing.";
+/// What the room is told when the owner resumes.
+pub const RESUMED_BY_OWNER_NOTICE: &str = "Resumed; continuing.";
+/// What the room is told when an agent that was offline at its hold's end comes online and continues.
+pub const CONTINUED_ONLINE_NOTICE: &str = "Back online; continuing where the limit stopped it.";
+/// What an agent whose turn a restart of mlcd cut short is told when it is back.
+pub const CUT_SHORT_NOTICE: &str = "Malachite restarted while you were working, so your last turn was cut short. \
+Continue where you stopped; do not repeat finished steps. A command that was waiting for the owner's approval was \
+cancelled: ask again if you still need it.";
+
+/// The answer of an image agent that is told to go on when its last request has its picture.
+pub const NOTHING_LEFT_ANSWER: &str = "_(Nothing is left to go on with: the last request has its answer. Ask again if something is missing.)_";
+
+/// Does this system message tell an agent to go on with the request it was working on?
+pub fn is_continue_notice(text: &str) -> bool {
+    [RESUMED_NOTICE, RESUMED_BY_OWNER_NOTICE, CONTINUED_ONLINE_NOTICE, CUT_SHORT_NOTICE].iter().any(|n| text.starts_with(n))
+}
 
 // ──────────────────────────────────── windows ─────────────────────────────────
 
@@ -341,12 +357,14 @@ impl UsageHold {
     /// It resumes by itself (it has a reset time and has not used up its automatic re-holds).
     pub fn auto_resumes(&self) -> bool { self.until_ms.is_some() && self.rehold_count < MAX_AUTO_REHOLDS }
 
-    /// When it resumes by itself: [`RESUME_SLACK_MS`] after the reset.
+    /// When it resumes by itself: [`RESUME_SLACK_MS`] after a limit's reset, which is a time of the provider's clock; at
+    /// the time itself when mlcd chose it (the provider broke off).
     pub fn resume_at_ms(&self) -> Option<u64> {
         if !self.auto_resumes() {
             return None;
         }
-        self.until_ms.map(|t| t.saturating_add(RESUME_SLACK_MS))
+        let slack = if self.reason == HoldReason::Other { 0 } else { RESUME_SLACK_MS };
+        self.until_ms.map(|t| t.saturating_add(slack))
     }
 
     /// Time to resume by itself at `now_ms`.
@@ -548,6 +566,14 @@ pub mod settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_lines_that_say_to_go_on_are_continue_notices() {
+        for n in [super::RESUMED_NOTICE, super::RESUMED_BY_OWNER_NOTICE, super::CONTINUED_ONLINE_NOTICE, super::CUT_SHORT_NOTICE] {
+            assert!(super::is_continue_notice(n) && super::is_continue_notice(&format!("{n}\n\n[context of a fork]")), "{n}");
+        }
+        assert!(!super::is_continue_notice("Workflow \"job\" is done.") && !super::is_continue_notice(""));
+    }
+
     use super::*;
 
     #[test]
@@ -641,6 +667,8 @@ mod tests {
         h.until_ms = Some(10_000);
         assert!(!h.is_due(10_000 + RESUME_SLACK_MS - 1));
         assert!(h.is_due(10_000 + RESUME_SLACK_MS));
+        let broke_off = UsageHold { reason: HoldReason::Other, ..h.clone() };
+        assert_eq!(broke_off.resume_at_ms(), Some(10_000), "the time that is shown is the time it goes on");
         let m = MessageId::new();
         assert!(h.queue(m));
         assert!(!h.queue(m), "once");

@@ -1,7 +1,7 @@
 //! Per-command classification tables: hard locks, read-only tools, dev tools,
 //! destructive subcommands and write targets.
 
-use crate::parse::{RedirectKind, SimpleCommand};
+use crate::parse::SimpleCommand;
 use crate::rules::RuleSet;
 use crate::signature::subcommand_index;
 
@@ -101,6 +101,20 @@ fn is_dev_tool(name: &str) -> bool {
             // The sandbox's headless Chromium (`browsers.rs`): no more than `node` running Playwright.
             | "chrome-headless-shell"
     )
+}
+
+/// Does the policy judge the program `name` by its name? (`cd` and its family are the shell's own: a program `CD` moves
+/// nobody.)
+pub(crate) fn is_known(name: &str) -> bool {
+    is_hard_locked(name) || is_shell(name) || is_code_interpreter(name) || is_dev_tool(name) || is_network_tool(name)
+        || is_read_only_tool(name) && !matches!(name, "cd" | "pushd" | "popd")
+        || crate::media::is_converter(name)
+        || matches!(
+            name,
+            "setsid" | "stdbuf" | "caffeinate" | "busybox" | "toybox" | "chronic" | "unbuffer" | "rlwrap"
+                | "open" | "automator" | "shortcuts" | "lsregister" | "qlmanage" | "say" | "mlc" | "gem" | "twine"
+                | "gln" | "gcp" | "ginstall" | "bsdtar" | "gtar" | "gsplit" | "chgrp"
+        )
 }
 
 /// Network clients: ask (FullAuto allows; the sandbox decides about network).
@@ -290,17 +304,14 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
         _ => {}
     }
 
-    if matches!(name, "cp" | "gcp" | "ln" | "gln" | "install" | "ginstall" | "ditto" | "mv" | "rsync") {
-        for (i, a) in positionals(cmd, &["-S", "--suffix", "-t", "--target-directory", "-m", "-o", "-g", "--mode", "--owner", "--group"]) {
-            if !cmd.arg_is_dynamic(i)
-                && let Some(b) = copies_locked_binary(a, rules)
-            {
-                let why = format!(
-                    "`{name} {a}` copies or links a blocked program under another name, which would get around the block. {}",
-                    b.deny_line()
-                );
-                return if b.hard() { Class::Locked(why) } else { Class::Deny(why) };
-            }
+    for (i, a) in copied(cmd) {
+        let blocked = match cmd.arg_is_dynamic(i) {
+            false => copies_locked_binary(a, rules),
+            true => cmd.file_name(i).and_then(|n| rules.blocked(n)), // `"$DIR/rm"`
+        };
+        if let Some(b) = blocked {
+            let why = renames_blocked(cmd, a, &b);
+            return if b.hard() { Class::Locked(why) } else { Class::Deny(why) };
         }
     }
 
@@ -326,8 +337,9 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
 }
 
 /// `mlc` commands that are the owner's alone (docs/specs/gemini.md G16, `mlc providers enable-api`): installing the
-/// ADK runtime and turning a Google Cloud API on. The CLI refuses them inside an agent too; this says what to do
-/// instead before they run. Other `mlc` commands fall through to the usual rules.
+/// ADK runtime, turning a Google Cloud API on, cleaning the disk, how much space builds may take and what is no longer
+/// known about a language. The CLI refuses them inside an agent too; this says what to do instead before they run. Other
+/// `mlc` commands fall through to the usual rules.
 fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
     let words: Vec<&str> = cmd.args().iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
     // A global option's value (`--socket <path>`) may sit before the subcommand: look for the pair anywhere.
@@ -336,6 +348,21 @@ fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
         return Some(Class::Deny(
             "`mlc adk install` is the owner's command. Instead: tell the owner it is needed (ask_user); they run it in a terminal.".into(),
         ));
+    }
+    // `--dry-run` only shows the list; without a state `auto` only shows the setting.
+    let changes_auto = words.windows(3).any(|w| w[0] == "storage" && w[1] == "auto");
+    if (has("storage", "clean") && !cmd.args().iter().any(|a| a == "--dry-run")) || changes_auto {
+        return Some(Class::Deny(
+            "`mlc storage clean` and `mlc storage auto` are the owner's commands. Instead: tell the owner what `mlc storage` shows; they decide what goes.".into(),
+        ));
+    }
+    if words.windows(3).any(|w| w[0] == "storage" && w[1] == "builds" && w[2] != "estimate") {
+        return Some(Class::Deny(
+            "how much space builds may take is the owner's choice. Instead: tell the owner what `mlc storage builds` shows; they change it in a terminal or in Settings.".into(),
+        ));
+    }
+    if words.windows(3).any(|w| w[0] == "storage" && w[1] == "languages" && w[2] == "remove") {
+        return Some(Class::Deny("what is known about a language is removed by the owner. Instead: tell the owner which preset is wrong and why.".into()));
     }
     if has("providers", "enable-api") {
         return Some(Class::Deny(
@@ -372,37 +399,53 @@ fn first_positional(cmd: &SimpleCommand, with_value: &[&str]) -> Option<(usize, 
     None
 }
 
-fn classify_shell(cmd: &SimpleCommand) -> Class {
-    let name = cmd.name();
+/// The script file of a shell command; without one the shell reads its script from stdin.
+fn script_file(cmd: &SimpleCommand) -> Option<(usize, String)> {
     let reads_stdin_flag = cmd
         .args()
         .iter()
         .take_while(|a| a.starts_with('-') && *a != "--")
         .any(|a| !a.starts_with("--") && a[1..].contains('s'));
     // With `-s` the script is stdin and every positional is an argument.
-    let script = if reads_stdin_flag {
-        None
-    } else {
-        first_positional(cmd, &["-o", "+o", "-O", "+O", "--rcfile", "--init-file"])
-    };
-    let stdin_from_pipe = cmd.stdin_piped
-        && !cmd.redirects.iter().any(|r| matches!(r.kind, RedirectKind::Read | RedirectKind::Heredoc | RedirectKind::Herestring) && r.fd.is_none_or(|f| f == 0));
-    match script {
+    if reads_stdin_flag { None } else { first_positional(cmd, &["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]) }
+}
+
+pub(crate) fn reads_script_from_stdin(cmd: &SimpleCommand) -> bool {
+    cmd.opaque.is_none() && is_shell(cmd.name()) && script_file(cmd).is_none()
+}
+
+/// Is this file the standard input of whoever opens it?
+fn is_stdin_file(path: &str) -> bool {
+    let path = crate::pathutil::lexical(std::path::Path::new(path)).to_string_lossy().to_ascii_lowercase();
+    path == "/dev/stdin" || path.strip_prefix("/dev/fd/").is_some_and(|n| n.parse() == Ok(0))
+}
+
+/// Could it be, as far as its name tells (`"$D/stdin"`, `"$D/fd/0"`; `stdin` after a `cd`)?
+fn may_be_stdin_file(cmd: &SimpleCommand, i: usize) -> bool {
+    (cmd.arg_is_dynamic(i) || !cmd.argv[i].starts_with('/'))
+        && cmd.file_name(i).is_some_and(|n| n.eq_ignore_ascii_case("stdin") || n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn classify_shell(cmd: &SimpleCommand) -> Class {
+    let name = cmd.name();
+    let stdin_from_pipe = cmd.stdin_piped;
+    match script_file(cmd) {
         Some((i, s)) => {
             let procsub = cmd.arg_is_dynamic(i) && s.starts_with("<(");
-            if procsub || s == "/dev/stdin" || (s == "-" && stdin_from_pipe) || (s == "/dev/fd/0") {
+            if procsub || is_stdin_file(&s) || (s == "-" && stdin_from_pipe) {
                 return Class::Deny(format!("`{name}` would run code from a pipe or process substitution (e.g. `curl … | sh`).{PIPE_INSTEAD}"));
             }
             if (name == "source" || name == ".") && stdin_from_pipe && s.starts_with("/dev/") {
                 return Class::Deny(format!("sourcing code from a pipe is blocked here.{PIPE_INSTEAD}"));
             }
-            if cmd.arg_is_dynamic(i) {
+            if cmd.file_name(i).is_none() || may_be_stdin_file(cmd, i) {
                 return Class::Strict(format!("`{name}` runs a script whose path cannot be resolved"));
             }
             Class::Ask(format!("`{name}` runs the script `{s}`, which the policy cannot inspect"))
         }
         None => {
-            if stdin_from_pipe || (reads_stdin_flag && cmd.stdin_piped) {
+            // `bash < <(…)` is a pipe in another form.
+            if stdin_from_pipe || cmd.redirects.iter().any(|r| r.is_stdin() && r.dynamic && r.target.starts_with("<(")) {
                 Class::Deny(format!("piping into a shell interpreter (`… | {name}`) is blocked here.{PIPE_INSTEAD}"))
             } else if name == "source" || name == "." {
                 Class::Strict("`source` without a file".into())
@@ -463,15 +506,11 @@ fn classify_interpreter(cmd: &SimpleCommand) -> Option<Class> {
         }
     }
     // Code fed through a here-doc / here-string (`python3 - <<EOF`).
-    if let Some(r) = cmd.redirects.iter().rev().find(|r| {
-        matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring) && r.fd.is_none_or(|f| f == 0)
-    }) {
-        if let Some(api) = dangerous_api(&r.target) {
-            return Some(Class::Ask(format!("`{name}` here-doc code uses `{api}`")));
-        }
-        return None;
+    let mut texts = cmd.redirects.iter().filter(|r| r.is_stdin_text()).peekable();
+    if texts.peek().is_some() {
+        return texts.find_map(|r| dangerous_api(&r.target)).map(|api| Class::Ask(format!("`{name}` here-doc code uses `{api}`")));
     }
-    if cmd.stdin_piped && !cmd.redirects.iter().any(|r| r.fd.is_none_or(|f| f == 0) && !r.kind.writes() && r.kind != RedirectKind::Dup) {
+    if cmd.stdin_piped && !cmd.redirects.iter().any(|r| r.is_stdin()) {
         if matches!(name, "deno" | "bun") {
             return None; // `bun`/`deno` without a script just prints help
         }
@@ -1001,6 +1040,24 @@ pub(crate) fn scan_awk(prog: &str) -> AwkScan {
     scan
 }
 
+/// The files that a command copies, links or moves (and where to), by their place in `argv`.
+pub(crate) fn copied(cmd: &SimpleCommand) -> Vec<(usize, &str)> {
+    match cmd.name() {
+        "cp" | "gcp" | "ln" | "gln" | "install" | "ginstall" | "ditto" | "mv" | "rsync" => {
+            positionals(cmd, &["-S", "--suffix", "-t", "--target-directory", "-m", "-o", "-g", "--mode", "--owner", "--group"])
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn renames_blocked(cmd: &SimpleCommand, file: &str, b: &crate::rules::Blocked) -> String {
+    format!(
+        "`{} {file}` copies or links a blocked program under another name, which would get around the block. {}",
+        cmd.name(),
+        b.deny_line()
+    )
+}
+
 /// Does a `cp`/`ln` source name a blocked program (`/bin/rm`, a link to it)?
 fn copies_locked_binary(src: &str, rules: &RuleSet) -> Option<crate::rules::Blocked> {
     let base = crate::parse::basename(src);
@@ -1077,6 +1134,24 @@ fn option_values(cmd: &SimpleCommand, short: &[&str], long: &[&str]) -> Vec<Targ
         i += 1;
     }
     out
+}
+
+fn sips_only_reads(args: &[String]) -> bool {
+    args.iter().all(|a| !a.starts_with('-') || matches!(a.as_str(), "-g" | "--getProperty" | "-1" | "--oneLine" | "--help" | "-h" | "--version" | "-v"))
+}
+
+/// What may be a file a converter writes: its last word and every word that looks like a path (for ffmpeg also `file:x`),
+/// but for the values of `inputs`. (Its options are too many to know which of them take a value; a number read as a name
+/// is a file in the workspace.)
+fn places(cmd: &SimpleCommand, inputs: &[&str]) -> Vec<Target> {
+    let last = cmd.argv.len() - 1;
+    (1..=last)
+        .filter(|&i| {
+            let a = cmd.argv[i].as_str();
+            !a.starts_with('-') && !inputs.contains(&cmd.argv[i - 1].as_str()) && (i == last || a.starts_with(['/', '.', '~', '$']) || a.starts_with("file:"))
+        })
+        .map(|i| Target { path: cmd.argv[i].trim_start_matches("file:").to_string(), dynamic: cmd.arg_is_dynamic(i) })
+        .collect()
 }
 
 /// Paths a command writes, from its arguments and redirections.
@@ -1189,6 +1264,15 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
             out.extend(option_values(cmd, &["-O", "-P"], &["--output-document", "--directory-prefix"]));
         }
         "unzip" => out.extend(option_values(cmd, &["-d"], &[])),
+        "cwebp" | "dwebp" | "ffprobe" => out.extend(option_values(cmd, &["-o"], &[])),
+        "djpeg" | "cjpeg" | "jpegtran" => out.extend(option_values(cmd, &["-outfile"], &[])),
+        "sips" if !sips_only_reads(cmd.args()) => {
+            let to = option_values(cmd, &["-o"], &["--out"]);
+            // Without `--out` the images themselves are changed.
+            let from = if to.is_empty() { places(cmd, &[]) } else { vec![] };
+            out.extend(to.into_iter().chain(from).chain(option_values(cmd, &["-x"], &["--extractProfile"])));
+        }
+        "ffmpeg" | "afconvert" => out.extend(places(cmd, &["-i"])),
         "tar" | "bsdtar" | "gtar" => {
             out.extend(option_values(cmd, &["-C"], &["--directory"]));
             // Creating an archive: `tar -czf out.tgz …` / `tar cf out.tar …`.
@@ -1286,6 +1370,12 @@ mod tests {
         assert_eq!(targets("git clone https://x/y.git /tmp/y"), ["/tmp/y"]);
         assert_eq!(targets("sort -o out.txt in.txt"), ["out.txt"]);
         assert_eq!(targets("ln -s target"), ["."]);
+        assert_eq!(targets("ffmpeg -y -i /in/a.mov -vf scale=100:-2 /x/a.mp4 -ss 3 .y/b.png c.gif"), ["/x/a.mp4", ".y/b.png", "c.gif"]);
+        assert_eq!(targets("ffmpeg -i file:/in/a.mov file:/x/a.mp4 -ss 3 file:b.mp4"), ["/x/a.mp4", "b.mp4"]);
+        assert_eq!(targets("sips -Z 100 /x/a.png b.png"), ["/x/a.png", "b.png"]);
+        assert_eq!(targets("sips -s format jpeg /in/a.png --out /x/a.jpg"), ["/x/a.jpg"]);
+        assert_eq!(targets("djpeg -outfile /x/a.ppm a.jpg"), ["/x/a.ppm"]);
+        assert_eq!(targets("cwebp -q 80 a.png -o /x/a.webp"), ["/x/a.webp"]);
         assert_eq!(targets("chmod 755 a b"), ["a", "b"]);
     }
 

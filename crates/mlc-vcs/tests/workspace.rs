@@ -1,5 +1,5 @@
 use mlc_protocol::{AgentId, Author, FileChangeKind};
-use mlc_vcs::{Repo, RepoOptions, VcsError};
+use mlc_vcs::{PutAway, Repo, RepoOptions, VcsError};
 use std::fs;
 use std::path::Path;
 
@@ -90,12 +90,13 @@ async fn actor_workflow() {
     assert_eq!(ws.head().await.unwrap(), out.head);
     assert!(ws.status().await.unwrap().is_empty());
 
-    // Concurrent head move underneath a dirty workspace: commit merges.
-    repo.commit_files("agent/a", &[("other.txt".into(), Some(b"from outside\n".to_vec()))], Author::Human, "outside")
+    // Concurrent head move underneath a dirty workspace: another file changed, so the working copy takes it and the
+    // commit goes on top. (The same file changed: `landing.rs`.)
+    let outside = repo.commit_files("agent/a", &[("other.txt".into(), Some(b"from outside\n".to_vec()))], Author::Human, "outside")
         .unwrap();
     write(&wd, "mine.txt", "mine\n");
     let c = ws.commit(Author::Agent(agent), "mine").await.unwrap().unwrap();
-    assert_eq!(c.parents.len(), 2);
+    assert_eq!(c.parents, [outside.id]);
     assert_eq!(fs::read_to_string(wd.join("other.txt")).unwrap(), "from outside\n");
     assert!(ws.status().await.unwrap().is_empty());
     assert_eq!(repo.read_file(&c.id, "mine.txt").unwrap(), b"mine\n");
@@ -225,4 +226,195 @@ async fn reopening_after_close_while_an_old_handle_lives_gives_a_live_actor() {
     assert!(!fresh.is_closed());
     assert!(fresh.status().await.unwrap().is_empty(), "the new handle works");
     assert!(matches!(held.status().await, Err(VcsError::ActorClosed)), "the old one stays closed");
+}
+
+/// A file or folder that is there and cannot be read (its mode here, too many open files elsewhere) is not a deleted
+/// one: the commit fails and names it instead of removing it from the branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_cannot_be_read_is_not_committed_as_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let agent = AgentId::new();
+    repo.create_branch("agent/a", "main", Some(agent)).unwrap();
+    let wd = t.path().join("work/a");
+    let ws = repo.workspace("agent/a", &wd).await.unwrap();
+    write(&wd, "new.txt", "new\n");
+    let head = repo.head("agent/a").unwrap();
+    for (path, shut, open) in [("src/lib.rs", 0o000, 0o644), ("src/util", 0o000, 0o755)] {
+        // Touched, so the dirstate cannot answer for the file.
+        if path.ends_with(".rs") {
+            write(&wd, path, "pub fn a() { 2 }\n");
+        }
+        mode(&wd.join(path), shut);
+        let failed = ws.commit(Author::Agent(agent), "work").await.unwrap_err();
+        assert!(matches!(&failed, VcsError::Io { path: p, .. } if p.ends_with(path)), "{failed}");
+        assert!(ws.status().await.is_err());
+        assert_eq!(repo.head("agent/a").unwrap(), head);
+        mode(&wd.join(path), open);
+    }
+    // Readable again: everything is there. A folder that became a file is a deletion of what was in it.
+    fs::remove_dir_all(wd.join("src/util")).unwrap();
+    write(&wd, "src/util", "a file now\n");
+    ws.commit(Author::Agent(agent), "work").await.unwrap().unwrap();
+    assert_eq!(repo.list_files(&repo.head("agent/a").unwrap()).unwrap(), ["README.md", "new.txt", "src/lib.rs", "src/util"]);
+}
+
+/// Whoever was told that a workspace is closed (or put away) and opens it again gets one that works, not the old one in
+/// its last moment: an agent is turned on right after something looked through its files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_workspace_can_be_opened_at_once() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let (wd, gone) = (t.path().join("work/a"), t.path().join("gone"));
+    for n in 0..600 {
+        let ws = repo.workspace("main", &wd).await.unwrap();
+        assert!(ws.status().await.is_ok_and(|c| c.is_empty()), "round {n}");
+        if n % 2 == 0 {
+            ws.close().await.unwrap();
+        } else {
+            assert_eq!(ws.put_away(&gone, nothing_unsaved()).await.unwrap(), PutAway::Gone);
+            fs::remove_dir_all(&gone).unwrap();
+        }
+        assert!(ws.is_closed(), "round {n}");
+    }
+}
+
+fn nothing_unsaved() -> mlc_vcs::UnsavedIn { Box::new(|_, _| Vec::new()) }
+
+/// A working copy that was put away is laid out again from its branch, also when the daemon made its empty folder first,
+/// and what was deleted before can still be brought back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_working_copy_put_away_comes_back_whole() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    repo.create_branch("agent/a", "main", None).unwrap();
+    let (wd, gone) = (t.path().join("work/a"), t.path().join("gone"));
+    let ws = repo.workspace("agent/a", &wd).await.unwrap();
+    write(&wd, "src/new.rs", "new\n");
+    ws.commit(Author::Human, "new").await.unwrap().unwrap();
+    write(&wd, "notes.txt", "never committed\n");
+    ws.delete_file("notes.txt").await.unwrap();
+    assert_eq!(ws.put_away(&gone, nothing_unsaved()).await.unwrap(), PutAway::Gone);
+    assert!(!wd.exists() && gone.join("src/new.rs").exists());
+    assert!(ws.status().await.is_err() && ws.is_closed(), "nobody asks an actor whose files are gone");
+
+    for makes_the_folder in [true, false] {
+        if makes_the_folder {
+            fs::create_dir_all(&wd).unwrap();
+        }
+        let ws = repo.workspace("agent/a", &wd).await.unwrap();
+        assert!(ws.status().await.unwrap().is_empty());
+        assert_eq!(fs::read_to_string(wd.join("src/new.rs")).unwrap(), "new\n");
+        ws.restore("notes.txt", None).await.unwrap();
+        assert_eq!(fs::read_to_string(wd.join("notes.txt")).unwrap(), "never committed\n");
+        ws.delete_file("notes.txt").await.unwrap();
+        fs::remove_dir_all(&gone).unwrap();
+        assert_eq!(ws.put_away(&gone, nothing_unsaved()).await.unwrap(), PutAway::Gone);
+    }
+}
+
+/// The power goes while a working copy is laid out, or somebody writes into its place first: what is missing comes, nothing
+/// counts as deleted, and what is there stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_working_copy_that_was_laid_out_in_part_is_laid_out_further() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let (wd, gone) = (t.path().join("work/a"), t.path().join("gone"));
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    assert_eq!(ws.put_away(&gone, nothing_unsaved()).await.unwrap(), PutAway::Gone);
+    write(&wd, "src/lib.rs", "pub fn a() {}\n");
+    write(&wd, "README.md", "mine\n");
+    write(&wd, "new.png", "new\n");
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    let st = ws.status().await.unwrap();
+    assert_eq!(st.iter().map(|c| (c.path.as_str(), c.kind)).collect::<Vec<_>>(), [("README.md", FileChangeKind::Modified), ("new.png", FileChangeKind::Added)]);
+    assert_eq!((fs::read_to_string(wd.join("README.md")).unwrap(), fs::read_to_string(wd.join("src/util/mod.rs")).unwrap()), ("mine\n".into(), "// util\n".into()));
+    // From then on what is deleted is deleted.
+    fs::remove_file(wd.join("src/util/mod.rs")).unwrap();
+    ws.close().await.unwrap();
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    assert_eq!(ws.status().await.unwrap().len(), 3);
+}
+
+/// An agent that emptied its working copy itself has deleted its files: they do not come back by themselves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_emptied_working_copy_is_not_one_that_was_put_away() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let wd = t.path().join("work/a");
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    fs::remove_dir_all(wd.join("src")).unwrap();
+    fs::remove_file(wd.join("README.md")).unwrap();
+    ws.close().await.unwrap();
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    assert_eq!(ws.status().await.unwrap().len(), 3);
+}
+
+/// Nothing that history does not have goes, and what is written while the working copy is on its way brings it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_away_never_takes_unsaved_work() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let (wd, gone) = (t.path().join("work/a"), t.path().join("gone"));
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    write(&wd, "README.md", "edited\n");
+    assert_eq!(ws.put_away(&gone, nothing_unsaved()).await.unwrap(), PutAway::Uncommitted(vec!["README.md".into()]));
+    ws.restore("README.md", None).await.unwrap();
+
+    write(&wd, ".gitignore", "out/\n");
+    write(&wd, "out/result.bin", "only here\n");
+    ws.commit(Author::Human, "ignore").await.unwrap().unwrap();
+    let find: mlc_vcs::UnsavedIn = Box::new(|dir, saved| {
+        assert!(dir.join("out/result.bin").exists() && saved("README.md") && !saved("out/result.bin"));
+        vec!["out/result.bin".into()]
+    });
+    assert_eq!(ws.put_away(&gone, find).await.unwrap(), PutAway::Unsaved(vec!["out/result.bin".into()]));
+    assert!(wd.join("out/result.bin").exists() && !gone.exists());
+    assert!(ws.status().await.unwrap().is_empty(), "it goes on as before");
+
+    // Somebody writes into the folder after it was looked through (an open terminal, a program that still runs).
+    let wd2 = gone.clone();
+    let writes: mlc_vcs::UnsavedIn = Box::new(move |dir, saved| {
+        if dir == wd2 {
+            write(dir, "late.txt", "late\n");
+        }
+        if saved("late.txt") || !dir.join("late.txt").exists() { vec![] } else { vec!["late.txt".into()] }
+    });
+    assert_eq!(ws.put_away(&gone, writes).await.unwrap(), PutAway::Unsaved(vec!["late.txt".into()]));
+    assert_eq!(fs::read_to_string(wd.join("late.txt")).unwrap(), "late\n");
+    assert_eq!(ws.status().await.unwrap().len(), 1);
+}
+
+/// What history does not have is looked for before anything moves (a crash after the move would find a folder that was
+/// not checked), and a check that fails altogether brings the working copy back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_working_copy_moves_only_after_it_was_looked_through() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let (wd, gone) = (t.path().join("work/a"), t.path().join("gone"));
+    let ws = repo.workspace("main", &wd).await.unwrap();
+    write(&wd, ".gitignore", "out/\n");
+    write(&wd, "out/film.mov", "only here\n");
+    ws.commit(Author::Human, "ignore").await.unwrap().unwrap();
+    let (home, to) = (wd.clone(), gone.clone());
+    let find: mlc_vcs::UnsavedIn = Box::new(move |dir, _| {
+        assert!(dir == home && !to.exists(), "it was moved before it was looked through");
+        vec!["out/film.mov".into()]
+    });
+    assert_eq!(ws.put_away(&gone, find).await.unwrap(), PutAway::Unsaved(vec!["out/film.mov".into()]));
+
+    let to = gone.clone();
+    let fails: mlc_vcs::UnsavedIn = Box::new(move |dir, _| if dir == to { panic!("the check fails") } else { vec![] });
+    assert!(ws.put_away(&gone, fails).await.is_err());
+    assert!(wd.join("out/film.mov").exists() && !gone.exists());
+    assert!(ws.status().await.unwrap().is_empty(), "it goes on as before");
 }

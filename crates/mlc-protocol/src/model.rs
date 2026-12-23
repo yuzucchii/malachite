@@ -14,6 +14,7 @@
 //! reasoning, tool calls, diffs and permission prompts natively.
 
 use crate::ids::*;
+use crate::timeline::Place;
 use crate::Millis;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -109,6 +110,10 @@ pub struct Message {
     pub created_ms: Millis,
     pub parts: Vec<Part>,
     pub status: MessageStatus,
+    /// Where it stands in its room, and where others' messages cut its turn while it ran ([`crate::timeline`]). The daemon
+    /// fills it in when it stores the message; unset before that and from an older mlcd.
+    #[serde(default, skip_serializing_if = "Place::is_unset")]
+    pub place: Place,
 }
 
 impl Message {
@@ -151,6 +156,20 @@ pub enum Part {
     /// `plan.v1`). The part only points at it: clients show the live state of `decision` from their store and
     /// fall back to `title` when they no longer know it.
     Decision { decision: crate::ids::DecisionId, class: crate::decision::DecisionClass, title: String },
+    /// Files one agent sent another (`crate::files_sent`; capability `files.send.v1`): in the sender's message, and in
+    /// the one the receiver got.
+    FilesSent { sent: crate::files_sent::SentFiles },
+}
+
+impl Part {
+    /// The files whose content comes with the part.
+    pub fn files(&self) -> &[crate::attachment::Attachment] {
+        match self {
+            Part::Attachment { attachment } => std::slice::from_ref(attachment),
+            Part::FilesSent { sent } => &sent.attachments,
+            _ => &[],
+        }
+    }
 }
 
 /// Incremental update for a streaming message.
@@ -416,6 +435,11 @@ pub struct PermissionRequest {
     /// The resolution was taken by the timeout, not by the owner.
     #[serde(default)]
     pub decided_by_timeout: bool,
+}
+
+impl PermissionRequest {
+    /// The reason for a place that shows no Markdown: without the marks around code.
+    pub fn why(&self) -> String { self.reason.trim().replace('`', "") }
 }
 
 /// Result of evaluating a policy without user interaction.

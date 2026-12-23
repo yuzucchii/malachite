@@ -10,13 +10,13 @@ use mlc_protocol::{
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, SymbolHit,
 };
 use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, MessageId, NewMemory};
-use mlc_protocol::{WorkflowSpec, WorkflowStatus};
+use mlc_protocol::{Steer, TaskForm, TaskReport, WorkflowSpec, WorkflowStatus};
 use mlc_protocol::{AskChild, ChildReport, RemoveBackgroundInput, RemoveBackgroundReport};
 use mlc_protocol::{AgentStats, ChildInfo, EffectiveTuning, FetchRequest, FetchedPage, SearchQuery, SearchResults, SpawnChild, StoredSummary, WebAvail};
 use mlc_protocol::subzero::UiBuild;
 use mlc_protocol::{Attachment, ConvertInput, MediaTools, PermissionId, PlanInput, SendMediaInput, SkillEntry, SkillInvocation};
 use mlc_protocol::decision::Form;
-use mlc_protocol::{CandidateRef, ConflictChoice, PendingMerge, VersionContents};
+use mlc_protocol::{CandidateRef, ConflictChoice, ConflictParts, PendingMerge, VersionContents};
 use mlc_llm::{MediaData, MediaInput};
 use mlc_protocol::usage::{HoldReason, UsageMeter};
 use mlc_protocol::ProviderId;
@@ -172,6 +172,9 @@ pub struct HoldRequest {
     /// The window's label ("5-hour", "weekly").
     pub window: Option<String>,
     pub reason: HoldReason,
+    /// What happened when it was no limit ("the provider broke off (connection reset)"): it says nothing about the
+    /// account, so nobody else has to wait.
+    pub note: Option<String>,
 }
 
 /// A file a model produced, to be stored and shown (`ChatEvent::Media`).
@@ -238,6 +241,12 @@ pub trait AgentEnv: Send + Sync + 'static {
 
     /// Newest-last history of a room of `ctx.category` (at most `limit` messages).
     async fn history(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<Vec<Message>>;
+
+    /// The same messages with the turns that began earlier and go on among them (the running ones too), to be shown in
+    /// the order people see them ([`mlc_protocol::timeline::project`]).
+    async fn room_page(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<mlc_protocol::RoomPage> {
+        Ok(mlc_protocol::RoomPage { messages: self.history(ctx, room, limit).await?, ..Default::default() })
+    }
 
     /// Remember the external backend session id (Claude Code) so it can resume.
     async fn save_backend_session(&self, _ctx: &AgentCtx, _session: &str) -> Result<()> { Ok(()) }
@@ -371,6 +380,36 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// agent, so bringing it back with one of them delivers it. Default: nothing.
     fn inputs_dropped(&self, _ctx: &AgentCtx, _messages: &[MessageId]) {}
 
+    /// A turn begins on a message of the system itself (a workflow's report, a merge that waits, "continue where you
+    /// stopped"): the agent's model gets `text`. Most system messages of a room are only shown to people; remembering
+    /// the ones an agent was given is what lets [`Self::notices_taken`] tell them apart when its conversation is built
+    /// again from the room. Called before the turn asks its model anything. Default: nothing.
+    fn notice_taken(&self, _ctx: &AgentCtx, _message: MessageId, _text: &str) {}
+
+    /// The system messages of the agent's room that were an input of its turns and read as the room shows them
+    /// ([`Self::notice_taken`]). Default: none.
+    async fn notices_taken(&self, _ctx: &AgentCtx) -> Vec<MessageId> { Vec::new() }
+
+    /// Keep what a chat agent was asked and what became of it (its own JSON, whole each time), for
+    /// [`Self::load_requests`] after a restart. Default: nothing.
+    async fn save_requests(&self, _ctx: &AgentCtx, _requests: String) {}
+    /// What [`Self::save_requests`] was last given. Default: nothing (the agent then reads its room).
+    async fn load_requests(&self, _ctx: &AgentCtx) -> Option<String> { None }
+    /// Keep the messages that wait behind the running turn of a chat agent (its own JSON, whole each time; `None`:
+    /// nothing waits). A stop writes them into its requests; after a crash this is all that tells of them.
+    /// Default: nothing.
+    async fn save_waiting(&self, _ctx: &AgentCtx, _waiting: Option<String>) {}
+    /// What [`Self::save_waiting`] was last given. Default: nothing.
+    async fn load_waiting(&self, _ctx: &AgentCtx) -> Option<String> { None }
+    /// Was this message deleted? (Its files are then not sent again.) Default: no.
+    async fn message_deleted(&self, _ctx: &AgentCtx, _message: MessageId) -> bool { false }
+    /// Was whoever sent the request `message` told that it is not done? (Then nothing goes on with it.) Default: no.
+    async fn request_withdrawn(&self, _ctx: &AgentCtx, _message: MessageId) -> bool { false }
+
+    /// Is the file `rel` (relative to the working copy) one no commit records, because the project ignores it? What an
+    /// agent writes there reaches nobody. Default: no.
+    async fn is_unrecorded(&self, _ctx: &AgentCtx, _rel: &str) -> bool { false }
+
     /// Subscription CLIs available for [`Self::delegate`] (e.g. `["claude"]`),
     /// auto-detected by the implementation. Default: none.
     fn delegates(&self) -> Vec<String> { Vec::new() }
@@ -432,10 +471,10 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// for records that point at messages. Default: none.
     async fn memory_messages(&self, _ctx: &AgentCtx, _ids: Vec<MessageId>) -> Result<Vec<Message>> { Ok(Vec::new()) }
     // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
-    // Scoped to merges involving `ctx.branch` (merged into it or from it).
+    // Scoped to merges into `ctx.branch`: whoever brings another branch in settles the two there.
     // Every decision records the agent as its author. Defaults: none / not supported.
 
-    /// Pending merges involving the agent's branch.
+    /// Pending merges into the agent's branch.
     async fn pending_merges(&self, _ctx: &AgentCtx) -> Result<Vec<PendingMerge>> { Ok(Vec::new()) }
     /// The contents of one version of a conflicted file ("show code").
     async fn show_version(&self, _ctx: &AgentCtx, _merge: &str, _path: &str, _candidate: CandidateRef) -> Result<VersionContents> {
@@ -445,14 +484,24 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn resolve_conflict(&self, _ctx: &AgentCtx, _merge: &str, _path: &str, _pick: ConflictChoice, _why: &str) -> Result<PendingMerge> {
         Err(anyhow::anyhow!("merge decisions are not supported here"))
     }
-    /// Leave a conflicted file to a person with a question (shown on the merge card and in the room).
-    async fn ask_about_conflict(&self, _ctx: &AgentCtx, _merge: &str, _path: &str, _question: &str) -> Result<PendingMerge> {
+    /// A conflicted file, conflict by conflict.
+    async fn conflict_parts(&self, _ctx: &AgentCtx, _merge: &str, _path: &str) -> Result<ConflictParts> {
         Err(anyhow::anyhow!("merge decisions are not supported here"))
     }
     /// Land a merge into the agent's own branch once every file is decided.
     async fn finish_merge(&self, _ctx: &AgentCtx, _merge: &str) -> Result<FinishedMerge> {
         Err(anyhow::anyhow!("merge decisions are not supported here"))
     }
+
+    // ── bringing branches in and landing ──
+
+    /// Merge a branch of the project (`main`, a branch name, `@agent`) into the agent's own branch and its working copy.
+    /// Uncommitted edits are committed first.
+    async fn bring_branch(&self, _ctx: &AgentCtx, _branch: &str) -> Result<BroughtIn> { Err(anyhow::anyhow!("merging is not supported here")) }
+    /// What it takes to put the agent's own branch on `into`. Brings `into` in first; moves nothing on it.
+    async fn plan_landing(&self, _ctx: &AgentCtx, _into: &str) -> Result<LandingPlan> { Err(anyhow::anyhow!("merging is not supported here")) }
+    /// Put the agent's own branch on `into` (allowed by now, see [`Landing::decision`]).
+    async fn land(&self, _ctx: &AgentCtx, _into: &str) -> Result<Landed> { Err(anyhow::anyhow!("merging is not supported here")) }
 
     // ── the Chordinator (docs/specs/agentic-ui.md, Part 2) ──
     // Only the built-in coordinator ([`crate::prompt::is_coordinator`]) is offered
@@ -466,6 +515,10 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn coordinate(&self, _ctx: &AgentCtx, _action: CoordinatorAction) -> Result<String> {
         Err(anyhow::anyhow!("coordination is not available here"))
     }
+
+    /// `stop_process{pid}`: end a program this agent started and that still runs; without `pid`, list them. Answers the
+    /// text the tool returns.
+    async fn stop_process(&self, _ctx: &AgentCtx, _pid: Option<u32>) -> Result<String> { Err(anyhow::anyhow!("stop_process is not available here")) }
 
     // ── goals (docs/specs/autonomy.md §3) ──
 
@@ -503,8 +556,13 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// Let go of a child (`child` is `@name`). Only the parent may.
     async fn fire_child(&self, _ctx: &AgentCtx, _child: &str, _reason: &str) -> Result<ChildInfo> { Err(anyhow::anyhow!("firing agents is not available here")) }
 
+    /// Offer the workflow tools to `ctx.agent`? The daemon says yes while the agent is on Pragma, and while a workflow
+    /// it started still runs (so that it can look at it and stop it). Answered without waiting. Default: no.
+    fn workflows_offered(&self, _ctx: &AgentCtx) -> bool { false }
+
     /// Start a workflow in `ctx.agent`'s project (`run_workflow`): phases of focused tasks, one agent each. The daemon
-    /// validates the spec ([`WorkflowSpec::validate`]) and enforces the limits.
+    /// validates the spec ([`WorkflowSpec::validate`]) and enforces the limits. Lists (`each`) are expanded already
+    /// ([`WorkflowSpec::expand`]).
     async fn start_workflow(&self, _ctx: &AgentCtx, _spec: WorkflowSpec) -> Result<WorkflowStatus> { Err(anyhow::anyhow!("workflows are not available here")) }
 
     /// The workflows `ctx.agent` started.
@@ -512,6 +570,21 @@ pub trait AgentEnv: Send + Sync + 'static {
 
     /// Cancel a workflow `ctx.agent` started.
     async fn cancel_workflow(&self, _ctx: &AgentCtx, _id: &str) -> Result<()> { Err(anyhow::anyhow!("workflows are not available here")) }
+
+    /// Change a running workflow `ctx.agent` started (`steer_workflow`; `id` `None`: the one that runs): what becomes of
+    /// failed tasks, the phases from here on, words for later agents ([`Steer::apply`]). Answers the new status.
+    async fn steer_workflow(&self, _ctx: &AgentCtx, _id: Option<&str>, _steer: Steer) -> Result<WorkflowStatus> {
+        Err(anyhow::anyhow!("a running workflow cannot be changed here: wait for its report, or stop it with cancel_workflow"))
+    }
+
+    /// What `finish_task` asks of `ctx.agent` besides its summary: `Some` for the agents of a workflow. Answered without
+    /// waiting, and the same for the agent's whole life (a Claude Code session reads its tools once). Default: none.
+    fn task_form(&self, _ctx: &AgentCtx) -> Option<TaskForm> { None }
+
+    /// `finish_task` of a workflow's agent, before anything is committed: check the report ([`TaskForm::check`] with what
+    /// the agent was given) and keep it until its turn ends; a second one in the same turn replaces it. The error is for
+    /// the agent, which can still look and call again.
+    async fn task_report(&self, _ctx: &AgentCtx, _report: &TaskReport) -> Result<()> { Ok(()) }
 
     /// Which web tools are configured (a search key and/or a page reader).
     fn web_tools(&self) -> WebAvail { WebAvail::default() }
@@ -576,6 +649,9 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// Before a permission card is shown: is this signature denied or already pending? (Anti-loop, section 7.)
     async fn peek_permission(&self, _ctx: &AgentCtx, _signature: &str) -> PermissionPeek { PermissionPeek::Fresh }
 
+    /// `send_files`: copy files and folders into the inbox of another agent of the project and tell it. Answers the line
+    /// for the sender's chat in `ToolReply::parts`.
+    async fn send_files(&self, _ctx: &AgentCtx, _req: mlc_protocol::SendFilesInput) -> Result<ToolReply> { Ok(ToolReply::error("sending files is not available here")) }
     /// `send_media`: validate (inside the working copy, not a secret, size cap), sniff and store the file; answers
     /// the attachment in `ToolReply::attachments`. Does not post a message.
     async fn send_media(&self, _ctx: &AgentCtx, _req: SendMediaInput) -> Result<ToolReply> { Ok(ToolReply::error("media is not available here")) }
@@ -675,6 +751,66 @@ pub struct FinishedMerge {
     pub waiting: Option<String>,
     /// Files of `waiting` that need a decision.
     pub conflicts: Vec<String>,
+    /// The owner left this merge to the agent: the branch it lands on once it is finished and checked.
+    pub land_on: Option<String>,
+}
+
+/// Result of [`AgentEnv::bring_branch`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BroughtIn {
+    /// The branch that was merged in.
+    pub from: String,
+    /// The agent's uncommitted edits, committed first.
+    pub saved: Option<ChangesetInfo>,
+    /// The agent's branch had all of it already.
+    pub up_to_date: bool,
+    /// Files that are new or different in the working copy now, and files that are gone.
+    pub files: Vec<String>,
+    pub removed: Vec<String>,
+    /// Files both sides had changed, combined line by line.
+    pub combined: Vec<String>,
+    /// The newest changes that came with it.
+    pub changes: Vec<ChangesetInfo>,
+    /// Nothing moved yet: files need a decision.
+    pub waiting: Option<PendingMerge>,
+    /// What the agent of that branch has not put on it yet.
+    pub note: Option<String>,
+}
+
+/// Result of [`AgentEnv::plan_landing`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum LandingPlan {
+    /// The target has all of it already.
+    Nothing,
+    /// The target had moved, and what came from it needs the agent first: a decision, or a check of files that were
+    /// combined line by line.
+    First(Box<BroughtIn>),
+    Ready(Landing),
+}
+
+/// The agent's branch, ready to land.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Landing {
+    pub branch: String,
+    pub into: String,
+    /// Files the target gets, and files that go from it.
+    pub files: Vec<String>,
+    pub removed: Vec<String>,
+    pub decision: PolicyDecision,
+}
+
+/// Result of [`AgentEnv::land`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Landed {
+    Done {
+        change: ChangesetInfo,
+        /// The command that takes it back.
+        undo: String,
+        /// The owner's command that puts the target into the git repository of their own folder.
+        export: String,
+    },
+    /// The target moved meanwhile: like [`LandingPlan::First`].
+    First(Box<BroughtIn>),
 }
 
 /// Helper used by tools: a permission subject + policy answer → request.

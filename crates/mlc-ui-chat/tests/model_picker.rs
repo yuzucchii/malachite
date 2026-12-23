@@ -24,6 +24,8 @@ struct Recorder {
     seen: Mutex<Vec<Request>>,
     models: Vec<ModelInfo>,
     providers: Vec<ProviderState>,
+    /// An mlcd from before Pragma: its build does not list `pragma.v1`.
+    old: bool,
 }
 
 impl DataSource for Recorder {
@@ -45,7 +47,13 @@ impl DataSource for Recorder {
     fn connection_state(&self) -> ConnectionState { self.mock.connection_state() }
     fn name(&self) -> &'static str { "recorder" }
     // The mock's daemon: it says what Malachite provides (`capabilities.v1`), so the chips are not estimates.
-    fn daemon_build(&self) -> Option<BuildInfo> { self.mock.daemon_build() }
+    fn daemon_build(&self) -> Option<BuildInfo> {
+        let mut build = self.mock.daemon_build()?;
+        if self.old {
+            build.caps.retain(|c| c != mlc_protocol::build::caps::PRAGMA_V1);
+        }
+        Some(build)
+    }
 }
 
 impl Recorder {
@@ -116,9 +124,13 @@ fn set_test_home() {
 }
 
 fn setup(cx: &mut TestAppContext, models: Vec<ModelInfo>, providers: Vec<ProviderState>) -> (Entity<AppStore>, Arc<Recorder>) {
+    setup_with(cx, models, providers, false)
+}
+
+fn setup_with(cx: &mut TestAppContext, models: Vec<ModelInfo>, providers: Vec<ProviderState>, old: bool) -> (Entity<AppStore>, Arc<Recorder>) {
     set_test_home();
     let mock = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
-    let rec = Arc::new(Recorder { mock, seen: Mutex::new(Vec::new()), models, providers });
+    let rec = Arc::new(Recorder { mock, seen: Mutex::new(Vec::new()), models, providers, old });
     let store = cx.update(|cx| {
         mlc_ui_theme::init(cx);
         mlc_ui_kit::init(cx);
@@ -186,82 +198,124 @@ fn picker(cx: &mut VisualTestContext) {
     click(cx, "model-picker");
 }
 
-/// Which parts of the reasoning section are drawn for a model with `caps`.
-fn sections(cx: &mut TestAppContext, caps: ModelCaps) -> (usize, bool, bool) {
-    let (store, _rec) = setup(cx, vec![atlas_model(caps)], Vec::new());
+/// The effort rows, top to bottom, in the words a screen reader gets ("Medium · Selected").
+fn effort_rows(cx: &mut VisualTestContext) -> Vec<String> {
+    mlc_ui_kit::test_scene::a11y_on(cx);
+    let rows = drawn(cx, "effort", 12);
+    assert_eq!(rows, (0..rows.len()).collect::<Vec<_>>(), "no row is left out");
+    let nodes: Vec<(String, Bounds<Pixels>)> = cx.update(|window, _| {
+        let scale = f64::from(window.scale_factor());
+        let tree = window.last_a11y_tree_update().expect("accessibility is on");
+        let at = |v: f64| px((v / scale) as f32);
+        tree.nodes.iter().filter_map(|(_, n)| Some((n.label()?.to_owned(), n.bounds()?))).map(|(l, b)| (l, Bounds::from_corners(point(at(b.x0), at(b.y0)), point(at(b.x1), at(b.y1))))).collect()
+    });
+    rows.into_iter()
+        .map(|i| {
+            let row = cx.debug_bounds(Box::leak(format!("effort-{i}").into_boxed_str())).unwrap();
+            let same = |b: &Bounds<Pixels>| (b.center().y - row.center().y).abs() < px(1.) && (b.size.width - row.size.width).abs() < px(1.);
+            nodes.iter().find(|(_, b)| same(b)).map(|(label, _)| label.clone()).unwrap_or_else(|| panic!("`effort-{i}` has no name"))
+        })
+        .collect()
+}
+
+/// The effort rows, and whether the Thinking and the Fast switch are drawn, for a model with `caps`; `old`: the daemon does
+/// not know Pragma.
+fn sections(cx: &mut TestAppContext, caps: ModelCaps, old: bool) -> (Vec<String>, bool, bool) {
+    let (store, _rec) = setup_with(cx, vec![atlas_model(caps)], Vec::new(), old);
     let (_chat, vcx) = open(cx, &store);
     picker(vcx);
-    (drawn(vcx, "effort", 12).len(), shown(vcx, "thinking"), shown(vcx, "fast"))
+    (effort_rows(vcx), shown(vcx, "thinking"), shown(vcx, "fast"))
 }
+
+fn rows(names: &[&str]) -> (Vec<String>, bool, bool) { (names.iter().map(|n| n.to_string()).collect(), false, false) }
 
 #[gpui::test]
 fn five_levels_that_can_be_switched_off_show_off_and_every_level(cx: &mut TestAppContext) {
     let caps = reasoning(false, None, &["low", "medium", "high", "xhigh", "max"], Some("high"));
-    assert_eq!(sections(cx, caps), (6, false, false));
+    assert_eq!(sections(cx, caps.clone(), false), rows(&["Off", "Low", "Medium · Selected", "High", "Extra high", "Max", "Pragma"]));
+    assert_eq!(sections(cx, caps, true), rows(&["Off", "Low", "Medium · Selected", "High", "Extra high", "Max"]), "an mlcd that does not know Pragma");
 }
 
 #[gpui::test]
 fn three_levels_without_off_show_only_the_levels(cx: &mut TestAppContext) {
     let caps = reasoning(true, None, &["low", "high", "max"], Some("high"));
-    assert_eq!(sections(cx, caps), (3, false, false), "a model that cannot be switched off has no Off row");
+    // Medium is stored: as far from Low as from High, and the cheaper one is in force.
+    assert_eq!(sections(cx, caps.clone(), false), rows(&["Low · Selected", "High", "Max", "Pragma"]), "a model that cannot be switched off has no Off row");
+    assert_eq!(sections(cx, caps, true), rows(&["Low · Selected", "High", "Max"]));
 }
 
+/// With Pragma a switch is not enough: Off and On are rows, so that there is a way back from it. Without, one switch.
 #[gpui::test]
-fn a_switch_only_model_gets_a_thinking_switch_instead_of_rows(cx: &mut TestAppContext) {
+fn a_switch_only_model_has_off_and_on_before_pragma_and_else_a_thinking_switch(cx: &mut TestAppContext) {
     let caps = reasoning(false, Some(true), &[], None);
-    assert_eq!(sections(cx, caps), (0, true, false));
+    assert_eq!(sections(cx, caps.clone(), false), rows(&["Off", "On · Selected", "Pragma"]));
+    assert_eq!(sections(cx, caps, true), (Vec::new(), true, false));
 }
 
+/// Nothing to choose about its thinking: one row for what it does anyway ("On" when it always thinks), and Pragma.
 #[gpui::test]
-fn a_mandatory_switch_only_model_and_a_model_without_reasoning_show_no_controls(cx: &mut TestAppContext) {
-    assert_eq!(sections(cx, reasoning(true, None, &[], None)), (0, false, false), "always thinking: nothing to choose");
+fn a_model_without_a_choice_has_one_row_before_pragma_and_else_none(cx: &mut TestAppContext) {
+    for (caps, what, only) in [(reasoning(true, None, &[], None), "always thinking", "On · Selected"), (ModelCaps::default(), "cannot reason", "Standard · Selected")] {
+        assert_eq!(sections(cx, caps.clone(), false), rows(&[only, "Pragma"]), "{what}");
+        assert_eq!(sections(cx, caps, true), rows(&[]), "{what}");
+    }
 }
 
-#[gpui::test]
-fn a_model_that_cannot_reason_shows_no_effort_section(cx: &mut TestAppContext) {
-    assert_eq!(sections(cx, ModelCaps::default()), (0, false, false));
-}
-
+/// A level sends the effort and nothing else (`AppStore::set_effort`), to an mlcd with Pragma and to one without: the
+/// daemon checks it against the model the agent has.
 #[gpui::test]
 fn choosing_a_level_sends_the_canonical_value_and_the_model_default_clears_it(cx: &mut TestAppContext) {
-    let caps = reasoning(false, None, &["low", "medium", "high", "xhigh", "max"], Some("high"));
-    let (store, rec) = setup(cx, vec![atlas_model(caps)], Vec::new());
-    let atlas = atlas(&store, cx);
-    let (_chat, vcx) = open(cx, &store);
-    picker(vcx);
-    let effort = |rec: &Recorder| {
-        let [(id, patch)] = &rec.updates()[..] else { panic!("one UpdateAgent") };
-        assert_eq!(*id, atlas.id);
-        assert_eq!((patch.provider.clone(), patch.model.as_deref()), (Some(ProviderId::OpenAi), Some("gpt-5-codex")));
-        patch.reasoning_effort.clone()
-    };
-    // Off, Low, Medium (in force), High (default), Extra high, Max.
-    click(vcx, "effort-4");
-    assert_eq!(effort(&rec), Some(Some("xhigh".into())));
-    assert_eq!(store.read_with(vcx, |s, _| s.agents[&atlas.id].spec.reasoning_effort.clone()).as_deref(), Some("xhigh"));
-    click(vcx, "effort-0");
-    assert_eq!(effort(&rec), Some(Some("none".into())), "Off is the value `none`");
-    click(vcx, "effort-3");
-    assert_eq!(effort(&rec), Some(None), "the model's own default is stored as no choice");
-    // What is in force is not a button.
-    click(vcx, "effort-3");
-    assert!(rec.updates().is_empty());
+    for old in [false, true] {
+        let caps = reasoning(false, None, &["low", "medium", "high", "xhigh", "max"], Some("high"));
+        let (store, rec) = setup_with(cx, vec![atlas_model(caps)], Vec::new(), old);
+        let atlas = atlas(&store, cx);
+        let (_chat, vcx) = open(cx, &store);
+        picker(vcx);
+        let only = |effort: Option<&str>| vec![(atlas.id, AgentPatch { reasoning_effort: Some(effort.map(str::to_owned)), ..Default::default() })];
+        // Off, Low, Medium (in force), High (default), Extra high, Max.
+        click(vcx, "effort-4");
+        assert_eq!(rec.updates(), only(Some("xhigh")));
+        assert_eq!(store.read_with(vcx, |s, _| s.agents[&atlas.id].spec.reasoning_effort.clone()).as_deref(), Some("xhigh"));
+        click(vcx, "effort-0");
+        assert_eq!(rec.updates(), only(Some("none")), "Off is the value `none`");
+        click(vcx, "effort-3");
+        assert_eq!(rec.updates(), only(None), "the model's own default is stored as no choice");
+        // What is in force is not a button.
+        click(vcx, "effort-3");
+        assert!(rec.updates().is_empty());
+    }
 }
 
+/// The last row asks first, like the slider: the picker closes and nothing is sent until "Turn on Pragma".
 #[gpui::test]
-fn the_thinking_switch_flips_between_none_and_the_default(cx: &mut TestAppContext) {
-    // Thinks by default, can be switched off: Off is stored as `none`, On as nothing.
-    let (store, rec) = setup(cx, vec![atlas_model(reasoning(false, Some(true), &[], None))], Vec::new());
+fn the_pragma_row_asks_before_it_sends(cx: &mut TestAppContext) {
+    let (store, rec) = setup(cx, vec![atlas_model(reasoning(false, None, &["low", "medium", "high"], Some("medium")))], Vec::new());
     let atlas = atlas(&store, cx);
-    let (_chat, vcx) = open(cx, &store);
+    let (chat, vcx) = open(cx, &store);
     picker(vcx);
-    click(vcx, "thinking");
-    let [(_, patch)] = &rec.updates()[..] else { panic!("one UpdateAgent") };
-    assert_eq!(patch.reasoning_effort, Some(Some("none".into())));
-    assert_eq!(store.read_with(vcx, |s, _| s.agents[&atlas.id].spec.reasoning_effort.clone()).as_deref(), Some("none"));
-    click(vcx, "thinking");
-    let [(_, patch)] = &rec.updates()[..] else { panic!("one UpdateAgent") };
-    assert_eq!(patch.reasoning_effort, Some(None));
+    click(vcx, "effort-4");
+    assert!(rec.updates().is_empty() && shown(vcx, "effort-panel") && !chat.read_with(vcx, |c, _| c.is_model_picker_open()));
+    mlc_ui_kit::test_scene::a11y_on(vcx);
+    let (left, top, right, bottom) = mlc_ui_kit::test_scene::a11y_rect(vcx, None, mlc_ui_state::PragmaTerms::ACCEPT).expect("the button");
+    vcx.simulate_click(point(px((left + right) / 2.), px((top + bottom) / 2.)), Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(rec.updates(), [(atlas.id, AgentPatch { reasoning_effort: Some(Some("pragma".into())), ..Default::default() })]);
+}
+
+/// Thinks by default, can be switched off: Off is stored as `none`, On as nothing. As rows and as the switch.
+#[gpui::test]
+fn thinking_goes_between_none_and_the_default(cx: &mut TestAppContext) {
+    for (old, off, on) in [(false, "effort-0", "effort-1"), (true, "thinking", "thinking")] {
+        let (store, rec) = setup_with(cx, vec![atlas_model(reasoning(false, Some(true), &[], None))], Vec::new(), old);
+        let atlas = atlas(&store, cx);
+        let (_chat, vcx) = open(cx, &store);
+        picker(vcx);
+        for (part, stored) in [(off, Some("none")), (on, None)] {
+            click(vcx, part);
+            assert_eq!(rec.updates(), [(atlas.id, AgentPatch { reasoning_effort: Some(stored.map(str::to_owned)), ..Default::default() })], "{part}");
+            assert_eq!(store.read_with(vcx, |s, _| s.agents[&atlas.id].spec.reasoning_effort.clone()).as_deref(), stored);
+        }
+    }
 }
 
 #[gpui::test]
@@ -327,6 +381,30 @@ fn search_finds_models_by_vendor_and_id_and_choosing_carries_the_effort(cx: &mut
     }
     vcx.simulate_input("openrouter sonnet");
     assert_eq!((drawn(vcx, "choose-model", 8), drawn(vcx, "model-group", 8)), (vec![1], vec![0]));
+}
+
+/// Pragma belongs to the agent, not to the model: a new model never changes it here. mlcd turns it off where it cannot work,
+/// and tells the room why.
+#[gpui::test]
+fn choosing_a_model_leaves_pragma_to_mlcd(cx: &mut TestAppContext) {
+    let mut text_only = gateway("z-ai/glm-text", "GLM Text", &["low", "high"]);
+    text_only.caps.tools = Some(false);
+    let (store, rec) = setup(cx, vec![atlas_model(reasoning(false, None, &["low", "high"], None)), text_only, gateway("z-ai/glm-5.2", "GLM 5.2", &["low", "high"])], Vec::new());
+    let atlas = atlas(&store, cx);
+    let on = AgentPatch { reasoning_effort: Some(Some("pragma".into())), ..Default::default() };
+    rec.mock.handle(Request::UpdateAgent { id: atlas.id, patch: on }).unwrap();
+    let (_chat, vcx) = open(cx, &store);
+    for (query, model) in [("glm text", "z-ai/glm-text"), ("glm 5.2", "z-ai/glm-5.2")] {
+        picker(vcx);
+        vcx.simulate_input(query);
+        let rows = drawn(vcx, "choose-model", 8);
+        click(vcx, leak(format!("choose-model-{}", rows[0])));
+        assert_eq!(
+            rec.updates(),
+            [(atlas.id, AgentPatch { provider: Some(ProviderId::OpenRouter), model: Some(model.into()), ..Default::default() })],
+            "{model}"
+        );
+    }
 }
 
 /// A section is a stop of the keyboard cursor while closed: Down reaches its header, Enter opens it, Down and

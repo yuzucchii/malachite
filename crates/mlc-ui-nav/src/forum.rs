@@ -11,14 +11,16 @@ use crate::overlay::{focused_forum, open_dialog, overlay_entity};
 use crate::palette::list_nav::{Page, context_key, filter_key, glyph, open_room, options_menu, scroll_anchor, search};
 use crate::sidebar::tick;
 use crate::status::{AgentActivity, agent_label_short};
+use crate::swarms::{Swarms, hidden_unread, stays_visible};
 use crate::time::{format_relative, format_relative_long};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Task, Window, div, px,
 };
+use mlc_protocol::workflow::WorkflowId;
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Avatar, Badge, Button, ButtonSize, Chip, IconButton, InputEvent, Label, Menu, StatusDot, TextInput, fuzzy_match, icons,
+    Avatar, Badge, Button, ButtonSize, Chip, IconButton, InputEvent, Label, Menu, ScrollExt, StatusDot, TextInput, fuzzy_match, icons,
 };
 use mlc_ui_state::{AppStore, StoreState};
 use mlc_ui_theme::ActiveTheme;
@@ -36,6 +38,8 @@ pub struct ForumWidget {
     options: Option<gpui::Point<gpui::Pixels>>,
     view: PostFilter,
     sort: PostSort,
+    /// Workflows whose posts are listed (one card per workflow otherwise).
+    open_swarms: HashSet<WorkflowId>,
     page: Page,
     last_forum: Option<ChannelId>,
     /// A forum was shown: switching forums resets the search and the view
@@ -200,6 +204,52 @@ fn posts<'a>(state: &'a StoreState, forum: ChannelId, query: &str, filter: PostF
     rows
 }
 
+/// One card of the list.
+enum Card<'a> {
+    /// The posts of a workflow's agents; `unread` in those that are not listed.
+    Swarm { id: WorkflowId, label: String, open: bool, unread: u32 },
+    /// `inside`: listed under its workflow.
+    Post { post: Post<'a>, inside: bool },
+}
+
+/// One group per workflow, where the first of its posts is; its posts follow when it is open, else those that stay
+/// visible. A search lists what it finds (`open`: `None`).
+fn grouped<'a>(state: &StoreState, forum: ChannelId, posts: Vec<Post<'a>>, open: Option<&HashSet<WorkflowId>>) -> Vec<Card<'a>> {
+    let plain = |post| Card::Post { post, inside: false };
+    let Some(open) = open else { return posts.into_iter().map(plain).collect() };
+    let swarms = Swarms::of(state);
+    let mut groups: HashMap<&str, Vec<Post<'a>>> = HashMap::new();
+    // A group's place is kept by its id, a post by itself.
+    let mut order: Vec<Result<Post<'a>, &str>> = Vec::with_capacity(posts.len());
+    for post in posts {
+        match swarms.in_room(Room::thread(forum, post.thread.id)) {
+            Some(s) => {
+                let group = groups.entry(&s.id).or_default();
+                if group.is_empty() {
+                    order.push(Err(&s.id));
+                }
+                group.push(post);
+            }
+            None => order.push(Ok(post)),
+        }
+    }
+    let mut cards = Vec::with_capacity(order.len());
+    for entry in order {
+        match entry {
+            Ok(post) => cards.push(plain(post)),
+            Err(id) => {
+                let is_open = open.contains(id);
+                let group = groups.remove(id).unwrap_or_default();
+                let unread = if is_open { 0 } else { hidden_unread(state, group.iter().map(|p| Room::thread(forum, p.thread.id))) };
+                cards.push(Card::Swarm { id: id.to_string(), label: swarms.by_id[id].label(), open: is_open, unread });
+                let listed = group.into_iter().filter(|p| is_open || stays_visible(state, Room::thread(forum, p.thread.id)));
+                cards.extend(listed.map(|post| Card::Post { post, inside: true }));
+            }
+        }
+    }
+    cards
+}
+
 impl ForumWidget {
     pub fn new(state: Value, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AppStore::global(cx);
@@ -219,7 +269,7 @@ impl ForumWidget {
         let subs = vec![
             // Cards read navigation metadata only (threads, agents,
             // permissions, unread, previews): message deltas don't re-render.
-            crate::observe_meta(&store, cx),
+            crate::observe_swarms_with(&store, cx, |_, cx| cx.notify()),
             cx.observe(&overlay, |_, _, cx| cx.notify()),
             cx.subscribe(&filter, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Changed => {
@@ -228,11 +278,7 @@ impl ForumWidget {
                 }
                 InputEvent::Submit(_) => {
                     if let Some(forum) = this.forum(cx) {
-                        let rows = this.filtered(forum, cx);
-                        if let Some(row) = rows.get(this.page.selected) {
-                            let room = Room::thread(forum, row.thread.id);
-                            open_room(&this.store, room, cx);
-                        }
+                        this.activate(forum, cx);
                     }
                 }
             }),
@@ -245,6 +291,11 @@ impl ForumWidget {
             options: None,
             view,
             sort,
+            open_swarms: state
+                .get("open_workflows")
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().filter_map(|id| Some(id.as_str()?.to_string())).collect())
+                .unwrap_or_default(),
             page: Page::default(),
             last_forum: None,
             shown: false,
@@ -271,6 +322,73 @@ impl ForumWidget {
 
     fn filtered<'a>(&'a self, forum: ChannelId, cx: &'a App) -> Vec<Post<'a>> {
         posts(self.store.read(cx), forum, self.filter.read(cx).text(), self.view, self.sort)
+    }
+
+    /// What is listed, workflows folded into groups.
+    fn cards<'a>(&'a self, forum: ChannelId, cx: &'a App) -> Vec<Card<'a>> {
+        let searching = !self.filter.read(cx).text().trim().is_empty();
+        grouped(self.store.read(cx), forum, self.filtered(forum, cx), (!searching).then_some(&self.open_swarms))
+    }
+
+    /// The post under the cursor (`None` on the card of a workflow).
+    fn selected_post(&self, forum: ChannelId, cx: &App) -> Option<ThreadId> {
+        match self.cards(forum, cx).get(self.page.selected)? {
+            Card::Post { post, .. } => Some(post.thread.id),
+            Card::Swarm { .. } => None,
+        }
+    }
+
+    /// Open the post under the cursor, or list the posts of the workflow there.
+    fn activate(&mut self, forum: ChannelId, cx: &mut Context<Self>) {
+        let swarm = match self.cards(forum, cx).get(self.page.selected) {
+            Some(Card::Swarm { id, .. }) => id.clone(),
+            Some(Card::Post { post, .. }) => {
+                let room = Room::thread(forum, post.thread.id);
+                return open_room(&self.store, room, cx);
+            }
+            None => return,
+        };
+        self.toggle_swarm(swarm, cx);
+    }
+
+    fn toggle_swarm(&mut self, id: WorkflowId, cx: &mut Context<Self>) {
+        if !self.open_swarms.remove(&id) {
+            self.open_swarms.insert(id);
+        }
+        cx.notify();
+    }
+
+    /// "csv-reports: 23 agents"; a click lists their posts.
+    fn render_swarm(&self, id: &str, label: &str, open: bool, unread: u32, cursor: bool, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let c = &theme.colors;
+        let (hover, accent) = (c.hover, c.accent);
+        let (key, id) = (format!("forum-swarm-{id}"), id.to_string());
+        div()
+            .id(SharedString::from(key.clone()))
+            .debug_selector(move || key)
+            .role(gpui::Role::Button)
+            .aria_label(crate::swarms::spoken(label, open, unread))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |st| st.border_color(accent))
+            .flex_none()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(theme.metrics.radius)
+            .border_1()
+            .border_color(if cursor { accent } else { gpui::transparent_black() })
+            .cursor_pointer()
+            .hover(move |st| st.bg(hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_swarm(id.clone(), cx)))
+            .child(glyph(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }, 14.).text_color(c.text_muted))
+            .child(glyph(icons::PROCESS_TREE, 16.).text_color(c.text_muted))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label.to_string()))
+            .when(unread > 0, |d| d.child(Badge::count(unread as usize)))
+            .into_any_element()
     }
 
     /// All matches across pages, for consumers that need owned threads.
@@ -523,7 +641,7 @@ impl Render for ForumWidget {
                         this.options = None;
                     } else if context_key(ev) && active {
                         let Some(forum) = this.forum(cx) else { return };
-                        let Some(post) = this.filtered(forum, cx).get(this.page.selected).map(|row| row.thread.id) else {
+                        let Some(post) = this.selected_post(forum, cx) else {
                             return;
                         };
                         let position = scroll_anchor(&this.page.scroll, this.page.selected - this.page.range().start);
@@ -544,10 +662,7 @@ impl Render for ForumWidget {
                         }
                         if ev.keystroke.key == "enter" && ev.keystroke.modifiers == Default::default() {
                             let Some(forum) = this.forum(cx) else { return };
-                            let Some(post) = this.filtered(forum, cx).get(this.page.selected).map(|row| row.thread.id) else {
-                                return;
-                            };
-                            open_room(&this.store, Room::thread(forum, post), cx);
+                            this.activate(forum, cx);
                         } else if !this.page.navigate_list(ev) {
                             return;
                         }
@@ -593,14 +708,9 @@ impl Render for ForumWidget {
         };
 
         let now = now_ms();
-        let threads = posts(
-            self.store.read(cx),
-            forum.id,
-            self.filter.read(cx).text(),
-            self.view,
-            self.sort,
-        );
-        self.page.sync(threads.len());
+        let len = self.cards(forum.id, cx).len();
+        self.page.sync(len);
+        let threads = self.cards(forum.id, cx);
         let total = self.store.read(cx).threads_of(forum.id).len();
         let cat_name = self
             .store
@@ -616,7 +726,16 @@ impl Render for ForumWidget {
         let cards = self
             .page
             .range()
-            .map(|ix| self.render_card(&threads[ix], ix - start, now, keyboard && ix == self.page.selected, cx));
+            .map(|ix| {
+                let cursor = keyboard && ix == self.page.selected;
+                match &threads[ix] {
+                    Card::Swarm { id, label, open, unread } => self.render_swarm(id, label, *open, *unread, cursor, cx),
+                    Card::Post { post, inside } => {
+                        let card = self.render_card(post, ix - start, now, cursor, cx);
+                        if *inside { div().flex_none().w_full().pl(px(20.)).child(card).into_any_element() } else { card }
+                    }
+                }
+            });
         let caption = if let Some((name, _)) = FILTERS
             .iter()
             .find(|(_, view)| *view == self.view && *view != PostFilter::All)
@@ -678,14 +797,13 @@ impl Render for ForumWidget {
             )
             .child(
                 div()
-                    .id("forum-cards")
-                    .track_scroll(&self.page.scroll)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
+                    .scroll_y("forum-cards")
+                    .track_scroll(&self.page.scroll)
                     .when(threads.is_empty(), |d| {
                         d.child(
                             div()
@@ -759,6 +877,11 @@ impl Widget for ForumWidget {
         }
         if self.sort != PostSort::Active {
             state.insert("sort".into(), json!(self.sort.key()));
+        }
+        if !self.open_swarms.is_empty() {
+            let mut open: Vec<_> = self.open_swarms.iter().collect();
+            open.sort();
+            state.insert("open_workflows".into(), json!(open));
         }
         if state.is_empty() { Value::Null } else { Value::Object(state) }
     }
@@ -864,5 +987,33 @@ mod tests {
         // Unknown ids resolve to nothing when no forum exists at all.
         let empty = StoreState::new();
         assert_eq!(resolve_forum(&empty, Some(f.forum), Some(f.forum)), None);
+    }
+
+    #[test]
+    fn the_posts_of_a_workflow_are_one_group() {
+        let mut f = fixture();
+        crate::swarms::tests::swarm(&mut f, "wf_a", "csv", WorkflowState::Done, 6);
+        let titles = |state: &StoreState, open: Option<&HashSet<WorkflowId>>| {
+            grouped(state, f.forum, posts(state, f.forum, "", PostFilter::All, PostSort::Newest), open)
+                .iter()
+                .map(|c| match c {
+                    Card::Swarm { label, open, .. } => format!("{label}{}", if *open { " v" } else { "" }),
+                    Card::Post { post, inside } => format!("{}{}", if *inside { "  " } else { "" }, post.thread.title),
+                })
+                .collect::<Vec<_>>()
+        };
+        let closed = HashSet::new();
+        assert_eq!(titles(&f.state, Some(&closed)), ["task 7", "task 6", "csv: 6 agents, 6 at work"]);
+        let open: HashSet<_> = ["wf_a".to_string()].into();
+        assert_eq!(titles(&f.state, Some(&open))[2..5], ["csv: 6 agents, 6 at work v", "  task 5", "  task 4"].map(String::from));
+        assert_eq!(titles(&f.state, None).len(), 8, "a search lists what it finds");
+        f.state.unread.extend([(Room::thread(f.forum, f.threads[1]), 3), (Room::thread(f.forum, f.threads[7]), 5)]);
+        let count = |open: &HashSet<WorkflowId>| {
+            let cards = grouped(&f.state, f.forum, posts(&f.state, f.forum, "", PostFilter::All, PostSort::Newest), Some(open));
+            cards.iter().find_map(|c| if let Card::Swarm { unread, .. } = c { Some(*unread) } else { None })
+        };
+        assert_eq!((count(&closed), count(&open)), (Some(3), Some(0)), "the folded group counts what it hides");
+        f.state.select_room(Some(Room::thread(f.forum, f.threads[2])));
+        assert_eq!(titles(&f.state, Some(&closed))[3..], ["  task 2".to_string()]);
     }
 }

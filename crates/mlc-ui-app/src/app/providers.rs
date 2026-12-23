@@ -35,7 +35,7 @@ use mlc_protocol::keys::KeyCheck;
 use mlc_protocol::providers::ProviderKind;
 use mlc_protocol::{CatalogSource, CatalogStatus, DetectedKey, KeyId, KeySlot, KeySource, Millis, ProviderId, ProviderState, Reach, now_ms};
 use mlc_ui_kit::provider_mark::provider_mark;
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Chip, InputEvent, Spinner, Switch, TextInput, icons as ic};
+use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Chip, InputEvent, ListScrollExt as _, Spinner, Switch, TextInput, icons as ic};
 use mlc_ui_state::AppStore;
 use mlc_ui_theme::{ActiveTheme as _, Colors};
 
@@ -1156,7 +1156,7 @@ impl Render for KeysPage {
                         .flex_none()
                         .text_size(t.metrics.text_sm)
                         .text_color(c.danger)
-                        .child(e),
+                        .child(mlc_ui_kit::select::words("text", e)),
                 )
             })
             .child(tagged("keys:search", div().w_full().child(self.search.clone())).w_full())
@@ -1167,7 +1167,7 @@ impl Render for KeysPage {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(list(self.list.clone(), cx.processor(|page, ix, window, cx| page.item(ix, window, cx))).size_full()),
+                    .child(list(self.list.clone(), cx.processor(|page, ix, window, cx| page.item(ix, window, cx))).guard_scroll(&self.list, ("providers-list", cx.entity_id())).size_full()),
             )
     }
 }

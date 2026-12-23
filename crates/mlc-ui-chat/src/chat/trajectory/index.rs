@@ -1,6 +1,7 @@
 //! Map the flat protocol history to virtual rows without copying any output.
-use super::{HashSet, ListOffset, ListState, MessageId, ToolStatus, TrajectoryEntry, TrajectoryKind};
+use super::{HashSet, ListState, MessageId, ToolStatus, TrajectoryEntry, TrajectoryKind};
 use mlc_protocol::PermissionResolution;
+use mlc_ui_kit::scroll::{AtStart, Edits};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum Filter {
@@ -154,20 +155,11 @@ impl Activity {
         if reset {
             list.reset(rows.len());
         } else if self.rows != rows {
-            let top = list.logical_scroll_top();
-            let keep = self
-                .rows
-                .get(top.item_ix)
-                .and_then(|old| rows.iter().position(|line| line.identity() == old.identity()));
-            let prefix = self.rows.iter().zip(&rows).take_while(|(a, b)| a == b).count();
-            list.splice(prefix..self.rows.len(), rows.len() - prefix);
-            if let Some(item_ix) = keep
-                && item_ix != top.item_ix
-            {
-                list.scroll_to(ListOffset {
-                    item_ix,
-                    offset_in_item: top.offset_in_item,
-                })
+            let edits = Edits::between(&self.rows, &rows, Line::identity);
+            edits.apply(list, AtStart::KeepRow);
+            // A heading counts its steps, and the last step ends the line down its side.
+            for (_, ix) in edits.kept().filter(|&(old, new)| self.rows[old] != rows[new]) {
+                list.remeasure_items(ix..ix + 1);
             }
         }
         self.rows = rows;

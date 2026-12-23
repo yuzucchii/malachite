@@ -3,15 +3,18 @@
 //! * [`ChatWidget`] (kind `"chat"`): a virtualized transcript rendering every
 //!   [`mlc_protocol::Part`] in a centered prose column, a Trajectory (activity)
 //!   view, permission cards and a composer. Its tab-strip toolbar shows the
-//!   agent's status and the Chat / Trajectory toggle. Merges waiting for
-//!   decisions on the room's agent's branch get a card above the composer
-//!   ([`merge`]).
+//!   agent's status and the Chat / Trajectory toggle.
 //! * [`DiffWidget`] (kind `"diff"`): branches, log and a colored unified diff of
-//!   the selected changeset.
+//!   the selected changeset, read only (merging is `mlc merge`, `merge.rs`).
 //! * [`SymbolSearchWidget`] (kind `"symbols"`): fuzzy symbol search over the
 //!   category's code index.
 //! * [`GalleryWidget`] (kind `"gallery"`): every image of the project as it
 //!   arrives, with a viewer and approve / reject ([`gallery`]).
+//!
+//! Scrolling (docs/specs/scroll.md): every scroll container here is made with
+//! `scroll_y` / `scroll_x` / `guard_scroll`, so that one wheel event moves one thing. A popup over a dimmed
+//! part of the window occludes that part (`chat/composer.rs`, `popover`). The
+//! `scroll_tests` modules hold each widget against the real dock.
 //!
 //! All widgets talk only to [`mlc_ui_state::AppStore`] (global) and render
 //! with `mlc-ui-kit` + `mlc-ui-theme`. Call [`register`] once after
@@ -23,11 +26,13 @@ pub mod chat;
 pub mod diff;
 pub mod gallery;
 mod inspector;
-pub mod merge;
+mod merge;
 pub mod model;
 mod parts;
 pub mod perf;
 pub mod symbols;
+#[cfg(test)]
+mod test_stage;
 
 pub use chat::{ChatTab, ChatWidget};
 pub use inspector::{CapabilitiesPanel, PerformancePanel};
@@ -54,7 +59,7 @@ pub fn register(cx: &mut App) {
         if AppStore::try_global(cx).is_none() {
             return PlaceholderWidget::build(CHAT_KIND, state, cx);
         }
-        AnyWidget::new(cx.new(|cx| ChatWidget::new(state, window, cx)))
+        AnyWidget::new(cx.new(|cx| ChatWidget::new(state, window, cx).docked(window, cx)))
     });
     register_widget(cx, DIFF_KIND, "Diff", |state, window, cx| {
         if AppStore::try_global(cx).is_none() {
@@ -115,6 +120,12 @@ pub(crate) fn parse_category(state: &serde_json::Value) -> Option<CategoryId> {
 mod tests {
     use super::*;
     use mlc_protocol::*;
+
+    /// Every scroll container of this crate takes part in scroll arbitration (docs/specs/scroll.md).
+    #[test]
+    fn no_raw_scroll_containers() {
+        mlc_ui_kit::scroll::lint::assert_no_raw_scrollers(env!("CARGO_MANIFEST_DIR"));
+    }
 
     #[test]
     fn state_parsing() {

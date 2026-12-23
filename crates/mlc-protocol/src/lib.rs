@@ -35,6 +35,9 @@
 //!   each fact came from, what Malachite provides, and how each capability resolves for an agent).
 //! * Autonomy (docs/specs/autonomy.md): [`when`] (plain-English times, re-exporting `mlc-when`), [`watch`] (goals,
 //!   nudges, watches and the coordinator's subscriptions) and [`locks`] (blocked commands and what to do instead).
+//! * Running turns (docs/specs/live-turn.md): [`timeline`] (where messages stand in a room, where a turn was cut by others'
+//!   messages, and the one projection every view draws them with).
+//! * Disk space: [`storage`] (how much of what, the largest things, what may be cleaned).
 //! * Usage (docs/specs/usage.md): [`usage`] (limit windows, tokens and dollars per provider account, spend per agent,
 //!   holds until a limit resets, dollar caps).
 //!
@@ -43,10 +46,13 @@
 pub mod appearance;
 pub mod attachment;
 pub mod build;
+pub mod buildstore;
+pub mod languages;
 pub mod capability;
 pub mod cron;
 pub mod decision;
 pub mod files;
+pub mod files_sent;
 pub mod history;
 pub mod ids;
 pub mod keys;
@@ -59,6 +65,7 @@ pub mod mention;
 pub mod merge;
 pub mod model;
 pub mod paths;
+pub mod pragma;
 pub mod providers;
 pub mod reasoning;
 pub mod routing;
@@ -66,7 +73,9 @@ pub mod rpc;
 pub mod schedule;
 pub mod skills;
 pub mod slash;
+pub mod storage;
 pub mod subzero;
+pub mod timeline;
 pub mod tuning;
 pub mod update;
 pub mod usage;
@@ -84,6 +93,7 @@ pub use rpc::*;
 // Types named by `Request` / `Response` (the modules' functions stay qualified).
 pub use attachment::{Attachment, AttachmentId, AttachmentKind, AttachmentSource};
 pub use files::{FileContents, FileEntry};
+pub use files_sent::{SendFilesInput, SentFiles};
 pub use decision::{
     AnswerValue, Decision, DecisionAnswer, DecisionClass, DecisionKind, DecisionState, Form, FormAnswer, FormTier, PlanInput, PlanStep, Question, QuestionKind,
     SkillGrantCard,
@@ -98,24 +108,37 @@ pub use skills::{
 };
 pub use lifecycle::{AgentRef, AgentStatusEntry, AgentSwitch, Lifecycle, SwitchOutcome};
 pub use build::{BuildInfo, Compat};
+pub use languages::{LanguageCache, LanguageFolder, LanguagePreset, Languages, LanguagesRequest, PresetOrigin};
+pub use buildstore::{AgentBuild, BuildEstimate, BuildLevel, BuildPolicy, BuildRule, BuildState, BuildStoreSettings, BuildsRequest, BuildsStatus};
 pub use capability::{
     CapGroup, Capability, Carries, FactSource, HarnessServices, HelperChoice, HelperModel, NativeFact, NativeFacts, Resolution, ResolvedCap,
     ResolvedCapabilities,
 };
 pub use manage::{AgentPatch, ForkResult};
 pub use keys::{CatalogSource, CatalogStatus, DetectedKey, ImportReport, KeyCheck, KeyId, KeySlot, KeySource, ProviderKeys, ProviderState, Reach};
+pub use pragma::{PRAGMA, PragmaSettings, PragmaTurn, WorkflowRole, is_pragma};
 pub use providers::{ProviderEntry, ProviderKind};
 pub use reasoning::{FastCaps, FastKind, ModelCaps, ModelPrice, ReasoningCaps};
 pub use tuning::{
     AgentMeta, AgentStats, AgentTuning, AskChild, ChildInfo, ChildReport, CompactTuning, CompactionPolicy, EffectiveTuning, Fired, GuardrailPreset, PresetSource,
     RoutePin, SavedFile, SpawnChild, SpawnLimits, Speed, StoredSummary, WebAvail,
 };
+pub use workflow::faults::{TaskAsk, TaskFault, TaskTry};
+// (`Finding`, `Severity`, `Answer`, `Verdict` and `Act` stay in their modules: other crates have types of these names.)
+pub use workflow::review::{FindingLine, FindingState, Ledger, LedgerItem, RequirementLine, RequirementState, ReviewState, TaskForm, TaskReport, TaskReview};
+pub use workflow::steer::{PausedBy, Steer, TaskDecision, WorkflowAction, WorkflowPause};
 pub use workflow::{
-    OnFailure, PhaseSpec, PhaseState, PhaseStatus, TaskSpec, TaskState, TaskStatus, WorkflowId, WorkflowSpec, WorkflowState, WorkflowStatus,
+    OnFailure, PhaseSpec, PhaseState, PhaseStatus, ReviewSpec, TaskChange, TaskCheck, TaskRole, TaskSpec, TaskState, TaskStatus, TaskStep, WaitKind, WorkflowId, WorkflowSpec, WorkflowSpend,
+    WorkflowState, WorkflowStatus, WorkflowWait,
 };
 pub use web::{FetchRequest, FetchedPage, SearchHit, SearchQuery, SearchResults, WebSource};
 pub use mention::{MentionOutcome, MentionedBy, PostResult};
 pub use routing::RouteOutcome;
+pub use storage::{
+    AdviceAction, AutoClean, CleanItem, CleanPlan, CleanReport, CleanWhat, DiskSpace, KeptItem, KindSize, StorageAdvice, StorageCounting, StorageItem, StorageKind,
+    StorageProject, StorageShare, StorageStatus,
+};
+pub use timeline::{Cut, Place, Pos, RoomPage};
 pub use update::{ApplyWhen, ReleaseSummary, UpdateOutcome, UpdatePhase, UpdateSettings, UpdateStatus};
 pub use usage::{
     AgentSpend, AgentUsage, CapScope, CostSource, HoldReason, LimitStatus, MeterSource, SpendCaps, UsageHold, UsageMeter, UsageReport, UsageStatus, UsageWindow,
@@ -134,3 +157,6 @@ pub fn now_ms() -> Millis {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+
+/// A count with its word: `1 file`, `3 files`.
+pub fn plural(n: usize, one: &str) -> String { if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") } }

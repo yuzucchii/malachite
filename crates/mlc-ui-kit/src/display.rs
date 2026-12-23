@@ -9,7 +9,7 @@ use gpui::{
 };
 use mlc_ui_theme::{ActiveTheme, color_for};
 
-use crate::tooltip::Tooltip;
+use crate::{select, tooltip::Tooltip};
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -750,6 +750,7 @@ pub struct Label {
     weight: Option<FontWeight>,
     mono: bool,
     truncate: bool,
+    select: Option<ElementId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -774,6 +775,7 @@ impl Label {
             weight: None,
             mono: false,
             truncate: false,
+            select: None,
         }
     }
     pub fn muted(text: impl Into<SharedString>) -> Self {
@@ -811,6 +813,11 @@ impl Label {
         self.truncate = true;
         self
     }
+    /// Can be selected and copied: for text to read, an error above all. Not together with [`Self::truncate`].
+    pub fn selectable(mut self, id: impl Into<ElementId>) -> Self {
+        self.select = Some(id.into());
+        self
+    }
 }
 
 impl RenderOnce for Label {
@@ -834,7 +841,10 @@ impl RenderOnce for Label {
             .when_some(self.weight, |d, w| d.font_weight(w))
             .when(self.mono, |d| d.font_family(t.fonts.mono.clone()))
             .when(self.truncate, |d| d.min_w_0().truncate())
-            .child(self.text)
+            .map(|d| match self.select {
+                Some(id) => d.child(select::words(id, self.text)),
+                None => d.child(self.text),
+            })
     }
 }
 

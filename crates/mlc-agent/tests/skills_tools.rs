@@ -422,7 +422,7 @@ async fn at_most_eight_files_per_turn() {
 }
 
 #[tokio::test]
-async fn generated_media_becomes_an_attachment_and_never_enters_the_turns() {
+async fn generated_media_becomes_an_attachment_and_only_a_line_in_the_turns() {
     let mut h = harness();
     let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
     let chat = Arc::new(ScriptedChat::new(vec![
@@ -440,10 +440,12 @@ async fn generated_media_becomes_an_attachment_and_never_enters_the_turns() {
     assert_eq!(h.env.fake.stored.lock()[0].data, png);
     let m = last_message(&h.env);
     assert!(m.parts.iter().any(|p| matches!(p, Part::Attachment { attachment } if attachment.name == "cat.png" && attachment.mime == "image/png")), "{:?}", m.parts);
-    // Neither the bytes nor any trace of the media are in what the model sees next.
+    // The model sees next that the file was made, in front of its call; never the file.
     let req = chat.requests.lock().unwrap()[1].clone();
     let dump = format!("{:?}", req.turns);
-    assert!(!dump.contains("cat.png") && !dump.contains("image/png") && !dump.contains("137"), "{dump}");
+    assert!(!dump.contains("Media(") && !dump.contains("image/png") && !dump.contains("137"), "{dump}");
+    let [Content::Text { text: said }, Content::ToolCall { .. }] = &req.turns[1].content[..] else { panic!("{:?}", req.turns[1]) };
+    assert!(said.starts_with("Here is your image.\n\n[Malachite: cat.png was made and sent for the request above; that request is finished."), "{said}");
     agent.stop().await;
 }
 

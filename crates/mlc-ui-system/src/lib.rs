@@ -4,7 +4,9 @@
 //!   supervised process grouped by owner; processes with no predictable end
 //!   and overdue ones are pinned on top with Extend / Acknowledge / Kill /
 //!   Make daemon…; a budget meter (CPU, RAM, GPU memory). The table drops its
-//!   optional columns (lifetime, state, memory, CPU) as the pane narrows.
+//!   optional columns (lifetime, state, memory, CPU, then time) as the pane narrows, and a short
+//!   pane drops the meter so the table keeps its rows: both follow the pane's size in the same
+//!   frame (a container query), so a resize never draws a frame with the old layout.
 //! * [`DaemonsWidget`] (`"daemons"`, glyph `icons::GEAR`): bash daemons with
 //!   enable/disable/restart.
 //! * An "Apply new UI" card (overlay) when a candidate UI build is staged,

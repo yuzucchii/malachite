@@ -7,7 +7,8 @@
 //! * Every `Request` is implemented (store, VCS, index, policy, auth, agents).
 //! * Messages are persisted from events: insert on `MessageCreated`, deltas
 //!   applied in memory, upsert on `MessageFinished`, plus a throttled
-//!   checkpoint of streaming messages.
+//!   checkpoint of streaming messages. A message that lands in a room moves the
+//!   turns running there below it (`mlc_protocol::timeline`, `Event::MessageCut`).
 //! * Agents: one actor per agent (`mlc-agent`) with a [`env`] implementation
 //!   backed by store / policy / sandbox / VCS / index. Agents that were not
 //!   stopped are respawned (idle) when the daemon restarts.
@@ -25,6 +26,7 @@ mod adk; // gemini.md Part 2: hosted:google-adk, agents run by Google's ADK
 mod agents;
 mod attachments; // C4: docs/specs/agentic-ui.md Part 5
 pub mod authorize;
+pub mod open_files; // the limit of open files, raised at the start (called by main)
 mod backends;
 mod capabilities; // capabilities §2.2, §7, §8: what Malachite provides, per-agent resolution, native wins
 mod catalog; // providers §4: the OpenRouter catalog at run time
@@ -38,6 +40,7 @@ mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)
 mod fire; // providers §11: letting agents go
 mod fork; // GUI port: ForkRoom
 mod google; // gemini.md §5: hosted:google-cloud, the Google sign-in
+mod storage; // disk space: how much of what, and cleaning
 mod resume; // turns a daemon restart cut short continue by themselves
 mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
 mod guardrails; // providers §7: which preset an agent runs with
@@ -49,13 +52,20 @@ mod chordinator;
 mod defaults; // updates §11: managed defaults
 mod handlers;
 mod hello; // updates §3.4: the daemon's identity
+mod landing; // agents bring branches in and land their own (merge_branch)
 mod lifecycle;
+mod builds; // build-store.md: builds nobody uses are packed
+mod languages; // build-store.md §1: what is known about languages and their tools
+mod build_slots; // pragma-engine §10.3: heavy commands of workflow agents take turns
+pub mod mac; // pragma-engine §10: what this Mac has left for a swarm
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents
+mod send_files; // agentic-ui spec: files between agents
 mod media; // skills spec §11: send_media, convert_media, media tools, generated media
 mod memory;
 mod merges;
 mod ops;
 #[doc(hidden)] pub mod perceive; // capabilities §5: sips, PDFKit, textutil, afconvert (public for tests/perceive_tools.rs)
+mod processes; // `stop_process`: what an agent left running
 mod plans; // skills spec §8: plans, questions and their cards
 mod providers; // providers §3-§6: provider keys
 mod quiesce; // updates §7.3
@@ -67,6 +77,7 @@ mod search; // providers §10: web search and fetch
 mod server;
 mod subzero;
 mod system;
+mod pragma; // who may be on Pragma, and the model of its workers
 mod tuning; // providers §5, §7: effort, presets, per-agent tuning
 mod updates; // updates §8: the update service
 #[doc(hidden)] pub mod usage; // usage §3-§5: the book, spend, holds, caps (public for the tests' clock and hold hooks)
@@ -76,7 +87,7 @@ mod policy_edit; // autonomy §4.4: blocked commands and pre-approvals, edited f
 mod approvals; // autonomy §5: approval timeouts (the sweeper)
 
 pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
-pub use config::DaemonConfig;
+pub use config::{DaemonConfig, SwarmTimes};
 
 use crate::core::Core;
 use anyhow::Context;
@@ -114,7 +125,7 @@ impl Daemon {
         // ── store + crash recovery ──
         let db = cfg.db_path();
         let store = tokio::task::spawn_blocking(move || Store::open(&db)).await??;
-        let interrupted = store.finish_streaming_messages(&MessageStatus::Failed { error: "interrupted: the daemon stopped".into() })?;
+        let interrupted = store.finish_streaming_messages(&MessageStatus::Failed { error: spawn::INTERRUPTED.into() })?;
         if !interrupted.is_empty() {
             tracing::info!("marked {} interrupted streaming message(s) as failed", interrupted.len());
         }
@@ -133,6 +144,9 @@ impl Daemon {
             category: a.category,
             signature: a.signature,
         }));
+        for a in store.list_agents(None)? {
+            spawn::act_for_orchestrator(&policy, &a);
+        }
 
         // ── auth + backends ──
         let token_store: Arc<dyn TokenStore> = match &cfg.token_store {
@@ -155,7 +169,7 @@ impl Daemon {
         let backends = backends::build_backends(&cfg, &auth, &backends::load_custom(&store));
 
         let socket = cfg.socket.clone();
-        let core = Arc::new(Core::new(cfg, store, policy, auth, backends));
+        let core = Core::new(cfg, store, policy, auth, backends).shared();
         ops::load_categories(&core).await?;
 
         // ── socket ──
@@ -166,6 +180,10 @@ impl Daemon {
             let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
         }
 
+        storage::put_back(&core.cfg.data_dir);
+        builds::start(&core).await; // before any agent is back: a command without the store finds no build
+        resume::split_notices(&core);
+        core.unmake_left().await;
         core.restore_agents().await;
         // C2: default routing.toml / agents/chordinator.md (written if missing, kept current), then every project's @chordinator.
         chordinator::write_defaults(&core.cfg);
@@ -175,11 +193,13 @@ impl Daemon {
         updates::start(&core);
         defaults::start(&core);
         catalog::start(&core); // providers §4: the OpenRouter catalog refresh
-        workflow::start(&core); // workflows: picks up what a restart left
         skills::start(&core); // skills: staging cleanup, held-card recovery, owed deliveries
+        let workflows = workflow::find(&core); // before anybody works again: a worker's finish belongs to its workflow
         resume::continue_cut_short(&core, &interrupted);
+        workflow::start(&core, workflows); // goes on where a restart cut them (after the cut-short workers were told to continue)
         watch::start(&core); // autonomy §2.3: the event loop and tick of watches, goals and nudges
         approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
+        storage::start(&core); // disk space: what a crash left half removed, cleaning by itself
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──
@@ -199,6 +219,8 @@ impl Daemon {
             teardown(&run_core).await;
             checkpoint.abort();
             gc_sched.abort();
+            // Said, not only dropped: a process that is being started right now has a copy of the file until it runs.
+            let _ = lock.unlock();
             drop(lock);
             let _ = done_tx.send(true);
         });
@@ -244,8 +266,13 @@ fn acquire_data_lock(data_dir: &Path) -> anyhow::Result<std::fs::File> {
 async fn teardown(core: &Arc<Core>) {
     tracing::info!("mlcd shutting down");
     core.shutting_down.store(true, Ordering::SeqCst);
-    resume::note(core);
+    core.builds.look_again(); // it sees that there is nothing more to do, and lets go of its store
+    // From here on no agent starts and none is handed a message (`Core::start_actor`, `Core::deliver`). The workflows
+    // finish the step they are in first: a worker made now is written down, and starts with the next mlcd.
+    workflow::stopped(core).await;
+    let working = resume::note(core);
     core.stop_agents_where(|_| true).await;
+    resume::note_cut(core, &working);
     subzero::stop(core);
     let c = core.clone();
     let _ = tokio::task::spawn_blocking(move || c.checkpoint_live()).await;

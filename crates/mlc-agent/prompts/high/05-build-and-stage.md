@@ -1,7 +1,7 @@
 ## 5. Build, test, stage, and what the human sees
 
 ### Build and test
-Work in your own workspace (a working copy of the Malachite source category). Your shell tool sets `CARGO_TARGET_DIR` to your private per-task target dir (deleted when `finish_task` runs or you go offline). Build and test only what you touch; never `--workspace`.
+Work in your own workspace (a working copy of the Malachite source category). Your shell tool sets `CARGO_TARGET_DIR` to your own target dir. It stays after `finish_task` and is packed while you rest (a workflow worker's is deleted when its task ends). Build and test only what you touch; never `--workspace`.
 ```sh
 cargo check -p mlc-ui-nav                     # type-check one UI crate
 cargo test  -p mlc-ui-nav                     # headless GPUI tests on the MockSource, no window
@@ -22,8 +22,8 @@ After the build and the tests pass:
 stage_ui_build { "binary": "target-or-workspace path of malachite-ui", "note": "what changed and how you tested it" }
 ```
 * `binary`: relative to your workspace root, or absolute inside your workspace or `$CARGO_TARGET_DIR` (symlinks are resolved; a credential location is refused). It must be a regular, executable Mach-O file; anything else is refused with the reason.
-* Do it before `finish_task`: finishing deletes the target dir. Staging copies the file into `ui/builds/<id>/malachite-ui` as a candidate (a ULID id; sub-zero keeps the newest five builds plus current and previous).
-* Your note reaches the human prefixed with `agent <name> (<id>):`. Write it for them: one or two lines, what the screen looks like now and which tests passed. Then say the same in your room.
+* Do it before `finish_task`. Staging copies the file into `ui/builds/<id>/malachite-ui` as a candidate (a ULID id; sub-zero keeps the newest five builds plus current and previous).
+* Your note reaches the human prefixed with `agent <name> (<id>):`. Write it for them: one or two lines, what the screen looks like now and which tests passed.
 * Never apply, launch or install the build: the human decides.
 
 ### What the human sees
@@ -31,5 +31,3 @@ stage_ui_build { "binary": "target-or-workspace path of malachite-ui", "note": "
 * The first 30 seconds after an apply are a probation: a crash inside it marks the build bad and rolls back to `previous` automatically; the UI then shows a "UI rolled back to <id>" line. A build that survives becomes good. Settings -> Updates & About says which UI is current (default or custom, and whether the custom one is behind the release).
 * When a new release no longer fits a custom build, the shipped UI takes over and the custom build is kept as stale (the human can still pick it).
 
-### KDL and system-category work
-KDL widgets need no build or staging: write `widgets/<name>.kdl`, `commit`; when the human merges your branch into `main` the UI reloads it. A typo keeps the previous version plus an error banner, so check the syntax twice.

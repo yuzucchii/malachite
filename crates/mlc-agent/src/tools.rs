@@ -1,6 +1,7 @@
 //! The stable Malachite tool set (also exported over MCP to Claude Code).
 
 use crate::env::{new_permission_request, AgentCtx, AgentEnv, DelegateRequest, ExecRequest, PermissionPeek, ReplyState, ToolReply};
+use mlc_protocol::plural;
 use mlc_protocol::skills::hold;
 use mlc_protocol::{
     Attachment, Author, ChangesetInfo, ChannelId, ChannelKind, Event, FileChangeKind, Message, MessageStatus, Part,
@@ -13,17 +14,17 @@ use std::time::Duration;
 
 /// Every tool name, in a stable order.
 pub const ALL_TOOLS: &[&str] = &[
-    "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "search_symbols", "grep", "repo_map",
-    "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
+    "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "run_code", "stop_process", "search_symbols", "grep", "repo_map",
+    "outline", "list_channels", "read_channel", "post_message", "send_files", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
     "finish_task", "delegate",
     // memory (docs/specs/memory-retrieval.md)
     "memory_search", "memory_get", "memory_write",
-    // merges waiting for decisions (`merge::MERGE_TOOLS`)
-    "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
+    // merging and settling what waits (`merge::MERGE_TOOLS`)
+    "merge_branch", "merge_conflicts", "show_version", "resolve_conflict", "finish_merge",
     // agents that spawn agents (`spawn::SPAWN_TOOLS`) and the web (`web::WEB_TOOLS`)
     "spawn_agent", "ask_child", "list_children", "fire_child", "web_search", "web_fetch",
     // workflows: phases of focused agents (`workflow::WORKFLOW_TOOLS`)
-    "run_workflow", "workflow_status", "cancel_workflow",
+    "run_workflow", "steer_workflow", "workflow_status", "cancel_workflow",
     // skills, plans and questions, media out (docs/specs/skills.md; `crate::SKILL_TOOLS` / `DECISION_TOOLS` / `MEDIA_TOOLS`)
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
     "remove_background",
@@ -40,18 +41,25 @@ pub const MEMORY_TOOLS: &[&str] = &["memory_search", "memory_get", "memory_write
 /// its own Read cannot open (attachment handles, audio, office files): a helper
 /// reads those ([`EXTERNAL_READ_FILE`]).
 pub const EXTERNAL_TOOLS: &[&str] = &[
-    "read_file", "delete_file", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
+    "read_file", "delete_file", "run_code", "stop_process", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message", "send_files",
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
     "memory_search", "memory_get", "memory_write",
-    "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
+    "merge_branch", "merge_conflicts", "show_version", "resolve_conflict", "finish_merge",
     "spawn_agent", "ask_child", "list_children", "fire_child", "web_search", "web_fetch",
-    "run_workflow", "workflow_status", "cancel_workflow",
+    "run_workflow", "steer_workflow", "workflow_status", "cancel_workflow",
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
     "remove_background",
     "goal_done",
 ];
 
-/// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
+/// `run_code`: programs in a scratchpad.
+mod code;
+pub use code::{SCRATCH_CODE_DIR, SCRATCH_DIR};
+/// `stop_process`: programs the agent left running.
+mod process;
+/// `send_files`: files and folders for another agent (docs/specs/agentic-ui.md).
+mod send_files;
+/// Merging tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
 mod merge;
 
 /// Agents that spawn agents (docs/specs/providers.md §8).
@@ -60,6 +68,8 @@ mod spawn;
 mod web;
 /// Phases of focused agents (`mlc_protocol::workflow`).
 mod workflow;
+/// `finish_task` of a workflow's agent: findings, answers and lists as data.
+mod finish;
 /// Skills of the agent's own shelf (docs/specs/skills.md).
 mod skills;
 pub use skills::untrusted_skill_content;
@@ -138,12 +148,14 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
             "List a directory of your workspace (non-recursive). Directories end with '/'. Use repo_map for a project overview.",
             obj(json!({ "path": {"type": "string", "description": "Directory relative to the workspace root. Default '.'."} }), &[])),
         def("bash",
-            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command.",
+            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Scripts go through run_code: inline code (`python -c`, here-docs), `eval` and a program the policy cannot name (`\"$X\"`, with `X` not set in the same command) may wait for approval here. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command, or stop it later with stop_process.",
             obj(json!({
                 "command": {"type": "string", "description": "The command line."},
                 "cwd": {"type": "string", "description": "Working directory relative to the workspace root. Default '.'."},
                 "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_BASH_TIMEOUT_S, "description": "Timeout in seconds. Default 120."}
             }), &["command"])),
+        code::def_run_code(),
+        process::def_stop_process(),
         def("search_symbols",
             "Fuzzy-search code symbols (functions, types, methods…) in the project index. Returns path:line, kind and signature.",
             obj(json!({
@@ -183,6 +195,13 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "thread": {"type": "string", "description": "Forum post title or id (forum channels only)."},
                 "text": {"type": "string", "description": "Markdown text."}
             }), &["text"])),
+        def(send_files::SEND_FILES,
+            "Send files or whole folders of your workspace to any agent of your project, with a line of text. It gets its own copy at once, without a commit or merge, and is told where; one that is busy or off finds them when it goes on.",
+            obj(json!({
+                "to": {"type": "string", "description": "The agent, as @name (list_channels shows who is there)."},
+                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": mlc_protocol::files_sent::MAX_PATHS, "description": "Files and folders of your workspace. A folder goes whole."},
+                "text": {"type": "string", "description": "What they are and what you want done with them."}
+            }), &["to", "paths", "text"])),
         def("commit",
             "Commit all current changes of your workspace to your branch. Use a clear message: a short imperative summary line, then details if useful.",
             obj(json!({ "message": {"type": "string"} }), &["message"])),
@@ -199,7 +218,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "note": {"type": "string", "description": "One or two lines for the human: what changed and how you tested it."}
             }), &["binary"])),
         def("finish_task",
-            "Call this once your current task is done: it commits any uncommitted work (using the summary as the commit message), posts the summary to your room and frees the task's build dir and temp files. You stay online for the next request; your workspace, branch and conversation stay. Do not call it while you are waiting for an answer from the human.",
+            "Call this once your current task is done: it commits any uncommitted work (using the summary as the commit message), posts the summary to your room and frees the task's temp files. You stay online for the next request; your workspace, branch and conversation stay. Do not call it while you are waiting for an answer from the human.",
             obj(json!({
                 "summary": {"type": "string", "description": "What you did, how you verified it, and anything left to do (a few lines of markdown)."}
             }), &["summary"])),
@@ -300,7 +319,19 @@ pub fn agent_tool_defs_for(env: &dyn AgentEnv, ctx: &AgentCtx, for_external: boo
         // `goal_done` only while the agent has an active goal (docs/specs/autonomy.md §3.3). The env answers that
         // without waiting; one that would wait is taken as "has a goal" (running it without one says so).
         let has_goal = futures::FutureExt::now_or_never(goal::offered(env, ctx)).unwrap_or(true);
-        return agent_tool_defs(env, for_external).into_iter().filter(|d| has_goal || !GOAL_TOOLS.contains(&d.name.as_str())).collect();
+        // The workflow tools only where they work: an agent on Pragma (docs/specs/pragma.md §3).
+        let workflows = env.workflows_offered(ctx);
+        // An agent of a workflow reports findings, answers and lists as data.
+        let form = env.task_form(ctx);
+        return agent_tool_defs(env, for_external)
+            .into_iter()
+            .filter(|d| has_goal || !GOAL_TOOLS.contains(&d.name.as_str()))
+            .filter(|d| workflows || !workflow::WORKFLOW_TOOLS.contains(&d.name.as_str()))
+            .map(|d| match &form {
+                Some(f) if d.name == "finish_task" => finish::def_for(f),
+                _ => d,
+            })
+            .collect();
     }
     let mut defs: Vec<ToolDef> = tool_defs(false)
         .into_iter()
@@ -456,6 +487,7 @@ pub(crate) async fn run_tool(
         "delete_file" => delete_file(env, ctx, &input, ui).await,
         "list_dir" => list_dir(env, ctx, &input).await,
         "bash" => bash(env, ctx, &input, ui).await,
+        code::RUN_CODE => code::run_code(env, ctx, &input, ui).await,
         "search_symbols" => search_symbols(env, ctx, &input).await,
         "grep" => grep(env, ctx, &input).await,
         "repo_map" => repo_map(env, ctx, &input).await,
@@ -463,6 +495,8 @@ pub(crate) async fn run_tool(
         "list_channels" => list_channels(env, ctx).await,
         "read_channel" => read_channel(env, ctx, &input).await,
         "post_message" => post_message(env, ctx, &input).await,
+        "stop_process" => process::run(env, ctx, &input).await,
+        send_files::SEND_FILES => send_files::run(env, ctx, &input).await,
         "commit" => commit(env, ctx, &input).await,
         "vcs_status" => vcs_status(env, ctx).await,
         "vcs_diff" => vcs_diff(env, ctx, &input).await,
@@ -480,7 +514,7 @@ pub(crate) async fn run_tool(
         other if crate::DECISION_TOOLS.contains(&other) => plan::run(env, ctx, other, &input).await,
         other if crate::MEDIA_TOOLS.contains(&other) => media::run(env, ctx, other, &input).await,
         other if GOAL_TOOLS.contains(&other) => goal::run(env, ctx, other, &input).await,
-        other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
+        other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input, ui).await {
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),
         },
@@ -693,7 +727,7 @@ fn text_answer(text: &str, input: &Value) -> TResult {
     let limit = opt_u(input, "limit").map(|l| l as usize).unwrap_or(DEFAULT_READ_LINES).max(1);
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
-    if offset > total { return Err(format!("offset {offset} is past the end of the file ({total} lines)")); }
+    if offset > total { return Err(format!("offset {offset} is past the end of the file ({})", plural(total, "line"))); }
     let end = (offset - 1 + limit).min(total);
     let mut out = String::with_capacity(text.len().min(MAX_TOOL_OUTPUT) + 64);
     for (i, line) in lines[offset - 1..end].iter().enumerate() {
@@ -720,7 +754,18 @@ async fn write_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Optio
     let existed = env.fs_read(ctx, &r.abs).await.is_ok();
     env.fs_write(ctx, &r.abs, content.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
     let shown = r.rel.clone().unwrap_or_else(|| r.abs.display().to_string());
-    Ok(ok(format!("{} {} ({} bytes, {} lines)", if existed { "Overwrote" } else { "Created" }, shown, content.len(), content.lines().count())))
+    let unrecorded = unrecorded_note(env, ctx, r.rel.as_deref()).await;
+    Ok(ok(format!("{} {} ({}, {}){unrecorded}", if existed { "Overwrote" } else { "Created" }, shown, plural(content.len(), "byte"), plural(content.lines().count(), "line"))))
+}
+
+/// What a write to a file no commit records has to say: the agent would take it for part of its result.
+async fn unrecorded_note(env: &dyn AgentEnv, ctx: &AgentCtx, rel: Option<&str>) -> &'static str {
+    match rel {
+        Some(rel) if env.is_unrecorded(ctx, rel).await => {
+            ". Note: the project's ignore files leave this path out, so no commit records it and nobody else gets it. If it is part of your result, write it to a path that is not ignored"
+        }
+        _ => "",
+    }
 }
 
 async fn edit_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
@@ -744,7 +789,8 @@ async fn edit_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option
     let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
     env.fs_write(ctx, &r.abs, updated.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
     let shown = r.rel.clone().unwrap_or_else(|| r.abs.display().to_string());
-    Ok(ok(format!("Edited {shown}: replaced {} occurrence{}", if all { count } else { 1 }, if all && count != 1 { "s" } else { "" })))
+    let unrecorded = unrecorded_note(env, ctx, r.rel.as_deref()).await;
+    Ok(ok(format!("Edited {shown}: replaced {} occurrence{}{unrecorded}", if all { count } else { 1 }, if all && count != 1 { "s" } else { "" })))
 }
 
 async fn delete_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
@@ -795,10 +841,28 @@ async fn bash(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut
     let command = s_arg(input, "command")?.trim().to_string();
     if command.is_empty() { return Err("empty command".into()); }
     let cwd = resolve_path(&ctx.workdir, opt_s(input, "cwd").unwrap_or("."))?.abs;
-    let timeout = opt_u(input, "timeout_secs").unwrap_or(DEFAULT_BASH_TIMEOUT_S).clamp(1, MAX_BASH_TIMEOUT_S);
     // Judged in the directory it runs in (`cd ..`-free escapes like `touch ../x`).
     let decision = env.check_command_in(ctx, &cwd, &command).await;
+    if let PolicyDecision::Ask { signature, .. } = &decision
+        && let Some(tool) = tool_as_program(signature)
+    {
+        return Err(format!("Not run: `{tool}` is one of your tools, not a shell command. Call the tool."));
+    }
     authorize(env, ctx, decision, PermissionSubject::Command { command: command.clone(), cwd: cwd.clone() }, ui).await?;
+    execute(env, ctx, command, cwd, timeout_of(input)).await
+}
+
+/// A tool of the harness written as a shell command (`vcs_status`): the owner would be asked about a program that does
+/// not exist. (`commit` or `outline` may be a real program; a name with `_` is ours.)
+fn tool_as_program(signature: &str) -> Option<&str> {
+    let programs = signature.split(" && ").filter_map(|s| s.split_whitespace().next());
+    programs.map(|p| p.trim_start_matches("mcp__malachite__")).find(|p| p.contains('_') && ALL_TOOLS.contains(p))
+}
+
+fn timeout_of(input: &Value) -> u64 { opt_u(input, "timeout_secs").unwrap_or(DEFAULT_BASH_TIMEOUT_S).clamp(1, MAX_BASH_TIMEOUT_S) }
+
+/// Run an authorized command and put its output, errors and exit code into one text.
+async fn execute(env: &dyn AgentEnv, ctx: &AgentCtx, command: String, cwd: PathBuf, timeout: u64) -> TResult {
     let out = env
         .exec(ctx, ExecRequest { command: command.clone(), cwd, timeout: Duration::from_secs(timeout) })
         .await
@@ -929,6 +993,17 @@ async fn resolve_room(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> Resu
     let th_arg = opt_s(input, "thread");
     if ch_arg.is_none() && th_arg.is_none() { return Ok((ctx.room, "your room".into())); }
     let listing = env.list_channels(ctx).await.map_err(|e| format!("{e:#}"))?;
+    // A forum post given as the channel: the rooms of a forum are known by their titles.
+    if let (Some(arg), None) = (ch_arg, th_arg) {
+        let a = arg.trim().trim_start_matches('#');
+        let by_id = a.parse::<ThreadId>().ok();
+        let mut posts = listing.iter().flat_map(|l| l.threads.iter().map(move |t| (l, t))).filter(|(_, t)| Some(t.id) == by_id || t.title.eq_ignore_ascii_case(a));
+        if !listing.iter().any(|l| l.channel.name.eq_ignore_ascii_case(a))
+            && let (Some((l, t)), None) = (posts.next(), posts.next())
+        {
+            return Ok((Room::thread(l.channel.id, t.id), format!("{} / \"{}\"", l.channel.name, t.title)));
+        }
+    }
     let chan = match ch_arg {
         Some(arg) => {
             let a = arg.trim().trim_start_matches('#');
@@ -966,7 +1041,8 @@ async fn resolve_room(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> Resu
     }
 }
 
-fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64) -> String {
+/// `continued`: `m` is only what a turn did after others' messages interrupted it.
+fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64, continued: bool) -> String {
     let who = match m.author {
         Author::Human => "human".to_string(),
         Author::System => "system".to_string(),
@@ -986,7 +1062,11 @@ fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap
             }
             Part::Commit { changeset, summary, files_changed } => {
                 if !body.is_empty() { body.push('\n'); }
-                body.push_str(&format!("[committed {} — {summary} ({files_changed} files)]", changeset.short()));
+                body.push_str(&format!("[committed {} — {summary} ({})]", changeset.short(), merge::files(*files_changed as usize)));
+            }
+            Part::FilesSent { sent } => {
+                if !body.is_empty() { body.push('\n'); }
+                body.push_str(&format!("[{}, in {}: {}]", sent.line(), sent.dir.display(), sent.names.join(", ")));
             }
             _ => {}
         }
@@ -1003,12 +1083,13 @@ fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap
         MessageStatus::Cancelled => " (cancelled)",
         MessageStatus::Complete => "",
     };
-    format!("[{}] {who}{status}: {body}\n", ago(now, m.created_ms))
+    let continued = if continued { " (continued)" } else { "" };
+    format!("[{}] {who}{continued}{status}: {body}\n", ago(now, m.created_ms))
 }
 
 /// [`render_message`], optionally prefixed with the message id.
-fn render_message_with_id(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64, ids: bool) -> String {
-    let line = render_message(m, ctx, names, now);
+fn render_message_with_id(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64, ids: bool, continued: bool) -> String {
+    let line = render_message(m, ctx, names, now, continued);
     if ids { format!("{:?} {line}", m.id) } else { line }
 }
 
@@ -1021,12 +1102,14 @@ async fn read_channel(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TRes
     let (room, label) = resolve_room(env, ctx, input).await?;
     let limit = opt_u(input, "limit").unwrap_or(30).clamp(1, 200) as u32;
     let ids = input.get("ids").and_then(Value::as_bool).unwrap_or(false);
-    let msgs = env.history(ctx, room, limit).await.map_err(|e| format!("{e:#}"))?;
+    let page = env.room_page(ctx, room, limit).await.map_err(|e| format!("{e:#}"))?;
     let names = env.list_agents(ctx).await.unwrap_or_default().into_iter().map(|a| (a.id, a.spec.name)).collect();
     let now = mlc_protocol::now_ms();
-    let mut out = format!("--- {label}: last {} message(s) ---\n", msgs.len());
-    for m in &msgs {
-        out.push_str(&render_message_with_id(m, ctx, &names, now, ids));
+    let mut out = format!("--- {label}: last {} message(s) ---\n", page.messages.len());
+    let floor = page.floor();
+    let msgs = page.into_messages();
+    for s in mlc_protocol::timeline::project(&msgs, floor) {
+        out.push_str(&render_message_with_id(&s.excerpt(&msgs), ctx, &names, now, ids, s.continued()));
     }
     Ok(ok(out))
 }
@@ -1062,18 +1145,11 @@ pub(crate) async fn do_commit(env: &dyn AgentEnv, ctx: &AgentCtx, message: &str)
 async fn commit(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let message = s_arg(input, "message")?.trim();
     if message.is_empty() { return Err("commit message is empty".into()); }
-    let committed = do_commit(env, ctx, message).await.map_err(|e| {
-        let e = format!("{e:#}");
-        if e.contains("waiting for a merge decision") {
-            format!("{e}. Use merge_conflicts to see the files and decide them, then finish_merge.")
-        } else {
-            e
-        }
-    })?;
+    let committed = do_commit(env, ctx, message).await.map_err(|e| merge::hint(format!("{e:#}")))?;
     match committed {
         None => Ok(ok("Nothing to commit: the workspace has no changes.")),
         Some(cs) => {
-            let mut run = ok(format!("Committed {} on {} ({} files changed): {}", cs.id.short(), cs.branch, cs.files_changed, first_line(&cs.message)));
+            let mut run = ok(format!("Committed {} on {} ({} changed): {}", cs.id.short(), cs.branch, merge::files(cs.files_changed as usize), first_line(&cs.message)));
             run.commit = Some(cs);
             Ok(run)
         }
@@ -1150,13 +1226,18 @@ pub(crate) fn finish_commit_message(summary: &str) -> String {
 async fn finish_task(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let summary = s_arg(input, "summary")?.trim();
     if summary.is_empty() { return Err("summary is empty: say what you did and how you verified it".into()); }
+    // Before anything is committed: an incomplete report is refused, and the agent can still look.
+    if let Some(form) = env.task_form(ctx) {
+        let report = finish::parse(&form, input)?;
+        env.task_report(ctx, &report).await.map_err(|e| format!("{e:#}"))?;
+    }
     let cs = do_commit(env, ctx, &finish_commit_message(summary)).await.map_err(|e| format!("commit failed, the task is not finished: {e:#}"))?;
     let committed = match &cs {
-        Some(cs) => format!("Committed {} on {} ({} files changed).", cs.id.short(), cs.branch, cs.files_changed),
+        Some(cs) => format!("Committed {} on {} ({} changed).", cs.id.short(), cs.branch, merge::files(cs.files_changed as usize)),
         None => "Nothing to commit.".to_string(),
     };
     let mut run = ok(format!(
-        "{committed} Task finished: the summary is posted to your room and the task's build dir and temp files are freed after this turn. You stay online for the next request. Do not call any more tools; end your turn now."
+        "{committed} Task finished: the summary is posted to your room and the task's temp files are freed after this turn. You stay online for the next request. Do not call any more tools; end your turn now."
     ));
     run.commit = cs;
     run.finish = Some(summary.to_string());
@@ -1297,7 +1378,7 @@ async fn memory_get(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResul
         out.push_str(&format!("\n--- {} message(s) it points at ---\n", r.messages.len()));
         for id in &r.messages {
             match msgs.iter().find(|m| m.id == *id) {
-                Some(m) => out.push_str(&render_message_with_id(m, ctx, &names, now, true)),
+                Some(m) => out.push_str(&render_message_with_id(m, ctx, &names, now, true, false)),
                 None => out.push_str(&format!("{id:?} (gone, or in another project)\n")),
             }
         }

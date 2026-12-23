@@ -9,6 +9,7 @@ use mlc_agent::{AgentCommand, AgentCtx, spawn_agent_with};
 use mlc_llm::Backend;
 use mlc_protocol::*;
 use mlc_vcs::{MAIN_BRANCH, WorkspaceHandle};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,17 +87,24 @@ pub(crate) struct KeptWork {
     pub error: String,
     /// Where the files are now.
     pub path: PathBuf,
+    /// Folders in it that are compressed and could not be restored: they are in the build store.
+    pub packed: Vec<PathBuf>,
 }
 
 impl KeptWork {
     /// The system notice that tells the person.
     pub fn notice(&self, agent_name: &str) -> String {
-        format!(
+        let mut text = format!(
             "The uncommitted work of {} could not be saved to its branch ({}). Its files were kept at {}.",
             crate::routing::at_name(agent_name),
             self.error,
             self.path.display()
-        )
+        );
+        if !self.packed.is_empty() {
+            let folders: Vec<String> = self.packed.iter().map(|p| p.display().to_string()).collect();
+            text += &format!(" These folders in it could not be restored and are still compressed: {}. `mlc storage builds restore '{}'` in a terminal restores them.", folders.join(", "), self.path.display());
+        }
+        text
     }
 }
 
@@ -109,6 +117,7 @@ pub(crate) fn text_message(category: CategoryId, room: Room, author: Author, tex
         created_ms: now_ms(),
         parts: vec![Part::Text { text: text.to_string() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }
 }
 
@@ -146,15 +155,26 @@ impl Core {
         msg
     }
 
-    /// Hand a posted agent message to the other live agents of its room (what `post_agent_message` does when
-    /// not quiesced, and what `Resume` does for the ones that were held).
+    /// Hand a posted agent message to the other agents of its room that can take it (what `post_agent_message` does
+    /// when not quiesced, and what `Resume` does for the ones that were held).
     pub(crate) fn forward_agent_message(&self, from: AgentId, room: Room, text: &str, message: MessageId) {
-        for rt in self.live_agents_in_room(room) {
-            let to = rt.handle.id();
-            if to == from {
+        let agents = self.room_category(room).and_then(|c| self.list_agents(Some(c))).unwrap_or_else(|e| {
+            tracing::warn!("the agents of a room could not be read: {}", e.message);
+            Vec::new()
+        });
+        for info in agents.into_iter().filter(|a| a.room == room && a.id != from) {
+            if !self.can_take(&info, &self.effective_state(&info)) {
                 continue;
             }
+            let to = info.id;
             if self.may_forward(from, to) {
+                let Some(rt) = self.agent_rt(to).filter(|rt| rt.handle.is_alive()) else {
+                    // In error, with its actor gone: it is brought back for the message.
+                    if let Ok(Some(msg)) = self.store.get_message(message) {
+                        self.deliver_existing(&info, &msg);
+                    }
+                    continue;
+                };
                 self.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::UserMessage {
                     text,
                     author: Author::Agent(from),
@@ -223,10 +243,23 @@ impl Core {
     pub async fn spawn_agent(
         self: &Arc<Self>,
         category: CategoryId,
-        spec: AgentSpec,
+        mut spec: AgentSpec,
         placement: AgentPlacement,
         initial_prompt: Option<String>,
     ) -> RpcResult<AgentInfo> {
+        // Pragma asked for on an agent that cannot be on it (docs/specs/pragma.md §2). A fork is not asked: a copy keeps
+        // what is stored. (An unknown provider is refused below.)
+        if is_pragma(spec.reasoning_effort.as_deref())
+            && let Some(backend) = self.backend(&spec.provider)
+        {
+            if spec.model.trim().is_empty() {
+                spec.model = self.try_default_model(&spec.provider, &backend).await?;
+            }
+            let model = crate::tuning::model_info(self, &spec.provider, &spec.model).await;
+            if let Some(why) = crate::pragma::refusal(self, &spec, &AgentMeta::default(), model.as_ref()) {
+                return Err(RpcError::bad_request(why.reason()));
+            }
+        }
         self.spawn_agent_as(category, spec, placement, initial_prompt, false).await
     }
 
@@ -249,11 +282,27 @@ impl Core {
     pub(crate) async fn spawn_agent_from(
         self: &Arc<Self>,
         category: CategoryId,
+        spec: AgentSpec,
+        placement: AgentPlacement,
+        initial_prompt: Option<String>,
+        builtin: bool,
+        from: Option<String>,
+    ) -> RpcResult<AgentInfo> {
+        self.spawn_agent_for(category, spec, placement, initial_prompt, builtin, from, AgentMeta::default()).await
+    }
+
+    /// [`Core::spawn_agent_from`] for somebody: `meta` (its parent, its task of a workflow) is stored before the agent
+    /// is. A crash in between leaves no agent that is online and belongs to nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_agent_for(
+        self: &Arc<Self>,
+        category: CategoryId,
         mut spec: AgentSpec,
         placement: AgentPlacement,
         initial_prompt: Option<String>,
         builtin: bool,
         from: Option<String>,
+        meta: AgentMeta,
     ) -> RpcResult<AgentInfo> {
         spec.name = spec.name.trim().to_string();
         if spec.name.is_empty() {
@@ -283,12 +332,12 @@ impl Core {
         // 1. Validate the placement and check the online cap before creating
         //    anything (idle agents are turned off only once the rest worked).
         enum NewRoom {
-            Channel(String),
-            Thread { forum: ChannelId, title: String },
+            Channel(ChannelId, String),
+            Thread { id: ThreadId, forum: ChannelId, title: String },
             Existing(Room),
         }
         let new_room = match placement {
-            AgentPlacement::NewChannel => NewRoom::Channel(ops::free_channel_name(self, category, &slug(&spec.name, 32))?),
+            AgentPlacement::NewChannel => NewRoom::Channel(ChannelId::new(), ops::free_channel_name(self, category, &slug(&spec.name, 32))?),
             AgentPlacement::NewForumThread { forum, title } => {
                 let ch = self.channel(forum)?;
                 if ch.category != category {
@@ -298,7 +347,7 @@ impl Core {
                     return Err(RpcError::bad_request(format!("#{} is not a forum channel", ch.name)));
                 }
                 let title = if title.trim().is_empty() { spec.name.clone() } else { title };
-                NewRoom::Thread { forum, title }
+                NewRoom::Thread { id: ThreadId::new(), forum, title }
             }
             AgentPlacement::Existing { room } => {
                 if self.room_category(room)? != category {
@@ -307,17 +356,26 @@ impl Core {
                 NewRoom::Existing(room)
             }
         };
-        if !builtin {
+        // An agent a workflow makes has the workflow's limits (`workflow::room`), and turns nobody off.
+        let counted = !builtin && meta.workflow.is_none();
+        if counted {
             self.room_check(None).map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
         }
 
         // 2. Branch + working copy, then the room, then the record; anything
-        //    created is rolled back if a later step fails.
+        //    created is rolled back if a later step fails, or mlcd dies.
         let id = AgentId::new();
         let id_s = id.to_string().to_lowercase();
         let branch = format!("agent/{}-{}", slug(&spec.name, 24), &id_s[id_s.len() - 4..]);
         let workdir = self.cfg.workdir(category, id);
-        let mut undo = SpawnUndo { core: self.clone(), repo: cat_rt.repo.clone(), branch: None, workdir: workdir.clone(), room: None, ws: None };
+        let made_room = match &new_room {
+            NewRoom::Channel(id, _) => Some(Room::channel(*id)),
+            NewRoom::Thread { id, forum, .. } => Some(Room::thread(*forum, *id)),
+            NewRoom::Existing(_) => None,
+        };
+        let made = Making { category, branch: branch.clone(), workdir: workdir.clone(), room: made_room };
+        self.store.set_setting(&making_key(id), &serde_json::to_value(&made).map_err(|e| RpcError::internal(e.to_string()))?)?;
+        let mut undo = SpawnUndo { core: self.clone(), repo: cat_rt.repo.clone(), id, made: Some(made), ws: None };
         {
             let repo = cat_rt.repo.clone();
             let (b, w) = (branch.clone(), workdir.clone());
@@ -327,7 +385,6 @@ impl Core {
                 Ok(())
             })
             .await?;
-            undo.branch = Some(branch.clone());
             blocking(move || std::fs::create_dir_all(&w).map_err(|e| RpcError::internal(format!("create {}: {e}", w.display()))))
                 .await?;
         }
@@ -336,25 +393,20 @@ impl Core {
         let ws = cat_rt.repo.workspace(&branch, &workdir).await.map_err(vcs_err)?;
         undo.ws = Some(ws.clone());
         let room = match new_room {
-            NewRoom::Channel(name) => {
-                let ch = ops::create_channel(self, category, &name, ChannelKind::Text, None)?;
-                undo.room = Some(CreatedRoom::Channel(ch.id));
-                Room::channel(ch.id)
-            }
-            NewRoom::Thread { forum, title } => {
-                let th = ops::create_thread(self, forum, &title, Vec::new())?;
-                undo.room = Some(CreatedRoom::Thread(th.id));
-                Room::thread(forum, th.id)
-            }
+            NewRoom::Channel(id, name) => Room::channel(ops::create_channel_as(self, id, category, &name, ChannelKind::Text, None)?.id),
+            NewRoom::Thread { id, forum, title } => Room::thread(forum, ops::create_thread_as(self, id, forum, &title, Vec::new())?.id),
             NewRoom::Existing(room) => room,
         };
 
         // 3. Make room under the cap (evicting idle agents only); if busy
         //    agents filled it meanwhile, everything above is rolled back.
-        if !builtin {
+        if counted {
             self.make_room(None).await.map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
         }
 
+        if meta != AgentMeta::default() {
+            crate::tuning::update_meta(self, id, |m| *m = meta.clone());
+        }
         let info = AgentInfo {
             id,
             category,
@@ -366,10 +418,10 @@ impl Core {
             input_tokens: 0,
             output_tokens: 0,
             created_ms: now_ms(),
-            meta: Default::default(),
+            meta,
         };
         self.store.insert_agent(&info)?;
-        undo.disarm();
+        undo.done();
         let info = self.start_actor(info, backend, ws);
         self.activity.touch(&self.store, info.id);
         drop(_guard);
@@ -383,16 +435,29 @@ impl Core {
         Ok(info)
     }
 
+    /// While mlcd stops, no actor stays: the agent is stored as online and comes back with the next start.
     pub(crate) fn start_actor(self: &Arc<Self>, info: AgentInfo, backend: Backend, ws: WorkspaceHandle) -> AgentInfo {
+        if matches!(backend, Backend::Agent(_)) {
+            // Such a session keeps its own conversation: a chat model that takes over later reads the room instead.
+            crate::resume::forget_requests(self, info.id);
+        }
         let env = DaemonEnv::new(self.clone());
         let handle = spawn_agent_with(info, backend, env, self.cfg.agent_options.clone());
         let info = handle.info();
-        self.agents.write().insert(info.id, Arc::new(AgentRt { handle, ws }));
+        let mut agents = self.agents.write();
+        // Asked under the lock: the stop sets this first and then takes every agent out under the same lock, so this
+        // one is either among them or not started.
+        if self.is_shutting_down() {
+            drop(agents);
+            handle.send(AgentCommand::Stop);
+            return info;
+        }
+        agents.insert(info.id, Arc::new(AgentRt { handle, ws }));
         info
     }
 
     /// Stop one agent (live or not). Its record stays, state `Stopped`
-    /// (offline). Use [`Core::turn_off`] to also release its per-task dirs.
+    /// (offline), and what the owner always allows it stays allowed. Use [`Core::turn_off`] to also release its per-task dirs.
     pub async fn stop_agent(self: &Arc<Self>, id: AgentId) -> RpcResult<()> {
         let rt = self.agents.write().remove(&id);
         match rt {
@@ -405,7 +470,6 @@ impl Core {
         }
         // Whatever the agent's process tree left behind is sub-zero's to end.
         crate::subzero::release_owner(self, id).await;
-        self.policy.forget_agent(id);
         self.drop_agent_index(id);
         if !self.is_shutting_down()
             && let Some(info) = self.store.get_agent(id)?
@@ -420,8 +484,7 @@ impl Core {
     /// Stop a live actor for a restart on a changed record (`UpdateAgent`,
     /// `ClearRoom`) or before the agent is deleted (`RemoveAgent`, a fork
     /// rolled back): its turn is cancelled, its working copy closed and
-    /// sub-zero ends whatever its processes left. Unlike [`Core::stop_agent`]
-    /// the policy keeps its approvals (the agent goes on); the actor's last
+    /// sub-zero ends whatever its processes left. The actor's last
     /// state (`Stopped`) is what the store holds until the restart. Waits up
     /// to [`PAUSE_WAIT_FACTOR`] × `cfg.stop_timeout` for the actor to exit and
     /// says whether it did ([`Paused::exited`]): an actor still running must
@@ -460,7 +523,7 @@ impl Core {
     /// An agent is being deleted (`RemoveAgent`, `DeleteThread`, a fork
     /// rolled back): with its actor already stopped, commit what its working
     /// copy still holds (its branch stays, so nothing done is lost), then free
-    /// its per-task dirs and its working copy. Its record is the caller's to
+    /// its per-task dirs, its inbox and its working copy. Its record is the caller's to
     /// delete.
     ///
     /// Work that can't be committed (the working copy doesn't open, or the
@@ -470,6 +533,17 @@ impl Core {
     /// returned [`KeptWork`] says why and where, for the caller to tell the
     /// person.
     pub(crate) async fn discard_agent_files(self: &Arc<Self>, info: &AgentInfo) -> Option<KeptWork> {
+        // What others sent it are copies, and it was never its work.
+        let inbox = crate::attachments::inbox(self, info.category, info.id);
+        let _ = blocking(move || {
+            match std::fs::remove_dir_all(&inbox) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("remove {}: {e}", inbox.display()),
+            }
+            Ok(())
+        })
+        .await;
         let unsaved = if !info.workdir.is_dir() {
             None
         } else {
@@ -496,6 +570,7 @@ impl Core {
             }
         };
         self.release_task_dirs(&AgentCtx::from_info(info)).await;
+        let packed = crate::builds::forget(self, &AgentCtx::from_info(info), unsaved.is_some()).await;
         // An ADK agent's session store (gemini.md §9) goes with the agent; nothing there is the person's work.
         let adk_state = crate::adk::paths(&self.cfg).agent_state(&info.id.to_string());
         let _ = blocking(move || {
@@ -508,7 +583,8 @@ impl Core {
         })
         .await;
         if let Some(error) = unsaved {
-            let path = self.keep_workdir(info).await;
+            // What is still packed belongs to this place.
+            let path = if packed.is_empty() { self.keep_workdir(info).await } else { info.workdir.clone() };
             tracing::warn!(
                 "the uncommitted work of agent {} ({:?}) on {} could not be saved ({error}); its files were kept at {}",
                 info.spec.name,
@@ -516,7 +592,7 @@ impl Core {
                 info.branch,
                 path.display()
             );
-            return Some(KeptWork { error, path });
+            return Some(KeptWork { error, path, packed });
         }
         let dir = info.workdir.clone();
         let _ = blocking(move || {
@@ -563,6 +639,7 @@ impl Core {
         self.forget_fork_context(id);
         // Its skill shelf, cards and remembered denials (docs/specs/skills.md section 3.1).
         crate::skills::forget(self, id);
+        crate::resume::forget(self, id);
         // Its goals, nudges and watches, and the coordinator's subscriptions to it (docs/specs/autonomy.md §2.3).
         crate::watch::forget(self, id);
         // Its small per-agent settings (bookkeeping, summary, pending summary request) go with it.
@@ -584,7 +661,6 @@ impl Core {
         futures::future::join_all(rts.iter().map(|rt| stop_rt(rt, self.cfg.stop_timeout))).await;
         futures::future::join_all(ids.iter().map(|id| crate::subzero::release_owner(self, *id))).await;
         for id in &ids {
-            self.policy.forget_agent(*id);
             self.drop_agent_index(*id);
         }
         ids
@@ -607,9 +683,12 @@ impl Core {
         // Most recently active first: they are the ones kept under the cap.
         online.sort_by_key(|a| std::cmp::Reverse(self.activity.last_active(a)));
         let cap = self.max_online();
+        // The agents of a workflow that goes on come back beside the cap.
+        let workflows = crate::workflow::room::unfinished(self);
         let mut kept = 0usize;
         for info in online {
-            let builtin = crate::lifecycle::is_builtin(&info);
+            let works = !workflows.is_empty() && crate::tuning::load_meta(self, info.id).workflow.is_some_and(|w| workflows.contains(&w.id));
+            let builtin = works || crate::lifecycle::is_builtin(&info);
             let result = if !self.cfg.restore_agents {
                 Err(None)
             } else if !builtin && kept >= cap {
@@ -626,7 +705,11 @@ impl Core {
                             tracing::warn!("agent {:?} ({}) not restored: {error}", info.id, info.spec.name);
                             AgentState::Failed { error }
                         }
-                        None => AgentState::Stopped,
+                        None => {
+                            // Not by hand: a workflow it works for may bring it back.
+                            self.activity.set_evicted(info.id, true);
+                            AgentState::Stopped
+                        }
                     };
                     if let Err(e) = self.store.update_agent(info.id, |a| a.state = state) {
                         tracing::warn!("update agent {:?}: {e}", info.id);
@@ -642,8 +725,10 @@ impl Core {
         let backend = self.backend(&info.spec.provider).ok_or_else(|| format!("provider {} is not available", info.spec.provider))?;
         self.resolve_stored_model(&mut info, &backend).await?;
         let cat = self.cat_rt(info.category).map_err(|e| e.message)?;
-        let w = info.workdir.clone();
-        blocking(move || std::fs::create_dir_all(&w).map_err(|e| RpcError::internal(format!("create {}: {e}", w.display()))))
+        // Only the folder around it: an empty working copy that is there is one whose files were all deleted, and a
+        // missing one is laid out from the branch.
+        let around = info.workdir.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        blocking(move || std::fs::create_dir_all(&around).map_err(|e| RpcError::internal(format!("create {}: {e}", around.display()))))
             .await
             .map_err(|e| e.message)?;
         let ws = cat.repo.workspace(&info.branch, &info.workdir).await.map_err(|e| vcs_err(e).message)?;
@@ -655,71 +740,112 @@ impl Core {
     }
 }
 
-enum CreatedRoom {
-    Channel(ChannelId),
-    Thread(ThreadId),
+/// Setting `making.<agent id>`: [`Making`].
+const MAKING_PREFIX: &str = "making.";
+
+fn making_key(agent: AgentId) -> String { format!("{MAKING_PREFIX}{agent}") }
+
+/// What a spawn creates before its agent is stored. It is written down before any of it is there, so that nothing without
+/// an owner is left behind when mlcd dies in between ([`Core::unmake_left`]).
+#[derive(Clone, Serialize, Deserialize)]
+struct Making {
+    category: CategoryId,
+    branch: String,
+    workdir: PathBuf,
+    /// The room, when one is made for it alone.
+    room: Option<Room>,
 }
 
-/// Rollback of a half-done `spawn_agent` (runs on drop unless disarmed, so
-/// it also covers early `?` returns).
+impl Making {
+    fn remove_room(&self, core: &Core) {
+        let category = self.category;
+        let gone = match self.room {
+            Some(Room { channel: forum, thread: Some(id) }) => core.store.delete_thread(id).map(|was| was.then_some(Event::ThreadDeleted { id, forum, category })),
+            Some(Room { channel: id, thread: None }) => core.store.delete_channel(id).map(|was| was.then_some(Event::ChannelDeleted { id, category })),
+            None => Ok(None),
+        };
+        match gone {
+            Ok(event) => event.into_iter().for_each(|e| core.publish(e)),
+            Err(e) => tracing::warn!("rollback: delete the room of {}: {e}", self.branch),
+        }
+    }
+
+    /// The rest, and then the note itself. Blocks. (The branch only when it was made for this agent: a name can be taken.)
+    fn remove_files(&self, core: &Core, repo: &mlc_vcs::Repo, id: AgentId) {
+        if repo.branch(&self.branch).is_ok_and(|b| b.owner == Some(id))
+            && let Err(e) = repo.delete_branch(&self.branch)
+        {
+            tracing::warn!("rollback: delete branch {}: {e}", self.branch);
+        }
+        let _ = std::fs::remove_dir_all(&self.workdir);
+        for key in [mlc_protocol::tuning::settings::agent_meta(&id), making_key(id)] {
+            if let Err(e) = core.store.delete_setting(&key) {
+                tracing::warn!("rollback: forget {key}: {e}");
+            }
+        }
+    }
+}
+
+impl Core {
+    /// What spawns left behind that the last mlcd did not finish.
+    pub(crate) async fn unmake_left(self: &Arc<Self>) {
+        for (key, value) in self.store.list_settings(MAKING_PREFIX).unwrap_or_default() {
+            let id = key.strip_prefix(MAKING_PREFIX).and_then(|id| id.parse::<AgentId>().ok());
+            let (Some(id), Ok(made)) = (id, serde_json::from_value::<Making>(value)) else { continue };
+            // A project that cannot be read now is cleaned up when it can.
+            let Ok(cat) = self.cat_rt(made.category) else { continue };
+            match self.store.get_agent(id) {
+                Ok(None) => {
+                    tracing::info!("agent {id} was never finished: its branch {} and its room are removed", made.branch);
+                    made.remove_room(self);
+                    let core = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || made.remove_files(&core, &cat.repo, id)).await;
+                }
+                Ok(Some(_)) => {
+                    let _ = self.store.delete_setting(&key);
+                }
+                Err(e) => tracing::warn!("agent {id}: {e}"),
+            }
+        }
+    }
+}
+
+/// Rollback of a half-done `spawn_agent` (runs on drop unless it is done, so it also covers early `?` returns).
 struct SpawnUndo {
     core: Arc<Core>,
     repo: mlc_vcs::Repo,
-    branch: Option<String>,
-    workdir: std::path::PathBuf,
-    room: Option<CreatedRoom>,
+    id: AgentId,
+    made: Option<Making>,
     ws: Option<WorkspaceHandle>,
 }
 
 impl SpawnUndo {
-    fn disarm(&mut self) {
-        self.branch = None;
-        self.room = None;
-        self.ws = None;
+    /// The agent is stored: what was made is its own.
+    fn done(mut self) {
+        self.made = None;
+        if let Err(e) = self.core.store.delete_setting(&making_key(self.id)) {
+            tracing::debug!("forget that agent {} was being made: {e}", self.id);
+        }
     }
 }
 
 impl Drop for SpawnUndo {
     fn drop(&mut self) {
-        let Some(branch) = self.branch.take() else { return };
-        tracing::warn!("spawn_agent failed; rolling back branch {branch}");
-        match self.room.take() {
-            Some(CreatedRoom::Channel(id)) => match self.core.channel(id) {
-                Ok(ch) => {
-                    if let Err(e) = self.core.store.delete_channel(id) {
-                        tracing::warn!("rollback: delete channel {id:?}: {e}");
-                    }
-                    self.core.publish(Event::ChannelDeleted { id, category: ch.category });
-                }
-                Err(e) => tracing::warn!("rollback: channel {id:?}: {e}"),
-            },
-            Some(CreatedRoom::Thread(id)) => {
-                if let Err(e) = self.core.store.delete_thread(id) {
-                    tracing::warn!("rollback: delete thread {id:?}: {e}");
-                }
-            }
-            None => {}
-        }
-        let ws = self.ws.take();
-        let repo = self.repo.clone();
-        let workdir = self.workdir.clone();
+        let Some(made) = self.made.take() else { return };
+        tracing::warn!("spawn_agent failed; rolling back branch {}", made.branch);
+        made.remove_room(&self.core);
+        let (core, repo, id, ws) = (self.core.clone(), self.repo.clone(), self.id, self.ws.take());
         let cleanup = async move {
             if let Some(ws) = ws {
                 let _ = ws.close().await;
             }
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = repo.delete_branch(&branch) {
-                    tracing::warn!("rollback: delete branch {branch}: {e}");
-                }
-                let _ = std::fs::remove_dir_all(&workdir);
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || made.remove_files(&core, &repo, id)).await;
         };
         match tokio::runtime::Handle::try_current() {
             Ok(h) => {
                 h.spawn(cleanup);
             }
-            Err(_) => tracing::warn!("rollback: no runtime; leaving the branch and workdir behind"),
+            Err(_) => tracing::warn!("rollback: no runtime; the next mlcd removes the branch and the workdir"),
         }
     }
 }

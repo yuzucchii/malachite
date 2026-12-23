@@ -318,6 +318,8 @@ pub fn tool_env(req: &ExecRequest) -> Vec<(String, String)> {
         ("CARGO_HOME", "cargo"),
         ("npm_config_cache", "npm"),
         ("npm_config_devdir", "node-gyp"),
+        // pnpm reads the first from version 11 on, the second before.
+        ("pnpm_config_store_dir", "pnpm-store"),
         ("npm_config_store_dir", "pnpm-store"),
         ("YARN_CACHE_FOLDER", "yarn"),
         ("YARN_GLOBAL_FOLDER", "yarn-global"),

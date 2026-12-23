@@ -46,6 +46,29 @@ pub struct FakeEnv {
     pub fake: FakeSkills,
     /// Attachments, helpers and what the media-in methods were asked (docs/specs/capabilities.md section 5).
     pub media: FakeMedia,
+    /// What `save_requests` stored (a test takes it away to see a conversation from before it was kept).
+    pub requests: Mutex<Option<String>>,
+    /// What `save_waiting` stored.
+    pub waiting: Mutex<Option<String>>,
+    /// What `message_deleted` says yes to.
+    pub deleted: Mutex<Vec<MessageId>>,
+    /// What `request_withdrawn` says yes to.
+    pub withdrawn: Mutex<Vec<MessageId>>,
+    /// A limit holds the agent, as in the daemon ([`FakeHold`]).
+    pub hold: Mutex<FakeHold>,
+    /// Reading the room waits for this one, when a test sets it.
+    pub slow_room: Mutex<Option<Arc<tokio::sync::Notify>>>,
+}
+
+/// Does a limit hold the agent, so that `spend_check` refuses every turn until a test says it is over?
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FakeHold {
+    /// Limits are not noted.
+    #[default]
+    Off,
+    /// The next limit holds it.
+    Armed,
+    Held,
 }
 
 /// What the media-in methods of [`FakeEnv`] know and answer, and how often they were called.
@@ -227,6 +250,12 @@ pub fn harness() -> Harness {
         delegated: Mutex::new(vec![]),
         fake: FakeSkills::default(),
         media: FakeMedia::default(),
+        requests: Mutex::new(None),
+        waiting: Mutex::new(None),
+        deleted: Mutex::new(vec![]),
+        withdrawn: Mutex::new(vec![]),
+        hold: Default::default(),
+        slow_room: Default::default(),
     });
     Harness { env, events, perms, info }
 }
@@ -270,6 +299,10 @@ impl AgentEnv for FakeEnv {
     }
 
     async fn history(&self, _ctx: &AgentCtx, room: Room, limit: u32) -> Result<Vec<Message>> {
+        let wait = self.slow_room.lock().take();
+        if let Some(w) = wait {
+            w.notified().await;
+        }
         let msgs: Vec<Message> = self.messages.lock().iter().filter(|m| m.room == room).cloned().collect();
         let skip = msgs.len().saturating_sub(limit as usize);
         Ok(msgs[skip..].to_vec())
@@ -351,6 +384,7 @@ impl AgentEnv for FakeEnv {
             created_ms: now_ms(),
             parts: vec![Part::Text { text: text.into() }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         };
         self.messages.lock().push(m.clone());
         Ok(m)
@@ -410,6 +444,20 @@ impl AgentEnv for FakeEnv {
             None => EffectiveTuning { capabilities, ..Default::default() },
         }
     }
+
+    async fn save_requests(&self, _ctx: &AgentCtx, requests: String) { *self.requests.lock() = Some(requests); }
+    async fn save_waiting(&self, _ctx: &AgentCtx, waiting: Option<String>) { *self.waiting.lock() = waiting; }
+    async fn load_waiting(&self, _ctx: &AgentCtx) -> Option<String> { self.waiting.lock().clone() }
+    async fn spend_check(&self, _ctx: &AgentCtx) -> Option<String> { (*self.hold.lock() == FakeHold::Held).then(|| "Paused: a limit.".into()) }
+    async fn limit_reached(&self, _ctx: &AgentCtx, _req: mlc_agent::HoldRequest) {
+        let mut h = self.hold.lock();
+        if *h == FakeHold::Armed {
+            *h = FakeHold::Held;
+        }
+    }
+    async fn load_requests(&self, _ctx: &AgentCtx) -> Option<String> { self.requests.lock().clone() }
+    async fn message_deleted(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.deleted.lock().contains(&message) }
+    async fn request_withdrawn(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.withdrawn.lock().contains(&message) }
 
     // ── media in ──
     async fn attachment_media(&self, _ctx: &AgentCtx, a: &Attachment) -> Result<MediaInput> {
@@ -489,6 +537,8 @@ impl AgentEnv for FakeEnv {
             kind: AttachmentKind::Binary,
             language: None,
         };
+        // As the daemon does: what the model made is an attachment like any other.
+        self.media.stored.lock().push((att.clone(), media.data.clone()));
         self.fake.stored.lock().push(media);
         Ok(att)
     }

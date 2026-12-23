@@ -730,12 +730,13 @@ async fn work_that_cannot_be_saved_is_kept() {
     let bob = spawn(&c, cat.id, spec("bob", "custom:mock")).await;
     let ann = spawn(&c, cat.id, spec("ann", "custom:mock")).await;
     let cid = spawn_at(&c, cat.id, spec("cid", "custom:mock"), AgentPlacement::NewForumThread { forum: forum.id, title: "Notes".into() }).await;
+    let dee = spawn(&c, cat.id, spec("dee", "custom:mock")).await;
 
-    // Bob's note reaches main, and main reaches Ann's and Cid's branches behind their backs.
+    // Bob's note reaches main, and main reaches the others' branches behind their backs.
     tool(&c, bob.id, "write_file", json!({"path": "notes.txt", "content": "bob\n"})).await;
     assert!(!tool(&c, bob.id, "commit", json!({"message": "Bob's note"})).await.is_error);
     c.call(Request::Merge { category: cat.id, branch: bob.branch.clone(), into: None }).await.unwrap();
-    for x in [&ann, &cid] {
+    for x in [&ann, &cid, &dee] {
         // Its own note is already written, so its working copy does not follow the merge at once.
         tool(&c, x.id, "write_file", json!({"path": "notes.txt", "content": format!("{}\n", x.spec.name)})).await;
         c.call(Request::Merge { category: cat.id, branch: "main".into(), into: Some(x.branch.clone()) }).await.unwrap();
@@ -750,6 +751,18 @@ async fn work_that_cannot_be_saved_is_kept() {
         let o = tool(&c, x.id, "commit", json!({"message": "more"})).await;
         assert!(o.is_error, "{o:?}");
     }
+    // What was installed in them is compressed.
+    let installed = "a line of a package\n".repeat(600_000);
+    let packages = |x: &AgentInfo| x.workdir.join("node_modules/pkg/index.js");
+    for x in [&ann, &cid, &dee] {
+        std::fs::write(x.workdir.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(x.workdir.join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(packages(x).parent().unwrap()).unwrap();
+        std::fs::write(packages(x), &installed).unwrap();
+    }
+    let compress = mlc_protocol::buildstore::BuildsRequest::Compress { agent: None };
+    let said = c.call(Request::Builds(compress)).await.unwrap();
+    assert!(![&ann, &cid, &dee].iter().any(|x| packages(x).exists()), "{said:?}");
     let kept_dir = daemon.data_dir().join("categories").join(cat.id.to_string()).join("kept");
     let kept_of = |name: &str| -> Vec<PathBuf> {
         let prefix = format!("{name}-");
@@ -767,6 +780,7 @@ async fn work_that_cannot_be_saved_is_kept() {
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(read(kept[0].join("notes.txt")), "ann\n");
     assert_eq!(read(kept[0].join("draft.txt")), "half done\n");
+    assert!(read(kept[0].join("node_modules/pkg/index.js")) == installed, "what was compressed is kept too");
     let notice = history(&c, ann.room).await.into_iter().rev().find(|m| m.author == Author::System).expect("a notice");
     let text = notice.text();
     assert!(text.contains("@ann") && text.contains("could not be saved") && text.contains("waiting for a merge decision"), "{text}");
@@ -783,6 +797,25 @@ async fn work_that_cannot_be_saved_is_kept() {
     let notice = history(&c, general).await.into_iter().rev().find(|m| m.author == Author::System).expect("a notice in #general");
     let text = notice.text();
     assert!(text.contains("@cid") && text.contains("could not be saved") && text.contains(&kept[0].display().to_string()), "{text}");
+
+    // Dee's compressed folder cannot be read just now: everything of hers stays where it is, and one command brings it back.
+    let builds = async |what| match c.call(Request::Builds(what)).await.unwrap() {
+        Response::Builds(b) => b,
+        other => panic!("{other:?}"),
+    };
+    use mlc_protocol::buildstore::BuildsRequest;
+    assert!(!packages(&dee).exists());
+    let pieces = daemon.data_dir().join("builds/pieces");
+    let mode = |m| std::fs::read_dir(&pieces).unwrap().for_each(|e| std::fs::set_permissions(e.unwrap().path(), std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap());
+    mode(0o000);
+    c.call_ok(Request::RemoveAgent { id: dee.id }).await.unwrap();
+    mode(0o644);
+    let text = history(&c, dee.room).await.into_iter().rev().find(|m| m.author == Author::System).expect("a notice").text();
+    assert!(text.contains(&format!("`mlc storage builds restore '{}'`", dee.workdir.display())), "{text}");
+    let st = builds(BuildsRequest::Status).await;
+    assert!(st.builds.iter().any(|b| b.agent == dee.id && b.agent_name == "a removed agent"), "{st:?}");
+    let st = builds(BuildsRequest::Restore { agent: None, folder: None }).await;
+    assert!(st.kept.is_empty() && read(packages(&dee)) == installed, "{:?}", st.kept);
 
     // Work that could be saved is still committed and its working copy removed.
     std::fs::write(bob.workdir.join("more.txt"), "more\n").unwrap();

@@ -36,6 +36,8 @@ pub(super) struct Session {
     /// The input's text while another project's session is shown.
     pub draft: String,
     lines: VecDeque<Line>,
+    /// How many lines are gone from the front (the limit, a clear): the first one is the line with this number.
+    dropped: usize,
     /// The unfinished last line of a running command, raw (a `\r` or an
     /// escape sequence may continue in the next chunk): (text, from stderr).
     open: Option<(String, bool)>,
@@ -49,6 +51,9 @@ pub(super) struct Session {
 impl Session {
     /// Rows to render: the finished lines, then the open one.
     pub fn rows(&self) -> usize { self.lines.len() + usize::from(self.open.is_some()) }
+
+    /// The number of the first row; it never means another line.
+    pub fn first(&self) -> usize { self.dropped }
 
     pub fn row(&self, ix: usize) -> Option<Line> {
         match self.lines.get(ix) {
@@ -120,6 +125,7 @@ impl Session {
     }
 
     pub fn clear(&mut self) {
+        self.dropped += self.rows();
         self.lines.clear();
         self.open = None;
         self.revision += 1;
@@ -192,6 +198,7 @@ impl Session {
     fn push_line(&mut self, kind: Kind, text: String) {
         if self.lines.len() == LINE_LIMIT {
             self.lines.pop_front();
+            self.dropped += 1;
         }
         self.lines.push_back(Line { text: text.into(), kind });
     }

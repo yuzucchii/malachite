@@ -19,6 +19,10 @@
 //! project serves a fixture snapshot (`mock/files/fixture.rs`) chosen by its
 //! root folder.
 //!
+//! Running turns stand below everything newer, like mlcd's (docs/specs/live-turn.md): every message goes through
+//! `MockInner::insert_message` and every turn ends in `MockInner::end_turn`, which cut the turns still running with the
+//! protocol's `timeline::sink`. The app's `--mock` shows it in `#live-turn` (`mock/live_turn.rs`).
+//!
 //! It also fakes sub-zero (`Request::Subzero`): a few supervised processes
 //! per seeded agent (an agent-backend lease, a bounded `bash`), one unbounded
 //! `vite dev` and one overdue `cargo test` that need attention, a budget
@@ -47,8 +51,7 @@ pub enum MockSeed {
     /// No projects, channels, agents or messages (`malachite --mock --empty`).
     Empty,
     /// The small demo tests rely on: `malachite` and `website`, Atlas, Quill,
-    /// Bolt and Iris, one pending permission, a merge waiting for decisions
-    /// and supervised processes.
+    /// Bolt and Iris, one pending permission and supervised processes.
     #[default]
     Demo,
     /// The demo plus the archive's preview data (`malachite --mock`):
@@ -105,7 +108,12 @@ struct Db {
     categories: Vec<Category>,
     channels: Vec<Channel>,
     threads: Vec<ForumThread>,
+    /// In the order of `Message::place` (see [`Db::push_message`]).
     messages: HashMap<Room, Vec<Message>>,
+    /// `Place::seq` of the newest message.
+    last_seq: u64,
+    /// The scripted room of `--mock` (`mock/live_turn.rs`).
+    live: live_turn::MockLive,
     agents: Vec<AgentInfo>,
     /// Agents with a worker thread (only while they have turns to run).
     workers: HashMap<AgentId, Worker>,
@@ -126,8 +134,6 @@ struct Db {
     diffs: HashMap<ChangesetId, Vec<FileChange>>,
     index: HashMap<CategoryId, IndexStats>,
     sz: MockSz,
-    /// Merges waiting for decisions, per category.
-    merges: HashMap<CategoryId, Vec<merges::MockMerge>>,
     /// Agentic UI: activity for the online cap, attachments (C4).
     agentic: agentic::MockAgentic,
     /// The update service and the releases (`mock/updates.rs`).
@@ -136,8 +142,14 @@ struct Db {
     skills: skills::MockSkills,
     /// Usage meters, caps and the turns parked on holds (`mock/usage.rs`).
     usage: usage::MockUsage,
+    /// What is on the disk (`mock/storage.rs`).
+    storage: storage::MockStorage,
     /// Goals, nudges and watches (`mock/watches.rs`).
     watches: watches::MockWatches,
+    /// What agents have built (`mock/builds.rs`).
+    builds: builds::MockBuilds,
+    /// Workflows of agents on Pragma (`mock/workflows.rs`).
+    workflows: workflows::MockWorkflows,
 }
 
 /// Fake sub-zero state.
@@ -203,8 +215,15 @@ impl MockSource {
         Self::with_seed(opts, seed)
     }
 
-    /// The showcase ([`MockSeed::Showcase`]) with default timing (`malachite --mock`).
-    pub fn showcase() -> MockSource { Self::with_seed(MockOptions::default(), MockSeed::Showcase) }
+    /// The showcase ([`MockSeed::Showcase`]) with default timing (`malachite --mock`), plus `#live-turn`, where one agent
+    /// works while two others talk, and the demo workflow of `mock/workflows.rs`, which stands still until
+    /// [`MockSource::play_demo`].
+    pub fn showcase() -> MockSource {
+        let source = Self::with_seed(MockOptions::default(), MockSeed::Showcase);
+        live_turn::seed(&source.inner);
+        source.seed_workflow();
+        source
+    }
 
     /// No data ([`MockSeed::Empty`]) with default timing (`malachite --mock --empty`).
     pub fn empty() -> MockSource { Self::with_seed(MockOptions::default(), MockSeed::Empty) }
@@ -333,9 +352,8 @@ impl MockInner {
             | Request::FireAgent { .. }
             | Request::RehireAgent { .. }
             | Request::SummarizeAgent { .. }) => self.handle_providers(db, req)?,
-            // Workflows: not in the mock yet (the GUI package adds a believable fake run).
-            Request::StartWorkflow { .. } | Request::CancelWorkflow { .. } => return Err("workflows are not implemented in the mock yet".into()),
-            Request::ListWorkflows { .. } => Response::Workflows(Vec::new()),
+            // Workflows of an agent on Pragma (docs/specs/pragma.md; `mock/workflows.rs`).
+            req @ (Request::StartWorkflow { .. } | Request::ListWorkflows { .. } | Request::SteerWorkflow { .. } | Request::CancelWorkflow { .. }) => return self.handle_workflows(db, req),
             // Updates: a believable fake release flow (`mock/updates.rs`).
             req @ (Request::UpdateStatus
             | Request::UpdateCheck
@@ -381,7 +399,6 @@ impl MockInner {
                 db.index.remove(&id);
                 db.branches.remove(&id);
                 db.deleted.remove(&id);
-                db.merges.remove(&id);
                 self.emit(Event::CategoryDeleted { id });
                 Response::Ok
             }
@@ -461,6 +478,11 @@ impl MockInner {
                 let start = end.saturating_sub(limit as usize);
                 Response::Messages(msgs[start..end].to_vec())
             }
+            Request::RoomPage { room, before, limit } => {
+                let page = RoomPage::of(db.messages.get(&room).map(Vec::as_slice).unwrap_or(&[]), before, limit as usize);
+                self.live_turn_viewed(this, db, room);
+                Response::RoomPage(page)
+            }
             Request::SendMessage { room, text } => {
                 let category = Self::room_category(db, room).ok_or_else(|| not_found("room"))?;
                 let msg = Message {
@@ -471,15 +493,17 @@ impl MockInner {
                     created_ms: now_ms(),
                     parts: vec![Part::Text { text: text.clone() }],
                     status: MessageStatus::Complete,
+                    place: Default::default(),
                 };
-                self.insert_message(db, msg.clone());
+                let msg = self.insert_message(db, msg);
+                self.live_turn_posted(this, db, room);
                 if let Some(agent) = db.agents.iter().find(|a| a.room == room && a.state != AgentState::Stopped).map(|a| a.id) {
                     self.queue_turn(this, db, agent, Some((room, msg.id)), text);
                 }
                 Response::Message(msg)
             }
             Request::CancelMessage { id } => {
-                for (mid, flag) in db.running.values() {
+                for (mid, flag) in db.running.values().chain(&db.live.running) {
                     if *mid == id {
                         flag.store(true, Ordering::SeqCst);
                     }
@@ -502,6 +526,7 @@ impl MockInner {
                         created_ms: now_ms(),
                         parts: vec![Part::Text { text: text.clone() }],
                         status: MessageStatus::Complete,
+                        place: Default::default(),
                     };
                     let prompt = Some((msg.room, msg.id));
                     self.insert_message(db, msg);
@@ -656,6 +681,10 @@ impl MockInner {
             Request::MemoryWrite { .. } | Request::MemorySeedAliases { .. } => {
                 return Err(rpc_err(ErrorCode::Unavailable, "memory is not available in the mock"));
             }
+            // Disk space and cleaning (`mock/storage.rs`).
+            req @ (Request::Storage { .. } | Request::StorageDetail { .. } | Request::PlanCleaning { .. } | Request::CleanStorage { .. }) => {
+                self.handle_storage(db, req)?
+            }
 
             // ── auth / models ──
             Request::AuthStatus => Response::AuthStatus(db.auth.clone()),
@@ -708,22 +737,42 @@ impl MockInner {
             // ── misc ──
             Request::GetSetting { key } => Response::Setting(db.settings.get(&key).cloned()),
             // The helper settings are checked like the daemon checks them (`mock/capabilities.rs`).
-            Request::SetSetting { key, value } if key.starts_with("capabilities.") => self.set_capability_setting(db, key, value)?,
             Request::SetSetting { key, value } => {
-                db.settings.insert(key, value);
-                Response::Ok
+                let of = |prefix: &str| key.starts_with(prefix);
+                let written = Event::SettingChanged { key: key.clone() };
+                let done = if of("capabilities.") {
+                    self.set_capability_setting(db, key, value)?
+                } else if of("storage.clean.") {
+                    self.set_storage_setting(db, key, value)?
+                } else if of(mlc_protocol::buildstore::SETTINGS_PREFIX) {
+                    self.set_builds_setting(db, key, value)?
+                } else {
+                    db.settings.insert(key, value);
+                    Response::Ok
+                };
+                self.emit(written);
+                done
             }
+            Request::Builds(what) => return self.handle_builds(db, what),
+            // Only `mlc` asks for them.
+            Request::Languages(_) => return Err(rpc_err(ErrorCode::Unavailable, "the demo knows no language presets")),
             Request::Shutdown => Response::Ok,
             // ── sub-zero ──
             Request::Subzero { request } => Response::Subzero(self.handle_subzero(db, request)?),
 
-            // ── merges waiting for decisions ──
-            req @ (Request::PendingMerges { .. }
-            | Request::Conflicts { .. }
-            | Request::ResolveFile { .. }
-            | Request::ShowVersion { .. }
-            | Request::FinishMerge { .. }
-            | Request::AbortMerge { .. }) => self.handle_merge(db, req)?,
+            // ── merges: they are settled by agents and in the terminal, and here none ever waits ──
+            Request::PendingMerges { .. } => Response::PendingMerges(vec![]),
+            Request::Conflicts { merge, .. }
+            | Request::ConflictParts { merge, .. }
+            | Request::ResolveFile { merge, .. }
+            | Request::ShowVersion { merge, .. }
+            | Request::SettleMerge { merge, .. }
+            | Request::MergeResult { merge, .. }
+            | Request::FinishMerge { merge, .. }
+            | Request::AbortMerge { merge, .. } => return Err(not_found(format!("a merge `{merge}` waiting for decisions"))),
+            Request::UndoChange { .. } | Request::VersionText { .. } | Request::MergeableBranches { .. } => {
+                return Err(rpc_err(ErrorCode::Unavailable, "not in the mock data"));
+            }
 
             // ── agentic UI (C4: mock/agentic.rs) ──
             req @ (Request::AgentOn { .. }
@@ -807,15 +856,41 @@ impl MockInner {
         t
     }
 
-    fn insert_message(&self, db: &mut Db, msg: Message) {
+    /// Post `msg`: it gets its place, running turns of the room go on below it. Returns it as stored.
+    fn insert_message(&self, db: &mut Db, msg: Message) -> Message {
         if let Some(tid) = msg.room.thread
             && let Some(t) = db.threads.iter_mut().find(|t| t.id == tid) {
                 t.updated_ms = msg.created_ms.max(t.updated_ms);
                 let t = t.clone();
                 self.emit(Event::ThreadUpserted(t));
             }
-        db.messages.entry(msg.room).or_default().push(msg.clone());
-        self.emit(Event::MessageCreated(msg));
+        let msg = db.push_message(msg);
+        self.sink_running(db, msg.room, msg.id, msg.live_pos(), Some(msg.author));
+        self.emit(Event::MessageCreated(msg.clone()));
+        msg
+    }
+
+    /// The turns running in `room`, except `landed`, go on below `below` (`mlc_protocol::timeline::sink`).
+    fn sink_running(&self, db: &mut Db, room: Room, landed: MessageId, below: Pos, by: Option<Author>) {
+        let Db { messages, skills, .. } = db;
+        let Some(list) = messages.get_mut(&room) else { return };
+        let Some(category) = list.first().map(|m| m.category) else { return };
+        let mut running: Vec<&mut Message> = list.iter_mut().filter(|m| m.status == MessageStatus::Streaming && m.id != landed).collect();
+        let pending = |id: DecisionId| skills.decisions.iter().any(|d| d.id == id && d.state.is_pending());
+        for moved in mlc_protocol::timeline::sink(&mut running, below, by, now_ms(), &pending) {
+            self.emit(Event::MessageCut { id: moved.id, category, room, keep: moved.keep, cut: moved.cut });
+        }
+    }
+
+    /// The turn `id` is over (nothing happens if it was already): its reasoning goes, turns still running go on below it.
+    fn end_turn(&self, db: &mut Db, room: Room, id: MessageId, status: MessageStatus) {
+        let Some(m) = Self::find_message(db, room, id).filter(|m| m.status == MessageStatus::Streaming) else { return };
+        m.status = status.clone();
+        // Like mlcd: reasoning is streamed, never persisted (decision 25).
+        m.drop_reasoning();
+        let (category, below) = (m.category, m.live_pos());
+        self.emit(Event::MessageFinished { id, category, room, status });
+        self.sink_running(db, room, id, below, None);
     }
 
     fn find_message(db: &mut Db, room: Room, id: MessageId) -> Option<&mut Message> {
@@ -1165,9 +1240,10 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, prompt: Option<(Room, Messag
             created_ms: now_ms(),
             parts: vec![],
             status: MessageStatus::Streaming,
+            place: Default::default(),
         };
         db.running.insert(agent, (msg.id, cancel.clone()));
-        inner.insert_message(&mut db, msg.clone());
+        let msg = inner.insert_message(&mut db, msg);
         (turn_no, info, msg)
     };
     let delay = inner.opts.word_delay;
@@ -1191,14 +1267,7 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, prompt: Option<(Room, Messag
     {
         let _ = inner.resolve_permission(&mut db, id, PermissionResolution::Denied { reason: Some("turn cancelled".into()) });
     }
-    if let Some(m) = MockInner::find_message(&mut db, info.room, msg.id)
-        && m.status == MessageStatus::Streaming
-    {
-        m.status = status.clone();
-        // Like mlcd: reasoning is streamed, never persisted (decision 25).
-        m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
-        inner.emit(Event::MessageFinished { id: msg.id, category: info.category, room: info.room, status });
-    }
+    inner.end_turn(&mut db, info.room, msg.id, status);
     // A newer turn may have started meanwhile (the agent was stopped and
     // restarted): it owns the running slot and the agent's state.
     let ours = db.running.get(&agent).is_some_and(|(id, _)| *id == msg.id);
@@ -1389,6 +1458,15 @@ impl ProcSpec {
 }
 
 impl Db {
+    /// Store `msg` at the end of its room, with the next place in the store's order. No events: see
+    /// [`MockInner::insert_message`].
+    fn push_message(&mut self, mut msg: Message) -> Message {
+        self.last_seq += 1;
+        msg.place = Place { seq: self.last_seq, cuts: Vec::new() };
+        self.messages.entry(msg.room).or_default().push(msg.clone());
+        msg
+    }
+
     fn sz_init(&mut self) {
         self.sz.next_pid = 40_100;
         self.sz.started_ms = now_ms().saturating_sub(3 * 3_600_000);
@@ -1839,15 +1917,19 @@ impl MockInner {
 }
 
 mod agentic;
+mod builds;
 mod capabilities;
 mod files;
+mod live_turn;
 mod manage;
-mod merges;
 mod providers;
 mod schedules;
 mod seed;
 mod policy;
 mod skills;
+mod storage;
 mod updates;
 mod usage;
 mod watches;
+mod workflows;
+pub use workflows::{MockBeat, demo_spec};

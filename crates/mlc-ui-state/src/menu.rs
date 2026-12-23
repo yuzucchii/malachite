@@ -22,6 +22,8 @@ pub enum Surface {
     Settings(gpui::SharedString),
     /// A code view: (the code or patch text, whether it is a unified diff).
     Code(gpui::SharedString, bool),
+    /// Selected text that has no menu of its own.
+    Text,
     Project(CategoryId),
     /// A text channel (`thread: None`) or a forum post.
     Room(Room),

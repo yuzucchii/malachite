@@ -201,7 +201,7 @@ impl OpenAiCompatChat {
             // A model with no listed levels would reject the parameter.
             return None;
         }
-        if self.send_reasoning_effort { req.reasoning_effort.clone() } else { None }
+        if self.send_reasoning_effort { plain_level(req).map(str::to_string) } else { None }
     }
 
     async fn send(&self, cred: &Credential, body: &Value) -> LlmResult<reqwest::Response> {
@@ -271,9 +271,20 @@ pub fn level_to_send(caps: &ReasoningCaps, requested: Option<&str>) -> Option<St
     (asked && caps.can_disable).then(|| "none".to_string())
 }
 
+/// The request's level for an endpoint we know nothing about. `"on"` is Malachite's word for a model that thinks but
+/// has no levels, not a level: Requesty answered 400 to it, so such a model gets no parameter and thinks as it does
+/// by default. `"off"` is `"none"` on the wire.
+fn plain_level(req: &ChatRequest) -> Option<&str> {
+    match mlc_protocol::reasoning::request_effort(req.reasoning_effort.as_deref()) {
+        Some("on" | "") => None,
+        Some("off") => Some("none"),
+        level => level,
+    }
+}
+
 /// Builds the chat/completions request body; `send_reasoning_effort` passes the request's level through as is.
 pub fn build_request_body(req: &ChatRequest, send_reasoning_effort: bool) -> Value {
-    build_request_body_with_effort(req, if send_reasoning_effort { req.reasoning_effort.as_deref() } else { None })
+    build_request_body_with_effort(req, if send_reasoning_effort { plain_level(req) } else { None })
 }
 
 /// Like [`build_request_body`] with the `reasoning_effort` value already decided (see [`level_to_send`]).
@@ -597,8 +608,8 @@ impl ChatCompletionsMapper {
 
     fn finalize(&mut self, out: &mut Vec<LlmResult<ChatEvent>>) {
         let has_calls = !self.calls.is_empty();
-        for (i, c) in std::mem::take(&mut self.calls) {
-            let call_id = if c.id.is_empty() { format!("call_{i}") } else { c.id };
+        for c in std::mem::take(&mut self.calls).into_values() {
+            let call_id = if c.id.is_empty() { crate::own_call_id("call_") } else { c.id };
             let arguments = if c.arguments.trim().is_empty() { "{}".to_string() } else { c.arguments };
             out.push(Ok(ChatEvent::ToolCall { call_id, name: c.name, arguments }));
         }
@@ -825,6 +836,20 @@ mod tests {
         assert_eq!(sent(&xai, "grok-4.7", None), None);
         // grok-4.5 tops out at high.
         assert_eq!(sent(&xai, "grok-4.5", Some("xhigh")).as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn an_unknown_endpoint_gets_real_levels_only() {
+        let auth = mlc_auth::AuthManager::new(vec![], std::sync::Arc::new(mlc_auth::MemoryTokenStore::new()));
+        let gw = OpenAiCompatChat::new(ProviderId::Custom("requesty".into()), "http://127.0.0.1:9/v1", auth).with_reasoning_effort(true);
+        let m = "google/gemini-nano-banana-3";
+        assert_eq!(sent(&gw, m, Some("on")), None, "`on` is no level: Requesty refuses the whole request");
+        assert_eq!(sent(&gw, m, None), None);
+        assert_eq!(sent(&gw, m, Some("off")).as_deref(), Some("none"));
+        for level in ["none", "low", "high", "max"] {
+            assert_eq!(sent(&gw, m, Some(level)).as_deref(), Some(level));
+        }
+        assert!(build_request_body(&req(m, Some("on")), true).get("reasoning_effort").is_none());
     }
 
     #[test]

@@ -454,7 +454,7 @@ async fn claude_refused_after_a_rejected_window_waits_instead_of_failing() {
     agent.user_message("build it");
     assert_eq!(finished(&env, 1).await, MessageStatus::Complete);
     let holds = env.holds.lock().clone();
-    assert_eq!(holds, vec![HoldRequest { provider: ProviderId::ClaudeCode, until_ms: Some(reset), window: Some("5-hour".into()), reason: HoldReason::LimitReached }]);
+    assert_eq!(holds, vec![HoldRequest { provider: ProviderId::ClaudeCode, until_ms: Some(reset), window: Some("5-hour".into()), reason: HoldReason::LimitReached, note: None }]);
     let text = env.last_text();
     assert!(text.starts_with("Started the parser.\n\n_(Paused: Claude's 5-hour limit. Resumes "), "{text}");
     assert_eq!(*env.meters.lock(), vec![rejected], "the meter is booked");
@@ -524,7 +524,7 @@ async fn a_rate_limit_that_outlasts_the_retries_pauses_the_agent_instead_of_fail
     let h = &holds[0];
     assert_eq!((h.reason, h.window.as_deref()), (HoldReason::Other, Some("rate")));
     let until = h.until_ms.unwrap();
-    assert!(until >= before + 60_000 && until <= now_ms() + 60_000, "a minute: {until}");
+    assert!(until >= before + 60_000 && until <= now_ms() + 78_000, "a minute and up to 30 % more: {until}");
     assert!(env.last_text().starts_with("_(Paused: mock's rate limit. Resumes "), "{}", env.last_text());
     assert_eq!(agent.info().state, AgentState::Idle);
     agent.stop().await;

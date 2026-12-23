@@ -18,7 +18,7 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, Global, ImageFrame, RenderImage, SharedString, div, prelude::*, px};
 use mlc_protocol::attachment::{self as att, Attachment};
 use mlc_protocol::media::MediaClass;
-use mlc_ui_kit::{Label, MarkdownDoc};
+use mlc_ui_kit::{Label, MarkdownDoc, ScrollExt};
 use mlc_ui_theme::ActiveTheme;
 
 use crate::attachment::{self as view, CsvTable, TextPreview};
@@ -238,6 +238,11 @@ pub fn clipboard_format(a: &Attachment) -> Option<gpui::ImageFormat> {
 /// Pixels per character of the CSV table's monospace-ish cells.
 const CSV_CH: f32 = 7.4;
 
+/// Debug selectors of a CSV preview's viewport and of the table that pans in it (`VisualTestContext::debug_bounds`).
+pub const CSV_SELECTOR: &str = "att-csv";
+/// See [`CSV_SELECTOR`].
+pub const CSV_CONTENT_SELECTOR: &str = "att-csv-table";
+
 /// The table of a CSV preview: header, rows, right-aligned numbers; inside a capped scroll area.
 pub fn csv_table(id: impl Into<gpui::ElementId>, t: &CsvTable, cx: &App) -> AnyElement {
     let th = cx.theme();
@@ -268,16 +273,18 @@ pub fn csv_table(id: impl Into<gpui::ElementId>, t: &CsvTable, cx: &App) -> AnyE
             .when(r % 2 == 1, |d| d.bg(c.surface))
             .children(row.iter().enumerate().map(|(i, v)| cell(v.clone(), i, false)))
     });
+    // Horizontal scroll only for wide tables; the vertical wheel belongs to the chat list. The table is a flex item that
+    // keeps its natural width: as a plain block it was laid out as wide as the viewport, its columns stuck out of it and
+    // there was nothing to scroll to.
     div()
-        .id(id)
-        // Horizontal scroll only for wide tables; the vertical wheel belongs to the chat list.
-        .overflow_x_scroll()
-        .restrict_scroll_to_axis()
+        .flex()
+        .scroll_x(id)
         .rounded(th.metrics.radius_sm)
         .border_1()
         .border_color(c.border)
         .bg(c.code_bg)
-        .child(div().flex().flex_col().min_w_full().child(header).children(rows))
+        .debug_selector(|| CSV_SELECTOR.into())
+        .child(div().flex_none().flex().flex_col().min_w_full().debug_selector(|| CSV_CONTENT_SELECTOR.into()).child(header).children(rows))
         .into_any_element()
 }
 

@@ -176,7 +176,7 @@ Ask for new widgets or UI changes in `#ui`; a task agent builds them on its own 
 ## KDL widgets (live)
 * One widget per file: `widgets/<name>.kdl`. It shows up in the UI as widget kind `kdl:<name>`.
   Only files directly inside `widgets/` count.
-* Whenever `main` changes (you merge an agent's branch), mlcd copies `main`'s `widgets/*.kdl` to the live
+* Whenever `main` changes (an agent's branch lands there), mlcd copies `main`'s `widgets/*.kdl` to the live
   widgets dir (`<data dir>/ui/widgets`) and the UI reloads them. Widgets removed from `main` are removed there.
 * A widget that fails to parse keeps its last good version and shows the error inline.
 

@@ -2,6 +2,8 @@
 //! sidebar renders (pure, unit tested).
 
 use crate::status::AgentActivity;
+use crate::swarms::{Swarm, Swarms, hidden_unread, stays_visible};
+use mlc_protocol::workflow::WorkflowId;
 use mlc_protocol::*;
 use mlc_ui_state::StoreState;
 use std::collections::{HashMap, HashSet};
@@ -17,6 +19,8 @@ pub struct TreeOptions {
     pub collapsed_forums: HashSet<ChannelId>,
     /// Forums showing all threads instead of the first `thread_limit`.
     pub expanded_forums: HashSet<ChannelId>,
+    /// Workflows whose agents are listed (they are folded into one row otherwise).
+    pub open_swarms: HashSet<WorkflowId>,
     pub thread_limit: usize,
     /// Local order per parent. Moving a row never changes its project or forum.
     pub order: HashMap<String, Vec<String>>,
@@ -28,6 +32,7 @@ impl Default for TreeOptions {
             collapsed_categories: HashSet::new(),
             collapsed_forums: HashSet::new(),
             expanded_forums: HashSet::new(),
+            open_swarms: HashSet::new(),
             thread_limit: DEFAULT_THREAD_LIMIT,
             order: HashMap::new(),
         }
@@ -50,7 +55,11 @@ impl AgentBrief {
             name: a.spec.name.clone(),
             // An agent on hold waits (for a limit's reset, the owner or a raised cap): never idle, failed or stopped.
             activity: AgentActivity::of_agent(a),
-            state_label: crate::status::agent_label_short(a),
+            state_label: if mlc_protocol::is_pragma(a.spec.reasoning_effort.as_deref()) {
+                format!("{} · Pragma", crate::status::agent_label_short(a))
+            } else {
+                crate::status::agent_label_short(a)
+            },
         }
     }
 }
@@ -104,6 +113,19 @@ pub enum NavRow {
         title: String,
         updated_ms: Millis,
         flags: RoomFlags,
+        /// The workflow this post is listed under.
+        swarm: Option<WorkflowId>,
+    },
+    /// The agents of one workflow in one row, under their orchestrator while it runs, else in the forum of their posts.
+    Swarm {
+        id: WorkflowId,
+        category: CategoryId,
+        /// "csv-reports: 23 agents, 18 at work".
+        label: String,
+        working: bool,
+        collapsed: bool,
+        /// Unread messages in the posts that are not listed because the row is folded (the listed ones have their own count).
+        unread: u32,
     },
     /// "Show N more" under a truncated forum.
     MoreThreads { forum: ChannelId, hidden: usize },
@@ -125,6 +147,8 @@ impl NavRow {
         match self {
             Self::Category { .. } => Some("projects".into()),
             Self::Channel { category, .. } | Self::Forum { category, .. } => Some(format!("cat-{category}")),
+            // Agents of a workflow keep the order they were started in.
+            Self::Thread { swarm: Some(id), .. } => Some(format!("swarm-{id}")),
             Self::Thread { forum, .. } => Some(format!("forum-{forum}")),
             _ => None,
         }
@@ -137,6 +161,7 @@ impl NavRow {
             NavRow::Channel { id, .. } => format!("ch-{id}"),
             NavRow::Forum { id, .. } => format!("forum-{id}"),
             NavRow::Thread { id, .. } => format!("th-{id}"),
+            NavRow::Swarm { id, .. } => format!("swarm-{id}"),
             NavRow::MoreThreads { forum, .. } => format!("more-{forum}"),
             NavRow::EmptyCategory { category } => format!("empty-{category}"),
         }
@@ -268,6 +293,7 @@ pub(crate) fn flatten_projects(state: &StoreState, opts: &TreeOptions, projects:
         *counts.entry(agent.category).or_default() += 1;
     }
     let pending: HashSet<_> = state.permissions.values().map(|p| p.category).collect();
+    let swarms = Swarms::of(state);
     for cat in projects {
         let collapsed = opts.collapsed_categories.contains(&cat.id);
         let attention = pending.contains(&cat.id);
@@ -297,15 +323,19 @@ pub(crate) fn flatten_projects(state: &StoreState, opts: &TreeOptions, projects:
         opts.sort(&format!("cat-{}", cat.id), &mut channels, |ch| channel_key(ch));
         for ch in channels {
             match ch.kind {
-                ChannelKind::Text => rows.push(NavRow::Channel {
-                    id: ch.id,
-                    category: cat.id,
-                    name: ch.name.clone(),
-                    icon: ch.icon.clone(),
-                    icon_color: ch.icon_color.clone(),
-                    flags: flags(state, Room::channel(ch.id)),
-                }),
-                ChannelKind::Forum => push_forum(state, opts, ch, &mut rows),
+                ChannelKind::Text => {
+                    let room = Room::channel(ch.id);
+                    rows.push(NavRow::Channel {
+                        id: ch.id,
+                        category: cat.id,
+                        name: ch.name.clone(),
+                        icon: ch.icon.clone(),
+                        icon_color: ch.icon_color.clone(),
+                        flags: flags(state, room),
+                    });
+                    push_owned(state, opts, &swarms, room, &mut rows);
+                }
+                ChannelKind::Forum => push_forum(state, opts, &swarms, ch, &mut rows),
             }
         }
     }
@@ -343,16 +373,59 @@ fn thread_row(state: &StoreState, ch: &Channel, t: &ForumThread) -> NavRow {
         title: t.title.clone(),
         updated_ms: t.updated_ms,
         flags: flags(state, Room::thread(ch.id, t.id)),
+        swarm: None,
     }
 }
 
-fn push_forum(state: &StoreState, opts: &TreeOptions, ch: &Channel, rows: &mut Vec<NavRow>) {
+/// Whether the agents of `s` are listed under their orchestrator: it runs, and the orchestrator has a row of its own in the
+/// same project.
+fn under_owner(state: &StoreState, opts: &TreeOptions, s: &Swarm) -> bool {
+    let owner = s.owner.filter(|_| s.running).and_then(|o| state.agents.get(&o)).filter(|o| o.category == s.category);
+    owner.is_some_and(|o| match o.room.thread {
+        None => state.channel(o.room.channel).is_some(),
+        Some(t) => state.thread(o.room.channel, t).is_some() && !opts.collapsed_forums.contains(&o.room.channel),
+    })
+}
+
+/// The row of a workflow, and the posts of its agents: all when it is open, else those that stay visible.
+fn push_swarm(state: &StoreState, opts: &TreeOptions, s: &Swarm, rows: &mut Vec<NavRow>) {
+    let collapsed = !opts.open_swarms.contains(&s.id);
+    let unread = if collapsed { hidden_unread(state, s.rooms.iter().copied()) } else { 0 };
+    rows.push(NavRow::Swarm { id: s.id.clone(), category: s.category, label: s.label(), working: s.working > 0, collapsed, unread });
+    let mut posts: Vec<_> = s
+        .rooms
+        .iter()
+        .filter(|room| !collapsed || stays_visible(state, **room))
+        .filter_map(|room| Some((state.channel(room.channel)?, state.thread(room.channel, room.thread?)?)))
+        .collect();
+    // By start: sorted by activity, forty agents at work would never stand still.
+    posts.sort_by_key(|(_, t)| (t.created_ms, t.id));
+    for (ch, t) in posts {
+        let mut row = thread_row(state, ch, t);
+        if let NavRow::Thread { swarm, .. } = &mut row {
+            *swarm = Some(s.id.clone());
+        }
+        rows.push(row);
+    }
+}
+
+/// The running workflows of the agents in `room`, below its row.
+fn push_owned(state: &StoreState, opts: &TreeOptions, swarms: &Swarms, room: Room, rows: &mut Vec<NavRow>) {
+    for s in swarms.owned_in(room) {
+        if under_owner(state, opts, s) {
+            push_swarm(state, opts, s, rows);
+        }
+    }
+}
+
+fn push_forum(state: &StoreState, opts: &TreeOptions, swarms: &Swarms, ch: &Channel, rows: &mut Vec<NavRow>) {
     let collapsed = opts.collapsed_forums.contains(&ch.id);
     rows.push(forum_row(state, ch, collapsed));
     let mut threads = sorted_threads(state, ch.id);
     opts.sort(&format!("forum-{}", ch.id), &mut threads, |t| format!("th-{}", t.id));
     if collapsed {
-        if let Some(sel) = state.selected_room.filter(|r| r.channel == ch.id)
+        // An agent of a workflow that is listed under its orchestrator has its row there.
+        if let Some(sel) = state.selected_room.filter(|r| r.channel == ch.id && !swarms.in_room(*r).is_some_and(|s| under_owner(state, opts, s)))
             && let Some(t) = sel.thread.and_then(|tid| threads.iter().find(|t| t.id == tid))
         {
             rows.push(thread_row(state, ch, t));
@@ -364,18 +437,37 @@ fn push_forum(state: &StoreState, opts: &TreeOptions, ch: &Channel, rows: &mut V
     } else {
         opts.thread_limit
     };
-    let mut hidden = 0;
-    for (i, t) in threads.iter().enumerate() {
+    let (mut hidden, mut listed) = (0, 0);
+    let mut grouped = HashSet::new();
+    for t in threads {
         let room = Room::thread(ch.id, t.id);
+        // Posts of a workflow's agents: one row where the most recent one is, or nothing when the row is elsewhere.
+        if let Some(s) = swarms.in_room(room) {
+            if !under_owner(state, opts, s) && grouped.insert(s.id.as_str()) {
+                let open = opts.open_swarms.contains(&s.id);
+                let pinned = open || s.rooms.iter().any(|room| stays_visible(state, *room));
+                if listed < limit || pinned {
+                    push_swarm(state, opts, s, rows);
+                } else {
+                    hidden += 1;
+                }
+                listed += 1;
+            }
+            continue;
+        }
         // Never hide what needs the person behind "Show N more".
         let pinned = state.selected_room == Some(room)
             || state.room_needs_attention(room)
-            || state.unread.get(&room).is_some_and(|n| *n > 0);
-        if i < limit || pinned {
+            || state.unread.get(&room).is_some_and(|n| *n > 0)
+            // Its agents are listed below it.
+            || swarms.owned_in(room).any(|s| under_owner(state, opts, s));
+        if listed < limit || pinned {
             rows.push(thread_row(state, ch, t));
+            push_owned(state, opts, swarms, room, rows);
         } else {
             hidden += 1;
         }
+        listed += 1;
     }
     if hidden > 0 {
         rows.push(NavRow::MoreThreads { forum: ch.id, hidden });
@@ -503,6 +595,7 @@ pub(crate) mod tests {
                 NavRow::Channel { name, .. } => format!("#{name}"),
                 NavRow::Forum { name, .. } => format!("F:{name}"),
                 NavRow::Thread { title, .. } => format!("T:{title}"),
+                NavRow::Swarm { label, .. } => format!("S:{label}"),
                 NavRow::MoreThreads { hidden, .. } => format!("+{hidden}"),
                 NavRow::EmptyCategory { .. } => "empty".into(),
             })
@@ -816,5 +909,93 @@ pub(crate) mod tests {
             rows.iter()
                 .any(|r| matches!(r, NavRow::Channel { name, flags, .. } if name == "random" && flags.unread == 2))
         );
+    }
+
+    fn swarm_lines(state: &StoreState, opts: &TreeOptions) -> Vec<String> {
+        let rows = flatten_tree(state, opts);
+        let mut seen = HashSet::new();
+        assert!(rows.iter().all(|r| seen.insert(r.key())), "every row once: {:?}", keys(&rows));
+        keys(&rows).into_iter().filter(|k| !k.starts_with("C:") && k != "empty").collect()
+    }
+
+    #[test]
+    fn a_running_swarm_is_one_row_under_its_orchestrator() {
+        let mut f = fixture();
+        crate::swarms::tests::swarm(&mut f, "wf_a", "csv", WorkflowState::Running, 6);
+        let mut opts = TreeOptions::default();
+        assert_eq!(swarm_lines(&f.state, &opts), ["#general", "S:csv: 6 agents, 6 at work", "F:tasks", "T:task 7", "T:task 6", "#random"]);
+        // Open: all of them, in the order they were started, and one step of their own in the drag order.
+        opts.open_swarms.insert("wf_a".into());
+        let open = swarm_lines(&f.state, &opts);
+        assert_eq!(open[1..8], ["S:csv: 6 agents, 6 at work", "T:task 0", "T:task 1", "T:task 2", "T:task 3", "T:task 4", "T:task 5"].map(String::from));
+        let row = flatten_tree(&f.state, &opts).into_iter().find(|r| r.key() == format!("th-{}", f.threads[0])).unwrap();
+        assert_eq!(row.group().as_deref(), Some("swarm-wf_a"));
+        assert_eq!(row.room(), Some(Room::thread(f.forum, f.threads[0])));
+    }
+
+    #[test]
+    fn an_open_asking_or_followed_room_of_a_folded_swarm_stays_visible() {
+        let mut f = fixture();
+        crate::swarms::tests::swarm(&mut f, "wf_a", "csv", WorkflowState::Running, 6);
+        let opts = TreeOptions::default();
+        let room = |i: usize| Room::thread(f.forum, f.threads[i]);
+        let (open, news, noise) = (room(1), room(3), room(4));
+        // Each line of an agent counts as unread: only a room the owner opened before is news.
+        f.state.unread.insert(news, 1);
+        f.state.unread.insert(noise, 40);
+        f.state.rooms.insert(news, Default::default());
+        f.state.select_room(Some(open));
+        assert_eq!(swarm_lines(&f.state, &opts)[1..4], ["S:csv: 6 agents, 6 at work", "T:task 1", "T:task 3"].map(String::from));
+        // With the forum of the posts folded, the open one is still there once.
+        let folded = TreeOptions { collapsed_forums: [f.forum].into(), ..Default::default() };
+        assert_eq!(swarm_lines(&f.state, &folded).iter().filter(|k| *k == "T:task 1").count(), 1);
+    }
+
+    #[test]
+    fn a_folded_swarm_counts_what_is_unread_in_the_posts_it_hides() {
+        let mut f = fixture();
+        crate::swarms::tests::swarm(&mut f, "wf_a", "csv", WorkflowState::Running, 6);
+        let count = |state: &StoreState, opts: &TreeOptions| {
+            flatten_tree(state, opts).iter().find_map(|r| if let NavRow::Swarm { unread, .. } = r { Some(*unread) } else { None }).unwrap()
+        };
+        let mut opts = TreeOptions::default();
+        assert_eq!(count(&f.state, &opts), 0);
+        let room = |i: usize| Room::thread(f.forum, f.threads[i]);
+        f.state.unread.extend([(room(1), 3), (room(4), 40), (room(7), 5), (Room::channel(f.random), 2)]);
+        assert_eq!(count(&f.state, &opts), 43, "its own posts and no others");
+        // One that stays in sight has its own count.
+        f.state.rooms.insert(room(1), Default::default());
+        assert_eq!(count(&f.state, &opts), 40);
+        opts.open_swarms.insert("wf_a".into());
+        assert_eq!(count(&f.state, &opts), 0);
+    }
+
+    #[test]
+    fn an_ended_swarm_is_one_group_in_the_forum_of_its_posts() {
+        let mut f = fixture();
+        crate::swarms::tests::swarm(&mut f, "wf_a", "csv", WorkflowState::Done, 7);
+        for a in f.state.agents.values_mut().filter(|a| a.meta.workflow.is_some()) {
+            a.state = AgentState::Stopped;
+        }
+        let mut opts = TreeOptions::default();
+        assert_eq!(swarm_lines(&f.state, &opts), ["#general", "F:tasks", "T:task 7", "S:csv: 7 agents", "#random"]);
+        opts.open_swarms.insert("wf_a".into());
+        assert_eq!(swarm_lines(&f.state, &opts).len(), 5 + 7);
+        // The group is one entry for "Show N more".
+        opts = TreeOptions { thread_limit: 1, ..Default::default() };
+        assert_eq!(swarm_lines(&f.state, &opts), ["#general", "F:tasks", "T:task 7", "+1", "#random"]);
+    }
+
+    #[test]
+    fn a_swarm_of_an_orchestrator_in_a_post_keeps_that_post_in_sight() {
+        let mut f = fixture();
+        crate::swarms::tests::swarm(&mut f, "wf_a", "csv", WorkflowState::Running, 6);
+        let owner = Room::thread(f.forum, f.threads[6]);
+        f.state.agents.get_mut(&f.agent).unwrap().room = owner;
+        let mut opts = TreeOptions { thread_limit: 0, ..Default::default() };
+        assert_eq!(swarm_lines(&f.state, &opts), ["#general", "F:tasks", "T:task 6", "S:csv: 6 agents, 6 at work", "+1", "#random"]);
+        // Its forum is folded: so is all that is in it.
+        opts.collapsed_forums.insert(f.forum);
+        assert_eq!(swarm_lines(&f.state, &opts), ["#general", "F:tasks", "#random"]);
     }
 }

@@ -1,0 +1,5 @@
+name = "odin"
+title = "Odin"
+checked = "documentation"
+sources = ["https://odin-lang.org/docs/overview/"]
+note = "odin build writes one program where it is started and keeps nothing else: there is nothing to save. An -out folder is learned."

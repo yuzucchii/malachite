@@ -1,0 +1,37 @@
+name = "dotnet"
+title = ".NET"
+covers = ["C#", "F#", "VB", "Visual Basic", "NuGet"]
+checked = "documentation"
+sources = [
+  "https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-clean",
+  "https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-publish",
+  "https://learn.microsoft.com/en-us/dotnet/core/sdk/artifacts-output",
+  "https://learn.microsoft.com/en-us/nuget/consume-packages/managing-the-global-packages-and-cache-folders",
+]
+project = ["*.csproj", "*.fsproj", "*.vbproj"]
+
+[[folder]]
+path = "bin"
+is = "build"
+results = ["**/publish/**"]
+again = "dotnet build makes it again"
+
+[[folder]]
+path = "obj"
+is = "build"
+again = "dotnet build makes it again"
+
+[[folder]]
+path = "artifacts"
+is = "build"
+beside = ["Directory.Build.props"]
+inside = ["obj"]
+results = ["publish/**", "package/**"]
+again = "dotnet build makes it again"
+
+[[cache]]
+name = "downloaded packages"
+places = ["~/.nuget/packages"]
+env = "NUGET_PACKAGES"
+agents = "nuget"
+clean = "dotnet nuget locals all --clear"

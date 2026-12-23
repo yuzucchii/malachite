@@ -16,9 +16,10 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, px};
 use gpui::{ListAlignment, ListState, list};
 use mlc_protocol::*;
+use mlc_ui_kit::scroll::{AtStart, Edits};
 use mlc_ui_kit::{
-    Avatar, Button, ButtonSize, IconButton, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Label, Menu, Select, SelectEvent, SelectOption,
-    TextInput, Tooltip, icons,
+    Avatar, Button, ButtonSize, IconButton, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Label, ListScrollExt as _, Menu, Select,
+    SelectEvent, SelectOption, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, ModelAccount, StoreState};
 use mlc_ui_theme::ActiveTheme;
@@ -30,7 +31,7 @@ mod row;
 #[cfg(test)]
 mod tests;
 mod toolbar;
-use model::{AgentFilter, AgentSort, PanelRow, Requests, model_label, panel_agents, permission_label, project, requests};
+use model::{AgentFilter, AgentSort, Item, PanelRow, Requests, model_label, panel_agents, permission_label, project, requests};
 pub use model::{AgentScope, activity_rank, agents_for_panel, permission_summary};
 pub use review::{FireAgentRequested, FireDialog, fire_button, fired_note, rehire};
 pub struct AgentsWidget {
@@ -45,6 +46,8 @@ pub struct AgentsWidget {
     filter: AgentFilter,
     sort: AgentSort,
     rows: Vec<PanelRow>,
+    /// What `list` holds: the rows and the headings between them.
+    items: Vec<(Item, usize)>,
     list: ListState,
     cursor: usize,
     /// How the agents are laid out (list rows, grid tiles, cards).
@@ -82,7 +85,7 @@ impl AgentsWidget {
         });
         let subs = vec![
             // Agent states, tokens and permissions are navigation metadata.
-            crate::observe_meta(&store, cx),
+            crate::observe_swarms_with(&store, cx, |_, cx| cx.notify()),
             cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Changed => {
                     this.cursor = 0;
@@ -94,6 +97,7 @@ impl AgentsWidget {
                     let room = this
                         .rows
                         .get(this.cursor)
+                        .filter(|row| row.swarm.is_none())
                         .and_then(|row| this.store.read(cx).agents.get(&row.id))
                         .map(|a| a.room);
                     if let Some(room) = room {
@@ -114,6 +118,7 @@ impl AgentsWidget {
             filter,
             sort,
             rows: Vec::new(),
+            items: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             cursor: 0,
             view,
@@ -136,7 +141,7 @@ impl AgentsWidget {
             return;
         }
         self.view = view;
-        self.list.reset(self.rows.len());
+        self.list.reset(self.items.len());
         cx.notify();
     }
 
@@ -249,19 +254,40 @@ impl AgentsWidget {
         self.mode = Some((id, menu, sub));
     }
 
+    /// List the agents of a workflow, or fold them into its row. The cursor stays on that row.
+    fn toggle_swarm(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(swarm) = self.rows.get(ix).and_then(|row| row.swarm.as_ref()) else { return };
+        model::toggle_swarm(&swarm.id);
+        self.cursor = ix;
+        cx.notify();
+    }
+
     fn toggle_details(&mut self, id: AgentId, cx: &mut Context<Self>) {
         let previous = self.expanded;
         self.expanded = (previous != Some(id)).then_some(id);
-        for (i, row) in self.rows.iter().enumerate() {
-            if row.id == id || Some(row.id) == previous {
+        for (i, (item, row)) in self.items.iter().enumerate() {
+            if *item == Item::Agent(id) {
+                self.cursor = *row;
+            }
+            if *item == Item::Agent(id) || previous.is_some_and(|previous| *item == Item::Agent(previous)) {
                 self.list.remeasure_items(i..i + 1)
             }
-            if row.id == id {
-                self.cursor = i;
-            }
         }
-        self.list.scroll_to_reveal_item(self.cursor);
+        self.reveal(self.cursor);
         cx.notify();
+    }
+
+    /// The item that draws row `ix`.
+    fn item_of(&self, ix: usize) -> usize {
+        self.items.iter().position(|(item, row)| *row == ix && !matches!(item, Item::Heading(_))).unwrap_or(ix)
+    }
+
+    /// Scroll the list until row `ix` is in view; on the way up, with the heading right above it.
+    fn reveal(&self, ix: usize) {
+        let item = self.item_of(ix);
+        let headed = item > 0 && matches!(self.items[item - 1].0, Item::Heading(_));
+        let up = item <= self.list.logical_scroll_top().item_ix;
+        self.list.scroll_to_reveal_item(if headed && up { item - 1 } else { item });
     }
 
     fn update_rows(&mut self, cx: &mut Context<Self>) {
@@ -275,28 +301,35 @@ impl AgentsWidget {
         let active = project(state, self.scope);
         let pending = requests(state);
         let matches = self.filtered(state, &pending, cx);
-        let rows = PanelRow::collect(&matches, &pending, self.sort);
+        let rows = PanelRow::collect(state, &matches, &pending, self.sort, !self.input.read(cx).text().trim().is_empty());
+        let items = model::items(&rows, self.sort);
         if self.reset || self.last_project != active {
             self.last_project = active;
             self.cursor = 0;
-            self.list.reset(rows.len());
+            self.list.reset(items.len());
             self.reset = false;
         } else if rows != self.rows {
             // Do not jump to a different person when another worker requests a permission.
             self.cursor = self
                 .rows
                 .get(self.cursor)
-                .and_then(|row| rows.iter().position(|r| r.id == row.id))
+                .and_then(|row| rows.iter().position(|r| r.is(row)))
                 .unwrap_or_else(|| self.cursor.min(rows.len().saturating_sub(1)));
-            let same = self.rows.iter().zip(&rows).take_while(|(a, b)| a == b).count();
-            self.list.splice(same..self.rows.len(), rows.len() - same);
+            let edits = Edits::between(&self.items, &items, |(item, _)| item.clone());
+            edits.apply(&self.list, AtStart::ShowNew);
+            for (old, new) in edits.kept() {
+                if self.rows[self.items[old].1] != rows[items[new].1] {
+                    self.list.remeasure_items(new..new + 1);
+                }
+            }
         } else {
             return;
         }
-        if self.expanded.is_some_and(|id| !rows.iter().any(|r| r.id == id)) {
+        if self.expanded.is_some_and(|id| !rows.iter().any(|r| r.id == id && r.swarm.is_none())) {
             self.expanded = None;
         }
         self.rows = rows;
+        self.items = items;
     }
 }
 
@@ -324,15 +357,8 @@ impl Render for AgentsWidget {
                 )
             })
             .when(!self.rows.is_empty() && !self.view.is_wrapped(), |d| {
-                d.child(
-                    list(
-                        self.list.clone(),
-                        cx.processor(move |this, ix, _, cx| this.render_row(ix, keyboard, cx)),
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .w_full(),
-                )
+                let rows = cx.processor(move |this, ix, _, cx| this.render_item(ix, keyboard, cx));
+                d.child(list(self.list.clone(), rows).guard_scroll(&self.list, "agents-list").flex_1().min_h_0().w_full())
             })
             .when(focused && !self.rows.is_empty(), |d| {
                 d.child(

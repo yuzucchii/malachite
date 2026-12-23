@@ -172,6 +172,9 @@ pub enum Cmd {
         cmd: ThreadCmd,
     },
     /// Post a message to a room (the agent living there receives it).
+    ///
+    /// Exit code 3: the message is in the room, but an agent it was for did not get it (it is off, or nobody has
+    /// that name). It is not handed over later.
     Send {
         room: String,
         /// Message text, words are joined with spaces ("-" reads stdin; use `--` before text starting with -).
@@ -230,6 +233,8 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::watch::WatchCmd,
     },
+    /// Disk space: how much Malachite uses and what for, who holds it, and cleaning.
+    Storage(crate::storage::StorageArgs),
     /// Fuzzy symbol search in a project's code index.
     Search {
         project: String,
@@ -265,6 +270,7 @@ pub enum Cmd {
         #[arg(long)]
         refresh: bool,
     },
+    Merge(crate::merge::MergeArgs),
     /// Malachite VCS.
     Vcs {
         #[command(subcommand)]
@@ -470,16 +476,55 @@ pub enum PauseCmd {
 #[derive(Subcommand, Debug)]
 pub enum WorkflowCmd {
     /// Start a workflow from a JSON file ("-" reads stdin): phases of tasks, one agent per task, each with a goal,
-    /// a complete instruction and an acceptance line. A vague spec is refused with what to fix.
+    /// a complete instruction and an acceptance line. A vague spec is refused with what to fix. An agent on Pragma
+    /// runs it: the work is merged into its branch and the report arrives in its room.
     Start {
         file: String,
-        /// The project (default: the one the current directory belongs to).
+        /// The project (default: the agent's, else the one the current directory belongs to).
         project: Option<String>,
+        /// The agent on Pragma that runs it, @name or id (default: the only one of the project).
+        #[arg(long)]
+        agent: Option<String>,
     },
     /// Workflows with their phase and progress (of one project, or all).
     Ls { project: Option<String> },
-    /// One workflow: every phase and task with its state, agent and summary.
-    Show { id: String },
+    /// One workflow: what waits for you, why it pauses or runs fewer agents, its phases and tasks, what reviews found.
+    Show {
+        id: String,
+        /// Every agent of a long list, and the agents that checked each task.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Hold a workflow: every agent stops where it is, nothing new starts, nothing is lost.
+    Pause { id: String },
+    /// Let a paused workflow go on where it stopped.
+    Resume { id: String },
+    /// Change how many agents run at once, or what the workflow may cost before it pauses.
+    #[command(group(clap::ArgGroup::new("limit").required(true).multiple(true).args(["at_once", "budget"])))]
+    Limit {
+        id: String,
+        /// Agents at once, at most. Lowered while more work: they finish their turn, then those above it wait, with their
+        /// conversation kept, and go on as places get free.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..))]
+        at_once: Option<u8>,
+        /// Dollars it may cost on API keys ("50", "$12.50"), or "none".
+        #[arg(long, value_name = "USD|none")]
+        budget: Option<String>,
+    },
+    /// Say what becomes of a task that failed: `retry` with a fresh agent, `accept` its work as it is, or `skip` it.
+    Decide {
+        id: String,
+        /// The task, as `mlc workflow show` names it.
+        task: String,
+        #[arg(value_parser = ["retry", "accept", "skip"])]
+        answer: String,
+        /// What the next agent has to know, or why.
+        #[arg(long, default_value = "")]
+        note: String,
+        /// With `retry`: the effort of the next agent.
+        #[arg(long)]
+        effort: Option<String>,
+    },
     /// Stop a running workflow: running agents are cancelled and later phases never start.
     Cancel { id: String },
 }
@@ -751,6 +796,7 @@ pub struct AgentSetArgs {
     #[arg(long)]
     pub model: Option<String>,
     /// none | on | minimal | low | medium | high | xhigh | max, as the model offers (see `mlc models --detail`); "default" clears it.
+    /// pragma: the agent plans in phases and starts a swarm of agents for each one; uses much more.
     #[arg(long)]
     pub effort: Option<String>,
     /// on | off | default.
@@ -783,7 +829,7 @@ pub struct AgentSetArgs {
 #[derive(Args, Debug)]
 pub struct SpawnArgs {
     pub project: String,
-    /// openai | xai | claude-code | mock | custom:<name>
+    /// openai | xai | claude-code | openrouter | <provider with a key, e.g. deepseek> | custom:<name> | mock
     #[arg(short, long)]
     pub provider: String,
     /// Model id (default: the provider's first model).
@@ -801,7 +847,8 @@ pub struct SpawnArgs {
     /// read-only | workspace-write | full-auto
     #[arg(long, default_value = "workspace-write")]
     pub mode: String,
-    /// Reasoning effort: low | medium | high.
+    /// Reasoning effort: low | medium | high | xhigh | max, as the model offers, or pragma (the agent runs swarms of
+    /// agents in phases; uses much more).
     #[arg(long)]
     pub effort: Option<String>,
     /// Live in a new post of this forum (name or project/forum).
@@ -960,7 +1007,7 @@ pub enum VcsCmd {
         #[arg(long)]
         stat: bool,
     },
-    /// Merge a branch into another (default main).
+    /// Merge a branch into another (default main). `mlc merge <branch>` does the same and helps with conflicts.
     Merge {
         project: String,
         branch: String,
@@ -978,6 +1025,9 @@ pub enum VcsCmd {
         project: String,
         /// Branch to undo on (default main).
         branch: Option<String>,
+        /// Undo this change instead of the last one, also when more came since (its id, from `mlc vcs log`).
+        #[arg(long, value_name = "ID")]
+        change: Option<String>,
     },
     /// Branches deleted recently enough to be recovered.
     Deleted { project: String },
@@ -996,7 +1046,7 @@ pub enum VcsCmd {
     /// Commit your own changes in the project folder: mlc vcs commit -m "what you changed".
     ///
     /// Only what you changed is committed. Whatever agents merged into the branch meanwhile is kept, and a file you
-    /// both changed waits for your decision instead of being overwritten (see `mlc vcs conflicts`). Without
+    /// both changed waits for your decision instead of being overwritten (see `mlc merge`). Without
     /// paths every change is committed; `mlc vcs status` lists them first.
     Commit {
         /// What you changed. Repeat for a longer message (each -m is a paragraph). Nothing is ever opened to
@@ -1016,14 +1066,15 @@ pub enum VcsCmd {
     },
 
     // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
-    /// Merges waiting for a decision, one line per file and version.
+    /// Merges waiting for a decision, one line per file and version. `mlc merge` shows and settles them conflict by
+    /// conflict.
     Conflicts {
         project: String,
         /// Only this merge (its id or a unique prefix).
         #[arg(long)]
         merge: Option<String>,
     },
-    /// Choose the version of a file a waiting merge keeps.
+    /// Choose the version of a file a waiting merge keeps. Easier: `mlc merge <branch>`.
     Pick {
         project: String,
         file: String,
@@ -1039,7 +1090,7 @@ pub enum VcsCmd {
         #[arg(long)]
         merge: Option<String>,
     },
-    /// Print one version of a file in a waiting merge (default: the chosen one).
+    /// Print one version of a file in a waiting merge (default: the chosen one). `mlc merge <branch>` shows both sides.
     Show {
         project: String,
         file: String,
@@ -1049,13 +1100,13 @@ pub enum VcsCmd {
         #[arg(long)]
         merge: Option<String>,
     },
-    /// Land a merge once every file has a decision.
+    /// Land a merge once every file has a decision. The same: `mlc merge <branch> --continue`.
     Finish {
         project: String,
         #[arg(long)]
         merge: Option<String>,
     },
-    /// Abandon a waiting merge; its target stays as it is.
+    /// Abandon a waiting merge; its target stays as it is. The same: `mlc merge <branch> --abort`.
     Abort {
         project: String,
         #[arg(long)]

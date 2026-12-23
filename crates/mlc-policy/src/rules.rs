@@ -196,10 +196,11 @@ impl RuleSet {
         !lock.critical && self.defaults.unblocked.iter().any(|u| u.trim() == name || u.trim() == lock.name())
     }
 
-    /// Is the program `program` (a bare name, or a path whose file name counts) blocked? The effective set: the
+    /// Is the program `program` (a bare name, or a path whose file name counts; in any case, as the disk) blocked? The effective set: the
     /// defaults, minus `unblocked` (non-critical only), plus the owner's bare-word `[[block]]`s.
     pub fn blocked(&self, program: &str) -> Option<Blocked> {
-        let name = locks::program_name(program);
+        let name = locks::program_name(program).to_ascii_lowercase();
+        let name = name.as_str();
         if name.is_empty() {
             return None;
         }
@@ -212,16 +213,17 @@ impl RuleSet {
         self.blocks
             .iter()
             .filter(|b| is_bare(&b.pattern) && !is_default_name(b.pattern.trim()))
-            .find(|b| glob_match(b.pattern.trim(), name))
+            .find(|b| glob_match(&b.pattern.trim().to_ascii_lowercase(), name))
             .map(|b| Blocked { program: name.to_string(), instead: b.instead.clone(), critical: false, custom: true })
     }
 
     /// Is this command line (argv joined by spaces) blocked by one of the owner's `[[block]]`s with spaces
     /// (`git push --force*`)? Matched like a `[[rule]]`: a trailing ` *` also matches the bare command.
     pub fn blocked_line(&self, line: &str) -> Option<Blocked> {
+        let line = program_in_small_letters(line);
         self.blocks.iter().filter(|b| !is_bare(&b.pattern)).find(|b| {
-            let p = b.pattern.trim();
-            glob_match(p, line) || p.strip_suffix(" *").is_some_and(|p| glob_match(p, line))
+            let p = program_in_small_letters(b.pattern.trim());
+            glob_match(&p, &line) || p.strip_suffix(" *").is_some_and(|p| glob_match(p, &line))
         })
         .map(|b| {
             let shown = b.pattern.trim().trim_end_matches('*').trim_end();
@@ -330,6 +332,11 @@ impl RuleSet {
         self.blocks.extend(other.blocks);
         self.defaults.unblocked.extend(other.defaults.unblocked);
     }
+}
+
+fn program_in_small_letters(line: &str) -> String {
+    let end = line.find(char::is_whitespace).unwrap_or(line.len());
+    line[..end].to_ascii_lowercase() + &line[end..]
 }
 
 /// The program a rule pattern names (`rm -rf *` → `rm`), if its first word has no glob characters.

@@ -10,9 +10,14 @@ use crate::button::{Button, ButtonSize, ButtonVariant, IconButton};
 use crate::copy_button::CopyButton;
 use crate::display::Chip;
 use crate::risk_badge::{Risk as BadgeRisk, RiskBadge};
+use crate::scroll::ScrollExt;
 use gpui::prelude::*;
 use gpui::*;
 use mlc_ui_theme::{Appearance, Theme, icons};
+
+/// Debug selectors of the card's scrolling body and of the content inside it (`VisualTestContext::debug_bounds`).
+pub(crate) const CARD_BODY_SELECTOR: &str = "skill-card-body";
+pub(crate) const CARD_CONTENT_SELECTOR: &str = "skill-card-content";
 
 fn badge_risk(r: Risk) -> BadgeRisk {
     match r {
@@ -173,8 +178,12 @@ pub fn card_overlay(shelf: &Shelf, sel: usize, t: &Theme, cx: &mut Context<Shelf
     }
 
     let dark = t.appearance == Appearance::Dark;
+    // The scrim is modal: it occludes the shelf behind it, so the wheel over the dimmed books scrolls neither the
+    // rows nor the panel around the shelf (and they do not light up under the pointer either). A click on it still
+    // closes the card.
     div()
         .id("card-backdrop")
+        .occlude()
         .absolute()
         .top_0()
         .left_0()
@@ -203,7 +212,14 @@ pub fn card_overlay(shelf: &Shelf, sel: usize, t: &Theme, cx: &mut Context<Shelf
                 .border_color(c.border_strong)
                 .shadow(vec![BoxShadow::new(px(0.), px(12.), black(if dark { 0.5 } else { 0.18 })).blur_radius(px(32.)), BoxShadow::new(px(0.), px(2.), black(if dark { 0.35 } else { 0.08 })).blur_radius(px(4.))])
                 .child(head)
-                .child(div().id("skill-card-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .scroll_y("skill-card-body")
+                        .debug_selector(|| CARD_BODY_SELECTOR.into())
+                        .child(body.debug_selector(|| CARD_CONTENT_SELECTOR.into())),
+                )
                 .when(sk.can_approve() || sk.can_deny() || sk.can_load() || sk.can_override(), |d| d.child(actions)),
         )
 }

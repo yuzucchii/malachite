@@ -17,12 +17,20 @@ serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true
+# How many columns a character takes on a terminal (`mlc merge`).
+unicode-width.workspace = true
 
 [dev-dependencies]
 # Only to check that `mlc adk`'s pin and runner name match the crate that runs ADK (gemini.md §9, G16).
 mlc-adk.workspace = true
 mlc-release = { workspace = true, features = ["fetch", "sign"] }
+# A real mlcd, with a scripted model where one is needed: `mlc merge` and the commands for workflows are tested on it.
+mlc-daemon = { path = "../mlc-daemon" }
+mlc-llm.workspace = true
+async-trait.workspace = true
+futures.workspace = true
 tempfile.workspace = true
+mlc-auth.workspace = true
 
 [lib]
 name = "mlc_cli"

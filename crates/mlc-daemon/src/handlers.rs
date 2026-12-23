@@ -86,6 +86,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::Quiesce { deadline_ms } => return crate::quiesce::quiesce(core, deadline_ms).await,
         Request::Resume => {
             crate::quiesce::resume(core);
+            crate::workflow::poke(core);
             Response::Ok
         }
         req @ (Request::UpdateStatus
@@ -104,12 +105,16 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ImportDetectedKeys { .. }
         | Request::UseDetectedKey { .. }) => return crate::providers::handle(core, req).await,
         Request::EnableProviderApi { provider } => return crate::google::enable_api(core, provider).await,
+        // ── disk space ──
+        req @ (Request::Storage { .. } | Request::StorageDetail { .. } | Request::PlanCleaning { .. } | Request::CleanStorage { .. }) => {
+            return crate::storage::handle(core, req).await;
+        }
         Request::RefreshCatalog => return crate::catalog::refresh(core).await,
         // ── letting agents go, summary on request ──
         req @ (Request::FireAgent { .. } | Request::RehireAgent { .. }) => return crate::fire::handle(core, req).await,
         Request::SummarizeAgent { agent } => return crate::compaction::compact_now(core, agent).await,
         // ── workflows: phases of focused tasks ──
-        req @ (Request::StartWorkflow { .. } | Request::ListWorkflows { .. } | Request::CancelWorkflow { .. }) => return crate::workflow::handle(core, req).await,
+        req @ (Request::StartWorkflow { .. } | Request::ListWorkflows { .. } | Request::SteerWorkflow { .. } | Request::CancelWorkflow { .. }) => return crate::workflow::handle(core, req).await,
         Request::Subscribe { .. } | Request::Unsubscribe { .. } => Response::Ok,
         Request::Shutdown => {
             core.request_shutdown();
@@ -200,6 +205,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             let limit = if limit == 0 { 100 } else { limit.min(1000) };
             Response::Messages(core.history(room, before, limit)?)
         }
+        Request::RoomPage { room, before, limit } => {
+            core.room_category(room)?;
+            let limit = if limit == 0 { 100 } else { limit.min(1000) };
+            Response::RoomPage(core.room_page(room, before, limit)?)
+        }
         Request::SendMessage { room, text } => Response::Message(core.send_human_message(room, &text)?),
         Request::CancelMessage { id } => {
             let rts: Vec<_> = core.agents.read().values().cloned().collect();
@@ -286,8 +296,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 return Err(RpcError::new(ErrorCode::PermissionDenied, why));
             }
             // Files and cards a tool produced are posted here: no writer of mlc-agent owns a Claude Code message.
-            let inv = mlc_agent::invoke_tool_full(&*env, &ctx, &name, input).await;
-            Response::ToolOutput(crate::media::finish_invocation(core, &ctx, inv))
+            let done = crate::core::as_call(&name, &input, async {
+                let inv = mlc_agent::invoke_tool_full(&*env, &ctx, &name, input.clone()).await;
+                crate::media::finish_invocation(core, &ctx, inv)
+            });
+            Response::ToolOutput(done.await)
         }
         Request::AuthorizeTool { agent, name, input } => authorize_tool(core, agent, &name, input).await?,
 
@@ -348,7 +361,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         // upkeep itself is automatic and has no request (`crate::gc`).
         Request::VcsUndo { category, branch } => {
             let branch = branch.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
-            Response::Undone { head: ops::undo(core, category, &branch).await? }
+            Response::Undone { head: ops::undo(core, category, &branch, None).await? }
+        }
+        Request::UndoChange { category, branch, change } => {
+            let branch = branch.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+            Response::Undone { head: ops::undo(core, category, &branch, Some(change)).await? }
         }
         Request::DeletedBranches { category } => {
             let rt = core.cat_rt(category)?;
@@ -408,10 +425,16 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 crate::capabilities::check_setting(core, &key, &value).await.map_err(RpcError::bad_request)?;
                 // Autonomy §5.1, §5.6: approval timeouts, the detach wait and plan pre-approval.
                 crate::approvals::check_setting(&key, &value).map_err(RpcError::bad_request)?;
+                // pragma.md §2: the workers' model and how many run at once.
+                mlc_protocol::pragma::check_setting(&key, &value).map_err(RpcError::bad_request)?;
+                mlc_protocol::storage::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 // gemini.md §5: the Google sign-in's project and locations.
                 crate::google::check_setting(&key, &value).map_err(RpcError::bad_request)?;
+                // build-store.md: how much space builds may take.
+                mlc_protocol::buildstore::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 core.store.set_setting(&key, &value)?;
                 crate::approvals::setting_changed(core, &key);
+                crate::storage::setting_changed(core, &key);
                 // A base URL set through the generic request must take effect like the dedicated one does:
                 // backends hold the URL they were built with.
                 if key == CUSTOM_PROVIDERS_SETTING || (key.starts_with("providers.") && key.ends_with(".base_url")) {
@@ -424,10 +447,18 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 if key == lifecycle::MAX_ONLINE_SETTING {
                     core.apply_online_cap().await;
                 }
+                if key == lifecycle::MAX_ONLINE_SETTING || key.starts_with("agents.pragma.") || key.starts_with("agents.spawn.") {
+                    // A running workflow may start more workers now (pragma.md §4.4).
+                    crate::workflow::poke(core);
+                }
+                if key.starts_with(mlc_protocol::buildstore::SETTINGS_PREFIX) {
+                    core.builds.look_again();
+                }
                 if key.starts_with("updates.") {
                     // The update status embeds these settings: an open Updates page must see the change.
                     crate::updates::publish(core);
                 }
+                core.publish(Event::SettingChanged { key });
             }
             Response::Ok
         }
@@ -438,7 +469,12 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ResolveFile { .. }
         | Request::ShowVersion { .. }
         | Request::FinishMerge { .. }
-        | Request::AbortMerge { .. }) => return crate::merges::handle(core, req).await,
+        | Request::AbortMerge { .. }
+        | Request::ConflictParts { .. }
+        | Request::VersionText { .. }
+        | Request::MergeResult { .. }
+        | Request::MergeableBranches { .. }
+        | Request::SettleMerge { .. }) => return crate::merges::handle(core, req).await,
 
         // ── agentic UI (docs/specs/agentic-ui.md); each line replaces its stub ──
         // C1: agent lifecycle (crate::lifecycle).
@@ -465,6 +501,9 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ClearRoom { .. }
         | Request::UpdateAgent { .. }
         | Request::RemoveAgent { .. }) => return crate::manage::handle(core, req).await,
+        // Builds on the disk (crate::builds, docs/specs/build-store.md).
+        Request::Builds(req) => return crate::builds::handle(core, req).await,
+        Request::Languages(req) => return crate::languages::handle(core, req).await,
         // GUI port: forks (crate::fork) and read-only project files (crate::files).
         req @ Request::ForkRoom { .. } => return crate::fork::handle(core, req).await,
         req @ (Request::ListFiles { .. } | Request::ReadFile { .. } | Request::Outline { .. }) => return crate::files::handle(core, req).await,

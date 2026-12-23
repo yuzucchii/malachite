@@ -1,0 +1,15 @@
+name = "webassembly"
+title = "WebAssembly"
+covers = ["wasm-pack", "Emscripten"]
+checked = "documentation"
+sources = [
+  "https://wasm-bindgen.github.io/wasm-pack/book/commands/build.html",
+  "https://emscripten.org/docs/tools_reference/emcc.html",
+]
+note = "wasm-pack's pkg is the finished package: it is left alone. Emscripten's cache is part of its installation (emcc --clear-cache)."
+
+[[folder]]
+path = "pkg"
+is = "result"
+beside = ["Cargo.toml"]
+inside = ["*.wasm"]

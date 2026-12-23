@@ -73,6 +73,7 @@ fn message(h: &Harness, author: Author, text: &str) -> Message {
         created_ms: 1,
         parts: vec![Part::Text { text: text.into() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }
 }
 

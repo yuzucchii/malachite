@@ -1,0 +1,12 @@
+name = "idris"
+title = "Idris"
+covers = ["Idris 2"]
+checked = "documentation"
+sources = ["https://idris2.readthedocs.io/en/latest/reference/packages.html"]
+project = ["*.ipkg"]
+
+[[folder]]
+path = "build"
+is = "build"
+results = ["exec/**"]
+again = "idris2 --build makes it again"

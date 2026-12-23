@@ -1,7 +1,9 @@
 //! The system prompt per guardrail preset (docs/specs/providers.md §7). **Owner: package GR1 (`preset-prompts`);
 //! the harness guide of the High preset is written by GR2 as `prompts/high/*.md`.**
 //!
-//! * Every preset: the working method of `prompts/method.md` right after the identity (understand, look first, plan,
+//! * Every preset, chat loop and Claude Code: the owner's core rule (`@@core` of `prompts/method.md`: no hacky
+//!   solutions), right after the identity and before everything else.
+//! * Every preset: the working method of `prompts/method.md` next (understand, look first, plan,
 //!   small checked steps, debug from evidence, claim only what was seen, stop at the right time; habits; how to talk
 //!   to people). The owner asked for the sharpest agents a model allows, so even Basic is told how to work.
 //! * Basic: lean otherwise. Who you are, where you work, the facts about the harness that cannot be guessed, the tool
@@ -28,6 +30,8 @@ const MODERATE: &str = include_str!("../prompts/moderate.md");
 /// How to work (understand, look, plan, small checked steps, evidence, honest reports) and how to talk to people:
 /// the same for every preset, right after the identity.
 const METHOD: &str = include_str!("../prompts/method.md");
+/// The swarming instructions of an agent on Pragma (docs/specs/pragma.md §3): the same for every preset, the last block.
+const PRAGMA: &str = include_str!("../prompts/pragma.md");
 
 /// Prefix of Malachite's tools as Claude Code sees them over MCP.
 const MCP_PREFIX: &str = "mcp__malachite__";
@@ -68,6 +72,7 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     let sfx = if external { "_external" } else { "" };
 
     let mut parts = vec![pick(&format!("identity{sfx}"))];
+    parts.push(segment(METHOD, "core").to_string());
     parts.push(render(segment(METHOD, &format!("method{sfx}")), &vars));
     if preset != GuardrailPreset::Basic {
         parts.push(pick(&format!("rules{sfx}")));
@@ -96,8 +101,24 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     if preset == GuardrailPreset::High {
         parts.push(guide_block());
     }
+    // Last, so that everything before it is the prompt without Pragma and stays cached when it is turned on or off.
+    if let Some(turn) = &opts.pragma {
+        parts.push(pragma_block(turn, external));
+    }
     parts.retain(|s| !s.is_empty());
     parts.join("\n\n")
+}
+
+/// The Pragma block (also what a resumed Claude Code session is told when it was started without it).
+pub(crate) fn pragma_block(turn: &mlc_protocol::PragmaTurn, external: bool) -> String {
+    let max = turn.max_parallel.to_string();
+    let vars = [("p", if external { MCP_PREFIX } else { "" }), ("max_parallel", max.as_str())];
+    let mut s = render(segment(PRAGMA, "pragma"), &vars);
+    if external {
+        s.push('\n');
+        s.push_str(&render(segment(PRAGMA, "pragma_external"), &vars));
+    }
+    s
 }
 
 /// The harness guide as one block after a fixed heading; empty while there is no guide.
@@ -180,7 +201,7 @@ fn mode_text(preset: GuardrailPreset, mode: PermissionMode) -> &'static str {
 
 /// The text of segment `name` of a prompt file (between its `@@name` line and the next `@@` line, trimmed);
 /// empty when there is no such segment.
-fn segment<'a>(file: &'a str, name: &str) -> &'a str {
+pub(crate) fn segment<'a>(file: &'a str, name: &str) -> &'a str {
     let mut found: Option<usize> = None;
     let mut at = 0usize;
     for line in file.split_inclusive('\n') {
@@ -200,7 +221,7 @@ fn segment<'a>(file: &'a str, name: &str) -> &'a str {
 
 /// Replace every `{{key}}` of `template` by its value in one pass. A value is never scanned again (an agent
 /// named `{{p}}` stays that), and an unknown key stays as written.
-fn render(template: &str, vars: &[(&str, &str)]) -> String {
+pub(crate) fn render(template: &str, vars: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len() + 256);
     let mut rest = template;
     while let Some(open) = rest.find("{{") {
@@ -279,6 +300,21 @@ mod tests {
         }
     }
 
+    /// The owner's core rule: the same words in every preset and both loops, once, before everything but the identity.
+    #[test]
+    fn every_preset_opens_with_the_core_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let rule = segment(METHOD, "core");
+        assert!(rule.starts_with("## Core rule: no hacky solutions\n") && rule.len() > 200);
+        for preset in ALL {
+            for p in [system_prompt(preset, &c, &PromptOptions::default()), external_prompt(preset, &c, &PromptOptions::default())] {
+                assert_eq!(p.matches(rule).count(), 1, "{preset:?}\n{p}");
+                assert_eq!(p.find("## "), p.find(rule), "{preset:?}: the first section\n{p}");
+            }
+        }
+    }
+
     #[test]
     fn the_claude_code_variant_names_the_mcp_tools() {
         let dir = tempfile::tempdir().unwrap();
@@ -310,7 +346,7 @@ mod tests {
         let sets = crate::capabilities::fixtures::every_line_set();
         // Any line: at most PROMPT_LINE_MAX ASCII characters and its newline.
         let any_line = (mlc_protocol::capability::PROMPT_LINE_MAX as u32 + 1).div_ceil(4);
-        for (preset, ceiling) in [(GuardrailPreset::Basic, 2300), (GuardrailPreset::Moderate, 2600)] {
+        for (preset, ceiling) in [(GuardrailPreset::Basic, 2590), (GuardrailPreset::Moderate, 2890)] {
             for external in [false, true] {
                 let build = |opts: &PromptOptions| if external { external_prompt(preset, &c, opts) } else { system_prompt(preset, &c, opts) };
                 let unknown = estimate_tokens(without_tools(&build(&opts)));
@@ -411,6 +447,29 @@ mod tests {
                 assert_eq!(line_of(&p), ["- You have no tools: answer with text or the file you make."], "{preset:?} {external}");
                 assert!(!p.contains("\n## Tools\n") && !p.contains("## Malachite tools") && !p.contains("skill_install"), "{preset:?} {external}:\n{p}");
                 assert!(p.contains("## How you work") || p.contains("## Working in Malachite"), "{preset:?} {external}: the rest stays");
+            }
+        }
+    }
+
+    /// Pragma adds one block at the very end and changes nothing before it (the cached prefix).
+    #[test]
+    fn pragma_is_one_block_after_an_unchanged_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let on = PromptOptions { pragma: Some(mlc_protocol::PragmaTurn { max_parallel: 5, worker: None }), ..Default::default() };
+        for preset in ALL {
+            for external in [false, true] {
+                let build = |o: &PromptOptions| if external { external_prompt(preset, &c, o) } else { system_prompt(preset, &c, o) };
+                let (without, with) = (build(&PromptOptions::default()), build(&on));
+                assert!(!without.contains("Pragma") && !without.contains("run_workflow"), "{preset:?} {external}");
+                let block = with.strip_prefix(&without).unwrap_or_else(|| panic!("{preset:?} {external}: the prompt before the block changed"));
+                assert!(block.starts_with("\n\n## Pragma: you run swarms\n") && block.contains("Up to 5 run at once"), "{block}");
+                assert_eq!(block.contains("`mcp__malachite__run_workflow`"), external);
+                assert_eq!(block.contains("never your built-in sub-agents"), external);
+                assert!(!block.contains("{{") && !block.contains("@@"), "{block}");
+                // Judgement only: how the tools behave is said by the tools. Paid once per request, in the cached prefix, and
+                // only by an agent on Pragma.
+                assert!(estimate_tokens(block) <= 1_250, "{} tokens", estimate_tokens(block));
             }
         }
     }

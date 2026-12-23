@@ -378,7 +378,7 @@ impl ChatWidget {
     /// it (no steps without one): this room's own last message isn't the reply.
     fn next_steps_for(&self, room: Room, cx: &App) -> Vec<suggestions::Prompt> {
         let s = self.store.read(cx);
-        let latest = s.messages(room).last();
+        let latest = self.latest_message(room, cx);
         if self.compose.route(room).mode != QueueMode::Serial
             && let Some(d) = s.latest_delivery(room)
         {
@@ -395,6 +395,7 @@ impl ChatWidget {
                         created_ms: s.room_last_activity(d.room).unwrap_or_default(),
                         parts: vec![Part::Text { text: preview.to_owned() }],
                         status: if d.failed { MessageStatus::Failed { error: String::new() } } else { MessageStatus::Complete },
+                        place: Default::default(),
                     };
                     return suggestions::next_steps(&stand_in);
                 }
@@ -411,6 +412,7 @@ impl ChatWidget {
         if !close {
             p.panel = Some(panel);
             self.compose.picker = None;
+            self.compose.effort.close();
         }
         w.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
@@ -481,7 +483,7 @@ impl ChatWidget {
             None => format!("Prompts and delivery · {shortcut}"),
         };
         control("prompt-button", label.clone(), cx)
-            .w(px(32.))
+            .w(px(PROMPT_BUTTON))
             .child(icon(ic::SPARK).text_size(px(18.)))
             .when(next.is_some(), |d| d.text_color(c.accent))
             .when(active, |d| d.bg(c.accent_subtle).text_color(c.accent))
@@ -510,23 +512,22 @@ impl ChatWidget {
         self.next_steps_for(room, cx)
     }
 
-    /// The strip above the card: next-step chips (when "Show in chat" is on)
-    /// and the queue summary (when the queue is in use).
+    /// The strip above the card: a chip for each of the `next` steps, and the queue summary (when the queue is in use).
     pub(super) fn assist_strip(&self, next: Vec<suggestions::Prompt>, cx: &Context<Self>) -> Option<AnyElement> {
         let room = self.room?;
         let route = self.compose.route(room);
         let queue = self.queue_snapshot().filter(|q| q.paused || !q.jobs.is_empty() || route.mode != QueueMode::Serial);
         let summary = queue.map(|q| self.queue_summary(q, &route, cx));
-        if next.is_empty() || self.compact_height || !library(cx).show_next {
+        if next.is_empty() {
             return summary;
         }
         let t = cx.theme();
         let c = &t.colors;
         let mut bar = row()
             .w_full()
-            .min_w_0()
+            .h(px(STEPS_ROW))
             .gap(px(6.))
-            .mb(px(10.))
+            .mb(px(STEPS_GAP))
             .px(px(3.))
             .text_size(t.metrics.text_xs)
             .child(icon(ic::SPARK).text_color(c.accent).text_size(px(16.)).mr(px(2.)));
@@ -535,7 +536,7 @@ impl ChatWidget {
                 control(("next-step", ix), p.title.clone(), cx)
                     .min_w_0()
                     .flex_shrink_1()
-                    .h(px(29.))
+                    .h(px(STEPS_ROW))
                     .px(px(7.))
                     .rounded(t.metrics.radius_sm)
                     .child(div().min_w_0().truncate().child(p.title))
@@ -546,7 +547,7 @@ impl ChatWidget {
         Some(column().flex_none().w_full().child(bar).children(summary).into_any_element())
     }
 
-    /// The prompt library or the delivery panel, above the card.
+    /// The prompt library or the delivery panel, above the card. (Built once the card is laid out: see `render_popups`.)
     pub(super) fn assist_panel(&self, w: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let p = &self.compose.popover;
         let panel_kind = p.panel?;
@@ -561,6 +562,7 @@ impl ChatWidget {
         let height = (origin.y - px(16.)).max(px(212.)).min(px(448.)).min(w.viewport_size().height - px(24.));
         let mut panel = column()
             .id("composer-popover")
+            .debug_selector(|| "composer-popover".into())
             .occlude()
             .w(width)
             .max_h(height)
@@ -632,9 +634,8 @@ impl ChatWidget {
                 );
             }
             let mut list = column()
-                .id("completions")
                 .max_h((height - px(134.)).max(px(58.)).min(px(235.)))
-                .overflow_y_scroll()
+                .scroll_y("completions")
                 .track_scroll(&p.scroll)
                 .mx(px(7.))
                 .gap(px(2.));

@@ -1,63 +1,73 @@
 # Malachite — architecture & crate specs
 
-Malachite is a multi-agent coding harness. It has a headless Rust core (`mlcd`
-daemon + `mlc` CLI) and a GPUI desktop client (`malachite`). It is organized
-like a simplified Discord:
+Malachite is a multi-agent coding harness: a headless Rust core (the daemon `mlcd`, the command line `mlc`, the supervisor
+`subzero`) and a GPUI desktop app (`malachite`). It is organized like a simple Discord:
 
 ```
-Category  = a project (root dir + VCS repo + code index)
-├── # text channel     one agent (or humans) per channel
-├── ▤ forum            each post (ForumThread) is its own room; good for "one agent per task"
-└── …                  every agent can READ every room of its own category, never other categories
+Category  = a project (root dir + version control + code index)
+├── # text channel     one agent (or people) per channel
+├── ▤ forum            each post (thread) is a room of its own; good for one agent per task
+└── …                  every agent can READ every room of its own category, never of another one
 ```
 
-Goals, in priority order: **it works end-to-end**, it is fast, it stays simple,
-and its layers are independent of each other.
+What matters, in this order: **it works from end to end**, it is fast, it stays simple, and its layers do not depend on
+each other.
 
-## Process & layer map
+What is built and what is not: `docs/ROADMAP.md`. Why something is as it is: `docs/DECISIONS.md`. One feature in depth:
+`docs/specs/`.
+
+## Processes and layers
 
 ```
- GPUI app (malachite)            CLI (mlc)            Claude Code (claude -p)
+ GPUI app (malachite)            CLI (mlc)            Claude Code (claude -p), ADK runner
       │ mlc-ui-state                │                       │ MCP stdio
       └──────── mlc-client ─────────┴──── mlc mcp ──────────┘
                      │  Unix socket, length-prefixed JSON (mlc-protocol::wire)
                      ▼
                 mlcd (mlc-daemon) ── event bus (tokio broadcast<Event>)
-   ┌───────┬────────┬────────┬────────┬─────────┬───────────┬──────────────┐
- store   auth   providers  claude-   policy     vcs        index         agent
- SQLite  OAuth  OpenAI,xAI  code     tree-sitter actor VCS  tree-sitter   runtime
- (WAL)   + API  OpenRouter, Agent-   bash +      blake3/    symbols,      (actors,
-         keys   direct APIs Backend  Seatbelt    zstd packs fuzzy, map    loops, tools)
-                                                                 search: Brave, Firecrawl, guarded fetch
+   ┌───────┬────────┬──────────┬────────┬────────┬────────┬─────────┬────────┬────────┬────────┐
+ store   auth    providers   claude-  policy   vcs      buildstore index    memory   skills   agent
+ SQLite  OAuth,  OpenAI,xAI, code,    parser,  files,   packed     tree-    search   shelves, actors,
+         keys    OpenRouter, adk      locks,   changes, builds     sitter,  over     scan     loops,
+                 direct APIs          Seatbelt merges              fuzzy    records           tools
+                                                                 search: Brave, Firecrawl, guarded page fetch
 ```
 
-Updates (docs/specs/updates.md): `mlcd` and `mlc` fetch, verify and stage signed releases into
-`$MLC_HOME/releases/` (`mlc-release`, feature `fetch`); only sub-zero switches `releases/current` and restarts
-things (`mlc-release` without `fetch`: no network code in the supervisor):
+| Crate | Depends on (of ours) | What it is |
+|---|---|---|
+| `mlc-when` | – | Times in English. Only `mlc-protocol` uses it and gives it on as `mlc_protocol::when` |
+| `mlc-protocol` | when | The contract: domain model, requests, events, paths, and pure rules that several programs share |
+| `mlc-llm` | protocol | Traits of the model backends, and `mock::ScriptedChat` |
+| `mlc-client` | protocol | Socket client for mlcd and sub-zero |
+| `mlc-store`, `mlc-policy`, `mlc-vcs`, `mlc-buildstore`, `mlc-index`, `mlc-search`, `mlc-skills`, `mlc-auth` | protocol | One library per part of the core |
+| `mlc-memory` | protocol, index | Search over project memory |
+| `mlc-providers` | protocol, llm, auth | Model APIs |
+| `mlc-claude-code` | protocol, llm, client | The `claude` CLI as a backend, and the MCP server behind `mlc mcp` |
+| `mlc-adk`, `mlc-agent` | protocol, llm | Google ADK agents; the runtime of an agent |
+| `mlc-release` | protocol | Signed releases. With the feature `fetch` it has network code |
+| `mlc-daemon` | all of the above | `mlcd`. The only crate that puts the core together |
+| `mlc-cli` | protocol, client, claude-code, release (`fetch`) | `mlc` |
+| `mlc-subzero` | protocol, release (without `fetch`) | `subzero`. No network code in the supervisor |
+| `mlc-ui-*` | see "UI crates" | The desktop app |
+
+`crates/mlc-sim` is no crate: it holds only data about iOS devices for a widget that is not built.
+
+Rules:
+* **`mlc-protocol`, `mlc-llm` and `mlc-client` are contracts.** They change only by adding. A new feature adds a string to
+  `build::caps`; `API_LEVEL` goes up only when older programs could not understand the wire any more.
+* Core library crates do not depend on each other. The exceptions are in the table: `providers → auth`,
+  `claude-code → client`, `memory → index`.
+* `mlc-agent` reaches the outside world only through its `AgentEnv` trait. The daemon implements it (`env.rs`).
+* The core runs on Tokio. GPUI code never blocks its foreground thread: the app has one Tokio thread for `mlc-client` and
+  passes messages over channels.
+
+Updates (docs/specs/updates.md): `mlcd` and `mlc` fetch, verify and stage signed releases into `$MLC_HOME/releases/`. Only
+sub-zero switches `releases/current` and restarts things:
 ```
  feed (https:// or file:///) ──► mlcd update service ─┐                    ┌─► mlcd (restart, health check)
                               ──► mlc update ─────────┴─► releases/<id> ─►│ subzero: ActivateRelease / RollbackRelease
  GUI: Updates & About, banner, chip ◄── Event::UpdateChanged             └─► malachite-ui (UI policy: default vs custom)
 ```
-
-Hard rules:
-* **`mlc-protocol` is the contract.** Only the orchestrator edits it, and only additively.
-* `mlc-llm` holds the backend traits. `mlc-client` holds the socket client. Both are fixed contracts.
-* Core library crates (store, auth, providers, claude-code, adk, policy, vcs, index, memory, search, agent) **do not
-  depend on each other**, except `providers → auth`, `claude-code → client` and `memory → index`
-  (DECISIONS 48). `mlc-search` depends only on `mlc-protocol`. `mlc-adk` depends only on `mlc-protocol` and `mlc-llm`
-  (DECISIONS 337); `mlc-cli` has it as a dev-dependency only (a test pins `mlc adk`'s copy of the ADK version to it). `mlc-when` (times in English: hron, interim, jiff) is a leaf crate
-  that only `mlc-protocol` depends on; it is re-exported as `mlc_protocol::when`. Only
-  `mlc-daemon` wires them together (it is the one crate that depends on `mlc-search`). `mlc-release` (signed releases) is not one of them and depends only on
-  `mlc-protocol`; the exceptions are that `mlc-daemon`, `mlc-cli` and `mlc-subzero` depend on it, the first two with
-  the `fetch` feature and `mlc-subzero` **without** it (DECISIONS 191). No other crate does. In the UI, `mlc-ui-state`
-  has `mlc-store` as a dev-dependency only (a test pins the mock's schema to the real one). `mlc-agent` gets its capabilities through
-  an `AgentEnv` trait that it defines and the daemon implements.
-* UI layering: `theme ← kit ← {nav, chat}`; `workspace` depends only on theme; `state`
-  has no views, only entities; `nav` and `chat` never depend on each other; `ui-app` is
-  the only crate that knows every crate.
-* Everything async runs on Tokio in the core. GPUI code never blocks its foreground thread.
-  The UI owns one dedicated Tokio thread for `mlc-client` and bridges to GPUI over channels.
 
 ### Process supervision (sub-zero)
 ```
@@ -67,14 +77,38 @@ launchd ── subzero (LaunchAgent dev.malachite.subzero, KeepAlive)
             ├── other enabled daemons/*.bash
             └── malachite-ui (ui/builds/current; hot swap + rollback)
 ```
-Every process carries `MLC_SZ=<run>/<owner>` (+ lifetime / deadline / signature), inherited by descendants,
-so sub-zero attributes even setsid'd, reparented children. Nothing Malachite starts is left without an end.
-In installed mode (`releases/current` exists) the daemons get `MLC_BIN_DIR=$MLC_HOME/releases/current/bin`,
-resolved at every start, and the UI is the release's `malachite-ui`; without it nothing changes (dev mode).
+Every process carries `MLC_SZ=<run>/<owner>` (and its lifetime, deadline and signature). Children inherit it, so sub-zero
+knows whose a process is even when it left its parent. Nothing that Malachite starts is left without an end.
+In installed mode (`releases/current` exists) the daemons get `MLC_BIN_DIR=$MLC_HOME/releases/current/bin`, resolved at every
+start, and the UI is the release's `malachite-ui`. Without it the programs next to `subzero` are used (dev mode).
 
 ## On-disk layout
-See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir. The update system adds, under
-`$MLC_HOME` (docs/specs/updates.md §4.1):
+The data dir is `~/Library/Application Support/malachite`, or `$MLC_HOME`. Tests MUST set `MLC_HOME` to a temp dir. The paths
+are in `crates/mlc-protocol/src/paths.rs` and `mlc-daemon/src/config.rs`.
+```
+mlcd.sock, mlcd.lock, mlcd.log, malachite.db
+auth/                         tokens and API keys (0600)
+policy.toml, routing.toml     the owner's rules for commands and for messages that name no agent
+agents/chordinator.md         the Chordinator's prompt
+categories/<project>/
+  vcs/                        versions: objects, refs, waiting merges
+  index/                      the code index of the project folder
+  work/<agent>/               the agent's working copy
+  target/<agent>/             its cargo target dir
+  inbox/<agent>/              files that were sent to it
+builds/                       packed builds of all agents            languages/   presets of the owner, and learned ones
+cache/fp/                     file contents that working copies share   cache/storage/   the last look at the disk space
+sandbox/                      private caches and temp dirs of sandboxed commands
+skills/<agent>/<name>/        the agent's shelf, read-only
+attachments/, perceive/cache/ files of the chat, and what helpers read in them
+memory/                       weights.toml, aliases.toml
+catalog/                      the refreshed list of OpenRouter models
+subzero/, daemons/            state of sub-zero, scripts of its daemons
+ui/{builds,widgets}/          staged UI builds, live KDL widgets
+```
+Agents, rooms, messages, approvals, permissions, memory records and settings are in the database (`mlc-store`).
+
+The update system adds (docs/specs/updates.md §4.1):
 ```
 releases/
   .lock                       flock for stage / activate / rollback / prune
@@ -92,8 +126,12 @@ defaults-base/                the last shipped version of each managed file
 ui/builds/                    shipped imports and staged custom UI builds (origin, built_against, release)
 ```
 
-Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot `default`, more slots under
-`auth/keys/<provider>/`; 0600), and `catalog/openrouter-models.json` the refreshed OpenRouter model list.
+`cache/storage/` keeps the last look at the data folder (`index`: folders and
+sizes, no contents; `result`), and can be removed at any time; `.removing/` holds what a cleaning is removing (swept at
+the start of mlcd). `.checking/<project>.<agent>` is a working copy that is looked through once more before it goes; found
+at the start of mlcd it is moved back, because nobody finished the check. Never remove that one by hand.
+`auth/` holds tokens and API keys (`<provider>.json` is key slot `default`, more slots under
+`auth/keys/<provider>/`; 0600), and `catalog/openrouter-models.json` is the refreshed list of OpenRouter models.
 
 ---
 
@@ -103,10 +141,10 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
 `Store::open(path) -> Result<Store>`. `Store` is `Clone + Send + Sync` (Arc inside).
 * SQLite via rusqlite (bundled) with `journal_mode=WAL`, `synchronous=NORMAL`, and a foreign_keys pragma.
   It uses one writer connection behind a mutex plus a small pool of read connections.
-* Tables: categories, channels, threads, messages (parts as JSON text, indexed by
-  `(channel, thread, id)`), agents (AgentInfo JSON + `backend_session` text + `last_active_ms`, the LRU key of
-  the online cap, written by `set_agent_active` and read by `agents_last_active`), approvals
-  (scope, category nullable, signature, created), permissions (PermissionRequest JSON),
+* Tables: categories, channels, threads, messages (parts as JSON text, read by room and `seq`), `message_cuts` (which
+  running turns reach into a page of a room, docs/specs/live-turn.md), the memory tables, agents (AgentInfo JSON +
+  `backend_session` text + `last_active_ms`, the LRU key of the online cap, written by `set_agent_active` and read by
+  `agents_last_active`), approvals (scope, category nullable, signature, created), permissions (PermissionRequest JSON),
   settings (key → JSON).
 * API (sync fns; callers use `spawn_blocking` if needed): CRUD for every entity in
   `mlc_protocol::model`, plus `history(room, before, limit)` (newest-last), `upsert_message`,
@@ -169,8 +207,7 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
   scopes `openid profile email offline_access`, plus extra params
   `id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs`.
   `account_id` comes from the id_token JWT claim `https://api.openai.com/auth` → `chatgpt_account_id`.
-  **Verify these against `openai/codex` (codex-rs/login) if web access is available.** Keep
-  them in one `consts` table.
+  They are in one table, `consts.rs`.
 
 ### mlc-providers — ChatBackend implementations
 * `OpenAiChat`: a ChatGPT-subscription Responses API endpoint
@@ -186,8 +223,7 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
   reasoning items), `response.completed` (usage), and `response.failed`/`error`. Map HTTP
   401→`Unauthorized`, 429→`RateLimited`, and context errors→`ContextOverflow`. The backend may require
   Codex's official `instructions`; if so, send those as `instructions` and put Malachite's
-  system prompt in a leading `developer` message. Check codex-rs / opencode for the current
-  behaviour and model slugs. Keep the model list in one table; users can type any id.
+  system prompt in a leading `developer` message. The model list is one table; a person can type any id.
 * `OpenAiCompatChat`: generic `/v1/chat/completions` streaming. Used for xAI
   (`https://api.x.ai/v1`, bearer = OAuth token if configured, else API key; `reasoning_effort` only for models whose
   caps list levels) and `Custom` (effort pass-through is off by default).
@@ -196,7 +232,8 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
   after `resolve`; fast mode is `provider.sort = "throughput"`, routing pins `provider.only/order/allow_fallbacks`
   (`extras.route`), `usage.include`, and with `extras.cache` an ephemeral `cache_control` marker on the system message
   of Anthropic and Google models (the other vendors cache by prefix). `with_base` replaces the API root (https, or http
-  to this machine only). Mid-stream errors inside a `200` stream map to `LlmError`s. `models()` is the catalog.
+  to this machine only). Mid-stream errors inside a `200` stream map to `LlmError`s; one that stands for an HTTP status
+  (a numeric code, `server_error`, `overloaded_error`, …) is that status (`errors.rs`). `models()` is the catalog.
 * `HostedChat` (`hosted.rs`): one backend for every catalog row with a `direct` API of style `open_ai_chat`. Base URL,
   chat and model-list paths, auth header (bearer, or a named header such as `x-api-key`) and reasoning dialect
   (`open_ai_effort`, `thinking_object`, `enable_thinking`, none) come from the row; the body is the compat body plus the
@@ -225,7 +262,7 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
   imagen/veo), else the curated `VERTEX_MODELS`; cached 5 min. `test_sign_in` is one `countTokens`. **429 retries for
   every Gemini row**: up to 3 before the first byte, Google's `Retry-After`/`RetryInfo` or 2/4/8 s ±25 %, never past
   45 s in all, then `RateLimited`.
-* `catalog.rs`: `Catalog` parses `data/openrouter-models.json` (479 models, `script/gen-catalog.py`); `current()` /
+* `catalog.rs`: `Catalog` parses `data/openrouter-models.json` (487 models, `script/gen-catalog.py`); `current()` /
   `set_current()` is the catalog in use (the embedded snapshot until a validated cache or refresh replaces it);
   `load_cache`, `refresh` (anonymous `GET /api/v1/models`, validated, written atomically; pages through
   `links.next` / `offset` and fails rather than keep a short list) and `Matcher` (maps a provider's own model id to a
@@ -279,8 +316,7 @@ key-carrying request follows a redirect.
   --include-partial-messages --model <m> --append-system-prompt <s>
   --mcp-config <json: {"mcpServers":{"malachite":{"command":<mlc>,"args":["mcp","--agent",<id>,"--socket",<sock>]}}}>
   --permission-prompt-tool mcp__malachite__authorize [--resume <session>]` with `cwd = workdir`.
-  Check flags with `claude --help`; the installed version is 2.1.x. **Never** use
-  `--dangerously-skip-permissions`. Malachite never reads Claude credentials; the user's own
+  **Never** use `--dangerously-skip-permissions`. Malachite never reads Claude credentials; the user's own
   `claude` login is used as-is.
 * stdin takes one JSON line per user turn:
   `{"type":"user","message":{"role":"user","content":[{"type":"text","text":…}]}}`.
@@ -348,9 +384,20 @@ key-carrying request follows a redirect.
 * `parse(command) -> Vec<SimpleCommand { argv, redirects, env }>` uses **tree-sitter-bash**.
   It walks pipelines, lists, subshells, `$(…)`, backticks, `sh|bash|zsh -c '…'` (recursively),
   `env`/`nohup`/`time`/`nice`/`command`/`exec`/`xargs`/`timeout` wrappers, and `find -exec`/`-delete`.
-  argv0 is normalized by basename (`/bin/rm` → `rm`). A dynamic command name (`$X`) or a parse error → Ask.
-* `Policy` (Arc, Send+Sync): `check_command(&CommandCtx, &str) -> PolicyDecision` and
-  `check_write(&CommandCtx, &Path)`. `CommandCtx { agent, category, workdir, mode }`.
+  argv0 is normalized by basename (`/bin/rm` → `rm`). A dynamic command name (`$X`) or a parse error → Ask, unless the
+  name is certain: a variable set in the same command or by mlcd for it (`vars.rs`; `$CARGO_TARGET_DIR/debug/x`), unless
+  the command may change it, a program in an unknown folder (`"$D/bin/python"`),
+  `"$(command -v python3)"`, the harness's own `"$CHROME_PATH"`. The locks go by the same name (`"$D/rm"` is denied), in
+  any letter case (`/bin/RM` is `rm` on this disk).
+  Here-docs are cut out before the grammar sees the text (`heredoc.rs`, by the shell's rule: only a line that *is* the
+  delimiter ends one, and one opened in `<(…)` ends with it). A body is data unless a shell reads it (`bash <<'E'`,
+  `cat <<'E' | sh`, `{ bash; } <<'E'`); of an unquoted one the `$(…)` count as commands. Everything a shell gets as stdin
+  is read, since zsh runs all of it and Claude Code's commands run in the owner's shell. Where the lexer is not sure it
+  says so, which is a parse error. `tests/heredocs.rs` runs such texts in bash and zsh and compares.
+* `Policy` (Arc, Send+Sync): `check_command(&CommandCtx, &str) -> PolicyDecision`, `check_write` and
+  `check_read(&CommandCtx, &Path)`. `CommandCtx { agent, category, workdir, mode, env, own_dirs }`.
+  `env` and `own_dirs` are what the command starts with and may write to beside the workdir; the daemon fills them from
+  the same functions that start it (`env.rs`: `exec_ctx`, and `session_ctx` for what Claude Code runs itself).
   * **Blocked commands (Deny, can't be approved; docs/specs/autonomy.md §4):** one table, `mlc_protocol::locks::
     DEFAULT_LOCKS`, shared with `mlc-skills`. Each group has an "Instead" line: `rm unlink rmdir shred srm`, `kill
     killall pkill xkill`, `sudo su doas`, `shutdown reboot halt poweroff`, `dd fdisk diskutil mkfs* newfs*`, `launchctl
@@ -365,27 +412,41 @@ key-carrying request follows a redirect.
     and custom blocks are `Class::Locked`: no rule relaxes them, they can't be approved, and they deny in FullAuto.
     Copying or linking a blocked binary is denied too. `RuleSet::{blocked, blocked_line, validate_blocks, lock_rows}`,
     `Policy::{is_blocked, set_rules}` (takes effect at once).
-  * Read-only tools, common dev tools (cargo, npm/pnpm/yarn/bun, node, python/uv/pip, go, make,
+  * Read-only tools, common dev tools (cargo, npm/pnpm/yarn/bun, node, python/uv/pip, go, make, sips, ffmpeg,
     git (non-destructive subcommands), rg, ls, cat, sed, …) and writes inside `workdir` → Allow in
     `WorkspaceWrite`/`FullAuto`. In `ReadOnly`, only read-only commands are allowed. Destructive git
     (`push --force`, `reset --hard`, `clean -f`), writes outside workdir, and unknown binaries → Ask.
-    In `FullAuto`, Ask becomes Allow; Deny stays Deny.
-  * **Signatures:** `argv0 [subcommand] [sorted flags]`, e.g. `cargo test`, `git commit -m`.
-    Approvals are keyed on the signature and the scope (`Agent`/`Category`/`Global`), so approving
-    "always" means you are never asked again. `approve()`, `revoke()`, `load_approvals(iter)`.
-    Persistence is the daemon's job.
+    In `FullAuto`, Ask becomes Allow, except a *strict* one; Deny stays Deny.
+  * **An uncertain place is no question, an uncertain program is** (DECISIONS 402). While the sandbox encloses the
+    commands (`Policy::set_enclosed`, set by the daemon from `DaemonConfig::enclosed`), a `cd` or path that cannot be
+    resolved, a link to another working copy of the project and a dev tool run in one pass in `WorkspaceWrite` and
+    `FullAuto`: Seatbelt bounds writes by the real path (`tests/places.rs` runs them). Still asked: a certain place
+    outside the workspace, `.git/hooks`, `.mcp.json` and `.claude/` after an unknown `cd` (also when the unknown folder is
+    itself `.git` or `.claude`) or through a link, and a link or copy whose file name is unknown (it could be a blocked
+    program). Without a sandbox, and in `ReadOnly`, nothing of this passes; `ReadOnly` also asks for every program in an
+    unknown folder. Claude Code's profile has to leave some secrets readable (`OPEN_TO_CLAUDE`: `~/.zshrc`, `~/.claude*`,
+    the keychains), so a command that names one of them in an unknown place is asked in every mode.
+  * **Approvals.** A question has a *signature*: `argv0 [subcommand] [sorted flags]`, e.g. `cargo test`, `git commit -m`. Flags
+    that change nothing about the question are left out. An approval is kept by signature and scope (`Agent`, `Category`,
+    `Global`), so "always" means no second question. An approval of a long text (a program on the command line) covers that
+    text only: its signature has a hash of it. `approve()`, `revoke()`, `load_approvals(iter)`; the daemon stores them.
+  * An agent of a workflow may do what its orchestrator is always allowed (`Policy::act_for`). This is looked up at the
+    question, not copied, so taking the approval back takes it from the workers too.
   * The decision cache is a `DashMap` keyed on (mode, category, command hash) and is cleared when
     rules change. Target: a cached check under 20µs; a parse under 1ms.
   * Rules can be overridden in TOML (`policy.toml`: `[[rule]] match = "docker *" decision = "ask"`).
 * `sandbox::exec(ExecRequest { command, cwd, workdir, allow_network, timeout, max_output })
   -> ExecOutput { exit_code, stdout, stderr, timed_out, truncated }` runs
   `/usr/bin/sandbox-exec -p <SBPL>` `/bin/bash -lc …`. The SBPL profile allows reads everywhere except
-  `~/.ssh ~/.aws ~/.gnupg ~/Library/Keychains`, and writes only to `workdir`, `$TMPDIR`, `/dev/null`, and
-  the sandbox's private state (`<data dir>/sandbox/cache/<tool>`, where `tool_env` points cargo, npm, pip, …;
-  `sandbox/tmp/<hash>` is the command's `$TMPDIR`). It runs in its own process group and kills the group
-  on timeout, and also 300 ms after the shell exits if a background job still holds the output pipes (a dev
-  server whose output goes to a file outlives the command until the task ends). Output keeps the tail up to
-  `max_output`. LaunchServices (`launchservicesd`, `lsd`) is denied, so nothing can launch an app outside the sandbox.
+  credentials (`HOME_SECRETS` in `pathutil.rs`: `~/.ssh`, `~/.aws`, keychains, browsers, mail, shell histories, zsh startup
+  files, …; the `auth/` folder and the database), and writes only to `workdir`, the temp folders, a few caches of Xcode and
+  Swift that cannot be moved, and the sandbox's private state (`<data dir>/sandbox/cache/<tool>`, where `tool_env` points
+  cargo, npm, pip, …; `sandbox/tmp/<hash>` is the command's `$TMPDIR`). It runs in its own process group and kills the
+  group on timeout, and also 300 ms after the shell exits if a background job still holds the output pipes (a dev server
+  whose output goes to a file outlives the command until the task ends). Output keeps the tail up to `max_output`.
+  LaunchServices (`launchservicesd`, `lsd`) is denied, so nothing can launch an app outside the sandbox. The control
+  socket of mlcd is denied too, so an agent cannot approve itself. Variables that look like credentials (`*_API_KEY`,
+  `*_TOKEN`, …) are not passed on.
 * **Browsers** (`browsers.rs`, DECISIONS 226-229): only Playwright's `chrome-headless-shell` starts inside the
   profile, and only with `--no-sandbox` (Chromium's own Seatbelt cannot nest). Browser apps (Chrome, Chrome for
   Testing, Brave, Edge, Playwright's WebKit) abort at start because LaunchServices is denied. Before every sandboxed
@@ -400,9 +461,12 @@ key-carrying request follows a redirect.
 * **macOS TCC:** agents work in `paths::workdir` under Application Support, which TCC does
   not protect, and the sandboxed child is the daemon's child. Only the daemon touches the
   user's project root (import/export), so you get at most one prompt per signed daemon
-  binary. The one exception is the GUI's terminal drawer: the person's own commands run in the real project root
-  as children of the GUI (DECISIONS 163). `script/sign-dev.sh` signs with a stable identity so approvals survive
+  binary. The one exception is the app's terminal widget: the person's own commands run in the real project root
+  as children of the app. `script/sign-dev.sh` signs with a stable identity so approvals survive
   rebuilds.
+
+* **For skills and media:** `skill_scan` (static analysis of a skill's shell text), `skill_run` (the check of one skill
+  command), `git_clone` (the plan of a safe clone), `media` (arguments of the converters). All of them are pure.
 
 ### mlc-vcs — Mercurial-inspired, actor-based VCS
 Design goals: millions of small concurrent changes, crash isolation, and cheap per-agent copies.
@@ -418,24 +482,30 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   and crash recovery. Branch moves use compare-and-swap per branch, so different branches never block each other.
   Deleted branches keep their changesets until op-log retention expires (30 days, with a floor of the last 50
   entries per live branch); compaction then replaces the dropped entries with a leading `snapshot` record, and
-  `undo` stops there.
+  `undo` stops there. The undo of one change names it in its entry (`undo of <id>`), so an undone merge is known as one
+  (`Repo::taken_off`), and undoing it twice is refused (`AlreadyUndone`).
 * **Actors (Erlang-style):** `Repo::workspace(branch, workdir) -> WorkspaceHandle`. The handle spawns a
   `BranchActor` (tokio task + mpsc mailbox) that owns the working copy and its dirstate
   (`path → (mtime, size, ino, hash)`). Messages: `status`, `diff`, `commit`, `delete_file`,
   `restore`, `sync_from(branch)` (merge), `close`. A supervisor restarts a crashed actor from the
   op log. Working copies are cloned file by file (APFS `clonefile(2)`, else copied) from one shared cache of
   file contents, `$MLC_HOME/cache/fp`. Moving a working copy to another change re-links only the changed files
-  (`docs/VCS_FINGERPRINT_PLAN.md` §4.1).
+  (`docs/VCS_FINGERPRINT_PLAN.md` §4.1). A large file an agent commits becomes the cache's entry by a clone of it, so
+  the agent's own file, the entry and every later copy are on disk once.
+  `put_away(to, unsaved)` moves a saved working copy out of the way (`PutAway::{Gone, Uncommitted, NotOnBranch,
+  Unsaved}`): only when nothing is uncommitted, its base is on its branch and `unsaved` finds nothing else, looked at
+  again after the move; the next `workspace(..)` lays it out from the branch, with its trash. Interrupted, it goes on
+  the next time: until a working copy is laid out, a file missing in it is not a deleted one.
 * **Per-file history:** every file in a tree carries a file version `{contents, parents, change}`, so each file
   has its own history (Mercurial filelog style) and its own common ancestor. Explicit moves
   (`commit_changes(.., moves, ..)`, `WorkspaceHandle::move_file`) and exact-content renames carry history.
 * **Merge:** per file, Mercurial style (§5): same contents → only one side changed since the file's own
-  ancestor → descendant wins → line premerge (`diffy`) → otherwise the file *waits for a decision*. No conflict
+  ancestor → descendant wins → line merge (`lines.rs`) → otherwise the file *waits for a decision*. No conflict
   markers are ever written. A waiting merge is a durable record (`merges/<id>.merge`, a GC root) with, per file,
   the candidate versions shown as the change that introduced them (author, message), and a pick with who and
-  why. `resolve_merge_file`, `ask_merge_file`, `finish_merge` (refuses while anything waits) and `abort_merge`.
-  The agent whose branch is involved proposes picks; a person sees and can change them, and finishes merges into
-  other branches (§6.1).
+  why. `resolve_merge_file`, `merge_file_parts` (conflict by conflict), `finish_merge` (refuses while anything waits),
+  `turn_merge`, `land` and `abort_merge`. Agents bring branches into their own, settle both sides there and land on
+  `main` with `merge_branch` (`mlc-daemon/src/landing.rs`, §6.1); a merge a person starts is the person's.
 * **API:** `Repo::init_or_open(dir)`, `import_dir(root, branch, author, msg)` (respects
   .gitignore and skips `.git`), `branches`, `head`, `create_branch(name, from, owner)`,
   `log(branch, limit) -> Vec<ChangesetInfo>`, `diff(cs) -> Vec<FileChange>`, `read_file(cs, path)`,
@@ -443,6 +513,28 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   `malachite/<branch>` without touching the user's checked-out branch or worktree).
 * Tests: round-trips, a concurrency test (64 actors × 200 commits on separate branches, then merges),
   and an `#[ignore]` stress test of 1M blob writes reporting throughput.
+
+### mlc-buildstore — builds take little space (docs/specs/build-store.md)
+A leaf crate (depends only on `mlc-protocol`; only `mlc-daemon` uses it) that packs build folders and brings them back.
+* `Store::pack` cuts files into pieces by content (`cut.rs`), keeps each once for all agents and projects, compresses about
+  1 MB of new ones together (zstd), reads everything back, compares it, and only then records the pack. `Store::swap` takes
+  the folder away; `Store::unpack` makes it again: contents, times, permissions, links, attributes, access lists, holes.
+* A crash leaves the folder or its pack whole; what somebody put in the place of a packed folder stays, and the packed files
+  come in beside it. A folder that is written to on its way out goes back. Only what is damaged is lost: `repair.rs` saves
+  what can be read of a damaged index, `Store::lost` names the rest. `settle` and `tidy` win space back.
+* `presets/*.toml` (one file per language, read by `presets.rs`; the owner's and learned ones in `<data>/languages`) say which
+  folders are builds and how they come back, `learn.rs` learns the ones nobody wrote down, `in_use.rs` whether a program uses
+  one, `estimate.rs` what a level would save.
+* Tests: `tests/store.rs` (exactness, sharing, a kill at every step, damage), `tests/cargo.rs` (cargo compiles nothing).
+  `examples/measure.rs` makes the numbers of the spec.
+
+### mlc-skills — skills on an agent's shelf (docs/specs/skills.md)
+A leaf crate. It reads and checks skills and never runs anything in them; the daemon does that (`mlc-daemon/src/skills.rs`).
+* `parse_skill_md` reads `SKILL.md` strictly (a small part of YAML, then the text). `derive_commands` lists its commands.
+* `copy_tree` copies with limits on number, size and links. `hash_tree` / `verify_pin` give and check the BLAKE3 hash of a
+  skill, so a changed file is noticed before it runs.
+* `scan_tree` looks for risky things and names the rule. The shell part comes from `mlc-policy` through `ShellAnalyzer`.
+* `plan_clone` and `find_skills` for a git address, `loaded_skills_prompt` for the block in the agent's prompt.
 
 ### mlc-index — the codebase index ("git index for LLMs")
 * `CodeIndex::open(index_dir, root)`. `refresh() -> IndexStats` is incremental: a (mtime, size)
@@ -459,6 +551,9 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
 * The snapshot (`snapshot.bin`, rmp) is saved after refresh and loaded on open. `watch()` uses notify
   with a debounce to refresh changed paths.
 * Targets: a 10k-file repo cold-indexes in under 3s, warm-opens in under 200ms, and searches in under 10ms.
+* **Which files it sees.** The index of a project is made from the owner's project folder. `mlc search`, `mlc grep`, `mlc map` and
+  the app read it, so work that landed on Malachite's `main` is not found there before it is exported to the folder. An agent's
+  own searches read an index of its working copy.
 
 ### mlc-memory — fuzzy-first memory retrieval
 Spec and current mapping: `docs/specs/memory-retrieval.md`.
@@ -486,7 +581,7 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 ### mlc-agent — agent runtime
 * Defines `AgentEnv` (async trait, implemented by the daemon). It covers: emitting `Event`s and
   persisting messages, file ops inside the workdir, `exec` through policy and sandbox,
-  `check_permission` → may raise a `PermissionRequest` and await the human, index queries,
+  `check_command` and `check_write` (the policy), `request_permission` (a card for the owner), index queries,
   channel listing/reading/posting within the category, and VCS commit/status/diff/delete. Methods with defaults
   (an env without them behaves as before) carry media (`attachment_media`, `prepare_media`, `perceive`,
   `attachment_by_handle`, `attachment_file`, `read_dirs`, `fs_size`) and usage (`record_meter`, `limit_reached`
@@ -502,14 +597,14 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   + spec prompt + (after it) the repo map the preset allows (announced as `Part::ContextInjected`) + transcript + the
   preset's tools, with `extras` (speed, key slot, route, cache markers) and `session_key` = the agent id. Stream into a
   `Streaming` assistant message (deltas → `Event::MessageDelta`). Every tool call goes through the guard
-  (`before_call`, `after_call`, `clip_result`), then `ToolCall`/`ToolResult` parts; loop until `EndTurn` (max 64
-  steps, 32 for Moderate). Auto-commit after the turn if anything changed (`Part::Commit`). The turn's numbers go to
-  `AgentEnv::record_stats` (`AgentStats`).
+  (`before_call`, `after_call`, `clip_result`), then `ToolCall`/`ToolResult` parts; loop until `EndTurn`. After 64
+  steps (Moderate: 32) a turn makes way for a waiting message; while none waits it goes on, up to 512 (256). What changed is
+  committed after the turn (`Part::Commit`). The turn's numbers go to `AgentEnv::record_stats` (`AgentStats`).
 * **Guardrails, context and compaction** (docs/specs/providers.md §7–§9, DECISIONS 205–209):
   * `preset.rs`: the system prompt per `GuardrailPreset` from `prompts/{basic,moderate}.md` (`@@name` segments, chat
     and `_external` variants for Claude Code); High adds `guide::harness_guide()` (`prompts/high/*.md`, one stable
     block). A pure function of its inputs, so providers can cache it.
-  * `guard.rs`: `CORE_TOOLS` (always offered), `tools_for(eff, defs)`, `max_steps`, `repair_arguments` (lenient JSON
+  * `guard.rs`: `CORE_TOOLS` (always offered), `tools_for(eff, defs)`, `steps`, `repair_arguments` (lenient JSON
     for small models), `before_call` / `after_call` (read before edit, workspace bounds, 400 KiB write limit, loop
     refusal, nudges), `clip_result`. Basic only counts. Not used for Claude Code agents.
   * `inject.rs`: `InjectCache` (the static prompt, rebuilt only when its inputs change), `repo_map_budget` and
@@ -521,9 +616,10 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   * `tools/spawn.rs` (`spawn_agent`, `ask_child`, `list_children`, `fire_child` → `AgentEnv::spawn_child`,
     `ask_child`, `children`, `fire_child`; `ask_child` and `spawn_agent` take files, save_as, variants, wait and
     remove_background, and show up to 4 saved images inline, docs/specs/providers.md §8.1), `tools/media.rs`
-    `remove_background` (→ `AgentEnv::remove_background`, capabilities.md §12) and `tools/web.rs` (`web_search`, `web_fetch` → `AgentEnv::web_search`, `web_fetch`; results wrapped in
-    `<untrusted_web_content>`). Both are in `EXTERNAL_TOOLS` too, so Claude Code gets them over MCP unless its own
-    WebSearch / WebFetch make them redundant (below); the Chordinator gets neither.
+    `remove_background` (→ `AgentEnv::remove_background`, capabilities.md §12) and `tools/web.rs` (`web_search`, `web_fetch` →
+    `AgentEnv::web_search`, `web_fetch`; results wrapped in `<untrusted_web_content>`). Both are in `EXTERNAL_TOOLS` too,
+    so Claude Code gets them over MCP unless its own WebSearch / WebFetch make them redundant (below); the Chordinator
+    gets neither.
   * `capabilities.rs` (docs/specs/capabilities.md §4, §8): follows `EffectiveTuning::capabilities` (None filters
     nothing). `offered_tools` drops `suppressed_tools()` (native wins) and offers nothing to a model that cannot call
     tools; a call to a tool not offered this step is refused with the route to use ("Not run: `web_search` is not
@@ -536,7 +632,10 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
     nobody can look at it. `question` and `pages` parameters; over 200 MB refused by size (`fs_size`). A delivered
     message's attachments go the same way for both loops (`attachments_for_turn`); text attachments share 24,000
     characters; files the request has no bytes left for go to the helper. Old media becomes a note
-    (`history_note`) and is never re-sent; compaction counts media by its `tokens`.
+    (`history_note`) and is never re-sent; within a turn older media makes room for newer (`make_room`); compaction counts
+    media by its `tokens`.
+  * `tools/process.rs`: `stop_process` ends (or lists) programs the agent left running, through sub-zero
+    (`mlc-daemon/src/processes.rs`; DECISIONS 406). `kill` stays locked and its refusal names this tool.
   * `limits.rs` (docs/specs/usage.md §4): meters (`ChatEvent::Meter`) go to `AgentEnv::record_meter`. A rate limit
     with a hint over 120 s, or any refusal after this turn's windows said `rejected`, ends the turn Complete with
     a notice ("Paused: Claude's 5-hour limit. Resumes at 2:00 pm.") and calls `AgentEnv::limit_reached`; no retries
@@ -549,21 +648,36 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   message opens with "What you can do changed: …" (chip "Capabilities updated"). `AgentEvent::Meter` goes to
   `record_meter`; an error `TurnDone` after a `rejected` meter is a hold, not Failed; `spend_check` runs once per
   turn before the session starts.
-* Tools (names are stable because they are exported over MCP): `read_file, write_file,
-  edit_file, delete_file, list_dir, bash, search_symbols, grep, repo_map, outline,
-  list_channels, read_channel, post_message, commit, vcs_status, vcs_diff`, and `memory_search,
-  memory_get, memory_write` (offered only when `AgentEnv::has_memory()`; `memory_get` shows the room
-  messages a record points at, through `AgentEnv::memory_messages`).
-  `tool_defs(for_external: bool)`: external (Claude Code) agents get only the collaboration,
-  index and VCS tools (`EXTERNAL_TOOLS`), because they have their own file and shell tools; `read_file` is among
-  them for attachments, audio and office files its own Read cannot open (with a description that says so).
-  `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for `Request::InvokeTool`.
-  `finish_task { summary }` is always offered: it ends the task (not the agent) and frees its build dir and temp
-  files through `AgentEnv::release_task`.
+* **Tools.** The names are stable because they are also offered over MCP (`tools.rs`: `ALL_TOOLS`). `agent_tool_defs_for` decides
+  which of them an agent gets. mlcd offers all but those with a condition here; what a model can do by itself is not offered
+  twice.
+
+  | Group | Tools | Offered |
+  |---|---|---|
+  | Files | `read_file, write_file, edit_file, delete_file, list_dir` | Claude Code has its own; it gets `read_file` (for attachments, audio and office files) and `delete_file` |
+  | Running | `bash, run_code, stop_process` | Claude Code has its own shell and gets the other two |
+  | Finding | `search_symbols, grep, repo_map, outline` | always |
+  | Rooms | `list_channels, read_channel, post_message, send_files` | always |
+  | Versions | `commit, vcs_status, vcs_diff, merge_branch, merge_conflicts, show_version, resolve_conflict, finish_merge` | always |
+  | Memory | `memory_search, memory_get, memory_write` | always |
+  | Other agents | `spawn_agent, ask_child, list_children, fire_child` | when it may spawn (`agents.spawn.*`) |
+  | Workflows | `run_workflow, steer_workflow, workflow_status, cancel_workflow` | only to an agent on Pragma |
+  | Web | `web_search, web_fetch` | `web_search` with a key for a search service, `web_fetch` always (setting `search.fetch`) |
+  | Skills | `skill_install, skill_list, skill_load, skill_run` | always |
+  | Cards | `submit_plan, ask_user` | always |
+  | Media | `send_media, convert_media, remove_background` | always |
+  | Ending | `finish_task`, `goal_done` | `goal_done` only while the agent has a goal |
+  | Rest | `stage_ui_build`, `delegate` | not on the preset Moderate; `delegate` when another CLI is installed, never to Claude Code |
+
+  `run_code` runs a program from a scratch folder that the version history ignores, so a throw-away script never lands in the
+  project (`tools/code.rs`). `stop_process` ends what the agent itself started; `kill` stays locked.
+  `EXTERNAL_TOOLS` is the list for Claude Code. `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for
+  `Request::InvokeTool`. `finish_task { summary }` ends the task, not the agent, and frees its temp files through
+  `AgentEnv::release_task`.
 * **Coordinator** (the built-in `@chordinator`, `prompt::is_coordinator`): `agent_tool_defs_for(env, ctx,
-  external)` offers it only `COORDINATOR_TOOLS` (`agent_status, agent_on, assign_task, schedule_add,
-  schedule_list, schedule_remove`, carried out by `AgentEnv::coordinate(CoordinatorAction)`) plus rooms and memory
-  tools. Workers never get those tools, and calls across the line are refused. Its system prompt is
+  external)` offers it only `COORDINATOR_TOOLS` (`tools/coordinator.rs`: agent status and online, `assign_task`, schedules, goals,
+  nudges and watches, carried out by `AgentEnv::coordinate(CoordinatorAction)`) plus rooms and memory tools. Workers never get
+  those tools, and calls across the line are refused. Its system prompt is
   `AgentEnv::coordinator_prompt` (the user's file) plus `prompt::coordinator_system_prompt`'s context (which also
   says its posts never reach agents: `@name` in a post is for people, `assign_task` hands work over). It gets no
   repo map and no `ContextInjected`; `tests/coordinator.rs` checks this with a counting env (no index, file or
@@ -573,8 +687,9 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * `AgentHandle` reports the current task (the first line of the message that started the turn), last activity,
   whether the backend process is resident and whether an input is waiting (`has_pending_input`: sent, no turn
   has taken it yet). Before starting a queued input the actor reads its whole mailbox, so a `Stop` sent after an
-  input wins. When it stops, the inputs no turn took (queue and mailbox) go to `AgentEnv::inputs_dropped`. An idle Claude Code process is stopped after `idle_stop` (10 min)
-  and `AgentEnv::process_released` is called; the actor stays and resumes the session on the next message.
+  input wins. When it stops, the inputs no turn took (queue and mailbox) go to `AgentEnv::inputs_dropped`. An idle Claude Code
+  process is stopped after `idle_stop` (10 min) and `AgentEnv::process_released` is called; the actor stays and resumes
+  the session on the next message.
 * Tests use `mlc_llm::mock::ScriptedChat` and a fake in-memory `AgentEnv`.
 
 ### mlc-release — signed releases
@@ -601,14 +716,30 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   manifest; staging reuses identical files from installed releases).
 * **`sign`.** `sign` module (key generation, `build_manifest`, `sign_with`, atomic writes) and the `mlc-release`
   binary: `keygen | manifest | sign | verify | rotate | fingerprint`. `script/release.sh` drives it.
-* Open item: key rotation under threshold 1 (DECISIONS 184); `tests/review_1.rs` is red until it is decided.
+* Open item for the owner: with threshold 1 a stolen day-to-day key can take over the key rotation (DECISIONS 184). The test for
+  it in `tests/review_1.rs` is ignored until that is decided.
 
 ### mlc-daemon — `mlcd`
+The modules, by what they are about. Each begins with a description of itself.
+
+| About | Modules |
+|---|---|
+| Start and wiring | `main`, `lib` (`Daemon::start`), `config`, `core` (shared state), `server`, `handlers` (one request → one answer), `hello`, `subzero`, `open_files` (raises the limit of open files), `resume` (turns that a restart cut short go on) |
+| Projects | `ops` (projects, channels, threads, index), `files`, `system` and `defaults` (the "Malachite" project and its widgets), `gc` |
+| Agents | `agents`, `lifecycle`, `env` (`AgentEnv`), `spawn`, `fire`, `fork`, `manage`, `routing`, `chordinator`, `watch`, `schedules`, `delegate`, `send_files`, `processes` |
+| Permissions | `authorize` (Claude Code's tools), `gate` (every request passes here), `approvals` (timeouts), `policy_edit`, `plans` (plans, questions, skill cards) |
+| Versions | `vcs_human` (a person's commits), `merges`, `landing` |
+| Models | `providers`, `backends`, `catalog`, `google`, `adk`, `tuning`, `guardrails`, `compaction`, `capabilities`, `pragma`, `usage` |
+| Media, web, skills, memory | `attachments`, `media`, `perceive`, `cutout_tool`, `search`, `skills`, `memory` |
+| Workflows | `workflow`, `build_slots`, `mac` |
+| Disk | `storage`, `builds`, `languages` |
+| Updates | `updates`, `quiesce` |
+
 * Wires everything: `Daemon::start(config) -> DaemonHandle`, which is usable in-process from tests.
   It serves the Unix socket at `paths::socket_path()` (replacing a stale socket, and refusing to start if
   another daemon answers `Hello`). One task per connection with subscription filtering.
   It has a global `broadcast<Event>` bus, and a lagging client gets `Event::Lagged`.
-* `ImportT3` (`import_t3.rs`, DECISIONS 362): T3 Code history, read only, into a `#t3` forum per project, signed by
+* `ImportT3` (`import_t3.rs`, DECISIONS 451): T3 Code history, read only, into a `#t3` forum per project, signed by
   an offline `@t3` agent; ids derived from the T3 ids so a second run skips what it wrote.
 * Implements every `Request`. CreateCategory = store + `vcs import_dir(root)` into `main`
   + index open/refresh in the background (`IndexUpdated`). SpawnAgent = create a room per placement,
@@ -620,16 +751,30 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   `WebSearch` → allow; `WebFetch` → allow for a public `https` address (a strict reading of the text, `example.*`
   asks, then a 2 s lookup that asks when the name points at a private or local address), else Ask with the signature
   `WebFetch` (no card in Full auto or once approved); others → Ask (docs/specs/capabilities.md §8). For
-  `@chordinator` every Claude Code tool but the todo list is denied, WebSearch and WebFetch included. Approvals and
-  pending permissions are persisted through the store and reloaded on start.
+  `@chordinator` every Claude Code tool but the todo list is denied, WebSearch and WebFetch included. Approvals are stored
+  and loaded at the start. A question that was open when mlcd stopped is answered "expired" at the next start; the agent asks
+  again when it goes on.
+* **One gate for every question** (`gate.rs`, `Core::request_permission`; docs/specs/skills.md §7). The same question of the same
+  agent joins the card that is already there. What the owner denied is remembered for 30 minutes and answered without a card;
+  the third repeat stops the turn. A question that waits longer than `approvals.detach_after` (2 minutes) answers the tool
+  with `HELD: …` and the card stays: when the owner answers, the agent is told, and a yes gives it a ticket for one use within
+  an hour.
+* **Cards** (`plans.rs`). `submit_plan` and `ask_user` make a card and answer at once with `HELD:`; nothing blocks. The owner's
+  answer reaches the agent as a message of the system, also after a restart, or when the agent comes online.
+* **Restarts** (`resume.rs`). Agents that were in the middle of a turn are told to go on. What an agent was told, asked and what
+  waits for it is kept per agent (`agent.<id>.told|asks|waiting|withdrawn`), so nothing is said twice or lost.
+* **Running turns** (`mlc_protocol::timeline`, docs/specs/live-turn.md). A turn is one message. When somebody writes while it
+  runs, what it had shown stays where it is and the rest goes on below the newcomer. mlcd writes these places
+  (`Message::place`, `Event::MessageCut`), and `Request::RoomPage` gives a page of a room with the turns that reach into it.
 * Lifecycle (`lifecycle.rs`): `AgentOn` / `AgentOff` / `AgentStatus`, `StopAgent` (= off with confirm), the
   online cap and LRU eviction (`Activity`, persisted as `agents.last_active_ms`), and restore of online agents on
   start. Spawn, on and off are serialized by `core.lifecycle`. Setting `agents.max_online` applies at once (idle
   agents only). Every running actor counts against the cap, an agent in error included; one with an input
-  waiting counts as busy. Spawn checks the cap first (`room_check`) and evicts only after its branch, working
-  copy and room exist (a failed spawn turns nobody off).
+  waiting or an open request of its parent counts as busy. Spawn checks the cap first (`room_check`) and evicts only after its
+  branch, working copy and room exist (a failed spawn turns nobody off).
 * Mentions and routing (`routing.rs`, DECISIONS 85–86, 89): `post_human` keeps the message, parses its mentions
-  and delivers to each named online agent. Offline and unknown names give `MentionOutcome`s. A message that names
+  and delivers to each named agent that is online or in error (the message is the retry; `lifecycle::revive`
+  starts its actor when none runs). Offline and unknown names give `MentionOutcome`s. A message that names
   no agent follows the rule (`routing.toml` default agent → the room's agents → request → `@chordinator` → chat).
   `Dispatched` is the (message, agent) ledger that makes every path deliver at most once; an entry is released
   when the delivery can't be handed to the actor and when an actor stops before a turn took it
@@ -639,15 +784,16 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   runs (`can_take`). `PostMessage` answers `PostResult`; `SendMessage` routes the same and adds system notices.
   `AgentOn { deliver }` uses `deliver_existing`.
 * Chordinator (`chordinator.rs`, DECISIONS 87–88): `write_defaults` (`routing.toml`, `agents/chordinator.md`,
-  written if missing, kept current by `Managed::sync_file`: edits are merged, a conflict leaves `<file>.new`). `ensure_all` on start and `ensure` on `CreateCategory` (config flag
-  `chordinator`, default true; tests that count agents turn it off). Also `default_provider`, and
-  `coordinate(CoordinatorAction)`: status text, `agent_on`, `assign_task` (memory search this turn, readable ids,
-  not already delivered, online, rate-limited; claims the message for the worker before posting the hand-off, so
-  parallel calls hand it over once; delivers `Delegated`), and schedules through `subzero::proxy`. The agent mlcd
-  created is recorded in the setting `agents.chordinator_of.<category>`; another agent called `chordinator` is
+  written if missing, kept current by `Managed::sync_file`: edits are merged, a conflict leaves `<file>.new`). `ensure_all` on
+  start and `ensure` on `CreateCategory` (config flag `chordinator`, default true; tests that count agents turn it off).
+  Also `default_provider`, and `coordinate(CoordinatorAction)`: status text, `agent_on`, `assign_task` (memory search this
+  turn, readable ids, not already delivered, online, rate-limited; claims the message for the worker before posting the
+  hand-off, so parallel calls hand it over once; delivers `Delegated`), and schedules through `subzero::proxy`. The agent
+  mlcd created is recorded in the setting `agents.chordinator_of.<category>`; another agent called `chordinator` is
   renamed aside (`chordinator-2`) by `ensure`. On the `claude` CLI a new Chordinator uses `haiku` when no model is chosen
   (`coordinator_model`). Its tools add `goal_set`, `goal_clear`, `nudge_set`, `nudge_off`, `nudge_agent`, `watch_add`,
-  `watch_rm` and `watch_list` (all through `watch::coordinate`); `schedule_add` takes `when` in English. `DeleteChannel` refuses the Chordinator's channel. `DaemonEnv::memory_search` records the turn for that check. Tests:
+  `watch_rm` and `watch_list` (all through `watch::coordinate`); `schedule_add` takes `when` in English. `DeleteChannel`
+  refuses the Chordinator's channel. `DaemonEnv::memory_search` records the turn for that check. Tests:
   `tests/mentions.rs`.
 * Channel icons (DECISION 182): `SetChannelIcon { id, icon, color }` is a patch of a text channel's icon and its
   color: a part left out is kept, `null` is the default, a name sets it. It answers `NotFound` for an unknown
@@ -701,7 +847,7 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   5 minutes) give `deadline_ms`; changing them measures pending prompts from the change. A 15 s sweeper takes the
   recommended option (`resolve_permission_by_timeout`, `plans::answer_by_timeout`, `decided_by_timeout`, never in the
   deny memo). `WaitForMe` clears one prompt's deadline. `gate.rs`: a call still waiting after
-  `approvals.detach_after` (2 min) answers `HELD: …` and a later allow sends "run it now" with a one-use ticket (1 h).
+  `approvals.detach_after` (2 min) answers `HELD: …` and a later allow sends the whole call with a one-use ticket (1 h).
   `agent.<id>.plans` = `ask|next|always` approves plans ahead (still posted as cards).
 * Attachments (`attachments.rs`, C4): `AddAttachment` stores a picked file or pasted bytes under
   `<data>/attachments/<2 hex>/<id>`, where the id is BLAKE3 (derive-key mode) of the name and the content
@@ -715,6 +861,13 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   (`<data>/attachments/categories/<cat>/<64hex>`), so an agent reaches only its category's by handle
   (`attachment:att_<12hex>`); Claude Code gets copies `<12hex>-<name>` in
   `<data>/categories/<cat>/inbox/<agent>/` (mode 0700, swept after 30 days), passed with `--add-dir`.
+* Media out (`media.rs`, docs/specs/skills.md §11): `send_media` puts a file of the working copy into the chat; its type comes
+  from the content. `convert_media` runs an installed converter in the sandbox.
+* Skills (`skills.rs`, `skills/install.rs`, `skills/run.rs`): the shelf of an agent is `<data>/skills/<agent>/<name>` and its
+  records are a setting. Installing copies, scans and pins; it runs nothing. Only `skill_run` runs a script, only of a loaded
+  skill, in the sandbox with the shelf read-only. A loaded skill cannot be unloaded: the way out is another agent.
+* Files between agents (`send_files.rs`, docs/specs/agentic-ui.md): checks the paths, clones the files into a folder of
+  the receiver's inbox, posts `Part::FilesSent` in its room and delivers it like any message.
 * Google sign-in (`google.rs`, docs/specs/gemini.md §5): hands the `providers.google-cloud.{project,location,
   fallback_location,base_url}` settings to `GoogleAdc::set_settings` and checks them on `SetSetting`; the
   `hosted:google-cloud` backend is registered only while `google_adc().status()` is SignedIn (no network), re-checked
@@ -750,7 +903,11 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   (`holds.rs`: an account's limit hold in `usage.hold.<provider>.<account>`, mirrored on each agent's
   `AgentMeta.hold`; parked deliveries in `usage.parked.<agent>`, the owed turn in `usage.continue.<agent>`), caps
   (`caps.rs`: default, agent, swarm in `usage.caps`) and pause on warning. One timer task (started with the socket
-  server) looks at the wall clock every 30 s and resumes at `until + 60 s`, 2 s apart; quiesce defers it. Requests:
+  server) looks at the wall clock every 30 s. A wait for a provider's reset ends 60 s after that time, a pause whose end mlcd
+  chose itself ends at the time shown; agents go on 2 s apart; quiesce defers it. A limit that comes back within 30 minutes
+  counts, and after three such waits only the owner lets the agent go on. `early.rs`: a provider may give a window back
+  early. Any reading that shows room ends the wait, and every 15 minutes a subscription that waits gets one tiny request to
+  find out. At most 64 messages are kept for a waiting agent; a request that was taken back is removed from them. Requests:
   `UsageStatus`, `RefreshUsage`, `ResumeHold`, `CancelHold`, `SetSpendCap`, `SetPauseOnWarning`.
   `Event::UsageChanged` goes only to connections whose Hello names `usage.v1` (`server.rs`).
 * Room and agent management (`manage.rs`, DECISIONS 122–125): `RenameThread`; `DeleteThread` (stops the post's
@@ -787,8 +944,9 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     `updates/applying.json`. Settings (`updates.url|channel|check|apply|drain_minutes`) are read when used.
   * `quiesce.rs`: `Quiesce { deadline_ms }` / `Resume`. While quiesced, new human sends, agent turns and
     hand-offs are refused with `Unavailable` ("mlcd is restarting for an update"); an agent's room message is posted
-    but its forwarding is held until `Resume`; merge proposal requests and schedule runs wait. In memory only: a
-    restarted mlcd starts un-quiesced. Reads, `Hello`, `Subscribe` and `Shutdown` are never gated.
+    but its forwarding is held until `Resume`, as are due versions of image requests and kept messages; merge proposal
+    requests and schedule runs wait. In memory only: a restarted mlcd starts un-quiesced. Reads, `Hello`, `Subscribe` and
+    `Shutdown` are never gated.
   * `defaults.rs`: the system category's widgets as managed defaults: release assets under `assets/defaults` are the
     `upstream` branch of its VCS, merged into `main` (fast-forward or a pending merge), one notice in `Malachite/#ui`,
     `defaults.synced_release` for idempotence; runs at start, never blocks it.
@@ -812,7 +970,9 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     the model has it, compaction policy from the preset + `agents.compaction.*` + the agent's override, spawn limits,
     `web` availability, the window, key slot, routing pin); effort normalization when a model is chosen (`clamp_spec`,
     `UpdateAgent`); `AgentMeta` (parent, depth, fired, stats) under the setting `agent.<id>.meta`; `record_stats`
-    (called by the chat loop only, so Claude Code agents keep zero statistics).
+    (called by the chat loop only, so Claude Code agents keep zero statistics). A new agent is noted as `making.<id>`
+    before its branch, copy and room exist, and the note goes when it is stored: `unmake_left` removes at the start
+    what a crash in between left.
     `AgentTuning` is part of `AgentSpec`, so it is persisted with the agent.
   * `guardrails.rs`: `resolve` → the preset and where it came from (the agent, `agents.guardrails.default`, the system
     category, the model's intelligence from the table or the guess; Claude Code counts as 60).
@@ -837,58 +997,114 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     `agents.spawn.{enabled,max_depth,max_children,max_live}`, `catalog.refresh`, `search.provider`, `search.fetch`,
     `providers.<slug>.base_url`, `capabilities.{vision_helper,audio_helper,file_text}`,
     `usage.{caps,pause_on_warning,pause_at_pct}`.
+* The workflow engine (`workflow.rs` + `workflow/`, docs/specs/pragma-engine.md; DECISIONS 380-393): the swarms an agent
+  on Pragma starts with `run_workflow`, or a person with `mlc workflow start`. The rules (what waits for what, who
+  reviews, what a failure does) are pure functions in `mlc_protocol::workflow`, the words are written by
+  `mlc_agent::swarm`; the engine carries them out. One loop per workflow looks at the record, the agents and the
+  repository, does the next thing and looks again. It never decides from the event that woke it, so doing a look twice
+  changes nothing and a restart goes on where it was.
+
+  A workflow is a list of phases, a phase a list of tasks, and each task has one agent, a goal, an instruction and an acceptance
+  line. When a task reports, its `check` runs, others review what changed, and only then its branch is merged into the
+  orchestrator's branch. The next phase begins when the last one is done. At the end the orchestrator gets the report as a
+  message and lands the result.
+
+  | file | holds |
+  |---|---|
+  | `workflow.rs` | entry points, registry of running workflows, the record, starting and steering |
+  | `workflow/run.rs` | the loop, starting tasks, the end, the report's delivery |
+  | `workflow/hands.rs` | running agents watched: states, clocks, nudges, faults and what comes next, release |
+  | `workflow/judge.rs` | a report judged: what changed, the task's `check` (3 at once) |
+  | `workflow/changes.rs` | what a branch changed: files, counts, a diff as a file |
+  | `workflow/reviews.rs` | glue of `mlc_protocol::workflow::review`; the form and the check of `finish_task` |
+  | `workflow/land.rs` | merges into the orchestrator's branch, one at a time |
+  | `workflow/ask.rs` | questions to the orchestrator, reminders, then the owner |
+  | `workflow/room.rs` | room for another agent, the ramp, a provider that does not answer |
+  | `workflow/pause.rs` | pause and resume, budget, full disk |
+
+  * The record is the setting `workflow.<id>`, written before every action that must not happen twice; the living plan has
+    its own key, `workflow_spec.<id>`, written only when it changed, before the record. `Event::WorkflowChanged` tells
+    clients at most every 250 ms.
+  * **Limits.** `run::start` is the only place that gives a task an agent, so the number of agents at once is never above the
+    limit; a task that has none says "Waiting". A new workflow starts with 40 agents at once, 300 in all, $50 and 3 rounds
+    of review (`mlc_protocol::pragma`). The number grows step by step and shrinks when memory or the provider says so
+    (`room.rs`). Agents of a workflow do not count against `agents.max_online`. With little free disk everything waits and
+    goes on by itself.
+  * **When something fails** the task gets a nudge, then a fresh agent, and then the owner or the orchestrator decides: retry,
+    accept or skip (`mlc workflow decide`). A provider that does not answer holds everybody; one agent tries, and when it is
+    answered the others follow.
+  * A message to an agent that waits is answered and counts as work. An orchestrator that only waits for its workflow does not
+    take one of the default places of `agents.max_online`.
+  * `build_slots.rs`: heavy commands (cargo, xcodebuild, npm builds…) of workflow agents and their checks take turns,
+    first come first served; `agents.pragma.builds`, else a number from cores and memory. A chat agent waits in
+    `DaemonEnv::exec` before the command's timeout begins, Claude Code in the answer to its permission request. An agent
+    has at most one slot. Other agents of the owner never wait.
+  * `mac.rs`: what this Mac has left (memory, disk, cores, RAM) behind the trait `Mac`, readings kept 2 s; one that
+    cannot be taken holds nothing up. `DaemonConfig::with_data_dir` (tests) uses `RoomyMac`, which always has room; a test
+    about room sets `DaemonConfig::mac`, and the engine's clocks with `DaemonConfig::swarm`.
+  * Settings: `agents.pragma.{max_parallel,max_agents,budget_usd,review_rounds,builds}`. Tests: `tests/workflow_*.rs`.
+* Disk space (`storage.rs` + `storage/`, capability `storage.v1`):
+  * `disk.rs` reads folders with `getattrlistbulk`: blocks, blocks no other file has, clone id and count. `kind.rs` says
+    from names what a file or folder is (pure); which folders are builds the presets of the build store say
+    (`builds::Known`, `Presets::what_is`), and a folder nobody knows is what its files are. `index.rs` keeps the folders with
+    one record per file; `changes.rs` asks FSEvents which folders changed
+    since the last look, also over a restart. For a file with several names macOS may record another name's folder, so
+    folders with such files are asked for their time (a file that had two names only between two looks escapes that
+    until its folder changes again; a cleaning checks for itself). `sum.rs` adds up: each block once, at the smallest folder
+    that holds everybody who shares it; a file that is also in `cache/fp` belongs to the project. A clone that was written
+    to where it is has a clone id of its own and shares the rest: only for those (`Rec::partly`), and then for one file of
+    each set of clones, the places of the blocks are asked (`F_LOG2PHYS_EXT`), and what overlaps is counted once. Folders
+    that cannot be read are named in the status (`unread`). `clean.rs` lists and removes.
+  * One look at a time, on a thread of its own with low CPU and disk priority. Its index is on disk
+    (`cache/storage`), in memory only while it runs; the result stays. Everything is read again after 7 days, when the
+    record of changes is lost, when `FORMAT` (bump it with `kind.rs`) differs, or
+    when a preset changed (`Kept::says`).
+  * A build goes through the build store (`builds::delete_one`), and only when no file in it is one that a commit would
+    record (`mlc_vcs::recorded_in`: neither committed nor merely not ignored). Finished results in it stay, and neither the
+    list nor a recommendation promises their space (`Tool::frees`). Of the tools' folders in `sandbox/cache` only the parts in
+    `kind::refills` go; a new one in `tool_env` needs a line there (a test says so). Whether a stopped agent's files can
+    be put away is found out after a look, once until something in them changes (`review_copies`), so a recommendation
+    names only what the list will hold.
+  * A cleaning needs a list (`PlanCleaning`, good once, for an hour) and `CleanStorage`. Each item is checked again when
+    its turn comes: what kind of folder it is, files of the project in it, the agent's state (before and after the move),
+    something locked in the Finder, a program that runs there or in the agent's files. What goes is renamed into
+    `.removing` first; a working copy is looked through where it is and again in `.checking`.
+    `storage.clean.{auto,after_days,below_gb}`:
+    hourly, only builds, off by default.
 
 ### mlc-cli — `mlc`
-`mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
-daemons, UI builds), `mlc daemon` (enables sub-zero's `mlcd` daemon and waits for its socket; `--stop`
-disables it; `--foreground` execs mlcd unsupervised for debugging). Everything else refuses to run without
-sub-zero. Also:
-`import t3 <statev2.sqlite> [--map FROM=TO] [--create-projects] [--only TITLE] [--dry-run]` (DECISIONS 362),
-`status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]|rm|rename`,
-`ch icon <project/#channel> [<icon>] [--color <color>] [--reset]` (a part left out stays, `default` clears it;
-`ch icon --list` prints the names and needs no daemon; `ls` notes a chosen look as `[icon · color]`),
-`thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
-streamed output), `agent spawn|ls|stop|on|off|status|mode` (`off` asks for `--confirm` when the agent is busy),
-`agent set <agent> [--model provider:model] [--effort level|default] [--thinking on|off|default] [--fast on|off|default]
-[--guardrails basic|moderate|high|default] [--summaries on|off|default] [--summarize-at PERCENT] [--key slot]
-[--spawn on|off|default]` (checks the effort against the model's own levels from `ListModels`),
-`agent fire <agent> [-r reason]|rehire|summarize <agent>`, `models [provider] [--search text] [--detail]` (effort
-levels, thinking switch, a CAPS column resolved with what Malachite provides now (TOOLS and VISION from an older
-mlcd), price, intelligence, fast mode),
-`capabilities|caps <provider:model> | --agent @a [-v]` (`caps.rs`: every capability, how it is served, the fix and
-the command that makes it; `-v` adds the fact sources and the agent's prompt line), `helpers [vision|audio
-<auto|off|provider:model> | pdf-text <on|off>]`, `usage` (`usage.rs`: windows, dollars, holds, caps, pause on
-warning) with `usage resume|cancel [<agent>|--provider P]`, `usage cap [set (--default|--agent A|--swarm A)
-<$|none>]` (a $0 or negative cap is refused), `usage refresh [P]`, `usage pause [on [--at N]|off]` (24-hour local
-times; an mlcd without `usage.v1` gets "too old" before anything is sent; `agent ls` shows "waiting until 14:00" and
-`status` a usage line per subscription account),
-`keys ls [provider]|set <provider> <key|-> [--label name] [--slot id] [--activate]|rm|use <provider> <slot>|test
-<provider> [slot]|import [VAR...]` (a key value is never printed; `-` reads stdin; `import` copies keys found in the
-environment and the shell files into slots; `keys set` is refused on the Google sign-in rows), `providers ls [--all]
-[text]|show <provider>|refresh|set <provider> <key> <value>|--clear` (`base_url` for any row; `project`, `location`,
-`fallback_location` for `google-cloud`; sign-in lines for the Google rows), `adk install [--reinstall]|status` (`adk.rs`:
-uv venv and `google-adk[mcp]==<pin>` into `<data>/adk/venv`, Bounded and tagged, refused inside an agent; no mlcd needed),
-`setting <key> [value]` (reads or writes a daemon setting, for example `agents.guardrails.default`),
-`perm ls|allow|deny`, `policy check <cat> <cmd>|blocks|block "<match>" [--instead …]|unblock|instead|reset <name>|
-approvals ls|add|revoke|timeout [<duration>|none|default] [--kind …]|plans @agent [ask|next|always]`,
-`goal set|show|clear|ls`, `nudge set|off|ls`, `watch ls|add|rm|pause|resume` (all in English; docs/specs/autonomy.md §3.5),
-`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
-`memory search|get|add|review|seed-aliases <project|global> …`,
-`schedule add every weekday at 9:30 "<command>" [--to project/#channel|@agent] [--label …]|ls [--cron]|remove|pause|resume <n>`
-(the time in English, without quotes; a quoted cron still works)
-(through mlcd's sub-zero proxy), and `mcp --agent <id>` (→
-`mlc_claude_code::mcp::serve_stdio`), `version [--json]` (this mlc, mlcd and sub-zero and whether they fit; needs
-neither up), and `update status|check|download|apply [--when-idle] [--drain-minutes N]|rollback|install-local
-<bin-dir>|verify <release-dir> [--gpg <fingerprint-file>]|keys` (`mlc-cli/src/update.rs`, `version.rs`; DECISIONS
-185, 190, 191). `mlc update` runs check, download and verify in-process (`mlc-release` with `fetch`, so it works when
-mlcd is down or too old), talks to sub-zero for apply and rollback, and takes its feed from `MLC_UPDATE_FEED_DIR`,
-`MLC_UPDATE_URL`, then mlcd's `updates.url`. `mlc --version` and `mlc --build-info` answer before anything is parsed
-or connected. Every other command prints a one-line stderr warning when mlcd does not fit this build. Rooms are addressed as `project/#channel`,
-`project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
+Every command has `--help`, `--json` for programs, and `--for <duration>` for the longest time it may run. `mlc` needs mlcd and
+sub-zero; the exceptions are named. Rooms are written `project/#channel` or `project/forum/<post title or id>`, or as a raw id.
+
+| Commands | What they do |
+|---|---|
+| `subzero install\|uninstall\|status` | The LaunchAgent. Only a person runs it |
+| `sz …`, `daemon [--stop\|--restart\|--foreground]` | Processes, budget, daemons and UI builds; start, stop or restart mlcd. `--foreground` runs it without supervision, for debugging |
+| `status`, `version` | Everything at a glance; the versions of `mlc`, mlcd and sub-zero and whether they fit. `version` needs neither up |
+| `login\|logout <provider>`, `auth`, `keys ls\|set\|rm\|use\|test\|import` | Sign-in and API keys. `keys set <provider> -` reads the key from stdin; a key is never printed |
+| `providers ls\|show\|refresh\|set\|enable-api`, `models [--detail]`, `caps`, `helpers`, `adk install\|status` | What there is to run agents on: reach, settings, effort levels, price, what each model can do, helpers for what it cannot |
+| `cat new <name> <path>\|ls\|rm`, `ch …`, `thread new`, `ls` | Projects, channels (`ch icon` gives one a look), posts |
+| `send <room> <text>`, `tail <room> [-f]`, `chat <room>` | Talk to agents. `send` says who did not get the message and exits with 3 then; it also says when an agent of another room got it, and `--wait` waits only for agents of this room |
+| `agent spawn\|ls\|on\|off\|stop\|status\|mode\|set\|fire\|rehire\|summarize` | Agents. `off` asks for `--confirm` when the agent is busy; `set` changes model, effort, thinking, speed, guardrails, summaries, key, spawning and soul |
+| `perm ls\|allow\|deny`, `policy check\|blocks\|block\|unblock\|instead\|reset\|approvals\|timeout\|plans` | Questions that wait, blocked commands, approvals ahead of time, time limits |
+| `skills …`, `decision …`, `media` | Skills on an agent's shelf; cards (plans, questions, skill requests) with `approve\|deny\|answer`; converters of this Mac |
+| `goal`, `nudge`, `watch`, `schedule` | Goals, check-ins, watches and shell commands on a timetable, all in English: `schedule add every weekday at 9:30 "<command>" --to @ann` |
+| `workflow start\|ls\|show\|pause\|resume\|limit\|decide\|cancel` | Workflows. `start` takes a JSON file; the others take the id that `ls` prints, not the name |
+| `usage [resume\|cancel\|cap\|refresh\|pause]` | Limits, money, who waits, dollar caps |
+| `merge [<branch>\|@agent\|<merge id>]` | What is not on `main`; merging it; settling conflicts one by one, or with flags in a script. Exits with 2 when files wait (VCS_FINGERPRINT_PLAN.md §6.1) |
+| `vcs …` | `docs/VCS_EXPERIENCE_SPEC.md` §3 |
+| `storage [of\|clean\|auto\|builds\|languages]` | Disk space, cleaning, packed builds, language presets. What changes something is refused inside an agent |
+| `search`, `grep`, `map`, `index`, `memory …` | The code index of the project folder, and project memory |
+| `setting <key> [value]` | Read or write a setting of mlcd. A setting that was never written has no value; the default is not shown |
+| `update status\|check\|download\|apply\|rollback\|install-local\|verify\|keys` | Releases. Checking, downloading and verifying happen in `mlc` itself, so they work when mlcd is down or too old. The feed comes from `MLC_UPDATE_FEED_DIR`, `MLC_UPDATE_URL`, then the setting `updates.url` |
+| `mcp --agent <id>` | The MCP server that Claude Code starts (`mlc_claude_code::mcp::serve_stdio`) |
+| `import t3 <statev2.sqlite> [--map FROM=TO] [--create-projects] [--only TITLE] [--dry-run]` | T3 Code history into a `#t3` forum per project (DECISIONS 451) |
+
+When mlcd does not fit this build, every command says so in one line on stderr. `mlc --version` and `mlc --build-info` answer
+before anything is read or connected.
 
 ### mlc-subzero — `subzero`, the init system
-Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol::subzero`, and the client is
-`mlc_client::subzero::SzClient`.
+The contract is `mlc_protocol::subzero`, the client `mlc_client::subzero::SzClient`.
 * **Scope:** only Malachite's processes (everything it spawns and their descendants). It never monitors or touches
   the user's other processes.
 * **Boot:** LaunchAgent `dev.malachite.subzero` (RunAtLoad, KeepAlive) runs `subzero run`.
@@ -1001,7 +1217,7 @@ All additive; no `API_LEVEL` bump. Caps strings `capabilities.v1` and `usage.v1`
 * `usage`: `UsageMeter` (`Metered` tokens and micro-dollars | `Windows` | `Unknown` turns in 5 h), `UsageWindow`,
   `LimitStatus`, `UsageReport`, `AgentSpend` and `UsageHold` on `AgentMeta` (`spend`, `hold`), `HoldReason`,
   `SpendCaps` / `CapScope`, `UsageStatus`, `format_usd` / `parse_usd`, the timing constants (hold after 120 s,
-  resume at reset + 60 s, 2 s stagger, 30 s clock, 3 re-holds, 64 parked). Requests `UsageStatus`, `RefreshUsage`,
+  resume 60 s after a provider's reset, 2 s stagger, 30 s clock, 3 re-holds, 64 parked). Requests `UsageStatus`, `RefreshUsage`,
   `ResumeHold`, `CancelHold`, `SetSpendCap`, `SetPauseOnWarning`; `Event::UsageChanged` (only to clients that name
   `usage.v1`); settings `usage.{caps,pause_on_warning,pause_at_pct,hold.<provider>.<account>}`.
 * `mlc-llm`: `Content::Media(MediaInput { mime, name, data: MediaData, tokens })` (user turns; base64 on the wire,
@@ -1010,6 +1226,26 @@ All additive; no `API_LEVEL` bump. Caps strings `capabilities.v1` and `usage.v1`
   `AgentSessionConfig.extra_read_dirs`. The mock echoes media as `[media: <mime> <name>]`.
 * `mlc-client`: `harness_services()`, `resolve_capabilities()`, `provides_usage()`, `usage_status`,
   `refresh_usage`, `resume_hold`, `cancel_hold`, `set_spend_cap`, `set_pause_on_warning`, `USAGE_TOO_OLD`.
+
+### mlc-protocol — disk space (`storage.rs`)
+Additive, capability `storage.v1`. `Request::Storage{refresh}` answers `StorageStatus` at once with what is known (disk,
+sizes by `StorageKind` and by project, recommendations with one `AdviceAction` each, the setting, the last cleaning) and
+starts a look; `Event::StorageChanged` carries the same, at most every 500 ms, only to clients whose Hello names the
+capability (the app does, in `UI_WANTS`). `KindSize::counting` is true while the first look
+runs. `StorageDetail{kind, category}` → `StorageShare`s (agent, project or Malachite, with the largest `StorageItem`s
+and their paths). `PlanCleaning{what, agents}` → `CleanPlan`; `CleanStorage{plan, items}` → `CleanReport`. `AutoClean`
+and `storage::settings`.
+
+### mlc-protocol — settings
+`Event::SettingChanged{key}` (capability `setting-changed.v1`, sent only to clients whose Hello names it) says that somebody
+wrote a setting, in the app, the terminal or another window. It does not say the value, and an API key is never one.
+`AppStore` asks again for what it keeps (what Malachite provides, the helpers, Pragma) and emits
+`StoreEvent::SettingChanged` for a page that shows others.
+
+### mlc-protocol — what else is in it
+`workflow` (the plan, the record and the pure rules of the workflow engine) and `pragma` (its settings), `timeline` (running
+turns), `merge` (waiting merges and picks), `skills`, `decision` (cards), `files_sent`, `buildstore` and `languages`. Agents
+get the names of the daemon's abilities as `caps` strings; `build::caps` has the full list with what each one means.
 
 ### mlc-when / mlc-protocol — autonomy contracts (docs/specs/autonomy.md)
 `mlc-when` (leaf crate): `When { Every(Span), Calendar{cron}, Once{at_ms} }`, `parse(text, &Zoned)` (its own parser
@@ -1084,14 +1320,17 @@ unit-tested there.
 * **Agents are persistent** (DECISIONS 45, 80–84; `docs/specs/agentic-ui.md` Part 1):
   * Lifecycle is derived from `AgentState` (`Lifecycle`: busy, online-idle, error, offline). `finish_task
     { summary }` ends a task, not the agent: it posts "Task finished.", and `AgentEnv::release_task` removes the
-    per-task target dir and the sandbox tmp dir. The working copy, branch, session and history stay, and the agent
-    is online-idle for the next message.
-  * At most `agents.max_online` (default 8) agents are online. Coming online turns off the least recently active
+    sandbox tmp dir. The working copy, branch, session and history stay, what it built comes to rest in the build store,
+    and the agent is online-idle for the next message. (A workflow's agent: its target dir goes too.)
+  * At most `agents.max_online` (default 8, and one more for each orchestrator that waits for its workflow) agents are online.
+    Coming online turns off the least recently active
     *idle* agents (never a busy one, never `@chordinator`); if busy agents alone fill the cap, it is refused. Going
-    offline (`/agent off`, eviction) stops the actor and releases the same per-task dirs.
+    offline (`/agent off`, eviction) stops the actor and does the same.
   * An idle Claude Code process is stopped after 10 minutes (`IDLE_RELEASE_MS`) and sub-zero is asked to end what
     it left (`AgentEnv::process_released` → `ReleaseOwner`); the agent stays online and resumes with `--resume`.
   * After an mlcd restart the agents that were online come back, most recently active first, up to the cap.
+  * Builds nobody uses are packed (`mlc-daemon/src/builds.rs`, `docs/specs/build-store.md`): whatever may use a build
+    calls `builds::enter` (a command) or `builds::reach` (a file; `reach_glob` for a pattern) first, and stops on its error.
   * Every exec, and the Claude Code process, gets `CARGO_TARGET_DIR=paths::target_dir(cat, agent)`, plus
     `RUSTC_WRAPPER=sccache` with a per-agent server when sccache is installed.
   * Orchestrators still prefer a separate agent per task over one ever-growing task.
@@ -1099,8 +1338,8 @@ unit-tested there.
   * Reasoning streams to the UI and is never kept: not persisted, not re-sent (encrypted items included), dropped
     at the end of the turn. (One exception in memory only: the Anthropic API backend holds the thinking blocks of a
     tool loop, because the API wants them back unchanged; nothing is persisted.)
-  * Temp files are released when their consumer finishes; shared-cache entries no head or live working copy needs are released by GC. VCS GC collects the rest
-    (`docs/VCS_GC_PLAN.md`).
+  * Temp files are released when their consumer finishes; shared-cache entries no head or live working copy needs are released
+    by GC. VCS GC collects the rest (`docs/VCS_GC_PLAN.md`).
 * **Delegation:** a `delegate` tool runs a sub-task through an installed subscription CLI (claude now; codex/gemini
   auto-detected; `MLC_DELEGATE_PATH` overrides the lookup) as a supervised child that is created, awaited and
   deleted. It is offered only when a CLI exists, is gated like a network command (signature `delegate <cli>`), and
@@ -1111,7 +1350,7 @@ unit-tested there.
   are idle, no commit, merge or checkout is in flight, and the store has grown by more than 50k objects, holds more
   than 64 segments, or was last collected 6 h ago. Errors back off exponentially; a cycle that would hold up a
   writer longer than `GATE_BUDGET` gives up and retries. There is no GC request, command or setting, and reports
-  only reach `tracing` logs. Recovery is porcelain: `mlc vcs undo <project> [branch]`, `mlc vcs deleted <project>`
+  only reach `tracing` logs. Recovery is porcelain: `mlc vcs undo <project> [branch] [--change <id>]`, `mlc vcs deleted <project>`
   and `mlc vcs recover <project> <branch>` (`VcsUndo`, `DeletedBranches`, `RecoverBranch`). Chat is not a root: an
   old commit card whose change was released says "This change is no longer available." Diagnostics (`fsck`,
   dry-run reports) live in the developer-only `mlc-vcs-dev` binary.
@@ -1134,25 +1373,36 @@ GPUI 0.3 API notes: the entry point is `gpui_platform::application().run(|cx: &m
 (input.rs for text input, uniform_list.rs/list_example.rs for virtual lists,
 data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess APIs.
 
-The Desktop Preview GUI was merged crate by crate onto this model (DECISIONS 103–172). UI crates reach data only
-through `AppStore` → `DataSource::call` (104), so every feature works on the mock and on mlcd, or is gated.
-Preview-only features (plans, environments, quota windows, dollar estimates, simulated sign-in) show only
-when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: the picker's Fast switch sets
-`AgentTuning::speed` and shows only where `ModelInfo::caps.fast` says the model has a faster tier.)
+Layers. A crate depends only on crates to its left, and the crates in one pair of braces never import each other:
+
+```
+{theme, scroll} ← kit ← {nav, chat, system, kdl} ← app
+{theme, scroll} ← workspace (the dock) ← {nav, chat, system, kdl}
+protocol, client ← state (entities, no views) ← {nav, chat, system, kdl}
+```
+
+* The crates reach data only through `AppStore` → `DataSource::call`, so every feature works on the mock and on mlcd, or is off.
+  Things that exist only as a demo (plans, environments, dollar estimates, a simulated sign-in) show only when
+  `store.source_name() == "mock"`.
+* Scrolling, layout by size and text that can be selected have one way each. The rules are in `CLAUDE.md` ("Rules for UI code"),
+  the reasons in `docs/GPUI-PITFALLS.md` and `docs/specs/scroll.md`.
+
+The crates and what is in them:
 
 * **mlc-ui-theme**: `Theme` Global, `cx.theme()`, `color_for(name)` (named agents, else a 10-swatch palette).
   Charcoal + mint dark palette, Geist / Geist Mono. The crate owns the fonts and brand assets (`assets/`: Geist
   400/500/600, Geist Mono, Phosphor, licenses, marks), embedded with `include_bytes!`; `init` loads them once per App
-  (`assets::load_fonts`), and `assets::Assets` serves `mark.svg` and the brand files (109). Every render root sets
+  (`assets::load_fonts`), and `assets::Assets` serves `mark.svg` and the brand files. Every render root sets
   `Theme::ui_font()` (UI font + Phosphor fallback; `mono_font()` likewise), or icons in plain text draw as tofu.
   `Theme::desktop_for(appearance, zoom, contrast)` (zoom −1..4; light and dark high contrast) replaces `set_appearance`
-  for runtime changes (111). `keys::label(spec)` turns a gpui keystroke spec into the platform label
+  for runtime changes. `keys::label(spec)` turns a gpui keystroke spec into the platform label
   ("secondary-shift-p" → "⌘⇧P", "Ctrl+Shift+P" elsewhere); `keys::SECONDARY`. `frost(priority, bottom)` is the
   shade behind popups; the scene-readback blur compiles only with the default-off `frost-blur` feature, and
-  `ReduceEffects` turns it off (110). `icons` holds the Phosphor code points (`icons::FONT = "Phosphor"`, plus the
+  `ReduceEffects` turns it off. `icons` holds the Phosphor code points (`icons::FONT = "Phosphor"`, plus the
   attachment icons) and the channel icons (`CHANNEL_ICONS`: name → glyph, `channel_icon(name)` falls back to `#`).
   `Theme::channel_palette()` / `channel_color(name)` give the nine icon colors for the active appearance (soft
-  accents on dark, darker shades on light; a test keeps each at 3:1 against every surface and overlay). `Control` / `ControlMenu` / `control_menu` let the kit raise editor, tab and code menus.
+  accents on dark, darker shades on light; a test keeps each at 3:1 against every surface and overlay). `Control` /
+  `ControlMenu` / `control_menu` let the kit raise editor, tab and code menus.
   `dialog_bounds` sizes the 640×512 dialogs.
 * **Providers and agent tuning in the UI** (docs/specs/providers.md §12, §13): `mlc-ui-theme` vendors 56 provider logos
   (`assets/providers/`, `provider_logos.rs`, generated by `script/fetch-provider-logos.py`, served through `Assets`);
@@ -1183,46 +1433,78 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
     held agents shown as Waiting in the sidebar, the agents list and forum posts.
   * app: Settings → Models (cmd-7: helpers, PDF text, web search, every model's badges) and Settings → Usage (Limits;
     Cost & caps), the status bar's usage item.
-* **mlc-ui-kit**: `checker.rs`: `Backdrop` (Checker / Black / White) and the `Checkerboard` element put behind images
-  so transparency shows (squares grow on huge areas, at most 12,000 per paint). Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar (initials, colored by
-  `color_for`), StatusDot, Kbd, Spinner, Label, SectionHeader, HighlightedLabel, TextInput (single-line, based on
-  examples/input.rs; `field(label)`, context menu and Shift+F10 through `ControlMenu`), TextArea composer
-  (multi-line, Enter submits, Shift-Enter adds a newline), Collapsible (`embedded`), Tabs bar, Field / Checkbox /
-  Switch / ListRow, `Select` (keyboard navigation and type-ahead), Modal (overlay + card) and Menu, Tooltip
-  (`ui_font` root), Divider, and a small fuzzy filter helper. Icons are Phosphor glyphs: `mlc_ui_kit::icons`
-  re-exports `mlc_ui_theme::icons` (112). Modal is the fixed 640×512 dialog (clamped, compact under 560 px high or
-  480 px wide, Tab trapped, secondary+Enter confirms; `icon`, `destructive`, `error`) (114). `panel::{body, context,
-  search}` and `panel::INSET` / `GAP` are the shared tool-pane helpers; `ListScrollbar` decorates a `uniform_list`.
-  Scroll rails and Select notify their own view, never `window.refresh()` (114). Components carry a11y roles, labels
-  and focus rings.
-  `CopyButton` (copies a fixed text exactly, check mark for 1.5 s) is used by `CodeBlock` and the chat's message
-  rows. `highlight` is a small lexical highlighter (comments, strings, numbers, keywords, constants, types,
-  attributes; diff / markdown / XML line rules) with theme colors, linear in its input (unclosed constructs
-  included); `fence_language` maps fence labels and paths to languages (`src/main.rs` → rs). `CodeBlock` has a
-  36 px header (icon, file name / dir, +N/−N), `embedded()`, a line-number gutter, a diff gutter, `nowrap`, and a
-  right-click `Control::Code(copy text, diff)` menu; `CodeBlock::syntax(lang)` highlights while rendering,
-  `CodeBlock::spans(..)` takes spans computed ahead, and in line-number mode each row draws its clip of those spans
-  (diff mode is colored by line kind, not highlighted) (113). `MarkdownDoc::parse` highlights fenced blocks once
-  (`MarkdownDoc::code`, tabs expanded); the Markdown element draws those spans and never highlights while
-  rendering. Fences of 4..=200 lines get line numbers, `diff` / `diff:path` fences render as diffs, and copy and the
-  code menu copy the code as written.
+* **Disk space** (Settings → Storage, cmd-9): `storage.rs` in the state crate (`AppStore::storage`, `refresh_storage`,
+  `storage_shares`, `plan_cleaning`, `clean_storage`, `set_auto_clean`) asks only once a page asks, because asking makes
+  mlcd count; then `StorageChanged` keeps it current, and an answer overtaken by an event is dropped. The page is
+  `mlc-ui-app/src/app/settings/storage.rs`: the disk as one bar to scale, recommendations, one row per type or project,
+  the space of builds (`mlc_ui_nav::BuildSpace`, only when the daemon has a build store), the cleaning by itself.
+  `storage/lists.rs` takes the overview's place: who holds a row, or the list of a cleaning with
+  its one yes; Back and Escape return to the row. `mlc_ui_kit::Stop` scrolls a control into view when Tab reaches it (GPUI
+  does not). The mock (`mock/storage.rs`) derives every number from one list of folders, so they add up.
+* **mlc-ui-scroll**: scroll arbitration, one wheel event moves one scroll container (docs/specs/scroll.md): `ScrollExt`
+  (`div().scroll_y(id)`, `scroll_x`, `scroll_xy`, `scroll_axes`), `ScrollArea`, `guard_scroll` for `uniform_list` and
+  `gpui::list`, `ScrollGuard`, `ScrollProbe`, `ScrollLatch`; `Edits` and `keep_top_row` keep what a reader sees in place when
+  the rows of a list change. Depends only on gpui; re-exported by the kit, used directly by
+  the dock. Never write `overflow_*_scroll` or a bare list. Test helpers `scene` and `lint` behind `test-support`. Why these
+  bugs repeat, and a checklist: docs/GPUI-PITFALLS.md.
+* **mlc-ui-kit**: `scroll` (re-export of `mlc-ui-scroll`); `layout` (`row`, `column`, `section`, and `responsive`, the one
+  way to switch a layout by size, in the frame being drawn); `sweep` and `test_scene` (layout and scroll test helpers)
+  behind `test-support`. `SegmentBar` (parts of a whole to scale, with the rest labelled in its end) and `region`
+  (`size`, `count`: the number marks of this Mac's region, the Finder's units); `Theme::series()` has the nine chart
+  colors, chosen to stay apart for color-blind eyes next to each other. `checker.rs`: `Backdrop` (Checker / Black / White) and
+  the `Checkerboard` element put behind images so transparency shows (squares grow on huge areas, at most 12,000 per
+  paint). Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar (initials, colored by `color_for`),
+  StatusDot, Kbd, Spinner, Label, SectionHeader, HighlightedLabel, TextInput (single-line, based on examples/input.rs;
+  `field(label)`, context menu and Shift+F10 through `ControlMenu`), TextArea composer (multi-line, Enter submits,
+  Shift-Enter adds a newline), Collapsible (`embedded`), Tabs bar, Field / Checkbox / Switch / ListRow, `Select` (keyboard
+  navigation and type-ahead), Modal (overlay + card) and Menu, Tooltip (`ui_font` root), Divider, and a small fuzzy filter
+  helper. Icons are Phosphor glyphs: `mlc_ui_kit::icons` re-exports `mlc_ui_theme::icons`. Modal is the fixed 640×512
+  dialog (clamped, compact under 560 px high or 480 px wide, Tab trapped, secondary+Enter confirms; `icon`, `destructive`,
+  `error`). `panel::{body, context, search}` and `panel::INSET` / `GAP` are the shared tool-pane helpers; `ListScrollbar`
+  decorates a `uniform_list`. Scroll rails and Select notify their own view, never `window.refresh()`. Components carry
+  a11y roles, labels and focus rings. `CopyButton` (copies a fixed text exactly, check mark for 1.5 s) is used by
+  `CodeBlock` and the chat's message rows. `highlight` is a small lexical highlighter (comments, strings, numbers,
+  keywords, constants, types, attributes; diff / markdown / XML line rules) with theme colors, linear in its input
+  (unclosed constructs included); `fence_language` maps fence labels and paths to languages (`src/main.rs` → rs).
+  `CodeBlock` has a 36 px header (icon, file name / dir, +N/−N), `embedded()`, a line-number gutter, a diff gutter,
+  `nowrap`, and a right-click `Control::Code(copy text, diff)` menu; `CodeBlock::syntax(lang)` highlights while rendering,
+  `CodeBlock::spans(..)` takes spans computed ahead, and in line-number mode each row draws its clip of those spans (diff
+  mode is colored by line kind, not highlighted). `MarkdownDoc::parse` highlights fenced blocks once (`MarkdownDoc::code`,
+  tabs expanded); the Markdown element draws those spans and never highlights while rendering. Fences of 4..=200 lines get
+  line numbers, `diff` / `diff:path` fences render as diffs, and copy and the code menu copy the code as written. `select`
+  is the one way text to read is selected and copied (GPUI has none). A `SelectText` draws a text; an `area` is what one
+  selection runs across: it keeps what its last frame drew (rows, texts, their `TextLayout`), hears the mouse and paints
+  between background and letters. The selection itself lives per window and is anchored to content (row key, which text of
+  the row, byte), never to pixels, so rows may leave the screen, move or grow under it. Around a list, each row is a
+  `unit` and `Rows` answers for the rows that are not on screen; those whose texts are only known by building them are
+  asked for their layout (not measured, not drawn) in the next frame, and the copy is written then. A move notifies the
+  one view that shows the area, and only when the end lands on another character. `auto_area` is an area only where none
+  is around: a `CodeBlock` or `Markdown` is selectable anywhere. The chat, diffs, the file preview and the terminal are
+  areas of rows. `ground` is room that belongs to texts (a gutter, between paragraphs), `solid` a control over text,
+  `scroller` an inner scroll container that follows a drag. Text to read outside of these: `select::words(id, text)` or
+  `Label::selectable(id)`, not a bare string. cmd-C and cmd-A mean the text if the owner was there last, else the input
+  with the focus (`select::leave`). Tests point at words with `select::probe`.
 * **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`, `toolbar`). `WidgetRegistry` Global maps a
   kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`, a tab glyph (`set_icon`) and
   `KindTraits` (`min_size`, `tool`, `frameless`, `hidden_from_launcher`, `keywords`; `register_with` /
-  `set_traits`), so the dock names no kinds; undeclared kinds get 200×160 and the layout glyph (115). `Dock` entity:
+  `set_traits`), so the dock names no kinds; undeclared kinds get 200×160 and the layout glyph. `Dock` entity:
   a layout tree `Split{axis, children, sizes}` | `Tabs{widgets, active}` and `LayoutSnapshot` (serde) save/load.
   Only each pane's active tab is a live widget; hidden tabs are a `Tab` (`TabId`, kind, saved state, title, icon)
   rebuilt through the registry when shown, every structural change ends in `commit`, and shown widgets render via
-  `AnyView::cached` (115). Rendering is the preview's: card panes (none for frameless kinds), hover dividers, a tab
+  `AnyView::cached`. It draws card panes (none for frameless kinds), hover dividers, a tab
   strip with insertion markers that becomes a heading for one tab and a "Switch view" popup when compact, the
   active widget's `Widget::toolbar` beside its tab, "No views open" panes, and edge drop overlays. The strip has no
-  split or close-pane buttons; the actions and bindings stay (172). Keyboard: Left/Right/Home/End, Delete,
+  split or close-pane buttons; the actions and bindings stay. Keyboard: Left/Right/Home/End, Delete,
   Enter; middle-click closes; a secondary click (ctrl-click on macOS) shows the tab and emits
   `DockEvent::TabMenu { tab, position }` (the app owns the menu). Drag: `WidgetDrag::Tab` moves tabs within the
   strip, between panes or onto an edge; `WidgetDrag::View { snapshot, title, row }` lets other widgets drag a
   destination in (a matching tab is focused or moved, else one is opened; `matches_target`). Sizing: per-kind
   minimums (plus `min_pane_size`, growing with text size) count inactive tabs and dividers, dividers stop at them,
-  a split that would not fit opens as a tab, and a window smaller than the tree's minimum scrolls. The view
+  a split that would not fit opens as a tab, and a window smaller than the tree's minimum scrolls. The dock is
+  then the outermost scroll container of every widget, so one wheel event moves what is under the pointer first
+  (docs/specs/scroll.md). Dividers let the wheel through; the dock's popups are modal over the window they dim. The header
+  (`dock/header.rs`) has a fullscreen button and buttons a person can hide and reorder (`PaneHeaderPrefs`, setting
+  `ui.pane_header`, docs/specs/widgets.md §3.4.1.1). The view
   launcher (`actions::OpenWidgetPicker`, Cmd+T; Ctrl+T elsewhere, where Ctrl+W also closes) lists the launcher
   kinds, drills into their tabs (dormant ones too) and the app's `WidgetTargets` ("Follow selection" for unpinned
   tabs), then the app's `LauncherCommands` (label, icon, keywords, action dispatched from the restored focus).
@@ -1242,19 +1524,20 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   online cap), mention routing and in-memory attachments (`mock/agentic.rs`).
   * Lookups use slot indexes with a verifying fallback; `RoomCleared` / `MessageDeleted` / `ThreadDeleted` have real
     reducers, a removed agent keeps its name (`former_author`), and a batch that drops the selected room emits
-    `SelectionChanged(None)` (116).
+    `SelectionChanged(None)`.
   * Management: `rename` / `remove` by `Surface`, `rename_thread`, `delete_thread`, `delete_message`, `clear_room`,
     `update_agent` / `configure_agent`, `remove_agent`, `fork_room`, `set_channel_icon` (`can_set_channel_icon`: a
     text channel and a source that implements it; it came after the ten, so an mlcd that has those can still refuse
     it, which turns only that action off), and quiet `list_files` / `read_file` / `outline`
     (errors go to the caller, not the toast). `can(ManageAction)` starts true; on every (re)connect the store sends one
     probe (`ListFiles` of the nil project id), and only mlcd's own "older than the client" decode error turns every
-    action off (all eleven: `SetChannelIcon` came after the first ten, which came together); later "not available yet" / "unsupported request" answers disable one action until the next
-    connection. Menus gate on `can_rename`, `can_remove`, `can_replicate`, `can_clone_project` (117).
+    action off (all eleven: `SetChannelIcon` came after the first ten, which came together); later "not available yet" /
+    "unsupported request" answers disable one action until the next connection. Menus gate on `can_rename`, `can_remove`,
+    `can_replicate`, `can_clone_project`.
   * Copies (`replicate.rs`): `replicate(&Surface, history)` for a channel, post, agent, message or forum, and
     `clone_project(id, root, history)`, composed from `Create*` / `SpawnAgent` (structure only) or `ForkRoom` per room
-    (with history); the Chordinator is never copied (121).
-  * Delivery queue (`queue.rs`, 120): `QueueMode` Serial / Parallel / Route / ByAgent jobs per conversation,
+    (with history); the Chordinator is never copied.
+  * Delivery queue (`queue.rs`): `QueueMode` Serial / Parallel / Route / ByAgent jobs per conversation,
     session-only (`enqueue`, `pause_queue`, `move_job`, `remove_job`, `take_job`, `queue`, `active_queues`,
     `latest_delivery`), sent with `post_message` and followed through events; `queue_revision()` /
     `StoreEvent::QueueChanged` signal changes.
@@ -1266,53 +1549,52 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
     a reject goes at once (`QueueMode::ByAgent`, the image attached, the note); approvals wait for the next reject or
     `send_approvals`. Verdicts are session-only.
   * `UiPrefs` in `StoreState::prefs` (preferred provider `ui.spawn.default_provider`, favourite models
-    `ui.models.favorites`, model accounts, per-agent accounts, fast flags), changed only through setters (118).
+    `ui.models.favorites`, model accounts, per-agent accounts, fast flags), changed only through setters.
   * `Surface` + `show_menu(target, position)`: nav, chat and the kit raise context menus through the app's
     `ContextMenu` global (no-op without it).
   * Mock: `MockSeed::Demo` (`MockSource::new()`, the tests' seed), `Showcase` (`MockSource::showcase()`,
     `malachite --mock`: 226 projects, the symbol catalog, extra models; only `agents.max_online` agents online), and
-    `Empty` (`MockSource::empty()`) (128, 129). Workers are lazy, one thread per busy agent (119). `mock/manage.rs`
+    `Empty` (`MockSource::empty()`). Workers are lazy, one thread per busy agent. `mock/manage.rs`
     answers the management requests like mlcd; `mock/files.rs` serves a fixture tree per project with its commits
-    replayed, under mlcd's `ListFiles` / `ReadFile` / `Outline` / `Grep` rules (130).
+    replayed, under mlcd's `ListFiles` / `ReadFile` / `Outline` / `Grep` rules.
 * **mlc-ui-nav**: `SidebarWidget` (kind `sidebar`, label "Projects", frameless): collapsible project headers with a
-  + menu, `#` channels (or the icon and color a person gave them, DECISION 182), forums with nested posts and relative times, agent presence dots plus state, and an
-  attention highlight for pending approvals (136). Search, filters (All / Pinned / Live / Attention / Unread), sort
-  (manual / name / newest), pins and drag reorder are saved with the widget; a new sidebar collapses every project
-  but the first once (168); new posts lead a manually ordered forum, and unread or waiting posts never hide behind
-  "Show N more". No account row: sign-in lives in Settings, the connection in the status bar (136). `ForumWidget`
-  (post cards, search, views All / Unread / Review / Unassigned, sort active / newest / title, "New post"),
-  `AgentsWidget` (scope, search, filter, sort; an inspector with model, account, permission mode, tokens and
-  pending requests; Stop in the expanded row) and `CommandPalette` (⌘K overlay, or docked as kind `palette`): fuzzy
-  jump to rooms and agents, create commands and panels, with scopes `#` rooms, `@` agents, `>` commands, `!` needs
-  you. Panel commands are offered only for registered kinds or the app's `ExternalPanels` (opening one emits
-  `OpenPanel`), and show the live binding of the app's `PanelShortcuts` action (134). Dialogs (new project,
-  channel/forum, post, spawn agent with the preferred provider, rename, change icon, confirms) are opened with
-  `open_dialog` and drawn by `NavOverlay`; rename and remove go through `AppStore::rename` / `remove` / `clear_room`,
-  show the source's error in place, and explain up front when `can_rename` / `can_remove` is false (132). The
-  "Change icon…" dialog (`DialogRequest::ChannelIcon`, `icon_dialog.rs`, DECISION 182) has a large preview, the icon
-  grid (the default `#` first, then the catalog, ten to a row) and a row of swatches ("no color" first). Each is a
-  radio group with one Tab stop, the chosen cell: arrows, Home and End move the choice and the focus. Save sends
-  `set_channel_icon` with only the parts changed since the dialog opened (a change made elsewhere to the other part,
-  or an icon this build can't draw, is left alone); nothing changed sends nothing. An older mlcd's refusal is shown
-  as "the running mlcd does not support it". The icon and color show in the sidebar
-  row, the palette row (its leading `#` is dropped from the name whatever the icon), the titlebar breadcrumb and
-  the composer's `#` suggestions; a chosen color replaces the selected row's accent, while "needs approval" still
-  turns the icon to the warning color. Right-click and
-  Shift+F10 / the Menu key raise `show_menu` (keyboard menus open under the selected row, 169). Widgets re-render
-  on `meta_revision` only (131) and keep their view state across rebuilds (133). macOS keys: ⌘F find, ⌥1–4 / ⌥S
-  view keys, ctrl-click is a right click (135).
+  + menu, `#` channels (or the icon and color a person gave them), forums with nested posts and relative times, agent presence
+  dots plus state, and an attention highlight for pending approvals. Search, filters (All / Pinned / Live / Attention /
+  Unread), sort (manual / name / newest), pins and drag reorder are saved with the widget; a new sidebar collapses every
+  project but the first once; new posts lead a manually ordered forum, and unread or waiting posts never hide behind "Show
+  N more". No account row: sign-in lives in Settings, the connection in the status bar. `ForumWidget` (post cards, search,
+  views All / Unread / Review / Unassigned, sort active / newest / title, "New post"), `AgentsWidget` (scope, search,
+  filter, sort; an inspector with model, account, permission mode, tokens and pending requests; Stop in the expanded row)
+  and `CommandPalette` (⌘K overlay, or docked as kind `palette`): fuzzy jump to rooms and agents, create commands and
+  panels, with scopes `#` rooms, `@` agents, `>` commands, `!` needs you. Panel commands are offered only for registered
+  kinds or the app's `ExternalPanels` (opening one emits `OpenPanel`), and show the live binding of the app's
+  `PanelShortcuts` action. Dialogs (new project, channel/forum, post, spawn agent with the preferred provider, rename,
+  change icon, confirms) are opened with `open_dialog` and drawn by `NavOverlay`; rename and remove go through
+  `AppStore::rename` / `remove` / `clear_room`, show the source's error in place, and explain up front when `can_rename` /
+  `can_remove` is false. The "Change icon…" dialog (`DialogRequest::ChannelIcon`, `icon_dialog.rs`) has a large preview,
+  the icon grid (the default `#` first, then the catalog, ten to a row) and a row of swatches ("no color" first). Each is
+  a radio group with one Tab stop, the chosen cell: arrows, Home and End move the choice and the focus. Save sends
+  `set_channel_icon` with only the parts changed since the dialog opened (a change made elsewhere to the other part, or an
+  icon this build can't draw, is left alone); nothing changed sends nothing. An older mlcd's refusal is shown as "the
+  running mlcd does not support it". The icon and color show in the sidebar row, the palette row (its leading `#` is
+  dropped from the name whatever the icon), the titlebar breadcrumb and the composer's `#` suggestions; a chosen color
+  replaces the selected row's accent, while "needs approval" still turns the icon to the warning color. Right-click and
+  Shift+F10 / the Menu key raise `show_menu` (keyboard menus open under the selected row). Widgets re-render on
+  `meta_revision` only and keep their view state across rebuilds. macOS keys: ⌘F find, ⌥1–4 / ⌥S view keys, ctrl-click is
+  a right click.
 * **mlc-ui-chat**: `ChatWidget` (kind `chat`): no header; a centered prose column (`prose_measure`) with a
   virtualized transcript (author, time, markdown text, collapsible reasoning, compact tool frames, "Context
   injected · N tokens", commit rows, permission cards with Allow once / Allow always / Deny, a red "This turn failed"
   status, and a streaming indicator; human prompts are right-aligned bubbles with "Add to draft" and "Copy message")
-  and a "Jump to latest" pill derived after layout (139). Its `Widget::toolbar` in the tab strip shows the topic
-  (tooltip "{topic} · {agent} on branch {branch}", 151), the agent's status and the Chat / Trajectory toggle, and
-  re-renders only when its key changes (139). Trajectory = the activity view: filter chips (All / Tools / Commits /
+  and a "Jump to latest" pill derived after layout. Its `Widget::toolbar` in the tab strip shows the topic
+  (tooltip "{topic} · {agent} on branch {branch}"), the agent's status and the Chat / Trajectory toggle, and
+  re-renders only when its key changes. Trajectory = the activity view: filter chips (All / Tools / Commits /
   Review), folding turns with totals; a transcript turn can be inspected there. Empty states teach the first
-  project when connected (137); a pinned room unpins when it is deleted, and a restored pin to a missing room says
-  "This conversation was deleted" (138, 151). `DiffWidget` (`diff`: commit history with search, file summary,
+  project when connected; a pinned room unpins when it is deleted, and a restored pin to a missing room says
+  "This conversation was deleted". `DiffWidget` (`diff`: commit history with search, file summary,
   folding, colored diff highlighted per row lazily by extension) and `SymbolSearchWidget` (`symbols`: empty query
-  sends nothing, up to 1024 hits, a pinned file lists its `Outline`) share `inspector.rs` (140).
+  sends nothing, up to 1024 hits, a pinned file lists its `Outline`) share `inspector.rs`. The app has no merging
+  (408): where one waits, and for a branch in the changes view, there is one line with `mlc merge <branch>` to copy.
   The composer (`chat/composer.rs`, C4): `/` suggestions and commands with inline answers (a busy `/agent off`
   asks, then sends `confirm_busy`), the `@` list (up/down, enter/tab, escape), "Bring online" / unknown-name
   notices after posting, and attachments from the + button (file picker), drag-and-drop and paste (images, file
@@ -1320,15 +1602,15 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   text area sees them. Pastes over 8 MiB go to mlcd as a file under their own name in a staging folder of their
   own (removed after the answer). Showing another room drops the suggestion state, the command answer and the
   notices (late answers about the old room are ignored); chips stay only within their project.
-  The port adds: `#` room references and `/` saved prompts, next steps and templates as suggestions (142); unsent
-  text kept per room and saved with the widget (`"drafts"`, `"draft_room"`, 143); the prompt library (⌘/, settings
-  `ui.saved_prompts` / `ui.show_next_steps`, never written before read, 147); the model picker (⌘⇧M, favourites
-  with ⌘1–⌘9, accounts, effort; changes go through `UpdateAgent`, 146); and the delivery panel (⌘⇧D: routes Serial
+  It also has: `#` room references and `/` saved prompts, next steps and templates as suggestions; unsent
+  text kept per room and saved with the widget (`"drafts"`, `"draft_room"`); the prompt library (⌘/, settings
+  `ui.saved_prompts` / `ui.show_next_steps`, never written before read); the model picker (⌘⇧M, favourites
+  with ⌘1–⌘9, accounts, effort; changes go through `UpdateAgent`); and the delivery panel (⌘⇧D: routes Serial
   "One by one" / Parallel / Route / By agent, recipients, pause, reorder, "Return to editor", recent replies).
   The store's queue is used only when the route is not Serial or the room's queue is paused or holds jobs; slash
-  commands, messages naming an agent and plain messages to a busy agent post at once (144). Routes are saved per
-  room (`"routes"`, 149); finished agents are not targets (148). Ready image chips show thumbnails decoded locally
-  and released with `cx.drop_image` (150). Shortcuts use Ctrl off macOS and never fire while an IME composes (145).
+  commands, messages naming an agent and plain messages to a busy agent post at once. Routes are saved per
+  room (`"routes"`); finished agents are not targets. Ready image chips show thumbnails decoded locally
+  and released with `cx.drop_image`. Shortcuts use Ctrl off macOS and never fire while an IME composes.
   Copy and attachments (C5; `attachment.rs` decides, `chat/attachments.rs` fetches and draws): every text row
   has a "Copy message" button shown on hover (the message's text parts joined by a newline, exactly), fenced
   code blocks copy just their code; a message of attachments only has the button on its first attachment row
@@ -1352,18 +1634,24 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   "Show images" on an agent); thumbnails decoded in the background, 384 px, 48 MB budget; a viewer with fit / 100 %,
   checkerboard / black / white backdrop (`B`), the badge, the prompt caption, arrows, `A` approve and `R` reject with
   a note, "Send N approvals", "Open in <room>". Saved state `{category, backdrop, status}`.
+  Layout and scrolling: the chat, the inspectors and the gallery build their page in a container query (`responsive`), so the
+  first frame after a resize is right, and `chat/budget.rs` hands out the height of a short pane. Every `gpui::list` is made
+  with `scroll_list` (`scroll_list.rs`), and a popup over a dimmed area occludes it (`composer.rs`, `popover`). The
+  `scroll_tests` modules mount the widgets in the real dock through `test_stage.rs`.
 * **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
-  * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.
+  * Nodes: `widget` (the root), `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if` with `else`, `divider`, `spacer`.
   * `bind="path"` reads from an AppStore snapshot (`rooms`, `agents`, `procs`, `budget`, `selection`, …).
-  * `on-click="action arg…"` uses a fixed action set (select_room, send_message, spawn_agent, stop_agent,
-    open_widget, …).
+  * `on-click="action arg…"` uses a fixed set of actions: `select_room <room>`, `send_message <text>`, `stop_agent <id>`,
+    `open_widget <kind>`, `sz_kill <pid>`, `sz_extend <pid> <time>`, `sz_ack <pid>`.
+  * The widget scrolls as a whole. A `col` or `row` with `scroll=#true` inside it needs a `height` (px), or `scroll=#false`
+    on the `widget` node and `grow=#true` on the box; without one it gets only the room the rest leaves. The wheel moves the
+    box until it is at its end, then the widget. All properties: `crates/mlc-ui-kdl/src/lib.rs`.
   * A parse error keeps the last good version and shows the error inline.
   * The root `widget` node's `icon=` (the tab glyph) is a unicode glyph, or a Phosphor code point.
-* **mlc-ui-system**: `ProcessesWidget` (`processes`), `DaemonsWidget` (`daemons`), and the "Apply new UI" overlay card,
-  in the preview's look. Both kinds declare glyphs and traits (tools, 320×280 / 300×240). The processes table drops
+* **mlc-ui-system**: `ProcessesWidget` (`processes`), `DaemonsWidget` (`daemons`), and the "Apply new UI" overlay card.
+  Both kinds declare glyphs and traits (tools, 320×280 / 300×240). The processes table drops
   lifetime, then state, memory and CPU when the pane is narrow (row tooltips keep every field). The overlay card
-  sits 12 px above the status bar (`status_bar_height`, `SystemOverlay::set_bottom_inset` while the terminal drawer
-  is open), with no frost behind it (141).
+  sits 12 px above the status bar (`status_bar_height`), with no frost behind it.
 * **Updates in the GUI** (docs/specs/updates.md §9). `mlc-ui-state`: `compat.rs` (the daemon's `BuildInfo` from
   `Hello`, `compat_banner` → `Banner`, capability gating from `caps`; only a daemon that sent no `BuildInfo` is
   probed) and `updates.rs` (`StoreState::update`, the releases and notices sub-zero reports, `update_*` actions,
@@ -1371,7 +1659,7 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   `app/compat_banner.rs` (a row under the titlebar), `app/updates.rs` (status-bar chip and Settings → Updates &
   About, cmd-4), `AppStore::restart_daemon` and `restart_ui`.
 * **mlc-ui-app** (`malachite` launcher, `malachite-ui` GUI): `malachite-ui --mock` (or `MLC_UI_MOCK=1`) runs on the
-  showcase seed, `--mock --empty` on no projects (`mlc_ui_app::mock_source(empty)`, 158); `malachite --mock` runs the
+  showcase seed, `--mock --empty` on no projects (`mlc_ui_app::mock_source(empty)`); `malachite --mock` runs the
   GUI in-process without sub-zero. `init` wires theme, kit, workspace, `AppStore`, nav, chat, system, the app kinds,
   the menu and launcher globals, KDL, actions, bindings and menus. The Gallery: `gallery` is in `PROJECT_KINDS`, the
   palette has "Review generated images", project and agent menus have "Show images"
@@ -1380,39 +1668,38 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   (`quit_on_termination_signals`: the layout is saved and terminal sessions end; a second signal kills).
   * Window: 1440×900, minimum 1050×630, blurred background (opaque with contrast or reduce transparency), native
     traffic lights over a transparent titlebar. `TitleBar` is its own cached entity (brand, breadcrumb, Search pill,
-    Create, Settings); the app owns the titlebar drag (108, 156). The root sets `ui_font()` and paints
+    Create, Settings); the app owns the titlebar drag. The root sets `ui_font()` and paints
     `Theme::frame` behind the cached dock.
   * Actions (Cmd on macOS, Ctrl elsewhere): ⌘K palette, ⌘N new agent, ⌘⇧N new project (nav), ⌘T view launcher,
     ⌘⇧T / ctrl-` terminal, ⌘⇧E files, ⌘⇧A approvals, ⌘⇧O delivery queue (Ctrl+Shift+Q elsewhere), ⌘⇧P create menu,
     ⌘, settings, ⌘= / ⌘- / ⌘0 zoom, ⌘[ / ⌘] back / forward between rooms, ⌘Q; plus `ShowProcesses`, `ShowDaemons`,
     `ResetLayout`. Menu bar: Malachite / File / Edit / View / Go. View actions act only while nothing modal is open,
     and nav's shortcuts never open under Settings or the clone dialog. Tab / Shift+Tab and Shift+F10 / the Menu key
-    are root fallbacks, not bindings (152). Launcher commands: Terminal, Commands.
+    are root fallbacks, not bindings. Launcher commands: Terminal, Commands.
   * Context menus (`app/chrome.rs`): one popup for every `Surface`, acting through `AppStore` and nav dialogs and
     offering a row only when the source can do it (a text channel's "Change icon…" among them; the breadcrumb in the
     titlebar draws the open channel's own icon and color); `DockEvent::TabMenu` gives Duplicate, Open beside, Close, Close
-    group; `ControlMenu` handles editor, tab and code menus; keyboard menus open at the focus (153, 169, 170).
-    "Clone project…" / "Fork project with history…" ask for a folder (154).
+    group; `ControlMenu` handles editor, tab and code menus; keyboard menus open at the focus.
+    "Clone project…" / "Fork project with history…" ask for a folder.
   * Appearance (`ui.appearance`: zoom, contrast, reduce transparency) is applied with `Theme::desktop_for`,
-    `ReduceEffects` and the window background (155). Settings (Usage, Providers & subscriptions, API keys &
-    search, Models, Layout & appearance, Updates & About, Agents & context; ⌘1–⌘7 in the order the pages came;
-    `Page::named` opens one by slug or name; below about 1,290 px the tabs not shown keep only their icon) is the
-    only sign-in surface (OpenAI in the browser, API keys for providers without one,
-    Claude Code external) and follows 106 (160, 161, 171). The account book (`app::accounts`) feeds
-    `prefs.model_accounts` (159).
+    `ReduceEffects` and the window background. Settings (Usage, Providers & subscriptions, API keys &
+    search, Models, Layout & appearance, Updates & About, Agents & context, Permissions, Storage; ⌘1–⌘9 in the order the pages
+    came; `Page::named` opens one by slug or name; in a dialog narrower than about 1,520 px the tabs not shown keep only their
+    icon) is the only sign-in surface (OpenAI in the browser, API keys for providers without one, Claude Code external)
+    and follows 106. The account book (`app::accounts`) feeds `prefs.model_accounts`.
   * Status bar: connection, usage of the active chat (with `usage.v1`: a hold, else the binding window with a small
     bar, dollars, or the turn estimate; every meter in the tooltip; a click opens Settings → Usage; otherwise
     tokens), queue count, pending approvals (opens the oldest), agents online, sub-zero processes, the terminal
-    toggle, and a telemetry entity (memory, disk, process tree, clock; sampled every 5 s on macOS) that never
-    re-renders the root (164).
-  * Terminal drawer (`app/terminal`, 107, 162, 163): the simulated shell on the mock; on mlcd `$SHELL -lc <line>` in
-    the project root, no PTY, its own process group, `tag_env_here`, registered with sub-zero (Bounded, 30 minutes)
-    under one owner per session; Stop is SIGINT → SIGTERM → SIGKILL; End session, removing the project, closing the
-    window and quit kill the groups and release the owner. A missing or blocked folder refuses the command instead
-    of running elsewhere; groups are watched until empty and tracked by job id; at start it releases the sessions of
-    an app process that died. It is a human terminal, so `mlc-policy` does not apply.
+    button, and a telemetry entity (memory, disk, process tree, clock; sampled every 5 s on macOS) that never
+    re-renders the root.
+  * Terminal (`app/terminal`, kind `terminal`): a widget like any other, any number of them. Each has a session per project
+    (folder, draft, transcript, history) and follows the selected project or is pinned to one. On the mock it is a simulated
+    shell. On mlcd it runs `$SHELL -lc <line>` in the project root, one line at a time, without a PTY, in its own process group,
+    registered with sub-zero (Bounded, 30 minutes) under one owner per session. Stop is SIGINT → SIGTERM → SIGKILL. Closing the
+    tab, "End session", removing the project and quitting end what runs; a hidden tab goes on (`keep_alive`). A missing or
+    blocked folder refuses the command instead of running elsewhere. It is a person's terminal, so `mlc-policy` does not apply.
   * App kinds: `files` (explorer over `ListFiles` / `ReadFile` / `Outline` and a quiet `Grep`, `main` or a branch;
-    "Open in terminal", copy contents up to 8 MiB), `orchestration` (delegates only through the delivery queue,
-    165), `approvals` and `outbox` (cross-project inboxes, 166). Default layout
+    "Open in terminal", copy contents up to 8 MiB), `terminal`, `skills` (an agent's shelf, drawn by `mlc_ui_kit::shelf`),
+    `orchestration` (delegates only through the delivery queue), `approvals` and `outbox` (cross-project inboxes). Default layout
     `Sidebar | Chat | Tabs[Agents, Diff, Symbols, Files, Orchestration]`, persisted under setting `ui.layout`; unknown
-    kinds in a saved layout are dropped (157).
+    kinds in a saved layout are dropped.

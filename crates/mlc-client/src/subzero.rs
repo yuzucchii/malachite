@@ -84,7 +84,7 @@ impl SzClient {
     pub async fn connect(path: &Path, client_name: &str) -> Result<SzClient> {
         let stream = UnixStream::connect(path)
             .await
-            .map_err(|source| ClientError::Connect { path: path.to_path_buf(), source })?;
+            .map_err(|source| ClientError::ConnectSubzero { path: path.to_path_buf(), source })?;
         Self::from_stream(stream, client_name).await
     }
 

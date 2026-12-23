@@ -167,23 +167,38 @@ pub fn shade_for(priority: usize, reduced: bool) -> f32 {
     }
 }
 
+/// What goes behind a popup that has no layer of its own (menus, popovers, the launcher): [`frost`], which also keeps the
+/// pointer from what it dims.
+///
+/// The dim alone is only paint: the wheel would still scroll the widgets and the dock behind it, the pointer would light
+/// them up, and the press that closes the popup would also press what is there (the title that opened the popup would open
+/// it again). The popup closes itself on a press outside it: `on_mouse_down_out` goes by where the press is, not by what it
+/// hits. Below `bottom` everything stays sharp and in use.
+///
+/// Dialogs that close on a press beside them have a layer with that press on it, and take the bare [`frost`].
+pub fn backdrop(priority: usize, bottom: Option<Pixels>) -> AnyElement {
+    layer(Frost { priority, bottom, blocks: true })
+}
+
 /// Place just below a deferred popup: `priority` is the layer's `deferred` priority, typically
 /// one less than the popup's (it also keys the per-popup snapshot). The editor can remain sharp below `bottom`.
 pub fn frost(priority: usize, bottom: Option<Pixels>) -> AnyElement {
-    deferred(
-        anchored()
-            .position_mode(AnchoredPositionMode::Window)
-            .position(point(px(0.), px(0.)))
-            .child(Frost { priority, bottom }),
-    )
-    .priority(priority)
-    .into_any_element()
+    layer(Frost { priority, bottom, blocks: false })
+}
+
+fn layer(frost: Frost) -> AnyElement {
+    let priority = frost.priority;
+    deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(frost))
+        .priority(priority)
+        .into_any_element()
 }
 
 #[derive(IntoElement)]
 struct Frost {
     priority: usize,
     bottom: Option<Pixels>,
+    /// It occludes what it covers.
+    blocks: bool,
 }
 
 impl RenderOnce for Frost {
@@ -193,6 +208,7 @@ impl RenderOnce for Frost {
         let layer = div()
             .relative()
             .overflow_hidden()
+            .when(self.blocks, |d| d.debug_selector(|| "popover-dim".into()).occlude())
             .w(size.width)
             .h(self.bottom.unwrap_or(size.height).clamp(px(0.), size.height));
         #[cfg(feature = "frost-blur")]

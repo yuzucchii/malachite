@@ -22,6 +22,7 @@ mlc-claude-code.workspace = true
 mlc-adk.workspace = true
 mlc-policy.workspace = true
 mlc-vcs.workspace = true
+mlc-buildstore.workspace = true
 mlc-index.workspace = true
 mlc-agent.workspace = true
 mlc-client.workspace = true
@@ -42,12 +43,22 @@ blake3.workspace = true
 rusqlite.workspace = true
 ulid.workspace = true
 libc.workspace = true
+# Disk space (src/storage): the index between two looks, and what a project ignores.
+rmp-serde.workspace = true
+ignore.workspace = true
+
+# What changed on disk since the last look (FSEvents; both are in the tree through notify).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDate", "CFRunLoop", "CFString", "CFUUID"] }
+objc2-core-services = { version = "0.3", default-features = false, features = ["std", "libc", "FSEvents"] }
 
 [dev-dependencies]
 mlc-release = { workspace = true, features = ["fetch", "sign"] }
 mlc-client.workspace = true
 # In-process sub-zero for the schedule tests (tests/schedules*.rs) only.
 mlc-subzero.workspace = true
+# A trigger in the daemon's database makes one write fail (tests/workflow_failures.rs).
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [[bin]]

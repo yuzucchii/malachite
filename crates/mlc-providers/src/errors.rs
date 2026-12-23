@@ -44,10 +44,32 @@ pub fn retry_hint_ms(message: &str) -> Option<u64> {
     Some(ms.ceil() as u64)
 }
 
-/// Maps an API error object (`{code|type, message}`) to an [`LlmError`].
+/// The HTTP status that `code` of an API error object stands for: the number itself (OpenRouter and other gateways), or
+/// the names for a failure of the provider's own (the connection to it dropped, it broke down, it is overloaded).
+fn status_of(code: &str) -> Option<u16> {
+    match code {
+        "server_error" | "internal_error" | "internal_server_error" | "api_error" => Some(500),
+        "service_unavailable" | "service_unavailable_error" => Some(503),
+        "timeout" | "timeout_error" => Some(504),
+        "overloaded_error" => Some(529),
+        n => n.parse().ok().filter(|s| (400..600).contains(s)),
+    }
+}
+
+/// Maps an API error object (`{code|type, message}`) to an [`LlmError`]. One that stands for an HTTP status is what an
+/// answer with that status would be: a provider that breaks off inside a stream did not refuse the request.
 pub fn from_api_error(code: Option<&str>, message: &str, retry_after_ms: Option<u64>) -> LlmError {
     if is_context_error(code, message) {
         return LlmError::ContextOverflow(message.to_string());
+    }
+    if let Some(status) = code.and_then(status_of) {
+        let body = if message.is_empty() { code.unwrap_or_default() } else { message }.to_string();
+        return match status {
+            401 => LlmError::Unauthorized(body),
+            413 => LlmError::ContextOverflow(body),
+            429 => LlmError::RateLimited { retry_after_ms: retry_after_ms.or_else(|| retry_hint_ms(message)), message: body },
+            _ => LlmError::Http { status, body },
+        };
     }
     match code {
         Some("rate_limit_exceeded" | "slow_down" | "usage_limit_reached" | "insufficient_quota" | "server_is_overloaded" | "too_many_requests") => {
@@ -65,7 +87,8 @@ pub fn from_api_error(code: Option<&str>, message: &str, retry_after_ms: Option<
 }
 
 /// Extracts `(code, message, resets_in_ms)` from an error JSON body:
-/// `{"error":{"code"|"type", "message", "resets_in_seconds"}}`, `{"detail": …}`, or `{"code","message"}`.
+/// `{"error":{"code"|"type", "message", "resets_in_seconds"}}`, `{"detail": …}`, or `{"code","message"}`. A code may be
+/// a number.
 pub fn parse_error_body(body: &str) -> (Option<String>, String, Option<u64>) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return (None, body.trim().chars().take(2000).collect(), None);
@@ -73,10 +96,9 @@ pub fn parse_error_body(body: &str) -> (Option<String>, String, Option<u64>) {
     let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
     let code = err
         .get("code")
-        .and_then(|c| c.as_str())
-        .or_else(|| err.get("type").and_then(|c| c.as_str()))
-        .or_else(|| v.get("error").and_then(|e| e.as_str()))
-        .map(str::to_string);
+        .and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_u64().map(|n| n.to_string())))
+        .or_else(|| err.get("type").and_then(|c| c.as_str()).map(str::to_string))
+        .or_else(|| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
     let message = err
         .get("message")
         .and_then(|m| m.as_str())
@@ -99,7 +121,8 @@ pub fn from_http(status: u16, retry_after_header: Option<&str>, body: &str) -> L
             retry_after_ms: header_ms.or(resets).or_else(|| retry_hint_ms(body)),
         },
         400 | 413 | 422 if is_context_error(code.as_deref(), &message) || status == 413 => LlmError::ContextOverflow(message),
-        _ => LlmError::Http { status, body: body.chars().take(4000).collect() },
+        // The provider's words, not the JSON around them: people read this.
+        _ => LlmError::Http { status, body: message },
     }
 }
 
@@ -126,7 +149,25 @@ mod tests {
             LlmError::ContextOverflow(_)
         ));
         assert!(matches!(from_http(400, None, r#"{"detail":"Unsupported parameter"}"#), LlmError::Http { status: 400, .. }));
-        assert!(matches!(from_http(500, None, "oops"), LlmError::Http { status: 500, .. }));
+        assert_eq!(from_http(500, None, "oops").to_string(), "http 500: oops");
+        assert_eq!(from_http(500, None, r#"{"error":{"message":"The server had an error","type":"server_error"}}"#).to_string(), "http 500: The server had an error");
+    }
+
+    /// Inside a stream the status is only in the error object. A drop upstream is no refusal of the request
+    /// (`mlc-agent` pauses on these and keeps the files).
+    #[test]
+    fn an_error_object_that_stands_for_a_status_is_that_status() {
+        for (code, status) in [("server_error", 500), ("internal_server_error", 500), ("api_error", 500), ("overloaded_error", 529), ("timeout_error", 504), ("502", 502), ("404", 404)] {
+            let e = from_api_error(Some(code), "Provider disconnected", None);
+            assert!(matches!(&e, LlmError::Http { status: s, body } if *s == status && body == "Provider disconnected"), "{code}: {e:?}");
+        }
+        assert!(matches!(from_api_error(Some("server_error"), "", None), LlmError::Http { status: 500, body } if body == "server_error"));
+        assert!(matches!(from_api_error(Some("429"), "slow down, try again in 2s", None), LlmError::RateLimited { retry_after_ms: Some(2000), .. }));
+        assert!(matches!(from_api_error(Some("401"), "bad key", None), LlmError::Unauthorized(_)));
+        // A refusal, and what is no status, stay what they were.
+        assert!(matches!(from_api_error(Some("content_policy_violation"), "no", None), LlmError::Other(m) if m == "content_policy_violation: no"));
+        assert!(matches!(from_api_error(Some("7"), "odd", None), LlmError::Other(_)));
+        assert_eq!(parse_error_body(r#"{"error":{"code":502,"type":"upstream","message":"gone"}}"#).0.as_deref(), Some("502"));
     }
 
     #[test]

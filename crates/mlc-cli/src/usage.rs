@@ -17,7 +17,7 @@
 
 use crate::cli::{CapCmd, CapSetArgs, HoldTarget, PauseCmd, UsageCmd};
 use crate::commands::Ctx;
-use crate::format::{ago, parse_provider, state_colored, state_dot, table, tokens};
+use crate::format::{agent_model, ago, parse_provider, state_colored, state_dot, table, tokens};
 use crate::room::{Directory, resolve_agent};
 use crate::style::{bold, dim, green, name_color, red, visible_width, yellow};
 use crate::{out, out_json, outln};
@@ -523,7 +523,7 @@ fn agent_rows(status: &UsageStatus, agents: &[AgentInfo], verbose: bool, now: Mi
                 Some(a) => format!("{} {}", if u.hold.is_some() { yellow("●") } else { state_dot(&a.state) }, name_color(&a.spec.name)),
                 None => format!("{} {}", dim("○"), dim("(gone)")),
             };
-            let model = a.map(|a| format!("{} {}", a.spec.provider, a.spec.model)).unwrap_or_default();
+            let model = a.map(|a| agent_model(&a.spec)).unwrap_or_default();
             let spent = if u.spend.is_zero() {
                 dim(if a.is_some_and(|a| is_subscription(&a.spec.provider)) { "subscription" } else { "—" })
             } else if verbose {

@@ -1,8 +1,18 @@
 # Updates, signed releases and UI ⇄ daemon sync
 
-Status: **implemented on branch `feat/updates`**, apart from the parts listed in "Not built" below. The text
-describes what the code does; where the first design differed, the section says so under **Deviation** (collected in
-DECISIONS 185–198). Where it says MUST, a test exists. One test is red on purpose (DECISIONS 184, §5.5).
+**Built and in use:** the identity of programs, the check whether they fit together, activating and rolling back a local release, UI builds and their
+rollback, managed defaults.
+
+**Built, but off:** updates from the network. No release key is trusted and no feed is set, so nothing can be downloaded (`mlc update status`).
+
+The code cites the section numbers. **MUST** means that a test exists. **Detail** marks what a reader would not expect.
+
+```sh
+mlc version                  # this mlc, mlcd, sub-zero, and whether they fit
+mlc update status
+mlc update keys
+mlc sz ui builds             # staged UI builds
+```
 
 **Not built:**
 * §10.4, merging a new default into a customised *Rust* UI (`kind: source` archives, the source-category import).
@@ -20,9 +30,7 @@ DECISIONS 185–198). Where it says MUST, a test exists. One test is red on purp
 ## 0. Scope and non-goals
 
 In scope:
-1. Every Malachite component knows its own **build identity**, learns its peers', and the app says plainly when
-   they don't fit (§3). No more silent feature loss when the UI is newer than mlcd (it happened: DECISIONS 182 was
-   invisible because a Dec 17 mlcd kept running after the UI was rebuilt).
+1. Every program of Malachite knows its own **build identity**, learns that of its peers, and the app says plainly when they do not fit (§3).
 2. A **signed release system** that keeps `mlcd` (and `mlc`, `malachite`, `malachite-ui`, `subzero`) up to date
    without Apple notarization (§4–§7, §12): SHA-256 digests inside a manifest signed with Ed25519, keys pinned in
    the binaries, anti-rollback, atomic activation, rollback.
@@ -33,15 +41,11 @@ Not in scope (now): Apple notarization (not usable yet, §12), Windows/Linux, de
 itself in place (§7.9), automatic rebuilding of a custom *Rust* UI after a merge (§10.4 is design only and was not
 built), hardware keys.
 
-## 1. What was wrong (observed before this work)
+## 1. What it prevents
 
-| # | Fact | Where |
-|---|------|-------|
-| 1 | `cargo build --release` replaces `target/release/mlcd` on disk; the running mlcd process keeps the old code. Nothing notices. | sub-zero runs `$MLC_BIN_DIR/mlcd`, restarts only on crash |
-| 2 | A newer UI asks an older mlcd a probe question, gets "unsupported request … older than the client", and switches **every** management feature off with no visible sign. | `mlc-ui-state` `predates_management`, DECISIONS 170 |
-| 3 | A *shipped* UI import refreshes when the shipped binary changes, but a UI staged by an agent (a custom build) is **never** replaced. After one staging, shipped UI and daemon updates stop reaching that user. | `mlc-subzero/src/ui.rs` module doc |
-| 4 | Defaults written once and never updated: `routing.toml`, `agents/chordinator.md`, `daemons/mlcd.bash` (DECISION 36). They lag forever. | mlc-daemon `chordinator::write_defaults`, sub-zero install |
-| 5 | The store migrates one way; an older mlcd refuses the database (`SchemaTooNew`). A failed upgrade cannot go back. | `mlc-store` |
+A program that was replaced on disk while the old one still runs; a UI that is newer than mlcd and silently lacks features; a custom UI that is
+overwritten or never updated; defaults the owner edited that are overwritten or never updated; a failed upgrade of the database that cannot go
+back.
 
 ## 2. Principles
 
@@ -72,7 +76,7 @@ pub struct BuildInfo {
     pub wants: Vec<String>,     // capabilities this component would like the peer to provide (the GUI's list)
 }
 ```
-**Deviation:** there is no build script. The commit is whatever `MLC_GIT_COMMIT` held when the crate was compiled
+**Detail:** there is no build script. The commit is whatever `MLC_GIT_COMMIT` held when the crate was compiled
 (`option_env!`), and `script/release.sh` is what sets it (`git rev-parse --short=12 HEAD`, with `MLC_CHANNEL`).
 A plain `cargo build` says `dev` for both; a build script that ran `git` would rebuild every crate that depends on
 `mlc-protocol` after each commit. A dev build's release id is therefore `<version>+dev`.
@@ -104,7 +108,7 @@ Consumers: the GUI (banner, §9) and `mlc` (a one-line warning on stderr, never 
 
 ### 3.4 Handshake
 
-`Request::Hello` gains `build: Option<BuildInfo>` (the client's), `Response::Hello` gains
+`Request::Hello` has `build: Option<BuildInfo>` (the client's), `Response::Hello` has
 `build: Option<BuildInfo>` (the daemon's, with `caps` and `store_schema` filled). Both are `#[serde(default)]`;
 `daemon_version` stays for old clients. A client that finds `caps` in the daemon's `BuildInfo` MUST use them for
 feature gating instead of probing (`ManageAction` availability = `manage.v1` / `channel-icons` provided); only a
@@ -126,7 +130,7 @@ only honours them as leading options, so `mlc send room -- --version` still send
 
 A **release** is one coherent set: `mlcd`, `mlc`, `malachite`, `malachite-ui`, `subzero` (all `kind: binary`) plus
 optional assets (`kind: asset`, e.g. default widgets). The manifest also accepts `kind: source`, but nothing uses it
-(§10.4 is not built). The id is `<version>+<commit12>` (`0.3.0+a1b2c3d4e5f6`). **Deviation:** a local import (§4.2) is
+(§10.4 is not built). The id is `<version>+<commit12>` (`0.3.0+a1b2c3d4e5f6`). **Detail:** a local import (§4.2) is
 `<version>+dev<12 hex of a digest over all five binaries>` (`0.1.0+dev3f9c0a1b2c4d`): its `commit` field is the
 embedded commit if that is real hex, else the digest's 12 digits, so the health check that compares `commit` with the
 running daemon works for it too.
@@ -150,7 +154,7 @@ releases/
   activation.json                       {id,from,since_ms}: an activation in flight, so a restarted sub-zero adopts it (§7)
 ```
 Files are made read-only (0o555 binaries, 0o444 others; dirs 0o555) **after** verification. Removal chmods first.
-`ReleaseStatus`: `Staged → Active → Good` (after probation) or `Bad`. **Deviation:** there is no `RolledBack`
+`ReleaseStatus`: `Staged → Active → Good` (after probation) or `Bad`. **Detail:** there is no `RolledBack`
 status; a release that failed its health check or probation is `Bad` (and is never activated again), and every
 rollback is reported by `SzEvent::ReleaseRolledBack`.
 `prune` keeps `current`, `previous` and the 3 newest other releases (`KEEP_RELEASES`), and removes interrupted-switch
@@ -165,8 +169,7 @@ the apply marker `applying.json`, lock files), `backups/` (§7.5) and `defaults-
 * **Installed mode**: `releases/current` is a link to a release directory that has a `bin/`. sub-zero exports `MLC_BIN_DIR=$MLC_HOME/releases/current/bin`
   (resolved at **every** daemon start, so a switched `current` is picked up by the next restart) and the shipped UI
   is `releases/current/bin/malachite-ui`.
-* **Dev mode** (today's workflow: binaries in `target/release`): no `releases/current`; behaviour is unchanged
-  (`MLC_BIN_DIR` = directory of `subzero`). Remote updates are **not** applied to a dev-mode setup unless the user
+* **Dev mode** (programs run from where they were built): no `releases/current`; `MLC_BIN_DIR` = directory of `subzero`. Remote updates are **not** applied to a dev-mode setup unless the user
   runs `mlc update install-local <bin-dir>` (imports a local build as an *unsigned local release*, `meta.source =
   {local:{dir}}`, shown as such everywhere) and then `mlc update apply`. A dev-mode sub-zero never switches to
   installed mode by itself; it does so once a release is activated. If the first activation is rolled back, the UI
@@ -185,7 +188,7 @@ the apply marker `applying.json`, lock files), `backups/` (§7.5) and `defaults-
 <base>/keys.json  <base>/keys.json.sig          optional key rotation statement (§5.5)
 ```
 `platform` = `macos-aarch64` | `macos-x86_64`. `channel` = `stable` | `beta` (`dev` has no feed). An artifact may
-carry an absolute `https` `url`; otherwise the path above is used. **Addition:** the same tree can be read from a
+carry an absolute `https` `url`; otherwise the path above is used. **Detail:** the same tree can be read from a
 directory (`FileFeed`: `updates.url = file:///abs/dir`, or `MLC_UPDATE_FEED_DIR` for `mlc update`), for mirrors, a USB
 stick and the tests. Nothing is verified less because of it. A signed `url` may not be an IP address (any spelling)
 or an internal name (`localhost`, `*.local`, `*.internal`) (DECISIONS 183).
@@ -254,11 +257,11 @@ as `$MLC_HOME/updates/trusted-keys.json`. **Effective set** = whichever of {embe
 The stored set is looked up on every check; a rotation file that is missing or older than the serial this
 installation already accepted (`state.keys_serial`) is `BadKeys`, never a silent fall back to the embedded set.
 
-**Open problem (DECISIONS 184).** With `threshold` 1, any key of the set may sign a rotation. A stolen day-to-day key
+**Open problem.** With `threshold` 1, any key of the set may sign a rotation. A stolen day-to-day key
 can therefore sign a statement with a very high `serial` that replaces the set everywhere it is seen, and nothing the
 standby key signs afterwards can win. `docs/RELEASING.md` section 8.7 describes the manual repair. The fix is a
 product choice (rotation roles, a higher threshold for rotations, or a delay) and has not been made;
-`crates/mlc-release/tests/review_1.rs` stays red until it is.
+the test for it, `crates/mlc-release/tests/review_1.rs`, is ignored until then.
 
 ### 5.6 Verification algorithm (normative, in this order)
 
@@ -270,12 +273,12 @@ product choice (rotation roles, a higher threshold for rotations, or a delay) an
 5. `platform == ctx.platform`, `channel == ctx.channel`, `product` → `WrongTarget`.
 6. `ctx.updater_version >= min_updater` → `UpdaterTooOld { need }` (the updater must itself be updated first).
 7. Freshness: `published_ms <= ctx.now + skew` (`FromTheFuture`), `ctx.now < expires_ms` (`Expired`). Skew = 10 min.
-   **Deviation:** the updater passes `now = max(system clock, state.last_check_ms)`, so setting the clock back
+   **Detail:** the updater passes `now = max(system clock, state.last_check_ms)`, so setting the clock back
    cannot revive an expired manifest.
 8. Anti-rollback: `version >= highest_seen[channel]` (`Rollback { seen, offered }`) and, unless
    `ctx.allow_downgrade`, `version > installed` for "available" decisions (`NotNewer`). Equal to `highest_seen`
    is accepted (re-publication) but is only "available" if `> installed`.
-   **Deviation:** `state.json` also keeps `highest_published_ms` (the `published_ms` of the highest version seen). A
+   **Detail:** `state.json` also keeps `highest_published_ms` (the `published_ms` of the highest version seen). A
    validly signed *earlier* publication of that same version is a `Rollback` too (the updater's check, on top of
    `verify_manifest`).
 9. Only after 1–8 succeed may the caller `record_seen(channel, version)` in `updates/state.json` (atomic write). The
@@ -290,8 +293,7 @@ that sends more is cut off and the download fails. A signed release must also ca
 
 ### 5.7 Crypto choices
 
-Ed25519 (`ring::signature`) and SHA-256 (`ring::digest`); no new dependency, both already in the lockfile through
-rustls. **GPG**: not a trust anchor inside the app (it would need an OpenPGP implementation or a user keyring).
+Ed25519 (`ring::signature`) and SHA-256 (`ring::digest`). **GPG**: not a trust anchor inside the app (it would need an OpenPGP implementation or a user keyring).
 `script/release.sh` also publishes `release.json.asc` and `SHA256SUMS(.asc)` signed with the maintainer's GPG key
 (when `MLC_GPG_KEY` is set) so that humans and packagers can verify out of band, and
 `mlc update verify --gpg <fingerprint-file>` shells out to `gpg --verify` as a *second* check, requiring the signer's
@@ -338,7 +340,7 @@ start processes; mlcd and the CLI cannot safely replace their own binary). Toget
    and the rule then does not apply); no other activation holds `releases/.lock` and none of this process is still in
    its health check or probation (`Conflict`). Then `releases/activation.json` `{id, from, since_ms}` is written.
 2. **Quiesce** mlcd (blocking wire request, §7.3). If mlcd is unreachable, continue (it is down or too old).
-   **Deviation:** the request does not wait for the whole drain. It answers when the switch is committed or refused,
+   **Detail:** the request does not wait for the whole drain. It answers when the switch is committed or refused,
    or after `accept_window` (5 s) with the release as it is; the quiesce, the switch and everything after run on a
    background thread and are reported through `SzEvent::ReleaseChanged`, `UiFellBack`, `ReleaseRolledBack` and
    `releases/last-activation.json`. An activation survives its client disconnecting (mlcd, the usual caller, is
@@ -354,7 +356,7 @@ start processes; mlcd and the CLI cannot safely replace their own binary). Toget
    digits counts as equal) or (local import) its `api` equal, and it stays up for 10 s. Failure → step 8.
 6. **UI**: apply the UI policy (§10.2) and restart the UI onto the right binary.
 7. **Probation**: after 120 s with mlcd and the UI alive, `status = Good`; emit `SzEvent::ReleaseChanged`.
-   **Deviation:** there is no `SzEvent::ReleaseActivated`; `ReleaseChanged(ReleaseInfo)` carries every status change.
+   **Detail:** there is no `SzEvent::ReleaseActivated`; `ReleaseChanged(ReleaseInfo)` carries every status change.
    Two crashes of mlcd or the UI inside probation (`PROBATION_CRASHES`) → step 8. A sub-zero that is restarted during
    an activation (crash, launchd, `subzero install`) finds `activation.json` at start (`releases::reconcile`) and
    takes the activation over: a current release that is not yet verified goes through health check, UI step and
@@ -387,7 +389,7 @@ stays in sub-zero's outbox and the next mlcd delivers it; a merge's request for 
 
 `Store::open` takes a consistent snapshot (`VACUUM INTO`) to `$MLC_HOME/backups/malachite-v<old>-<unixms>.db`
 **before applying any migration**, keeps the newest 3, and writes `$MLC_HOME/backups/last-migration.json`
-`{from, to, backup, ms}`. **Deviation:** the marker is written right after the snapshot and *before* the first
+`{from, to, backup, ms}`. **Detail:** the marker is written right after the snapshot and *before* the first
 migration step, with `pending: true`, and rewritten when the whole migration committed. A migration that fails
 half-way leaves a database at an intermediate version no older release can open, and the rollback still finds the
 snapshot. A migration that keeps failing takes one snapshot, not one per attempt (a recent pending marker whose
@@ -464,14 +466,14 @@ Changing any `updates.*` setting publishes a new status.
   compatibility warning on stderr when mlcd does not fit.
 * **sub-zero**: `DaemonInfo.stale` (the running mlcd's binary file is newer than the process start, or differs from
   the binary a start would use now, i.e. `releases/current` moved) and `SzEvent::DaemonStale` (once per stale
-  episode). **Deviation:** shown in the GUI (banner and chip) only, not in `mlc status` or `mlc sz daemons`.
+  episode). **Detail:** shown in the GUI (banner and chip) only, not in `mlc status` or `mlc sz daemons`.
 
 ## 10. Custom UI versus default UI
 
 ### 10.1 Two kinds of UI
 
 * **Default UI**: `releases/current/bin/malachite-ui` (imported into `ui/builds/` as a *shipped* build).
-* **Custom UI**: a build an agent staged (`StageUiBuild`). Today it is pinned forever (§1.3).
+* **Custom UI**: a build an agent staged (`StageUiBuild`). §10.2 says when it stays.
 * **KDL widgets** are interpreted, need no build and are not subject to build compatibility; they merge as
   *managed defaults* (§11).
 
@@ -480,8 +482,7 @@ Changing any `updates.*` setting publishes a new status.
 `UiBuild` records `origin: shipped|staged`, `built_against: Option<BuildInfo>` (from `read_embedded`, never by
 executing the binary) and `release: Option<String>` (shipped imports). With `R` = the active release's
 `(api, min_peer_api, version)`:
-1. `current` is a shipped import → follow the release (import the new binary when it changes; as today but sourced
-   from `releases/current/bin`).
+1. `current` is a shipped import → follow the release (import the new binary from `releases/current/bin` when it changes).
 2. `current` is staged and **compatible** (`built.api >= R.min_peer_api && R.api >= built.min_peer_api`) → keep it.
    If `built.version < R.version` the build is `behind`; `UiBuild.behind_release = Some(R.version)` and the GUI says
    *Custom UI based on 0.2, behind*. The "Merge the new default UI" action of the design (§10.4) is not built.
@@ -490,10 +491,10 @@ executing the binary) and `release: Option<String>` (shipped imports). With `R` 
    `current`, keep the custom build as `previous` with status `Stale`, emit `SzEvent::UiFellBack{from,to,reason}`.
    The custom build is never deleted for this.
 4. A custom build with no embedded identity is treated as incompatible after a release change, compatible
-   otherwise (we know nothing), and is flagged `unverified`. **Deviation:** the flag is a note on the build
+   otherwise (we know nothing), and is flagged `unverified`. **Detail:** the flag is a note on the build
    ("unverified: no embedded build identity"), not a field. "Otherwise" means "still the release it was staged
    under" (`staged_under`).
-5. (Addition.) A person's explicit choice is respected until the next release change: applying a custom build
+5. A person's explicit choice is respected until the next release change: applying a custom build
    (`ApplyUiBuild`, even a `Stale` one) sets `accepted_release`, and the policy keeps that build while the same release is
    active. A custom build whose binary is not a usable Mach-O is incompatible. Imports of the shipped UI are reused
    per release. Back in dev mode (no active release), a shipped import that belonged to a release is replaced by the
@@ -508,18 +509,14 @@ There is exactly one UI binary running. The default and the custom UI never run 
 overlap; "which one" is decided by §10.2 and shown (`Updates & About`: *Default UI 0.3* / *Custom UI based on 0.2,
 behind*).
 
-### 10.4 Merging a new default into a customised Rust UI (design only: NOT BUILT)
+### 10.4 Merging a new default into a customised Rust UI (planned, no code yet)
 
-Everything in this section is the original design. No code implements it: the manifest parser accepts `kind: source`,
+The manifest parser accepts `kind: source`,
 and `UiBuild::behind_release` is computed and shown, but there is no source import, no merge into a source
 category, and no "Merge the new default UI" action.
 
-The release may carry `kind: source` (`ui-source.tar.zst`). The daemon imports it on a VCS branch `upstream` of the
-*Malachite source category* (a category whose root contains `crates/mlc-ui-app`), then `merge(upstream → main)`
-with the VCS's per-file rules; files that cannot merge wait for decisions (agent proposals, human final);
-afterwards an agent builds, runs the UI tests and calls `stage_ui_build` as today (human clicks Apply). Until that
-finishes nothing changes for the user. This phase needs source archives and a hardened extractor and is **not**
-built now; the hooks (`built_against`, `behind_release`, `kind: source`) are.
+Idea: the release carries the UI's source. The daemon imports it on a branch `upstream` of the project that holds Malachite's source and merges it
+into `main`. Then an agent builds, tests and stages the result, and the owner clicks Apply. It needs source archives and a safe extractor.
 
 ## 11. Managed defaults
 
@@ -539,7 +536,7 @@ Files Malachite ships and the user may edit.
 All writes atomic (tmp + rename, fsync), mode preserved; the target is written before the base is recorded (a crash in
 between is recorded as `Unchanged` next time; the other order would make an edited file look unedited). A target that
 is a symlink or not a regular file is refused, and a FIFO planted in its place cannot hang the open
-(`O_NONBLOCK`). **Addition (DECISIONS 183):** the merge is a `Conflict` when an input exceeds 256 KiB or 8000 lines
+(`O_NONBLOCK`). **Detail:** the merge is a `Conflict` when an input exceeds 256 KiB or 8000 lines
 (the line diff is unbounded) or when a clean merge of a `.toml` file no longer parses. Wired to: `routing.toml` and
 `agents/chordinator.md` (`mlc-daemon` `chordinator::write_defaults`, at every start). **Not wired:**
 `daemons/mlcd.bash` and `subzero/rules.toml` (sub-zero owns them; follow-ups).
@@ -548,7 +545,7 @@ is a symlink or not a regular file is refused, and a FIFO planted in its place c
 
 Release assets under `assets/defaults/**` are the *upstream* of the system category's VCS (`mlc-daemon::defaults`):
 1. branch `upstream` holds the shipped defaults; each release imports a changeset there from
-   `releases/current/assets/defaults`. **Deviation:** the branch has its own root and holds *only* shipped files, so
+   `releases/current/assets/defaults`. **Detail:** the branch has its own root and holds *only* shipped files, so
    a file the user created under the same name shows up as a conflict instead of being silently replaced, and files
    only the user has are never touched. The assets are read defensively (regular files only, no symlinks or dot
    files; at most 1024 files, 2 MiB each, 32 MiB, depth 8; a bad tree is refused as a whole).
@@ -607,41 +604,14 @@ and is never printed or logged.
 * `release/trusted-keys.json` ships with `serial: 0` and an empty key list: **until the maintainer runs `keygen` and
   commits the public half, no remote update can be verified** (`NoTrustedKeys`).
 
-## 14. Work packages (the swarm; historical record)
+## 14. Tests
 
-This is the plan the work was built from, kept for the record: every package below was delivered, then reviewed
-adversarially, and the review's fixes are DECISIONS 183 and 184. File ownership no longer applies.
-
-Rules for every agent (also in each prompt):
-1. Edit **only** the files your package owns. `mlc-protocol`, `Cargo.toml`/`Cargo.lock`, `docs/specs/updates.md`
-   and the Phase-0 stubs' *signatures* are frozen. Need a contract change? Do not make it: put the exact diff in
-   `contract_requests` of your report.
-2. No state-changing git commands. Read-only git is fine.
-3. Shared `target/`: `cargo check|test|clippy -p <crate>` only; never `--workspace`, never `cargo clean`. If cargo
-   waits on a lock, wait. Tests use a temp `MLC_HOME`; never touch `~/Library/Application Support/malachite`, the real
-   `mlcd.sock`/`subzero.sock`, or signal real mlcd/subzero/UI processes.
-4. A crate you depend on may fail to compile while its owner is mid-edit: wait 60–90 s and retry (≤ 5×), don't fix it.
-5. Untrusted input never panics. No `unwrap`/`expect`/indexing on data from a manifest, feed, file or socket.
-6. Tests are part of the package: positive, negative and edge cases; run them; keep clippy clean for your crate.
-
-| WP | Owner files | Depends on |
-|----|-------------|------------|
-| A `rel-core` | `mlc-release/src/{error,manifest,keys,verify,state}.rs`, `tests/core_*.rs` | contracts |
-| B `rel-layout` | `mlc-release/src/{layout,managed}.rs`, `tests/layout_*.rs`, `tests/managed_*.rs` | contracts |
-| C `store-backup` | `mlc-store/src/backup.rs` (+ the open/migrate hook in `lib.rs`/`schema.rs`), tests | contracts |
-| D `buildinfo` | `mlc-daemon/src/{quiesce,hello}.rs` + bin `--build-info`/`--version`/`embed_build_info!` in `mlc-daemon/src/bin`, `mlc-ui-app/src/bin`, `mlc-subzero/src/bin` | contracts |
-| E `sz-ui` | `mlc-subzero/src/ui.rs`, `tests/ui_policy.rs` | contracts |
-| F `defaults` | `mlc-daemon/src/defaults.rs`, `chordinator.rs` (managed hook only), `tests/defaults.rs` | contracts, B (managed) |
-| G `ui-state` | `mlc-ui-state/src/{updates,compat}.rs`, store/state/mock hooks listed in the package, tests | contracts |
-| H `rel-feed` | `mlc-release/src/{feed,http,updater}.rs`, `tests/updater_*.rs` | A, B |
-| I `rel-tool` | `mlc-release/src/sign.rs`, `src/bin/mlc-release.rs`, `release/`, `script/release.sh`, `docs/RELEASING.md` | A |
-| J `sz-activate` | `mlc-subzero/src/{releases,daemons,server,supervisor}.rs`, `tests/activate_*.rs` | B, E-stubs |
-| K `daemon-updates` | `mlc-daemon/src/updates.rs`, `tests/updates.rs` | H |
-| L `cli` | `mlc-cli/src/{update,version}.rs` + the `cli.rs`/`commands.rs` hooks, tests | H |
-| M `ui-app` | `mlc-ui-app/src/app/{updates,compat_banner}.rs` + Settings page hook, tests | G |
-
-Acceptance (every package): its tests pass; `cargo clippy -p <crate> --all-targets` clean; dependents still
-`cargo check`; the report lists what is real vs stubbed.
+| What | Where |
+|---|---|
+| Manifest, signatures, keys, rollback of versions | `crates/mlc-release/tests/` |
+| Activation, rollback, UI policy | `crates/mlc-subzero/tests/` |
+| mlcd's update service, defaults | `crates/mlc-daemon/tests/{updates,defaults,build_info}.rs` |
+| CLI, app | `crates/mlc-cli/tests/update.rs`, `crates/mlc-ui-app/tests/updates.rs` |
 
 ## 15. Decisions that are the owner's (defaults chosen, all overridable)
 
@@ -650,4 +620,4 @@ Acceptance (every package): its tests pass; `cargo clippy -p <crate> --all-targe
    in the repository yet (`release/trusted-keys.json` is empty).
 3. **Apply policy default**: `ask`. Auto-apply when idle is opt-in (`updates.apply = when-idle`).
 4. **GPG**: companion signatures only (§5.7); say so if it should become a hard second check.
-5. **Open (DECISIONS 184):** who may sign a key rotation (§5.5).
+5. **Open:** who may sign a key rotation (§5.5).

@@ -1101,14 +1101,25 @@ impl State {
         let refs: Vec<&ProcInfo> = live.iter().collect();
         let viol = budget::violations(&usage, &refs, &mut self.cpu_strikes, self.cfg.cpu_sustain_samples);
         let mut active: HashSet<(ProcOwner, bool)> = HashSet::new();
-        for v in viol {
+        // What may end a process first: one that is held back too must not have its grace restarted by that.
+        let (hard, soft): (Vec<_>, Vec<_>) = viol.into_iter().partition(|v| !v.soft);
+        let mut ending: HashSet<ProcKey> = HashSet::new();
+        for v in hard.into_iter().chain(soft) {
             let cpu = v.resource == Resource::Cpu;
             let tk = (v.owner.clone(), cpu);
             active.insert(tk.clone());
             let target = self.targets.get(&tk).copied().filter(|k| self.is_live(k)).unwrap_or(v.worst);
             self.targets.insert(tk, target);
             let Some(pgid) = self.table.get(&target).map(|t| t.info.pgid) else { continue };
-            if let Some(action) = self.enforcer.escalate(target, pgid, now) {
+            let action = if !v.soft {
+                ending.insert(target);
+                self.enforcer.escalate(target, pgid, now)
+            } else if ending.contains(&target) {
+                None
+            } else {
+                self.enforcer.hold_back(target, now)
+            };
+            if let Some(action) = action {
                 let what = if cpu { "CPU" } else { "memory" };
                 let reason = format!("{} is {:.0}% over its {what} budget", v.owner, v.over * 100.0);
                 tracing::warn!(pid = target.pid, ?action, "{reason}");

@@ -11,17 +11,21 @@
 //! }).detach();
 //! ```
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
-    Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use mlc_ui_theme::ActiveTheme;
 
 use crate::buffer::TextBuffer;
+use crate::scroll::{ScrollGuard, ScrollProbe};
+use crate::select;
 
 actions!(
     mlc_input,
@@ -216,6 +220,9 @@ pub struct TextInput {
     clear_on_submit: bool,
     layout: Option<InputLayout>,
     scroll: Point<Pixels>,
+    /// A copy of `scroll` for the scroll guard of a multi-line input (see [`TextInput::set_scroll`]). The guard
+    /// reads it while a wheel event is being dispatched, when this entity may be in the middle of an update.
+    scroll_mirror: Rc<Cell<Point<Pixels>>>,
     scroll_to_cursor: bool,
     is_selecting: bool,
     goal_x: Option<Pixels>,
@@ -250,10 +257,24 @@ impl TextInput {
             clear_on_submit: false,
             layout: None,
             scroll: Point::default(),
+            scroll_mirror: Rc::new(Cell::new(Point::default())),
             scroll_to_cursor: true,
             is_selecting: false,
             goal_x: None,
         }
+    }
+
+    /// The only place the scroll offset is written, so [`Self::scroll_mirror`] is always exact: the scroll guard
+    /// of a multi-line input tells "the text moved for this wheel event" from it.
+    fn set_scroll(&mut self, scroll: Point<Pixels>) {
+        self.scroll = scroll;
+        self.scroll_mirror.set(scroll);
+    }
+
+    /// How far the text is scrolled, for the tests of containers that hold a text area.
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> Point<Pixels> {
+        self.scroll
     }
 
     /// Single-line input (bordered by default). Enter emits `Submit`.
@@ -358,7 +379,7 @@ impl TextInput {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         let was_empty = self.buffer.is_empty();
         self.buffer.reset();
-        self.scroll = Point::default();
+        self.set_scroll(Point::default());
         if !was_empty {
             self.changed_silent(cx);
         } else {
@@ -428,11 +449,13 @@ impl TextInput {
     }
 
     fn after_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        select::leave(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         self.changed_silent(cx);
     }
 
     fn after_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        select::leave(window, cx);
         self.goal_x = None;
         self.scroll_to_cursor = true;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -729,12 +752,16 @@ impl TextInput {
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        // The owner clicked or selected in a text last: that is what "all" is about.
+        if select::select_all(window, cx) {
+            return;
+        }
         self.buffer.select_all();
         self.after_move(window, cx);
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked && !self.buffer.selection().is_empty() {
+    fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        if !select::copy(window, cx) && !self.masked && !self.buffer.selection().is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.selected_text().to_string()));
         }
     }
@@ -797,7 +824,7 @@ impl TextInput {
         cx.emit(InputEvent::Submit(self.buffer.text().to_string()));
         if self.clear_on_submit {
             self.buffer.reset();
-            self.scroll = Point::default();
+            self.set_scroll(Point::default());
             self.after_edit(window, cx);
         }
     }
@@ -885,11 +912,17 @@ impl TextInput {
         }
     }
 
+    /// Wheel over a multi-line input: scrolls the text when it is taller than the box.
+    ///
+    /// Passive on purpose: it never stops the event. The [`ScrollGuard`] that [`Render`] puts around a multi-line
+    /// input does that, from whether the text really moved (see [`Self::scroll_probe`]), and it also decides when
+    /// the text must *not* take the event (the page is being scrolled under a resting pointer). A handler that
+    /// stopped the event itself would take that decision away from the guard.
+    ///
+    /// Up and down only. What the vertical jitter of a sideways swipe does to the text is put back by the guard, which
+    /// knows which way the gesture goes, and does not make the text its owner.
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(layout) = self.layout.as_ref() else {
-            cx.propagate();
-            return;
-        };
+        let Some(layout) = self.layout.as_ref() else { return };
         let delta = event.delta.pixel_delta(layout.line_height);
         let total_h = layout
             .lines
@@ -897,18 +930,27 @@ impl TextInput {
             .map(|l| l.y + layout.line_height * l.rows)
             .unwrap_or_default();
         let max = (total_h - layout.bounds.size.height).max(px(0.));
-        if max <= px(0.) {
-            cx.propagate();
-            return;
-        }
         let new_y = (self.scroll.y - delta.y).max(px(0.)).min(max);
-        if new_y == self.scroll.y {
-            cx.propagate();
+        if max <= px(0.) || new_y == self.scroll.y {
             return;
         }
-        self.scroll.y = new_y;
+        self.set_scroll(point(self.scroll.x, new_y));
         self.scroll_to_cursor = false;
         cx.notify();
+    }
+
+    /// How the scroll guard of a multi-line input reads where the text is scrolled to, and puts it back when the
+    /// page slid under a resting pointer. Reads the mirror, never the entity (it may be mid-update then).
+    fn scroll_probe(&self, cx: &Context<Self>) -> ScrollProbe {
+        let mirror = self.scroll_mirror.clone();
+        let this = cx.weak_entity();
+        ScrollProbe::custom(move |_| mirror.get()).restoring(move |to, cx| {
+            this.update(cx, |input, cx| {
+                input.set_scroll(point(input.scroll.x, to.y));
+                cx.notify();
+            })
+            .ok();
+        })
     }
 }
 
@@ -1286,7 +1328,7 @@ impl Element for InputElement {
         let cursor = (sel.is_empty() && !input.disabled)
             .then(|| fill(Bounds::new(origin + caret, size(px(1.5), line_height)), theme_accent));
         self.input.update(cx, |input, _| {
-            input.scroll = scroll;
+            input.set_scroll(scroll);
             input.scroll_to_cursor = false;
         });
         InputPrepaint {
@@ -1365,7 +1407,7 @@ impl Render for TextInput {
         let (bg, text_color, radius) = (colors.background, colors.text, m.radius);
         let hover_border = colors.text_faint.opacity(0.66);
 
-        div()
+        let input = div()
             .flex()
             .w_full()
             .min_w_0()
@@ -1442,6 +1484,170 @@ impl Render for TextInput {
                     })
             })
             .when(self.disabled, |d| d.opacity(0.6))
-            .child(InputElement { input: cx.entity() })
+            .child(InputElement { input: cx.entity() });
+        if self.multiline {
+            // A multi-line input scrolls its own text from `on_scroll`, which GPUI knows nothing about: the guard
+            // makes it a scroll container among the others (a form in a modal, a page of settings), so the wheel
+            // moves the text or the page, never both (docs/specs/scroll.md).
+            ScrollGuard::new(input, self.scroll_probe(cx)).into_any_element()
+        } else {
+            input.into_any_element()
+        }
+    }
+}
+
+/// A multi-line input scrolls its own text, and it usually sits inside something that scrolls too (a form in a modal,
+/// a page of settings, the orchestration panel): one wheel event moves the text or the page, never both.
+#[cfg(test)]
+mod scroll_tests {
+    use gpui::{AnyElement, App, Entity, ScrollHandle, TestAppContext, TouchPhase, VisualTestContext, Window, div, prelude::*, px};
+
+    use super::TextInput;
+    use crate::ScrollExt;
+    use crate::test_scene::{event, open, pause, wheel, y};
+
+    fn lines(n: usize) -> String {
+        (0..n).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// A 3-row text area of `n` lines of text, the caret at the start.
+    fn text_area(cx: &mut TestAppContext, n: usize) -> Entity<TextInput> {
+        let input = cx.new(|cx| TextInput::multi_line(cx).rows(1, 3).with_text(lines(n)));
+        input.update(cx, |i, cx| i.set_cursor(0, cx));
+        input
+    }
+
+    /// A 300 px page: `above` px of spacer, the text area (marked "ta"), a long spacer.
+    fn page(handle: &ScrollHandle, input: &Entity<TextInput>, above: f32) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<> {
+        let (handle, input) = (handle.clone(), input.clone());
+        move |_, _| {
+            div()
+                .size(px(300.))
+                .scroll_y("page")
+                .track_scroll(&handle)
+                .child(div().h(px(above)))
+                .child(div().debug_selector(|| "ta".into()).child(input.clone()))
+                .child(div().h(px(800.)))
+                .into_any_element()
+        }
+    }
+
+    /// The middle of the text area, where a wheel event is aimed.
+    fn over_text(cx: &mut VisualTestContext) -> (f32, f32) {
+        let b = cx.debug_bounds("ta").expect("the text area is drawn");
+        (f32::from(b.origin.x + b.size.width / 2.), f32::from(b.origin.y + b.size.height / 2.))
+    }
+
+    fn text_y(input: &Entity<TextInput>, cx: &mut VisualTestContext) -> f32 {
+        input.read_with(cx, |i, _| f32::from(i.scroll.y))
+    }
+
+    /// How far the text can scroll: all its rows minus the three that show.
+    fn text_range(input: &Entity<TextInput>, cx: &mut VisualTestContext) -> f32 {
+        input.read_with(cx, |i, _| {
+            let layout = i.layout.as_ref().expect("laid out");
+            let total = layout.lines.last().map(|l| l.y + layout.line_height * l.rows).unwrap();
+            f32::from(total - layout.bounds.size.height)
+        })
+    }
+
+    #[gpui::test]
+    fn a_text_area_in_a_page_scrolls_its_text_alone_and_hands_the_wheel_over_at_its_end(cx: &mut TestAppContext) {
+        let (pg, input) = (ScrollHandle::new(), text_area(cx, 30));
+        let (_, cx) = open(cx, page(&pg, &input, 50.));
+        let (px_, py) = over_text(cx);
+        let range = text_range(&input, cx);
+        assert!(range > 300., "thirty rows in a three row box ({range})");
+
+        cx.simulate_event(wheel(px_, py, -30.));
+        assert_eq!((text_y(&input, cx), y(&pg)), (30., 0.), "the text moves and the page does not");
+        cx.simulate_event(wheel(px_, py, -5000.));
+        assert_eq!((text_y(&input, cx), y(&pg)), (range, 0.));
+        cx.simulate_event(wheel(px_, py, -30.));
+        assert_eq!((text_y(&input, cx), y(&pg)), (range, 0.), "the end of the text holds the rest of the gesture");
+        pause(cx);
+        cx.simulate_event(wheel(px_, py, -30.));
+        assert_eq!((text_y(&input, cx), y(&pg)), (range, -30.), "a new flick at the end of the text scrolls the page");
+        // The mirror the guard reads is the text's real position all along.
+        input.read_with(cx, |i, _| assert_eq!(i.scroll_mirror.get(), i.scroll));
+    }
+
+    #[gpui::test]
+    fn a_text_area_that_cannot_scroll_hands_everything_to_the_page(cx: &mut TestAppContext) {
+        let (pg, input) = (ScrollHandle::new(), text_area(cx, 2));
+        let (_, cx) = open(cx, page(&pg, &input, 50.));
+        let (px_, py) = over_text(cx);
+        cx.simulate_event(wheel(px_, py, -30.));
+        assert_eq!((text_y(&input, cx), y(&pg)), (0., -30.), "two lines fit in the box: the page scrolls");
+    }
+
+    #[gpui::test]
+    fn a_text_area_at_its_start_hands_an_upward_wheel_to_the_page(cx: &mut TestAppContext) {
+        let (pg, input) = (ScrollHandle::new(), text_area(cx, 30));
+        let (scene, cx) = open(cx, page(&pg, &input, 150.));
+        pg.set_offset(gpui::point(px(0.), px(-100.)));
+        crate::test_scene::redraw(cx, &scene);
+        let (px_, py) = over_text(cx);
+        cx.simulate_event(wheel(px_, py, 30.));
+        assert_eq!((text_y(&input, cx), y(&pg)), (0., -70.));
+    }
+
+    /// A flick of the page with a resting pointer carries the text area under it. The text area's own wheel handler
+    /// moves its text first; the guard puts it back and the page keeps its gesture.
+    #[gpui::test]
+    fn a_text_area_sliding_under_a_resting_pointer_does_not_steal_the_page_flick(cx: &mut TestAppContext) {
+        let (pg, input) = (ScrollHandle::new(), text_area(cx, 30));
+        let (_, cx) = open(cx, page(&pg, &input, 100.));
+        // The pointer rests above the text area (y 100..160), which comes under it from the third event on.
+        for step in 1..=6 {
+            cx.simulate_event(wheel(100., 50., -30.));
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            assert_eq!(y(&pg), -30. * step as f32, "step {step}: the page keeps its gesture");
+            assert_eq!(text_y(&input, cx), 0., "step {step}: the text under the pointer stays where it was");
+        }
+        input.read_with(cx, |i, _| assert_eq!(i.scroll_mirror.get(), i.scroll, "the restore keeps the mirror exact"));
+    }
+
+    /// A text area scrolls up and down only. A swipe to the side has the vertical jitter of a hand in it, and it belongs
+    /// to what pans sideways behind the text (the dock in a window that is too small for it).
+    #[gpui::test]
+    fn a_sideways_swipe_over_a_text_area_pans_what_is_behind_it(cx: &mut TestAppContext) {
+        let (canvas, input) = (ScrollHandle::new(), text_area(cx, 30));
+        let (cv, ta) = (canvas.clone(), input.clone());
+        let (_, cx) = open(cx, move |_, _| {
+            div()
+                .size(px(300.))
+                .scroll_xy("canvas")
+                .track_scroll(&cv)
+                .child(div().w(px(600.)).h(px(900.)).child(div().w(px(300.)).debug_selector(|| "ta".into()).child(ta.clone())))
+                .into_any_element()
+        });
+        let (px_, py) = over_text(cx);
+        for (dx, dy) in [(-20., -3.), (-30., 0.), (-25., -2.), (-25., 1.)] {
+            cx.simulate_event(event(px_, py, dx, dy, TouchPhase::Moved));
+        }
+        assert_eq!((f32::from(canvas.offset().x), y(&canvas)), (-100., 0.), "the swipe pans the canvas");
+        assert_eq!(text_y(&input, cx), 0., "and the text stays where it is");
+        // A vertical gesture is still the text's, sideways jitter and all.
+        pause(cx);
+        let (px_, py) = (px_ - 100., py);
+        for (dx, dy) in [(-1., -20.), (-2., -30.)] {
+            cx.simulate_event(event(px_, py, dx, dy, TouchPhase::Moved));
+        }
+        assert_eq!((text_y(&input, cx), f32::from(canvas.offset().x), y(&canvas)), (50., -100., 0.));
+    }
+
+    #[gpui::test]
+    fn clearing_and_submitting_keep_the_scroll_mirror_exact(cx: &mut TestAppContext) {
+        let (pg, input) = (ScrollHandle::new(), text_area(cx, 30));
+        let (_, cx) = open(cx, page(&pg, &input, 50.));
+        let (px_, py) = over_text(cx);
+        cx.simulate_event(wheel(px_, py, -90.));
+        assert_eq!(text_y(&input, cx), 90.);
+        input.read_with(cx, |i, _| assert_eq!(i.scroll_mirror.get(), i.scroll));
+        input.update(cx, |i, cx| i.clear(cx));
+        input.read_with(cx, |i, _| assert_eq!((i.scroll, i.scroll_mirror.get()), (Default::default(), Default::default())));
+        cx.run_until_parked();
+        input.read_with(cx, |i, _| assert_eq!(i.scroll_mirror.get(), i.scroll, "and after the next frame"));
     }
 }

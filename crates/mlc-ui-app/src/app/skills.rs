@@ -29,7 +29,7 @@ use gpui::{
 use mlc_protocol::{AgentId, DecisionAnswer, SkillDetail, SkillEntry, SkillFinding, SkillGrants, SkillOrigin, SkillRisk, SkillState};
 use mlc_ui_kit::shelf::{Finding, Shelf, ShelfEvent, ShelfRisk, ShelfState, SkillView};
 use mlc_ui_kit::{
-    Button, ButtonSize, ButtonVariant, Chip, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Risk, RiskBadge, Spinner, Switch, TextInput,
+    Button, ButtonSize, ButtonVariant, Chip, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Risk, RiskBadge, ScrollExt as _, Spinner, Switch, TextInput,
     icons, items,
 };
 use mlc_ui_state::{AppStore, ChipTone, ShelfSummary, SkillActions, SkillChip, SourceHint, override_enabled, source_hint};
@@ -727,7 +727,7 @@ impl SkillsPanel {
             )
             .child(match (running, error) {
                 (true, _) => Spinner::new("skill-install").label("Cloning and scanning. Nothing from it runs.").into_any_element(),
-                (_, Some(e)) => div().text_size(t.metrics.text_sm).text_color(c.danger).child(format!("Could not add it: {e}")).into_any_element(),
+                (_, Some(e)) => div().text_size(t.metrics.text_sm).text_color(c.danger).child(mlc_ui_kit::select::words("skill-install-error", format!("Could not add it: {e}"))).into_any_element(),
                 _ => div()
                     .text_size(t.metrics.text_xs)
                     .text_color(if hint_bad { c.danger } else { c.text_muted })
@@ -981,10 +981,9 @@ impl SkillsPanel {
         let mono = || div().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_xs);
 
         let mut view = column()
-            .id("skill-detail")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("skill-detail")
             .gap(px(6.))
             .pb(px(12.))
             .child(
@@ -1014,7 +1013,7 @@ impl SkillsPanel {
             );
         }
         if let Some(why) = entry.reason.clone().filter(|_| matches!(entry.state, SkillState::Blocked | SkillState::Denied)) {
-            view = view.child(div().text_size(t.metrics.text_sm).text_color(c.danger).child(why));
+            view = view.child(div().text_size(t.metrics.text_sm).text_color(c.danger).child(mlc_ui_kit::select::words("skill-reason", why)));
         }
 
         // The decision: the whole bundle is on screen before the buttons.
@@ -1130,8 +1129,8 @@ impl SkillsPanel {
                 // The scan.
                 let total = d.scan.total_findings.max(d.scan.findings.len() as u32);
                 view = view.child(heading("SCAN")).child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(format!(
-                    "{} files, {}, scanned statically (nothing was run). {} finding{}.",
-                    d.scan.files,
+                    "{}, {}, scanned statically (nothing was run). {} finding{}.",
+                    mlc_protocol::plural(d.scan.files as usize, "file"),
                     human_bytes(d.scan.bytes),
                     total,
                     if total == 1 { "" } else { "s" }

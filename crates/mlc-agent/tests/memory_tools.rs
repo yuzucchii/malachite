@@ -79,6 +79,7 @@ fn message(ctx: &AgentCtx, room: Room, text: &str) -> Message {
         created_ms: now_ms(),
         parts: vec![Part::Text { text: text.into() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }
 }
 

@@ -864,7 +864,7 @@ impl ChatWidget {
                     .spans(spans)
                     .copy_text(preview.copy.clone())
                     .header_end(save_button);
-                // Expanded previews grow in place: the chat list is the only vertical scroller (a nested one makes the wheel scroll both).
+                // Expanded previews grow in place: the chat list is the only vertical scroller, so a long file is read in one flick.
                 div()
                     .id(part_id("att-text-box", msg, part))
                     .debug_selector(|| TEXT_SELECTOR.to_string())
@@ -985,7 +985,7 @@ impl ChatWidget {
                         .into_any_element(),
                 )
             }
-            Some(SaveState::Failed(e)) => Some(Label::new(format!("{} {e}", icons::ERROR)).color(LabelColor::Danger).small().into_any_element()),
+            Some(SaveState::Failed(e)) => Some(problem(part_id("att-save-error", msg, part), e.to_string())),
             Some(SaveState::Saving) => Some(Spinner::new(part_id("att-saving", msg, part)).label("Saving…").into_any_element()),
             None => None,
         };
@@ -1058,7 +1058,7 @@ impl ChatWidget {
                 Some(SaveState::Saved(dest)) => lines.push(
                     Label::new(format!("{} Saved {name} to {}", icons::CHECK, dest.display())).color(LabelColor::Success).small().truncate().into_any_element(),
                 ),
-                Some(SaveState::Failed(e)) => lines.push(Label::new(format!("{} {name}: {e}", icons::ERROR)).color(LabelColor::Danger).small().into_any_element()),
+                Some(SaveState::Failed(e)) => lines.push(problem(part_id("att-save-error", msg, part), format!("{name}: {e}"))),
                 _ => {}
             }
             if let Some(n) = note {
@@ -1168,7 +1168,7 @@ impl ChatWidget {
                     .spans(spans)
                     .copy_text(pretty.copy.clone())
                     .header_end(save);
-                // Expanded previews grow in place: the chat list is the only vertical scroller (a nested one makes the wheel scroll both).
+                // Expanded previews grow in place: the chat list is the only vertical scroller, so a long file is read in one flick.
                 div()
                     .id(part_id("att-text-box", msg, part))
                     .debug_selector(|| RICH_SELECTOR.to_string())
@@ -1323,6 +1323,16 @@ fn image_box(
 }
 
 /// "Transparent · N%" or "Opaque" for a preview's caption line.
+/// What went wrong with a file, to read and copy.
+fn problem(id: gpui::ElementId, text: String) -> AnyElement {
+    div()
+        .flex()
+        .gap(px(4.))
+        .child(Label::new(icons::ERROR).color(LabelColor::Danger).small())
+        .child(div().flex_1().min_w_0().child(Label::new(text).color(LabelColor::Danger).small().selectable(id)))
+        .into_any_element()
+}
+
 fn alpha_badge(alpha: Alpha, cx: &App) -> AnyElement {
     let c = &cx.theme().colors;
     let (text, color) = match alpha {

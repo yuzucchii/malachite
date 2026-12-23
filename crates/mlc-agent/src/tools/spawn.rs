@@ -35,7 +35,7 @@ pub(crate) fn defs() -> Vec<ToolDef> {
                 "remove_background": REMOVE_BG_SCHEMA.clone()
             }), &["task"])),
         def("ask_child",
-            "Send an agent you spawned its next request. For image agents: attach every reference image with files (it forgets images between requests), name the result with save_as, ask for variants to pick from; the call waits and shows you the saved images. Ask for a plain flat light background (not green) when you will cut it out.",
+            "Send an agent you spawned its next request. For image agents: attach all references with files (with none it sees only its last picture), name the result with save_as, ask for variants to pick from; the call waits and shows you the saved images. Ask for a plain flat light background (not green) when you will cut it out.",
             obj(json!({
                 "agent": {"type": "string", "description": "Your child, as @name (see list_children)."},
                 "text": {"type": "string", "description": "The complete request. For an image: describe the whole picture and what to keep from the references."},
@@ -296,7 +296,7 @@ fn guardrails(raw: &str) -> Result<GuardrailPreset, String> {
 fn render_spawned(c: &ChildInfo) -> String {
     if image_model(&c.model) {
         let next = format!(
-            "For every further image, call ask_child with agent=\"@{name}\" (do not spawn another image agent). Attach the references with files each time: it forgets images between requests.",
+            "For every further image, call ask_child with agent=\"@{name}\" (do not spawn another image agent). Attach references with files each time: with none it sees only its last picture.",
             name = c.name
         );
         let summary = c.summary.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -308,10 +308,11 @@ fn render_spawned(c: &ChildInfo) -> String {
             ),
         };
     }
+    let note = c.note.as_deref().map(|n| format!("\nNote: {}", one_line(n))).unwrap_or_default();
     format!(
         "Spawned @{name}, a thread in the `spawned` forum of your project, running {provider}:{model}. It has started on the task and does not see your conversation. \
          Its finish_task summary will arrive as a message in your room mentioning you: end your turn now instead of waiting or polling, and you will be woken when it is done. \
-         Until then `list_children` shows its state and `fire_child` lets it go if it gets stuck.",
+         Until then `list_children` shows its state and `fire_child` lets it go if it gets stuck.{note}",
         name = c.name, provider = c.provider, model = c.model,
     )
 }
@@ -591,7 +592,7 @@ mod tests {
         async fn commit(&self, _: &AgentCtx, _: &str) -> anyhow::Result<Option<mlc_protocol::ChangesetInfo>> { Ok(None) }
         async fn delete_file(&self, _: &AgentCtx, _: &str) -> anyhow::Result<()> { Ok(()) }
         async fn ask_child(&self, _: &AgentCtx, _: AskChild) -> anyhow::Result<ChildReport> {
-            let child = ChildInfo { agent: mlc_protocol::AgentId::new(), name: "painter".into(), provider: "google-vertex".into(), model: "gemini-3.1-flash-image".into(), status: "idle".into(), summary: None };
+            let child = ChildInfo { agent: mlc_protocol::AgentId::new(), name: "painter".into(), provider: "google-vertex".into(), model: "gemini-3.1-flash-image".into(), status: "idle".into(), summary: None, note: None };
             let files = (1..=5)
                 .map(|i| SavedFile { path: format!("out/e-v{i}.png"), mime: "image/png".into(), size: 10, width: 8, height: 8, alpha: Some(false), raw_path: None })
                 .collect();
@@ -618,14 +619,14 @@ mod tests {
     async fn a_seeing_parent_gets_up_to_four_saved_images_right_after_the_result() {
         use crate::tools::perceive::{scoped, MediaScope, Route, Routes};
         let input = json!({"agent": "@painter", "text": "eyes", "variants": 4});
-        let seeing = MediaScope::new(Routes { image: Route::Native, ..Default::default() }, &[]);
+        let seeing = MediaScope::new(Routes { image: Route::Native, ..Default::default() });
         let r = scoped(seeing, run(&ShowEnv, &ctx(), "ask_child", &input)).await.unwrap();
         assert_eq!(r.media.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["1.png", "2.png", "3.png", "4.png"]);
         assert!(r.output.output.contains("The first 4 images are shown below") && r.output.output.contains("Pick one"), "{}", r.output.output);
         assert!(r.parts.is_empty() && r.attachments.is_empty(), "the daemon posts the report itself");
 
         // A model that does not see images natively gets none and is told to read_file them.
-        let blind = MediaScope::new(Routes::default(), &[]);
+        let blind = MediaScope::new(Routes::default());
         let r = scoped(blind, run(&ShowEnv, &ctx(), "ask_child", &input)).await.unwrap();
         assert!(r.media.is_empty() && r.output.output.contains("To look at one, read_file it."), "{}", r.output.output);
     }

@@ -7,6 +7,7 @@
 
 use crate::capability::ResolvedCapabilities;
 use crate::ids::AgentId;
+use crate::pragma::{PragmaTurn, WorkflowRole};
 use crate::usage::{AgentSpend, UsageHold};
 use crate::Millis;
 use serde::{Deserialize, Serialize};
@@ -292,6 +293,18 @@ pub struct SpawnChild {
 pub const MAX_REQUEST_FILES: usize = 8;
 /// Most variants of one image request.
 pub const MAX_VARIANTS: u8 = 4;
+/// What a request to an image agent says about version `k` of `n`.
+pub fn version_line(k: u8, n: u8) -> String { format!("Version {k} of {n}: make it differ from the earlier versions.") }
+
+/// The `(k, n)` of the [`version_line`] in a request.
+pub fn version_in(text: &str) -> Option<(u8, u8)> {
+    text.lines().find_map(|l| {
+        let (k, n) = l.strip_prefix("Version ")?.split_once(':')?.0.split_once(" of ")?;
+        let (k, n) = (k.parse().ok()?, n.parse().ok()?);
+        (l == version_line(k, n)).then_some((k, n))
+    })
+}
+
 /// How long `ask_child` waits for a report by default, in seconds.
 pub const ASK_WAIT_DEFAULT_S: u32 = 600;
 /// The longest `ask_child` may wait, in seconds.
@@ -385,6 +398,10 @@ pub struct ChildInfo {
     pub status: String,
     #[serde(default)]
     pub summary: Option<String>,
+    /// Something the parent should know about how its request was carried out ("the owner chose the workers' model: …").
+    /// Additive: older daemons leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 // ──────────────────────────── what the daemon resolves ────────────────────────
@@ -419,6 +436,10 @@ pub struct EffectiveTuning {
     /// `None` = unknown: filter nothing. Additive: older daemons leave it out.
     #[serde(default)]
     pub capabilities: Option<ResolvedCapabilities>,
+    /// The agent is on Pragma and it works for it now (docs/specs/pragma.md §3): its prompt gets the swarming
+    /// instructions and it is offered the workflow tools. Additive: older daemons leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pragma: Option<PragmaTurn>,
 }
 
 impl Default for EffectiveTuning {
@@ -435,6 +456,7 @@ impl Default for EffectiveTuning {
             key: None,
             route: None,
             capabilities: None,
+            pragma: None,
         }
     }
 }
@@ -495,6 +517,9 @@ pub struct AgentMeta {
     /// What it has spent. Left out of the JSON while nothing is recorded.
     #[serde(default, skip_serializing_if = "AgentSpend::is_zero")]
     pub spend: AgentSpend,
+    /// The workflow task this agent was started for (docs/specs/pragma.md §4). Left out of the JSON when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowRole>,
 }
 
 // ───────────────────────────────── settings ───────────────────────────────────
@@ -511,6 +536,23 @@ pub mod settings {
     pub const SPAWN_MAX_DEPTH: &str = "agents.spawn.max_depth";
     pub const SPAWN_MAX_CHILDREN: &str = "agents.spawn.max_children";
     pub const SPAWN_MAX_LIVE: &str = "agents.spawn.max_live";
+    /// The model Pragma's workers run on: `null` or unset = a copy of the orchestrator's own provider and model;
+    /// else `{"provider": <ProviderId>, "model": "<id>"}` (docs/specs/pragma.md §2; `crate::pragma::worker_model`).
+    pub const PRAGMA_MODEL: &str = "agents.pragma.model";
+    /// Workers of one workflow that run at once: 1..=64, default 40 (`crate::pragma::parallel`). Fewer run while memory,
+    /// disk or the provider do not allow more.
+    pub const PRAGMA_MAX_PARALLEL: &str = "agents.pragma.max_parallel";
+    /// Agents one workflow may start in all, reviews, repairs and second tries included: 10..=1000, default 300.
+    pub const PRAGMA_MAX_AGENTS: &str = "agents.pragma.max_agents";
+    /// Dollars one workflow may cost on API keys before it pauses and asks: a number above 0, default 50; `null`: no limit
+    /// (`crate::pragma::budget`).
+    pub const PRAGMA_BUDGET_USD: &str = "agents.pragma.budget_usd";
+    /// Most looks of a review by fresh agents: 0..=5, default 3; 0: a workflow has no reviews.
+    pub const PRAGMA_REVIEW_ROUNDS: &str = "agents.pragma.review_rounds";
+    /// Builds and test runs of workflow agents at once: 1..=32; unset: from the cores and the memory of the Mac.
+    pub const PRAGMA_BUILDS: &str = "agents.pragma.builds";
+    /// The GUI asks before an agent goes to Pragma: `true` (default when unset) or `false` ("Don't ask again").
+    pub const PRAGMA_ASK: &str = "ui.pragma.ask";
     /// `"daily" | "off"`: refresh of the OpenRouter catalogs (public, anonymous).
     pub const CATALOG_REFRESH: &str = "catalog.refresh";
     /// `"brave" | "firecrawl" | "auto"`: which search provider `web_search` prefers.
@@ -634,6 +676,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_version_of_a_request_is_read_back() {
+        assert_eq!(version_in(&format!("Request 2 from @kit: a hat\n\n{}\n\nAttached: a.png", version_line(2, 3))), Some((2, 3)));
+        assert_eq!(version_in("Version 2 of 3: the final one"), None);
+        assert_eq!(version_in("a hat"), None);
+    }
+
+    #[test]
     fn timeout_settings_parse() {
         use serde_json::json;
         assert_eq!(TimeoutSetting::parse(&json!("30 minutes"), false), Ok(TimeoutSetting::Minutes(30)));
@@ -730,7 +779,7 @@ mod tests {
 
     #[test]
     fn a_child_report_round_trips_and_minimal_json_parses() {
-        let child = ChildInfo { agent: AgentId::new(), name: "painter".into(), provider: "google-vertex".into(), model: "gemini-3.1-flash-image".into(), status: "idle".into(), summary: None };
+        let child = ChildInfo { agent: AgentId::new(), name: "painter".into(), provider: "google-vertex".into(), model: "gemini-3.1-flash-image".into(), status: "idle".into(), summary: None, note: None };
         let r = ChildReport {
             child: child.clone(),
             request: 2,

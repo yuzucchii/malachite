@@ -53,7 +53,7 @@
 //!   followed through events; [`AppStore::queue_revision`] /
 //!   [`StoreEvent::QueueChanged`] signal changes.
 //! * Workflows — [`StoreState::workflows`] ([`WorkflowsState`]): phases of focused agents, fed by
-//!   `Event::WorkflowChanged`; actions `start_workflow`, `cancel_workflow`, `refresh_workflows`.
+//!   `Event::WorkflowChanged`; actions `start_workflow`, `steer_workflow`, `cancel_workflow`, `refresh_workflows`.
 //! * Skills and cards — [`StoreState::skills`] ([`SkillsState`]): per-agent shelves (`Event::SkillsChanged`), plans / questions /
 //!   skill grants (`Event::DecisionChanged`), `skills_for`, `skill_commands_for`, `pending_decisions*`, `decision_revision`;
 //!   actions `refresh_skills`, `skill_install`, `skill_load`, `skill_override`, `skill_remove`, `skill_show`,
@@ -84,6 +84,7 @@ pub mod agentic;
 mod autonomy;
 pub use autonomy::{AutonomyChip, AutonomyState, DeadlineChip, MAX_FIRES_KEPT, WatchFire, deadline_chip, deadline_chip_in, redraw_in};
 mod agent_settings; pub use agent_settings::{COMPACT_THRESHOLD_RANGE, CompactionSettings};
+mod builds;
 mod capabilities;
 pub use capabilities::{
     AgentCapabilities, CapChip, CapFilter, CapRoute, CapState, CapabilitySettings, capability_words, chips, event_changes_services, file_text_value,
@@ -94,6 +95,7 @@ mod daemon;
 mod media_feed;
 mod menu;
 mod mock;
+mod pragma; pub use pragma::{PragmaState, PragmaTerms};
 mod prefs;
 mod providers;
 mod queue;
@@ -101,6 +103,7 @@ mod replicate;
 mod skills;
 mod source;
 mod state;
+mod storage; pub use storage::StorageState;
 mod store;
 mod updates;
 mod usage;
@@ -114,7 +117,7 @@ pub use media_feed::{
     MAX_CAPTION_CHARS, MAX_MEDIA_PER_CATEGORY, MEDIA_BACKFILL_PAGES, MEDIA_BACKFILL_ROOMS, MediaCopy, MediaItem, Verdict, VerdictPost, caption_of,
 };
 pub use menu::{ContextMenu, MenuHandler, Surface, show_menu};
-pub use mock::{MockOptions, MockSeed, MockSource};
+pub use mock::{MockBeat, MockOptions, MockSeed, MockSource, demo_spec};
 pub use queue::{Delivery, MAX_RECENT_DELIVERIES, QueueJob, QueueJobId, QueueMode, QueueSnapshot};
 pub use providers::ProvidersState;
 pub use workflows::WorkflowsState;
@@ -126,7 +129,7 @@ pub use state::{
     RoomHistory, RoomMeta, StoreState, SubzeroLink, SubzeroState,
 };
 pub use agentic::{CommandReply, ComposerToken, MentionCandidate, PostNotice, SlashSuggestion};
-pub use store::{AppStore, FinishedMerge, GlobalAppStore, RoomInterest, StoreEvent, is_not_found, is_unsupported};
+pub use store::{AppStore, GlobalAppStore, RoomInterest, StoreEvent, is_not_found, is_unsupported};
 
 use std::sync::Arc;
 

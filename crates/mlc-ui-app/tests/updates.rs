@@ -634,7 +634,8 @@ fn disabled_buttons_are_not_tab_stops(cx: &mut TestAppContext) {
 fn the_showcase_mock_has_a_working_updates_page(cx: &mut TestAppContext) {
     test_home();
     cx.executor().allow_parking();
-    let source = Arc::new(mlc_ui_app::mock_source(false));
+    // `mock_source` without its workflow playing: a thread of its own is none of the test scheduler's.
+    let source = Arc::new(mlc_ui_state::MockSource::showcase());
     let store = cx.update(|cx| mlc_ui_app::init(source, cx));
     pump(cx, &store, |s| s.connection.is_connected() && s.daemon_build.is_some() && s.update.feed_configured);
     let (_root, vcx) = open_page(cx);

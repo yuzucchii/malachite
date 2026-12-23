@@ -1,0 +1,27 @@
+name = "lean"
+title = "Lean"
+covers = ["Lake", "mathlib"]
+checked = "documentation"
+sources = [
+  "https://raw.githubusercontent.com/leanprover/lean4/master/src/lake/README.md",
+  "https://lean-lang.org/doc/reference/latest/Build-Tools-and-Distribution/Lake/",
+  "https://raw.githubusercontent.com/leanprover-community/mathlib4/master/Cache/README.md",
+]
+project = ["lakefile.toml", "lakefile.lean"]
+
+[[folder]]
+path = ".lake/build"
+is = "build"
+results = ["bin/**"]
+again = "lake build makes it again"
+
+[[folder]]
+path = ".lake/packages"
+is = "dependencies"
+again = "lake build fetches it again"
+again_needs = ["lake-manifest.json"]
+
+[[cache]]
+name = "compiled mathlib"
+places = ["~/.cache/mathlib"]
+clean = "lake exe cache clean"

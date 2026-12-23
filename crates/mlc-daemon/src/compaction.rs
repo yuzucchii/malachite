@@ -73,8 +73,8 @@ pub(crate) async fn compact_now(core: &Arc<Core>, agent: AgentId) -> RpcResult<R
     core.store.set_setting(&summarize_next_key(agent), &serde_json::Value::Bool(true))?;
 
     // Busy, or something already waits in its mailbox: the next turn takes the request by itself. Only an idle agent
-    // needs a turn started for it.
-    let idle = matches!(rt.handle.info().state, AgentState::Idle) && !rt.handle.has_pending_input();
+    // needs a turn started for it, and not one whose workflow has it wait.
+    let idle = matches!(rt.handle.info().state, AgentState::Idle) && !rt.handle.has_pending_input() && !crate::workflow::stands(core, agent);
     if idle {
         let msg = crate::agents::text_message(info.category, info.room, Author::System, NOTICE);
         core.publish(Event::MessageCreated(msg.clone()));

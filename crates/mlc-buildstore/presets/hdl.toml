@@ -1,0 +1,30 @@
+name = "hdl"
+title = "Verilog and VHDL"
+covers = ["Verilog", "SystemVerilog", "VHDL", "Verilator", "cocotb", "VUnit", "GHDL"]
+checked = "documentation"
+sources = [
+  "https://verilator.org/guide/latest/verilating.html",
+  "https://docs.cocotb.org/en/stable/building.html",
+  "https://raw.githubusercontent.com/VUnit/vunit/master/vunit/vunit_cli.py",
+  "https://ghdl.github.io/ghdl/using/InvokingGHDL.html",
+]
+note = "GHDL writes its library where it is told to; what a vendor's tool builds is learned."
+
+[[folder]]
+path = "obj_dir"
+is = "build"
+beside = []
+inside = ["V*.mk", "V*.h", "V*.cpp"]
+again = "verilator builds it again"
+
+[[folder]]
+path = "sim_build"
+is = "build"
+beside = ["Makefile", "*.py"]
+again = "the next simulation builds it again"
+
+[[folder]]
+path = "vunit_out"
+is = "build"
+beside = ["*.py"]
+again = "the next test run makes it again"

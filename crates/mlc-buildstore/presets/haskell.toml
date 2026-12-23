@@ -1,0 +1,32 @@
+name = "haskell"
+title = "Haskell"
+covers = ["Cabal", "Stack"]
+checked = "documentation"
+sources = [
+  "https://cabal.readthedocs.io/en/stable/nix-local-build.html",
+  "https://cabal.readthedocs.io/en/stable/config.html",
+  "https://docs.haskellstack.org/en/stable/topics/stack_work/",
+  "https://docs.haskellstack.org/en/stable/topics/stack_root/",
+]
+note = "The shared folders of cabal and stack hold settings and compilers too, so agents do not get other ones."
+project = ["*.cabal", "cabal.project", "stack.yaml", "package.yaml"]
+
+[[folder]]
+path = "dist-newstyle"
+is = "build"
+programs = ["build/**/x/**"]
+again = "cabal build makes it again"
+
+[[folder]]
+path = ".stack-work"
+is = "build"
+programs = ["install/**/bin/*"]
+again = "stack build makes it again"
+
+[[cache]]
+name = "packages and compilers (Stack)"
+places = ["~/.stack"]
+
+[[cache]]
+name = "packages (Cabal)"
+places = ["~/.cabal", "~/.local/state/cabal", "~/.cache/cabal"]

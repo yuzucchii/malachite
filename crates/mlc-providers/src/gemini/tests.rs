@@ -8,6 +8,7 @@ use mlc_auth::MemoryTokenStore;
 use mlc_llm::Turn;
 use mlc_protocol::ToolDef;
 use mlc_protocol::providers::{ProviderKind, ReasoningDialect};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -566,6 +567,24 @@ fn an_image_model_gets_the_images_it_is_asked_to_edit() {
             {"text": "make it blue"},
             inline("image/png", &png()),
             {"text": "[brief.pdf left out: this model does not read PDFs]"}
+        ])
+    );
+}
+
+#[test]
+fn an_answered_request_stays_apart_from_the_next_one_for_an_image_model() {
+    // Two requests with no answer between them would go out as one message. The chat loop's line about the file it
+    // made keeps them apart, and the only picture is the one of the newest request.
+    let b = body_for(
+        "gemini-3-pro-image",
+        vec![Turn::user("draw horns"), Turn::assistant("[made image-1.jpg]"), user(vec![Content::Text { text: "only the kimono".into() }, file("image/png", "ref.png", &png())])],
+    );
+    assert_eq!(
+        b["contents"],
+        json!([
+            {"role": "user", "parts": [{"text": "draw horns"}]},
+            {"role": "model", "parts": [{"text": "[made image-1.jpg]", "thoughtSignature": PLACEHOLDER_SIGNATURE}]},
+            {"role": "user", "parts": [{"text": "only the kimono"}, inline("image/png", &png())]},
         ])
     );
 }

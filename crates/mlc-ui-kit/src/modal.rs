@@ -11,6 +11,7 @@ use mlc_ui_theme::ActiveTheme;
 
 use crate::Tooltip;
 use crate::button::{IconButton, focus_ring};
+use crate::scroll::ScrollExt;
 
 actions!(mlc_kit, [Cancel, Confirm]);
 
@@ -390,9 +391,9 @@ impl RenderOnce for Modal {
                     .flex_1()
                     .min_h_0()
                     .child(
+                        // The body scrolls only under a header (the header-less command palette has lists of its
+                        // own and clips). A scroller in a scroller (a TextArea in a form) is arbitrated.
                         div()
-                            .id("modal-body")
-                            .track_scroll(&body_scroll)
                             .flex_1()
                             .flex()
                             .flex_col()
@@ -401,7 +402,8 @@ impl RenderOnce for Modal {
                             .gap(if compact { px(12.) } else { t.metrics.gap_lg })
                             .px(pad)
                             .py(if !has_header || compact { px(12.) } else { px(20.) })
-                            .overflow_y_scroll()
+                            .scroll_axes("modal-body", false, has_header)
+                            .track_scroll(&body_scroll)
                             .when(!has_header, |d| d.overflow_hidden())
                             .children(fields),
                     )
@@ -686,19 +688,20 @@ impl RenderOnce for Menu {
                 .into_any_element(),
             MenuEntry::Separator => div().my(px(4.)).h(px(1.)).bg(c.border).into_any_element(),
         });
+        // A popover: `.occlude()` keeps the page behind it from scrolling, and the menu scrolls alone when it is
+        // taller than the window (docs/specs/scroll.md).
         let menu = div()
-            .id(self.id)
-            .role(gpui::Role::Menu)
             .occlude()
             .flex()
             .flex_col()
             .min_w(self.min_width.min(available_width))
             .max_w(available_width)
             .max_h((viewport.height - px(16.)).max(px(0.)))
-            .overflow_y_scroll()
             .p(px(4.))
             .text_size(t.metrics.text_sm)
             .font_family(t.fonts.ui.clone())
+            .scroll_y(self.id)
+            .role(gpui::Role::Menu)
             .when_some(dismiss, |d, f| d.on_mouse_down_out(move |_, window, cx| f(&(), window, cx)))
             .children(rows);
         crate::corner::surface(menu)
@@ -706,5 +709,174 @@ impl RenderOnce for Menu {
             .stroke(c.border_strong)
             .radius(t.metrics.radius)
             .shadow(crate::corner::shadow_lg())
+    }
+}
+
+/// A modal is an occluding overlay with a scroll container of its own (the body), and forms inside it hold scroll
+/// containers too (a text area): one wheel event moves one of them, and never the page behind the modal.
+#[cfg(test)]
+mod scroll_tests {
+    use gpui::{AnyElement, App, ScrollHandle, TestAppContext, VisualTestContext, Window, div, prelude::*, px, size};
+
+    use super::{Menu, Modal};
+    use crate::ScrollExt;
+    use crate::input::TextInput;
+    use crate::test_scene::{a11y_top, open, pause, wheel, y};
+
+    /// The page behind: a 900x700 window full of scrollable content, with `overlay` on top of it.
+    fn behind<F: Fn(&mut Window, &mut App) -> AnyElement + 'static>(page: &ScrollHandle, overlay: F) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<F> {
+        let page = page.clone();
+        move |w, cx| {
+            div()
+                .size_full()
+                .child(div().size_full().scroll_y("page").track_scroll(&page).child(div().h(px(3000.))))
+                .child(overlay(w, cx))
+                .into_any_element()
+        }
+    }
+
+    fn top_of(cx: &mut VisualTestContext, marker: &'static str) -> f32 {
+        f32::from(cx.debug_bounds(marker).unwrap_or_else(|| panic!("{marker} is not drawn")).origin.y)
+    }
+
+    fn center_of(cx: &mut VisualTestContext, marker: &'static str) -> (f32, f32) {
+        let b = cx.debug_bounds(marker).unwrap_or_else(|| panic!("{marker} is not drawn"));
+        (f32::from(b.origin.x + b.size.width / 2.), f32::from(b.origin.y + b.size.height / 2.))
+    }
+
+    fn lines(n: usize) -> String {
+        (0..n).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The middle of the card (the modal is centred in the window).
+    const CARD: (f32, f32) = (450., 350.);
+
+    #[gpui::test]
+    fn the_body_scrolls_alone_and_the_page_behind_never_moves(cx: &mut TestAppContext) {
+        let page = ScrollHandle::new();
+        let (_, cx) = open(
+            cx,
+            behind(&page, |_, _| {
+                Modal::new("m")
+                    .title("A long form")
+                    .child(div().h(px(100.)).debug_selector(|| "top".into()))
+                    .child(div().h(px(1500.)))
+                    .footer("footer")
+                    .into_any_element()
+            }),
+        );
+        cx.simulate_resize(size(px(900.), px(700.)));
+        let top = top_of(cx, "top");
+        cx.simulate_event(wheel(CARD.0, CARD.1, -50.));
+        assert_eq!((top_of(cx, "top") - top, y(&page)), (-50., 0.), "the body scrolls and the page behind does not");
+        // To the end of the body, and then more: the page behind an occluding modal never scrolls.
+        cx.simulate_event(wheel(CARD.0, CARD.1, -9000.));
+        let end = top_of(cx, "top") - top;
+        assert!(end < -1000., "the body is scrolled to its end ({end})");
+        pause(cx);
+        cx.simulate_event(wheel(CARD.0, CARD.1, -30.));
+        assert_eq!((top_of(cx, "top") - top, y(&page)), (end, 0.), "at the end of the body the wheel goes nowhere");
+        // Over the dimmed backdrop outside the card.
+        pause(cx);
+        cx.simulate_event(wheel(20., 20., -30.));
+        assert_eq!(y(&page), 0., "the backdrop blocks the page behind it");
+    }
+
+    #[gpui::test]
+    fn a_text_area_in_the_form_scrolls_alone_and_the_body_gets_the_wheel_at_its_end(cx: &mut TestAppContext) {
+        let page = ScrollHandle::new();
+        let input = cx.new(|cx| TextInput::multi_line(cx).rows(3, 3).with_text(lines(30)));
+        input.update(cx, |i, cx| i.set_cursor(0, cx));
+        let ta = input.clone();
+        let (_, cx) = open(
+            cx,
+            behind(&page, move |_, _| {
+                Modal::new("m")
+                    .title("Compose")
+                    .child(div().h(px(40.)).debug_selector(|| "top".into()))
+                    .child(div().debug_selector(|| "ta".into()).child(ta.clone()))
+                    .child(div().h(px(1500.)))
+                    .into_any_element()
+            }),
+        );
+        cx.simulate_resize(size(px(900.), px(700.)));
+        let top = top_of(cx, "top");
+        let over = center_of(cx, "ta");
+        let text_y = |cx: &mut VisualTestContext| input.read_with(cx, |i, _| f32::from(i.scroll_offset().y));
+
+        cx.simulate_event(wheel(over.0, over.1, -30.));
+        assert_eq!((text_y(cx), top_of(cx, "top") - top, y(&page)), (30., 0., 0.), "only the text moves");
+        cx.simulate_event(wheel(over.0, over.1, -5000.));
+        let end = text_y(cx);
+        assert!(end > 300., "the text is at its end ({end})");
+        assert_eq!(top_of(cx, "top") - top, 0., "the body still has not moved");
+        pause(cx);
+        cx.simulate_event(wheel(over.0, over.1, -40.));
+        assert_eq!((text_y(cx), y(&page)), (end, 0.), "the text stays at its end");
+        assert_eq!(top_of(cx, "top") - top, -40., "and the body of the modal scrolls");
+    }
+
+    /// A header-less modal (the command palette) clips its body; the list inside it scrolls, alone.
+    #[gpui::test]
+    fn a_headerless_modal_clips_its_body_but_its_list_scrolls_and_the_page_behind_stays(cx: &mut TestAppContext) {
+        let (page, list) = (ScrollHandle::new(), ScrollHandle::new());
+        let l = list.clone();
+        let (_, cx) = open(
+            cx,
+            behind(&page, move |_, _| {
+                Modal::new("palette")
+                    .show_close_button(false)
+                    .child(div().h(px(40.)).debug_selector(|| "top".into()))
+                    .child(div().h(px(200.)).w_full().scroll_y("results").track_scroll(&l).debug_selector(|| "results".into()).child(div().h(px(2000.))))
+                    .child(div().h(px(1500.)))
+                    .into_any_element()
+            }),
+        );
+        cx.simulate_resize(size(px(900.), px(700.)));
+        let top = top_of(cx, "top");
+        let over = center_of(cx, "results");
+        cx.simulate_event(wheel(over.0, over.1, -40.));
+        assert_eq!((y(&list), y(&page), top_of(cx, "top") - top), (-40., 0., 0.), "the list scrolls, nothing else");
+        cx.simulate_event(wheel(over.0, over.1, -9000.));
+        pause(cx);
+        let end = y(&list);
+        cx.simulate_event(wheel(over.0, over.1, -40.));
+        assert_eq!((y(&list), y(&page), top_of(cx, "top") - top), (end, 0., 0.), "at the end of the list: the body is clipped, the page is behind the modal");
+        // The padding around the list is the body: it does not scroll either.
+        pause(cx);
+        cx.simulate_event(wheel(over.0, top + 4., -40.));
+        assert_eq!((y(&page), top_of(cx, "top") - top), (0., 0.));
+    }
+
+    /// The menu is an occluding popover that scrolls when it is taller than the window.
+    #[gpui::test]
+    fn a_menu_scrolls_by_itself_and_the_page_behind_it_never_moves(cx: &mut TestAppContext) {
+        let page = ScrollHandle::new();
+        let (_, cx) = open(
+            cx,
+            behind(&page, |_, _| {
+                let mut menu = Menu::new("menu").min_width(px(240.));
+                for i in 0..60 {
+                    menu = menu.item(format!("Item {i}"), |_, _, _| {});
+                }
+                // Placed by the caller, like every menu: a popover over the page.
+                div().absolute().top(px(10.)).left(px(10.)).child(menu).into_any_element()
+            }),
+        );
+        cx.simulate_resize(size(px(900.), px(400.)));
+        let first = a11y_top(cx, "Item 0").expect("the first item is drawn");
+        cx.simulate_event(wheel(100., 100., -60.));
+        assert_eq!(y(&page), 0., "the page behind the menu does not move");
+        assert_eq!(a11y_top(cx, "Item 0"), Some(first - 60.), "the menu scrolled");
+        pause(cx);
+        cx.simulate_event(wheel(100., 100., -9000.));
+        pause(cx);
+        let end = a11y_top(cx, "Item 0");
+        cx.simulate_event(wheel(100., 100., -30.));
+        assert_eq!((y(&page), a11y_top(cx, "Item 0")), (0., end), "not even at the end of the menu: it occludes the page");
+        // Beside the menu the page scrolls as usual.
+        pause(cx);
+        cx.simulate_event(wheel(600., 100., -30.));
+        assert_eq!(y(&page), -30.);
     }
 }
