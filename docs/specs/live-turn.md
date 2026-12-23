@@ -1,9 +1,12 @@
 # Running turns stay the newest entry of their room
 
-Status: built (2026-12-21) on `feat/live-turn`; type-checked, not yet tried on screen or against a live mlcd. The code
-refers to these section numbers. Contract: `crates/mlc-protocol/src/timeline.rs`.
+**Built and in use** in mlcd, the app, `mlc` and the mock (`malachite --mock`, channel `#live-turn`).
 
-## 1. What the owner gets
+**Missing:** §7.
+
+The code cites the section numbers. The types are in `crates/mlc-protocol/src/timeline.rs`.
+
+## 1. What one sees
 
 While an agent works, others may talk in the same room. Their messages show where they were posted, and the working turn
 comes back below them as the newest entry: under a "14:32 · continued" header it goes on where it was interrupted. What
@@ -77,7 +80,7 @@ is unchanged.
 * **`mlc tail` / `chat`**: the newcomer ends the line; the turn's next visible output starts under "(continued)".
 * `malachite --mock`, channel `#live-turn`: one agent works while two others talk.
 
-## 7. Not done
+## 7. What is missing
 
 * The Trajectory tab lists a running turn's steps where the turn began.
 * What a model gets as its history, and the context of a forked external agent, are whole messages in posted order.
