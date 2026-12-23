@@ -86,12 +86,17 @@ pub(crate) async fn run(client: Client, udid: &str, screen: (f32, f32), commands
     let mut layout = None;
     // The open call of a finger that is down.
     let mut held: Option<Gesture> = None;
+    // Where that finger is.
+    let mut at = (0.0, 0.0);
     while let Some(command) = commands.recv().await {
         let lifts = matches!(command, Command::Touch { down: false, .. });
         let downs = matches!(command, Command::Touch { down: true, .. });
         // A lift with no finger down (it went down before the screen was live) is nothing.
         if lifts && held.is_none() {
             continue;
+        }
+        if let Command::Touch { x, y, .. } = command {
+            at = (x, y);
         }
         let events = match &command {
             Command::Text(text) => {
@@ -126,6 +131,14 @@ pub(crate) async fn run(client: Client, udid: &str, screen: (f32, f32), commands
             held = Some(gesture);
         } else if let Err(e) = close(gesture).await {
             failed(format!("the input did not reach the simulator: {e}"));
+        }
+    }
+    // Nobody is left to lift a finger that is still down.
+    if let Some(gesture) = &held {
+        for event in events(&Command::Touch { x: at.0, y: at.1, down: false }, screen) {
+            if gesture.events.send(event).await.is_err() {
+                break;
+            }
         }
     }
     if let Some(gesture) = held

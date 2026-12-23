@@ -1363,6 +1363,22 @@ unit-tested there.
 * Shipped widgets are managed defaults (`mlc-daemon::defaults`): release assets under `assets/defaults` are the
   `upstream` branch and are merged into `main`; a conflict waits as a pending merge and the widgets keep running.
 
+### mlc-sim and mlc-ui-sim — the Simulator widget (macOS only; docs/specs/simulator.md)
+On any other system both crates are empty, have no dependencies and are not in the app's dependency graph.
+
+`mlc-sim` is headless and depends on `mlc-protocol` only. `Session` runs a thread with its own tokio runtime: the UI sends
+`Command`s and watches two channels, the `State` and the newest `Frame`. `simctl` lists, boots and shuts down devices. For
+the watched device it starts one `idb_companion` on a private Unix socket (tagged for sub-zero, its own process group,
+ended when the watch ends) and speaks gRPC to it with hand-written messages (`proto/idb.proto`, MIT): `describe`,
+`video_stream` (MINICAP: one JPEG per changed picture) and `hid`. A finger that is down keeps one `hid` call open, so the
+device sees it move. The companion here (1.7.8) refuses the text event, so text is typed as key strokes from a table for the
+device's keyboard layout (`keys.rs`). `examples/drive.rs` drives a simulator of your own without the app.
+
+`mlc-ui-sim` is the widget `simulator`. It owns one session, so a hidden widget (dropped by the dock) costs nothing and
+devices stay booted. The wheel is a finger too (`geometry.rs`): down only after 12 points, lifted after it was still.
+
+Until the daemon has a simulator service, `mlc-ui-sim` uses `mlc-sim` directly and agents do not see the widget.
+
 ### UI crates (GPUI, `gpui/` local checkout)
 GPUI 0.3 API notes: the entry point is `gpui_platform::application().run(|cx: &mut App| …)`.
 `cx.open_window(opts, |window, cx| cx.new(|cx| View::new(window, cx)))` returns a Task; call

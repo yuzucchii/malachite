@@ -2060,3 +2060,9 @@ Taken while the parts were put together:
 450. **`mlc send` says when somebody else got the message** (2026-12-23; found while trying out the guide). "Send your notes to
      @ann", written to ben, goes to ann alone (85, 86), and `send --wait` waited ten minutes for ben. It now names who has it,
      who lives in the room and does not, and how to change that. It waits only when one who has it lives in the room.
+451. **The Simulator is macOS only and not installed elsewhere** (owner, 2026-12-23). Both crates are empty on other systems
+     and every dependency on them is declared for macOS only; hiding the widget would still have built and shipped it.
+452. **The first version of the widget talks to the simulator itself, without the daemon** (2026-12-23; the owner put time
+     first). `mlc-sim` is headless, so the daemon can take it over; until then agents have no `sim_*` tools.
+453. **The wheel is a finger, not a swipe** (2026-12-23, from the owner's first try). Short swipes are flicks, and one of two
+     points is a tap: scrolling coasted and pressed things. It goes down after 12 points and lifts after 100 ms of rest.

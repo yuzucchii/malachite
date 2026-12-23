@@ -1,15 +1,16 @@
 # iOS Simulator widget, its services and its agent tools
 
-**Built:** only the numbers to draw every device. `crates/mlc-sim/data/devices.json` holds 90 iPhone, iPad and iPod types,
-`script/gen-devices.py` makes the file, `crates/mlc-sim/data/README.md` explains it. No program reads it yet.
+**Built (2026-12-23), macOS only:** a first version of the widget. `crates/mlc-sim` lists, boots and shuts down iPhone
+and iPad simulators and, through `idb_companion`, streams the screen (JPEG) and sends touch, scroll, keys and buttons.
+`crates/mlc-ui-sim` is the widget `simulator`, which draws the device from `data/devices.json`. It talks to `mlc-sim`
+directly, inside the app's process. `docs/ARCHITECTURE.md` describes both crates.
 
-**Planned, no code yet:** everything else in this document. There is no widget `simulator`, no `sim_*` tool, no `mlc sim`, no
-daemon service. `crates/mlc-sim` is a folder with data, not a crate, and `mlc-ui-sim` does not exist. Names of files,
-types, requests and settings below are proposals until they exist.
+**Not built:** everything else in this document: the daemon service and with it the `sim_*` tools, agents seeing and
+sharing the device, `mlc sim`, H.264, Apple's artwork from Xcode, rotation (after a turn, taps land wrong), recording,
+erasing and creating devices. Names of those files, types, requests and settings are proposals until they exist.
 
 This is the design to build from. What the dock gives a widget today is in `docs/specs/widgets.md`. Facts about tools of this Mac
-were checked by running them (section 2, 2026-12-18; the versions and the device list again on 2026-12-23). What needs a
-booted device was never tried (2.8 and section 8).
+were checked by running them (section 2, 2026-12-18; the versions and the device list again on 2026-12-23).
 
 What can be done today without Malachite's help: an agent may run `xcodebuild` and `xcrun simctl` in its shell.
 

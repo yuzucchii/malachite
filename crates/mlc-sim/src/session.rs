@@ -12,6 +12,8 @@ use crate::{Command, DeviceState, Frame, State, Status, idb, input, minicap, sim
 /// Half the pixels of the screen: sharp at the sizes the widget has on a Retina display, and quick to encode.
 const SCALE: f64 = 0.5;
 const QUALITY: f64 = 0.8;
+/// How long a watch that is told to stop may take to send what is already queued (the lift of a finger).
+const DRAIN: Duration = Duration::from_millis(500);
 
 struct Shared {
     state: watch::Sender<State>,
@@ -115,7 +117,11 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, shared: Arc<Shared>
                         let live = shared.state.borrow().status == Status::Live;
                         match &watching {
                             // A send fails only when the watch has ended, and then the status says why.
-                            Some(w) if live => { let _ = w.input.send(input); }
+                            Some(w) if live => {
+                                // What went wrong before is over: a failure of this input is said anew.
+                                shared.update(|s| s.error = None);
+                                let _ = w.input.send(input);
+                            }
                             // The rest of a gesture that began too early says nothing new.
                             _ if matches!(input, Command::Touch { down: false, .. }) => {}
                             _ => shared.update(|s| s.error = Some("the simulator's screen is not live yet".into())),
@@ -200,7 +206,6 @@ async fn show(udid: String, shared: Arc<Shared>, mut input: mpsc::UnboundedRecei
                 // What was typed at an earlier screen is not for this one.
                 while input.try_recv().is_ok() {}
                 let (client, said) = (companion.client.clone(), companion.said());
-                let mut told_to_stop = false;
                 let ended = tokio::select! {
                     why = stream(client, &said, &udid, &shared, &mut input) => Some(why),
                     exit = companion.process.wait() => Some(format!(
@@ -209,10 +214,11 @@ async fn show(udid: String, shared: Arc<Shared>, mut input: mpsc::UnboundedRecei
                         said.last()
                     )),
                     _ = not_booted(&mut state, &udid) => None,
-                    _ = stopped(&mut stop) => { told_to_stop = true; None }
+                    // The input ends by itself once its sender is gone: this cuts off one that does not.
+                    _ = async { stopped(&mut stop).await; tokio::time::sleep(DRAIN).await } => None,
                 };
                 companion.process.stop().await;
-                if told_to_stop {
+                if *stop.borrow() {
                     return;
                 }
                 ended

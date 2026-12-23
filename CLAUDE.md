@@ -74,6 +74,8 @@ desktop app (`malachite` asks sub-zero to run it, `malachite-ui` runs it unsuper
   `workspace` (the dock) depends on `theme` and `scroll`, not on the kit. `state` holds entities and no views. `nav`,
   `chat`, `system` and `kdl` never import each other; only `mlc-ui-app` knows them all. Widgets talk to each other only
   through the `AppStore` of `mlc-ui-state`.
+* The Simulator widget is macOS only: `mlc-sim` and `mlc-ui-sim` are empty elsewhere, and every dependency on them is
+  under `[target.'cfg(target_os = "macos")'.dependencies]`. For now `mlc-ui-sim` uses `mlc-sim` directly.
 * Versions of shared dependencies are in the root `[workspace.dependencies]`. Crates write `dep.workspace = true`.
 
 ## Rules for UI code

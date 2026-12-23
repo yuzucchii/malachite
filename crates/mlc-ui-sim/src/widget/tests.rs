@@ -80,29 +80,48 @@ fn a_drag_that_leaves_the_screen_still_lifts(cx: &mut TestAppContext) {
     assert_eq!(sent[2..], [Command::Touch { x: 0.0, y: 0.0, down: false }]);
 }
 
+fn wheel(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>, by: f32) {
+    cx.simulate_event(ScrollEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(by))), ..Default::default() });
+}
+
 #[gpui::test]
-fn the_wheel_is_one_swipe_and_keys_go_to_the_focused_screen(cx: &mut TestAppContext) {
+fn the_wheel_moves_one_finger_and_keys_go_to_the_focused_screen(cx: &mut TestAppContext) {
     let (_, far, cx) = open(cx, json!(null));
     live(&far);
     cx.run_until_parked();
     let screen = cx.debug_bounds("sim-screen").unwrap();
     far.sent.borrow_mut().clear();
     for _ in 0..3 {
-        cx.simulate_event(ScrollEvent {
-            position: screen.center(),
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-20.))),
-            ..Default::default()
-        });
+        wheel(cx, screen.center(), -20.0);
     }
     cx.executor().advance_clock(SCROLL_SILENCE * 2);
     cx.run_until_parked();
     let sent = far.sent.borrow().clone();
-    assert!(matches!(sent[..], [Command::Swipe { from, to, .. }] if to.1 < from.1), "{sent:?}");
+    // Down once, moved upwards step by step, held still, lifted there: never a swipe.
+    let touches: Vec<(f32, bool)> =
+        sent.iter().map(|c| match c { Command::Touch { y, down, .. } => (*y, *down), other => panic!("{other:?}") }).collect();
+    assert_eq!(touches.len(), 6, "{touches:?}");
+    assert!(touches[..5].iter().all(|t| t.1) && !touches[5].1, "{touches:?}");
+    assert!(touches[0].0 > touches[1].0 && touches[1].0 > touches[2].0 && touches[2].0 > touches[3].0, "{touches:?}");
+    assert_eq!((touches[3].0, touches[3].0), (touches[4].0, touches[5].0));
     far.sent.borrow_mut().clear();
     cx.simulate_click(screen.center(), Modifiers::default());
     far.sent.borrow_mut().clear();
     cx.simulate_keystrokes("a enter cmd-k");
     assert_eq!(*far.sent.borrow(), vec![Command::Text("a".into()), Command::Key(0x28)]);
+}
+
+#[gpui::test]
+fn a_nudge_of_the_wheel_is_not_a_tap(cx: &mut TestAppContext) {
+    let (_, far, cx) = open(cx, json!(null));
+    live(&far);
+    cx.run_until_parked();
+    let screen = cx.debug_bounds("sim-screen").unwrap();
+    far.sent.borrow_mut().clear();
+    wheel(cx, screen.center(), -3.0);
+    cx.executor().advance_clock(SCROLL_SILENCE * 2);
+    cx.run_until_parked();
+    assert!(far.sent.borrow().is_empty(), "{:?}", far.sent.borrow());
 }
 
 #[gpui::test]

@@ -14,7 +14,7 @@ pub(crate) struct Process {
 impl Process {
     /// `deadline` of `None` is a process that lives as long as it is used.
     pub fn spawn(program: &Path, args: &[&str], signature: &str, deadline: Option<std::time::Duration>) -> std::io::Result<Self> {
-        let lifetime = if deadline.is_some() { LifetimeKind::Bounded } else { LifetimeKind::Unbounded };
+        let lifetime = if deadline.is_some() { LifetimeKind::Bounded } else { LifetimeKind::Daemon };
         let deadline_ms = deadline.map(|d| mlc_protocol::now_ms() + d.as_millis() as u64);
         let child = Command::new(program)
             .args(args)

@@ -83,23 +83,30 @@ pub fn normalized(screen: Rect, x: f32, y: f32) -> (f32, f32) {
     (part(x, screen.x, screen.w), part(y, screen.y, screen.h))
 }
 
-/// Swipes stay this far from the edges: iOS takes a swipe from an edge as a system gesture.
+/// The wheel's finger stays this far from the edges: iOS takes a touch from an edge as a system gesture.
 const EDGE: f32 = 0.05;
+/// Wheel travel below this many points moves no finger.
+const SLOP_PT: f32 = 12.0;
+/// How much of the screen a scroll has ahead of it at least, when it starts near an edge.
+const ROOM: f32 = 0.25;
 
-/// One swipe for a burst of scrolling: the pointer was at `at` (0..=1) and the wheel moved `delta` (also in screen
-/// parts; content, and so the finger, moves along it). The start is moved so that the whole travel fits on the screen.
-pub fn swipe(at: (f32, f32), delta: (f32, f32)) -> Option<((f32, f32), (f32, f32))> {
-    let room = 1.0 - 2.0 * EDGE;
-    let axis = |at: f32, d: f32| {
-        let d = d.clamp(-room, room);
-        let from = at.clamp(EDGE + (-d).max(0.0), 1.0 - EDGE - d.max(0.0));
-        (from, from + d)
-    };
-    if delta.0.abs() < 0.002 && delta.1.abs() < 0.002 {
-        return None;
-    }
-    let (x, y) = (axis(at.0, delta.0), axis(at.1, delta.1));
-    Some(((x.0, y.0), (x.1, y.1)))
+/// Whether `travel` (in screen parts) is so short on a screen of `screen` points that a touch making it is a tap.
+pub fn is_tap(travel: (f32, f32), screen: (f32, f32)) -> bool {
+    (travel.0 * screen.0).hypot(travel.1 * screen.1) < SLOP_PT
+}
+
+/// `at`, kept off the edges.
+pub fn on_screen(at: (f32, f32)) -> (f32, f32) {
+    (at.0.clamp(EDGE, 1.0 - EDGE), at.1.clamp(EDGE, 1.0 - EDGE))
+}
+
+/// Where the wheel's finger goes down for a scroll along `travel` that the pointer began `at`: there, unless that
+/// leaves it no room on the way it mainly goes.
+pub fn wheel_start(at: (f32, f32), travel: (f32, f32)) -> (f32, f32) {
+    let mut start = on_screen(at);
+    let (value, way) = if travel.0.abs() > travel.1.abs() { (&mut start.0, travel.0) } else { (&mut start.1, travel.1) };
+    *value = if way > 0.0 { value.min(1.0 - EDGE - ROOM) } else { value.max(EDGE + ROOM) };
+    start
 }
 
 #[cfg(test)]
@@ -145,11 +152,11 @@ mod tests {
     }
 
     #[test]
-    fn a_swipe_keeps_its_travel_and_stays_off_the_edges() {
-        let (from, to) = swipe((0.5, 0.95), (0.0, 0.4)).unwrap();
-        assert!((to.1 - from.1 - 0.4).abs() < 1e-6 && to.1 <= 1.0 - EDGE + 1e-6 && from.0 == 0.5);
-        let (from, to) = swipe((0.5, 0.0), (0.0, -3.0)).unwrap();
-        assert!(from.1 <= 1.0 - EDGE + 1e-6 && to.1 >= EDGE - 1e-6);
-        assert_eq!(swipe((0.5, 0.5), (0.0, 0.0)), None);
+    fn a_wheel_finger_starts_with_room_and_off_the_edges() {
+        assert!(is_tap((0.0, 0.01), (402.0, 874.0)) && !is_tap((0.0, 0.02), (402.0, 874.0)));
+        // Near the bottom and going down: moved up to have room. The other axis stays where the pointer is.
+        assert_eq!(wheel_start((0.8, 0.99), (0.001, 0.02)), (0.8, 1.0 - EDGE - ROOM));
+        assert_eq!(wheel_start((0.8, 0.01), (0.0, -0.02)), (0.8, EDGE + ROOM));
+        assert_eq!(wheel_start((0.0, 0.5), (0.02, 0.0)), (EDGE, 0.5));
     }
 }

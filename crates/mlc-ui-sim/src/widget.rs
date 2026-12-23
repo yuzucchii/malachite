@@ -1,7 +1,7 @@
 //! The widget: one [`mlc_sim::Session`], a device picker, a few buttons, and the device with its live screen.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
     Bounds, Context, Corners, DispatchPhase, Entity, FocusHandle, Hitbox, HitboxBehavior, Hsla, ImageFrame, KeyDownEvent, Keystroke,
@@ -18,10 +18,8 @@ use tokio::sync::watch;
 
 use crate::geometry::{self, Rect};
 
-/// A wheel burst is over after this much silence.
-const SCROLL_SILENCE: Duration = Duration::from_millis(80);
-/// A long burst is sent in pieces of this length, so that the screen follows while the wheel still turns.
-const SCROLL_PIECE: Duration = Duration::from_millis(250);
+/// The wheel's finger is lifted after this much silence. It has been still that long, so iOS does not take it for a flick.
+const SCROLL_SILENCE: Duration = Duration::from_millis(100);
 /// The session lists by itself only while it watches or boots: otherwise it is asked this often, so that a device booted
 /// in Xcode shows up.
 const LIST_EVERY: Duration = Duration::from_secs(3);
@@ -42,11 +40,14 @@ impl Link {
     }
 }
 
-/// The wheel burst being collected.
-struct Burst {
-    at: (f32, f32),
-    delta: (f32, f32),
-    started: Instant,
+/// The finger that the wheel moves: down once, moved with every step, lifted when the wheel is quiet.
+struct Wheel {
+    /// The pointer when the scrolling began (0..=1).
+    origin: (f32, f32),
+    /// Where the finger is, once it is down.
+    finger: Option<(f32, f32)>,
+    /// Travel the finger has not made yet.
+    travel: (f32, f32),
     _end: Task<()>,
 }
 
@@ -65,7 +66,7 @@ pub struct SimulatorWidget {
     booting: Option<String>,
     /// The finger is down, last sent here.
     touch: Option<(f32, f32)>,
-    burst: Option<Burst>,
+    wheel: Option<Wheel>,
     picker: Entity<Select>,
     /// Focus of the screen: keys go to the device only while it has this.
     focus: FocusHandle,
@@ -148,7 +149,7 @@ impl SimulatorWidget {
             unreadable: false,
             booting: None,
             touch: None,
-            burst: None,
+            wheel: None,
             picker,
             focus: cx.focus_handle(),
             _picked: picked,
@@ -208,6 +209,9 @@ impl SimulatorWidget {
             .filter(|d| matches!(d.state, DeviceState::Booted | DeviceState::Booting))
             .map(|d| d.udid.clone());
         if wanted != self.requested {
+            // No finger stays down on the screen that is left.
+            self.lift();
+            self.end_wheel();
             (self.send)(Command::Watch(wanted.clone()));
             self.requested = wanted;
         }
@@ -266,6 +270,7 @@ impl SimulatorWidget {
         if !self.live() {
             return;
         }
+        self.end_wheel();
         self.touch = Some(at);
         (self.send)(Command::Touch { x: at.0, y: at.1, down: true });
     }
@@ -284,30 +289,46 @@ impl SimulatorWidget {
     }
 
     fn scrolled(&mut self, at: (f32, f32), delta: (f32, f32), cx: &mut Context<Self>) {
-        if !self.live() {
+        // One finger at a time: the pointer's drag wins.
+        if !self.live() || self.touch.is_some() {
             return;
         }
-        if self.burst.as_ref().is_some_and(|b| b.started.elapsed() >= SCROLL_PIECE) {
-            self.end_burst();
-        }
+        let screen = self.state.screen_pt.unwrap_or((400.0, 800.0));
         let end = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SCROLL_SILENCE).await;
-            _ = this.update(cx, |this, _| this.end_burst());
+            _ = this.update(cx, |this, _| this.end_wheel());
         });
-        match &mut self.burst {
-            Some(burst) => {
-                burst.delta = (burst.delta.0 + delta.0, burst.delta.1 + delta.1);
-                burst._end = end;
+        let wheel = self.wheel.get_or_insert_with(|| Wheel { origin: at, finger: None, travel: (0.0, 0.0), _end: Task::ready(()) });
+        wheel._end = end;
+        wheel.travel = (wheel.travel.0 + delta.0, wheel.travel.1 + delta.1);
+        let from = match wheel.finger {
+            Some(finger) => finger,
+            // Too little to be a scroll yet: iOS would take so short a touch for a tap.
+            None if geometry::is_tap(wheel.travel, screen) => return,
+            None => {
+                let start = geometry::wheel_start(wheel.origin, wheel.travel);
+                (self.send)(Command::Touch { x: start.0, y: start.1, down: true });
+                start
             }
-            None => self.burst = Some(Burst { at, delta, started: Instant::now(), _end: end }),
+        };
+        let wanted = (from.0 + wheel.travel.0, from.1 + wheel.travel.1);
+        let to = geometry::on_screen(wanted);
+        wheel.travel = (0.0, 0.0);
+        (self.send)(Command::Touch { x: to.0, y: to.1, down: true });
+        if to == wanted {
+            wheel.finger = Some(to);
+        } else {
+            // It ran out of screen: lifted here, and put down again by the next steps.
+            (self.send)(Command::Touch { x: to.0, y: to.1, down: false });
+            wheel.finger = None;
         }
     }
 
-    fn end_burst(&mut self) {
-        let Some(burst) = self.burst.take() else { return };
-        if let Some((from, to)) = geometry::swipe(burst.at, burst.delta) {
-            let seconds = burst.started.elapsed().as_secs_f32().clamp(0.05, 0.3);
-            (self.send)(Command::Swipe { from, to, seconds });
+    /// Lifts the wheel's finger, if it is down: still first, then up, so that the screen does not coast on.
+    fn end_wheel(&mut self) {
+        if let Some((x, y)) = self.wheel.take().and_then(|w| w.finger) {
+            (self.send)(Command::Touch { x, y, down: true });
+            (self.send)(Command::Touch { x, y, down: false });
         }
     }
 
