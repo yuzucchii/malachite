@@ -84,7 +84,7 @@ first. The space of a deleted one is won back before the next is judged (`Store:
 Before a level is chosen, `BuildsRequest::Estimate` reads about 128 MB of the real files (in one to four seconds) and says what
 each level would take if every agent rested. It is always called an estimate. What repeats is sampled together: files with the
 same path or the same length are taken all or not at all. Repeats between files of other lengths are not seen, so the estimate
-is too high where there are many; in every case measured it was too high, never too low (§7). What was really saved is `compressed_from − compressed_to`: the space the
+is too high where there are many: with a sample of 128 MB it was too high in every case measured (§7). What was really saved is `compressed_from − compressed_to`: the space the
 folders took, and the size of the store with its index.
 
 ## 6. Where it is seen
@@ -110,7 +110,7 @@ Measured 2026-12-22 on the owner's Mac (10 cores, 16 GB) under the load of other
 | a fresh Python `.venv` | 14 | 3.8 (3.6×) | 0.2 s / 0.2 s |
 | a debug build of everything with all tests, 82,908 files | 30,768 | 8,452 (3.6×) | 130 s / not measured (too little free space, and the store said so) |
 
-Memory: at most 380 MB while packing, the same while unpacking.
+Memory: at most 391 MB while packing (the largest folder), the same while unpacking.
 
 * **Piece size** (release build, zstd 3, 1 MB frames): 16 KB 831, 32 KB 843, **64 KB 861**, 128 KB 884, 256 KB 922. 64 KB costs 4%
   against 16 KB and needs a quarter of the index.
@@ -121,7 +121,8 @@ Memory: at most 380 MB while packing, the same while unpacking.
   took 11.0 s instead of 3.9 s. It would be simpler, but it saves less than half as much for one build, shares nothing between
   agents, and makes every read of a build in use slower. The store is used for everything.
 * **Estimates from 128 MB**: two debug builds 332 MB (really 303), one 293 (227), the packages 156 (137), the large debug build
-  8,837 (8,355), the release build 1,304 (872).
+  8,837 (8,452), the release build 1,304 (888). From 34 MB the large one read 8,138, which is too low: a smaller sample is not
+  enough.
 
 Tried with the real tools after packing and unpacking: `cargo build` compiles nothing (`tests/cargo.rs`, also without
 `incremental`), `npm install` says "up to date", `pip` in the environment works, `swift build` finds nothing to do in a `.build`
