@@ -1027,7 +1027,7 @@ async fn answer(core: &Core, st: &mut ChatState, input: &UserInput, cancel: &Can
     }
 
     if !matches!(outcome, Outcome::Cancelled) && core.opts.auto_commit {
-        auto_commit(core, &mut w, &input).await;
+        auto_commit(core, &mut w, input).await;
     }
     // After the turn: mask old tool results, persist the rolling summary, and report what the agent did.
     compaction::end_of_turn(core, st, &eff).await;
