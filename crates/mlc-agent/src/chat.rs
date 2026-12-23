@@ -47,6 +47,8 @@ pub(crate) struct ChatState {
     pub(crate) media_refs: HashMap<usize, String>,
     /// What it was asked, and what became of it.
     asks: Asks,
+    /// What waited when the process before went, as it was stored then ([`ChatState::recall`]).
+    left: Option<Option<String>>,
     /// The media routes from the model's own facts (`ModelCaps`), read once per model, for when the daemon resolved
     /// none.
     fallback: Option<(String, Routes)>,
@@ -71,8 +73,17 @@ impl ChatState {
             skills_seen: None,
             media_refs: HashMap::new(),
             asks: Default::default(),
+            left: None,
             fallback: None,
             limits: Default::default(),
+        }
+    }
+
+    /// Read what the process before left waiting. Before the first turn, because from then on the same place holds what
+    /// waits now, and those messages get turns of their own.
+    pub(crate) async fn recall(&mut self, core: &Core) {
+        if self.left.is_none() {
+            self.left = Some(core.env.load_waiting(&core.ctx()).await);
         }
     }
 
@@ -277,7 +288,7 @@ fn close_unanswered(turns: &mut [Turn]) {
     }
 }
 
-/// Between an unfinished request and the words that came after it, for a model that only makes images.
+/// Between an unfinished request and the words that came after it.
 const THEN: &str = "[Malachite: the request above was not finished. Go on with it, or change it, as the next words say; if they ask for something else, do only that.]";
 /// Above the files that a request which was not finished brings again.
 const AGAIN: &str = "[Malachite: files of the request that was not finished, shown again:]";
@@ -348,12 +359,16 @@ async fn next_plan(core: &Core, st: &ChatState, ctx: &AgentCtx, words: &str, rou
     let chain = st.asks.chain(i);
     let own = chain.iter().rposition(|&j| st.asks.list[j].has_picture());
     let mut plan = Plan::new(Some(i), own.is_none());
-    // The requests it is made of; none: it goes as it came.
-    let parts = match own {
-        Some(p) if goes_on || p + 1 < chain.len() => &chain[p..],
-        None if goes_on => &chain[chain.len() - 1..],
-        _ => &[],
-    };
+    // The requests it is made of: from the last one with a picture, else from the first one the conversation does not
+    // have whole any more (that goes along up to there). None: it goes as it came.
+    let last = chain.len() - 1;
+    let first = own.unwrap_or_else(|| {
+        let cur = st.transcript.iter().rposition(compaction::starts_exchange).unwrap_or(0);
+        let native = |a: &mlc_protocol::Attachment| routes.for_kind(input_kind(&a.mime, &a.name)) == Route::Native;
+        let known = |t: &str| find_request(&st.transcript[..cur], t).is_some();
+        chain.iter().position(|&j| (j != i || goes_on) && st.asks.lost(j, native, known)).unwrap_or(last)
+    });
+    let parts = if goes_on || first < last { &chain[first..] } else { &[] };
     let mut turn = st.transcript.iter().rfind(|t| compaction::starts_exchange(t)).cloned();
     if !parts.is_empty() {
         let texts: Vec<&str> = parts.iter().map(|&j| st.asks.list[j].text.trim()).filter(|t| !t.is_empty()).collect();
@@ -366,7 +381,7 @@ async fn next_plan(core: &Core, st: &ChatState, ctx: &AgentCtx, words: &str, rou
         turn = Some(Turn::user_with_media(text, shown.media.into_iter().map(|(m, _)| m).collect()));
     }
     if own.is_none() {
-        plan.upto = goes_on.then(|| st.asks.list[i].text.clone());
+        plan.upto = parts.first().map(|&j| st.asks.list[j].text.clone());
         if let Some(t) = &mut turn
             && routes.image == Route::Native
         {
@@ -425,7 +440,8 @@ pub(crate) async fn inputs_dropped(core: &Core, st: &mut ChatState, inputs: &Vec
     let ctx = core.ctx();
     if !st.loaded {
         let room = core.env.history(&ctx, ctx.room, core.opts.history_limit).await.unwrap_or_default();
-        st.asks = asks::load(core, &ctx, &room, &inputs.iter().filter_map(|i| i.message).collect::<Vec<_>>()).await;
+        st.recall(core).await;
+        st.asks = asks::load(core, &ctx, &room, st.left.as_mut().and_then(Option::take), &inputs.iter().filter_map(|i| i.message).collect::<Vec<_>>()).await;
     }
     for i in inputs {
         st.asks.dropped(i, &ctx);
@@ -457,7 +473,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             None => load_history(core, st, &ctx0, &input, queued, &eff).await,
         };
         let own_turn: Vec<MessageId> = queued.iter().copied().chain(input.message).collect();
-        st.asks = asks::load(core, &ctx0, &room, &own_turn).await;
+        st.asks = asks::load(core, &ctx0, &room, st.left.as_mut().and_then(Option::take), &own_turn).await;
     }
     let images_only = only_makes_images(&eff);
     st.asks.images_only = images_only;
@@ -1004,13 +1020,16 @@ fn pictures_in(parts: &[Part]) -> Vec<mlc_protocol::Attachment> { asks::files_of
 #[allow(clippy::too_many_arguments)]
 async fn user_turn(core: &Core, st: &mut ChatState, w: &mut MessageWriter, ctx: &AgentCtx, input: &UserInput, mut text: String, routes: &Routes, goes_on: bool, cancel: &CancelToken) -> Turn {
     let mut files = input.attachments.clone();
-    // (What a model that only makes images gets again is chosen in [`image_plans`].)
+    // (What a model that only makes images gets again is chosen in [`next_plan`].)
     if !st.asks.images_only {
         let known = |t: &str| find_request(&st.transcript, t).is_some();
+        let lost = st.asks.words_again(goes_on, known);
         if goes_on {
-            for a in st.asks.now.iter().map(|&i| &st.asks.list[i]).filter(|a| !a.text.trim().is_empty() && !known(&a.text)) {
-                text.push_str(&format!("\n\n{WORDS}\n{}", a.text));
+            for words in lost {
+                text.push_str(&format!("\n\n{WORDS}\n{words}"));
             }
+        } else if !lost.is_empty() {
+            text = format!("{}\n\n{THEN}\n\n{text}", lost.join("\n\n"));
         }
         let native = |a: &mlc_protocol::Attachment| routes.for_kind(input_kind(&a.mime, &a.name)) == Route::Native;
         let again = st.asks.files_again(goes_on, native, known);

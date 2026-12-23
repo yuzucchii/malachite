@@ -81,6 +81,12 @@ fn responses_errors() {
         e => panic!("{e:?}"),
     }
 
+    // The connection behind the provider dropped: no refusal of the request.
+    let gone = sse(&[json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"The server had an error"}}})]);
+    assert!(matches!(&map_all(ResponsesMapper::new(), gone.as_bytes())[0], Err(LlmError::Http { status: 500, body }) if body == "The server had an error"));
+    let gone = sse(&[json!({"error":{"code":502,"type":"upstream_error","message":"Provider disconnected"}})]);
+    assert!(matches!(&map_all(ChatCompletionsMapper::new(), gone.as_bytes())[0], Err(LlmError::Http { status: 502, body }) if body == "Provider disconnected"));
+
     let err = "event: error\ndata: {\"type\":\"error\",\"code\":\"usage_limit_reached\",\"message\":\"You've hit your usage limit\"}\n\n";
     assert!(matches!(&map_all(ResponsesMapper::new(), err.as_bytes())[0], Err(LlmError::RateLimited { .. })));
 

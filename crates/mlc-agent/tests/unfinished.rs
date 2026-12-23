@@ -415,6 +415,36 @@ async fn a_message_that_waited_when_mlcd_crashed_is_done_after_the_one_that_was_
     r.agent.stop().await;
 }
 
+/// The first turn of a new process says "go on"; while it still reads the room, somebody writes. That message gets its
+/// own turn, so what waited before the crash is not looked up where it is stored now.
+#[tokio::test]
+async fn a_message_that_comes_while_the_first_turn_loads_is_drawn_once() {
+    let mut r = Room1::new(painter());
+    r.model.then(Reply::Hang(vec![]));
+    r.post(Author::Human, "a hat", &[]);
+    r.asked(1).await;
+    r.restart(true).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *r.h.env.slow_room.lock() = Some(gate.clone());
+    r.model.then(makes(&["hat.jpg"])).then(makes(&["dog.jpg"]));
+    r.post(Author::System, CUT_SHORT_NOTICE, &[]);
+    for _ in 0..500 {
+        if r.h.env.slow_room.lock().is_none() { break; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    r.post(Author::Human, "a dog", &[]);
+    for _ in 0..500 {
+        if r.h.env.waiting.lock().as_ref().is_some_and(|w| w.contains("a dog")) { break; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    gate.notify_one();
+    for _ in 0..2 { r.ends().await; }
+    let drawn: Vec<String> = r.model.requests.lock()[1..].iter().map(|q| words(q.turns.last().unwrap())).collect();
+    assert_eq!(drawn.len(), 2, "{drawn:?}");
+    assert!(drawn[0].starts_with("a hat") && drawn[1].starts_with("a dog"), "{drawn:?}");
+    r.agent.stop().await;
+}
+
 /// The limit is over; answers whether the agent was held.
 fn hold_ends(r: &Room1) -> bool { std::mem::replace(&mut *r.h.env.hold.lock(), FakeHold::Armed) == FakeHold::Held }
 fn holds_at_a_limit(r: &Room1) { *r.h.env.hold.lock() = FakeHold::Armed; }
@@ -830,5 +860,90 @@ async fn a_deleted_message_takes_its_files_with_it() {
         r.owner("a castle", &[]).await;
         assert_eq!(all_files(&r.model.last()), ["image-1.jpg"], "restart {restart}");
         r.agent.stop().await;
+    }
+}
+
+/// The owner deletes the request itself, and what it was answered with held no picture: its own picture is still "the
+/// one being worked on" and must go with it.
+#[tokio::test]
+async fn a_deleted_request_that_was_answered_in_words_takes_its_picture_with_it() {
+    for (delete, restart) in [(false, false), (true, false), (true, true)] {
+        let mut r = Room1::new(painter());
+        r.model.then(Reply::Stream(says("Which style?").into_iter().map(Ok).collect()));
+        let shot = r.file("private.png");
+        r.owner(KIMONO, &[shot]).await;
+        if delete {
+            let id = r.h.env.messages.lock().iter().find(|m| m.text() == KIMONO).unwrap().id;
+            r.h.env.deleted.lock().push(id);
+        }
+        if restart { r.restart(true).await; }
+        r.owner("draw a castle", &[]).await;
+        let files = all_files(&r.model.last());
+        if delete { assert!(files.is_empty(), "restart {restart}: {files:?}") } else { assert_eq!(files, ["private.png"]) }
+        r.agent.stop().await;
+    }
+}
+
+/// A connection that the provider reports as dropped inside its stream (`mlc-providers` makes it an HTTP status) is a
+/// pause like any other drop, and takes no reference away.
+#[tokio::test]
+async fn a_drop_that_the_provider_reports_inside_its_stream_pauses_and_keeps_the_files() {
+    for c in [painter(), worker()] {
+        let mut r = Room1::new(c);
+        let shot = r.file("ref.png");
+        for status in [500, 502, 529] {
+            r.model.then(Reply::Stream(vec![Err(LlmError::Http { status, body: "Provider disconnected".into() })]));
+        }
+        r.owner(KIMONO, &[shot]).await;
+        assert!(r.h.env.messages.lock().last().unwrap().text().contains("Paused: the provider broke off"));
+        for _ in 0..3 {
+            goes_on(&mut r, RESUMED_NOTICE).await;
+            assert_eq!(all_files(&r.model.last()), ["ref.png"]);
+        }
+        r.agent.stop().await;
+    }
+}
+
+/// One request fails, `who` says `line`: what the model gets then. `away`: it was asked in another channel, so the room
+/// does not have its words.
+async fn after_a_failure(c: ResolvedCapabilities, file: &str, away: bool, restart: bool, who: Author, line: &str) -> Vec<Turn> {
+    let mut r = Room1::new(c);
+    let f = r.file(file);
+    r.model.then(Reply::Refuse(LlmError::Http { status: 402, body: "out of credit".into() }));
+    if away {
+        r.hand(Author::Human, KIMONO, &[f], MessageId::new(), Room::channel(ChannelId::new()));
+        r.ends().await;
+    } else {
+        r.say(Author::Human, KIMONO, &[f]).await;
+    }
+    if restart { r.restart(true).await; }
+    r.say(who, line, &[]).await;
+    r.agent.stop().await;
+    r.model.last()
+}
+
+#[tokio::test]
+async fn an_unfinished_request_comes_back_whole_whoever_says_to_go_on() {
+    for (who, line) in [(Author::System, RESUMED_NOTICE), (Author::Human, "continue")] {
+        // Its words, which only the stored list still has, once.
+        for c in [painter(), worker()] {
+            let t = after_a_failure(c, "s.png", true, true, who, line).await;
+            assert_eq!(all_words(&t).matches(KIMONO).count(), 1, "{line}: {t:?}");
+            assert_eq!(all_files(&t), ["s.png"], "{line}: {t:?}");
+            assert!(words(t.last().unwrap()).trim_end().contains(line), "{t:?}");
+        }
+        // Files that are no pictures: a PDF the model reads itself, a text file that arrives as words.
+        for restart in [false, true] {
+            for c in [painter(), worker()] {
+                let t = after_a_failure(c, "spec.pdf", false, restart, who, line).await;
+                assert_eq!(all_files(&t), ["spec.pdf"], "{line} {restart}: {t:?}");
+                assert_eq!(all_words(&t).matches(KIMONO).count(), 1, "{line} {restart}: {t:?}");
+            }
+            for c in [painter(), worker()] {
+                let t = after_a_failure(c, "brief.md", false, restart, who, line).await;
+                assert_eq!(all_words(&t).matches("round ears").count(), 1, "{line} {restart}: {t:?}");
+                assert_eq!(all_words(&t).matches(KIMONO).count(), 1, "{line} {restart}: {t:?}");
+            }
+        }
     }
 }

@@ -234,6 +234,29 @@ impl Asks {
         out
     }
 
+    /// The words of the requests that [`Asks::files_again`] brings the files of, oldest first, where the conversation
+    /// does not have them any more.
+    pub fn words_again(&self, goes_on: bool, known: impl Fn(&str) -> bool) -> Vec<&str> {
+        let mut out: Vec<&str> = vec![];
+        for &i in &self.now {
+            for j in self.chain(i).into_iter().filter(|&j| j != i || goes_on) {
+                let text = self.list[j].text.trim();
+                if !text.is_empty() && !out.contains(&text) && !known(text) {
+                    out.push(text);
+                }
+            }
+        }
+        out
+    }
+
+    /// Something of request `j` is not in the conversation: its words, or a file (`native` and `known` as in
+    /// [`Asks::files_again`]).
+    pub fn lost(&self, j: usize, native: impl Fn(&Attachment) -> bool, known: impl Fn(&str) -> bool) -> bool {
+        let a = &self.list[j];
+        let there = known(&a.text);
+        (!there && !a.text.trim().is_empty()) || a.files.iter().any(|f| native(f) || !(a.live && there))
+    }
+
     /// The pictures request `i`, which brings none, is about: all of the newest answer that has one, or the author's
     /// own last reference when that is newer.
     pub fn pictures_for(&self, i: usize) -> Option<Pictures> {
@@ -309,13 +332,17 @@ impl Asks {
         }
     }
 
-    /// Forget the requests and pictures whose message the owner deleted.
+    /// Forget the requests and pictures whose message the owner deleted. An answered request stays, for the pictures
+    /// made of it, but without its own files.
     pub async fn forget_deleted(&mut self, core: &Core, ctx: &AgentCtx) {
         for mut a in std::mem::take(&mut self.list) {
-            if let Some(m) = a.message.filter(|_| !a.done)
+            if let Some(m) = a.message.filter(|_| !a.done || !a.files.is_empty())
                 && core.env.message_deleted(ctx, m).await
             {
-                continue;
+                if !a.done {
+                    continue;
+                }
+                a.files.clear();
             }
             for m in std::mem::take(&mut a.made) {
                 if !core.env.message_deleted(ctx, m.reply).await {
@@ -396,8 +423,8 @@ pub(crate) fn files_of(parts: &[Part]) -> impl Iterator<Item = &Attachment> {
 }
 
 /// The requests as they were stored, else as `room` tells them (the messages the conversation is built from).
-/// `own_turn`: messages that get a turn of their own.
-pub(crate) async fn load(core: &Core, ctx: &AgentCtx, room: &[Message], own_turn: &[MessageId]) -> Asks {
+/// `waiting`: what the process before left waiting ([`waiting`]). `own_turn`: messages that get a turn of their own.
+pub(crate) async fn load(core: &Core, ctx: &AgentCtx, room: &[Message], waiting: Option<String>, own_turn: &[MessageId]) -> Asks {
     let read = |what: &str, stored: String| match serde_json::from_str::<Vec<Ask>>(&stored) {
         Ok(list) => Some(list),
         Err(e) => {
@@ -412,7 +439,7 @@ pub(crate) async fn load(core: &Core, ctx: &AgentCtx, room: &[Message], own_turn
             Asks::from_room(&msgs, ctx, &core.env.notices_taken(ctx).await)
         }
     };
-    if let Some(waiting) = core.env.load_waiting(ctx).await.and_then(|s| read("what waited for it", s)) {
+    if let Some(waiting) = waiting.and_then(|s| read("what waited for it", s)) {
         asks.crashed_with(waiting, own_turn);
     }
     asks

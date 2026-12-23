@@ -54,6 +54,8 @@ pub struct FakeEnv {
     pub deleted: Mutex<Vec<MessageId>>,
     /// A limit holds the agent, as in the daemon ([`FakeHold`]).
     pub hold: Mutex<FakeHold>,
+    /// Reading the room waits for this one, when a test sets it.
+    pub slow_room: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 /// Does a limit hold the agent, so that `spend_check` refuses every turn until a test says it is over?
@@ -250,6 +252,7 @@ pub fn harness() -> Harness {
         waiting: Mutex::new(None),
         deleted: Mutex::new(vec![]),
         hold: Default::default(),
+        slow_room: Default::default(),
     });
     Harness { env, events, perms, info }
 }
@@ -293,6 +296,10 @@ impl AgentEnv for FakeEnv {
     }
 
     async fn history(&self, _ctx: &AgentCtx, room: Room, limit: u32) -> Result<Vec<Message>> {
+        let wait = self.slow_room.lock().take();
+        if let Some(w) = wait {
+            w.notified().await;
+        }
         let msgs: Vec<Message> = self.messages.lock().iter().filter(|m| m.room == room).cloned().collect();
         let skip = msgs.len().saturating_sub(limit as usize);
         Ok(msgs[skip..].to_vec())

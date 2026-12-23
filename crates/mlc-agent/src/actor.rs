@@ -517,11 +517,14 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
             }
             if stopping { break; }
             if let Some(input) = queue.pop_front() {
-                let r = idle.take().expect("runner is idle");
+                let mut r = idle.take().expect("runner is idle");
                 let tok = CancelToken::new();
                 let queued: Vec<MessageId> = queue.iter().filter_map(|q| q.message).collect();
                 let ctx = r.core.ctx();
                 behind.running = crate::asks::Ask::untaken(&input, &ctx);
+                if let Kind::Chat(st) = &mut r.kind {
+                    st.recall(&r.core).await;
+                }
                 if !queue.is_empty() {
                     behind.store(&*env, &ctx, &queue).await;
                 }
