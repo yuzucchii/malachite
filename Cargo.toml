@@ -114,6 +114,7 @@ dashmap = "6"
 rayon = "1"
 crossbeam-channel = "0.5"
 libc = "0.2"
+unicode-width = "0.2"
 
 # storage
 rusqlite = { version = "0.37", features = ["bundled"] }

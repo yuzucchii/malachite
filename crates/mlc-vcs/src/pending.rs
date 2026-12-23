@@ -32,12 +32,14 @@ use crate::error::{Result, VcsError};
 use crate::filelog::VersionCtx;
 use crate::fsutil;
 use crate::id::{ObjectId, ObjectKind};
+use crate::lines;
 use crate::merge::{Conflict, MergeContent, MergeResult};
 use crate::object::{EntryKind, author_from_str};
 use crate::repo::{ChangeHeader, MergeOutcome, Repo};
 use crate::store::WriteSession;
 use crate::tree_ops::{self, FileMeta};
-use mlc_protocol::{Author, ChangesetId, ChangesetInfo};
+use mlc_protocol::merge::{ConflictParts, PartPick};
+use mlc_protocol::{Author, ChangesetId, ChangesetInfo, FileChange};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -97,8 +99,9 @@ pub struct MergeResolution {
     pub time_ms: u64,
 }
 
-/// An open question about a conflicted file (the agent doing the merge
-/// leaves the decision to a person, plan §6).
+/// A question about a conflicted file, left by an agent for a person. Agents
+/// settle merges themselves now: nothing writes one any more, records that
+/// have one stay readable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeQuestion {
     pub by: Author,
@@ -122,7 +125,7 @@ pub struct MergeFile {
     /// Ours, theirs and (if the histories share one) the ancestor.
     pub candidates: Vec<MergeCandidate>,
     pub resolution: Option<MergeResolution>,
-    /// The last question asked about it, if any ([`Repo::ask_merge_file`]).
+    /// The question an older record holds about it.
     pub question: Option<MergeQuestion>,
 }
 
@@ -157,9 +160,17 @@ pub struct PendingMerge {
     pub files: Vec<MergeFile>,
     /// Files both sides changed that the line merge combined on its own.
     pub premerged: Vec<String>,
+    /// Somebody has chosen something in it: a file, one conflict of a file,
+    /// or that a file is left to the agent.
+    pub chosen: bool,
 }
 
 impl PendingMerge {
+    /// Does it bring branch `from` into `into`?
+    pub fn brings(&self, from: &str, into: &str) -> bool {
+        self.into == into && self.from.as_deref() == Some(from)
+    }
+
     /// Paths still waiting for a decision.
     pub fn unresolved(&self) -> Vec<String> {
         self.files.iter().filter(|f| !f.is_resolved()).map(|f| f.path.clone()).collect()
@@ -201,6 +212,20 @@ struct RecFile {
     resolution: Option<RecResolution>,
     #[serde(default)]
     question: Option<RecQuestion>,
+    /// The ancestor candidate is one of several that disagree ([`Conflict::ambiguous_ancestor`]).
+    #[serde(default)]
+    ambiguous_ancestor: bool,
+    #[serde(default)]
+    draft: Option<RecDraft>,
+}
+
+/// What a person chose in a file conflict by conflict: kept while it waits, and beside the decision it became.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct RecDraft {
+    /// One place per conflict.
+    picks: Vec<Option<PartPick>>,
+    /// The agent that settles the merge gets the file.
+    to_agent: bool,
 }
 
 impl RecFile {
@@ -247,6 +272,29 @@ impl Record {
         self.files.iter().filter(|f| f.resolution.is_none()).map(|f| f.path.clone()).collect()
     }
 
+    /// The same decisions as the merge the other way round sees them.
+    fn turned(&self) -> Record {
+        let turn = |s: MergeSide| match s {
+            MergeSide::Ours => MergeSide::Theirs,
+            MergeSide::Theirs => MergeSide::Ours,
+            MergeSide::Ancestor => MergeSide::Ancestor,
+        };
+        let mut rec = self.clone();
+        for f in &mut rec.files {
+            for c in &mut f.candidates {
+                c.side = turn(c.side);
+            }
+            if let Some(r) = &mut f.resolution
+                && let MergePick::Side(s) = r.pick
+            {
+                r.pick = MergePick::Side(turn(s));
+            }
+            // Half a file is no decision, and "target" and "incoming" have changed places.
+            f.draft = None;
+        }
+        rec
+    }
+
     fn outcome(&self, head: ChangesetId) -> MergeOutcome {
         MergeOutcome {
             head,
@@ -255,6 +303,7 @@ impl Record {
             up_to_date: false,
             pending: Some(self.id.clone()),
             replaced: vec![],
+            premerged: vec![],
         }
     }
 
@@ -530,6 +579,8 @@ impl Repo {
                 candidates: self.candidates(c, ours, theirs, base),
                 resolution: None,
                 question: None,
+                ambiguous_ancestor: c.ambiguous_ancestor,
+                draft: None,
             })
             .collect();
         let key = header.key();
@@ -579,13 +630,19 @@ impl Repo {
         let store = &self.inner.store;
         let mut vx = VersionCtx::new(rec.header().key(), [], HashMap::new());
         let mut w = store.writer();
-        for k in 0..rec.files.len() {
+        for k in (0..rec.files.len()).filter(|k| rec.files[*k].resolution.is_none()).collect::<Vec<_>>() {
             let prev = old
                 .iter()
                 .filter_map(|r| r.files.iter().find(|f| f.path == rec.files[k].path))
-                .find(|f| same_candidates(f, &rec.files[k]) && (f.resolution.is_some() || f.question.is_some()));
+                .find(|f| same_candidates(f, &rec.files[k]) && (f.resolution.is_some() || f.question.is_some() || f.draft.is_some()));
             let Some(prev) = prev else { continue };
             rec.files[k].question = prev.question.clone();
+            // The conflicts are the same ones only over the same ancestor.
+            if prev.ambiguous_ancestor == rec.files[k].ambiguous_ancestor
+                && same_content(&prev.content(MergeSide::Ancestor), &rec.files[k].content(MergeSide::Ancestor))
+            {
+                rec.files[k].draft = prev.draft.clone();
+            }
             let Some(r) = &prev.resolution else { continue };
             let choice = match (r.pick, r.result) {
                 (MergePick::Side(MergeSide::Ancestor), _)
@@ -727,6 +784,10 @@ impl Repo {
                 })
                 .collect(),
             premerged: rec.premerged.clone(),
+            chosen: rec.files.iter().any(|f| {
+                let drafted = f.draft.as_ref().is_some_and(|d| d.to_agent || d.picks.iter().any(Option::is_some));
+                f.resolution.is_some() || drafted
+            }),
         }
     }
 
@@ -775,6 +836,7 @@ impl Repo {
             w.sync()?;
         }
         drop(w);
+        rec.files[k].draft = None;
         rec.files[k].resolution = Some(RecResolution {
             pick,
             result,
@@ -897,7 +959,7 @@ impl Repo {
             };
             if self.is_ancestor(&m, &head)? {
                 self.remove_record(id)?;
-                let out = MergeOutcome { head, conflicts: vec![], fast_forward: false, up_to_date: true, pending: None, replaced: vec![] };
+                let out = MergeOutcome { head, conflicts: vec![], fast_forward: false, up_to_date: true, pending: None, replaced: vec![], premerged: vec![] };
                 return Ok(out);
             }
             if head == rec.ours {
@@ -911,6 +973,7 @@ impl Repo {
                             up_to_date: false,
                             pending: None,
                             replaced: vec![],
+                            premerged: rec.premerged,
                         });
                     }
                     Err(VcsError::Stale { .. }) => continue,
@@ -993,38 +1056,166 @@ impl Repo {
 
     /// Take back the decision on `path` of pending merge `id` ("undo a
     /// pick"): the file waits again. Versions written by that decision
-    /// become unreferenced. No-op if it was not decided.
+    /// become unreferenced. Choices kept by [`Repo::pick_merge_parts`] go
+    /// too. No-op if there is neither.
     pub fn clear_merge_decision(&self, id: &str, path: &str) -> Result<PendingMerge> {
         let path = fsutil::normalize_rel_path(path)?;
         let _g = self.inner.merges.lock();
         let mut rec = self.load_record(id)?.ok_or_else(|| no_such_merge(id))?;
         let k = file_index(&rec, id, &path)?;
-        if rec.files[k].resolution.take().is_some() {
+        let (decided, drafted) = (rec.files[k].resolution.take().is_some(), rec.files[k].draft.take().is_some());
+        if decided || drafted {
             rec.landing = None;
             self.persist_record(&rec)?;
         }
         Ok(self.present(&rec))
     }
 
-    /// Record a question about `path` of pending merge `id` for a person to
-    /// answer (plan §6: the intents contradict, so the agent does not pick).
-    /// It replaces an earlier question; the file's decision is untouched.
-    pub fn ask_merge_file(&self, id: &str, path: &str, by: Author, question: &str) -> Result<PendingMerge> {
-        let path = fsutil::normalize_rel_path(path)?;
-        let text = question.trim();
-        if text.is_empty() {
-            return Err(VcsError::Other("the question is empty".into()));
+    /// Choose in a conflicted file conflict by conflict, one place in `picks`
+    /// per conflict of [`Repo::merge_file_parts`]. With a pick at every place
+    /// the file is decided; until then it waits, and what was chosen is kept.
+    pub fn pick_merge_parts(&self, id: &str, path: &str, picks: Vec<Option<PartPick>>, by: Author, why: &str) -> Result<PendingMerge> {
+        let _g = self.inner.merges.lock();
+        let parts = self.merge_file_parts(id, path)?;
+        parts.takes(picks.len()).map_err(VcsError::Other)?;
+        if let Some(all) = picks.iter().cloned().collect::<Option<Vec<_>>>() {
+            let text = parts.assemble(&all).map_err(VcsError::Other)?;
+            self.resolve_merge_file(id, path, MergeChoice::Contents(text.into_bytes()), by, why)?;
+            return self.set_draft(id, path, RecDraft { picks, to_agent: false }, true);
         }
+        self.set_draft(id, path, RecDraft { picks, to_agent: false }, false)
+    }
+
+    /// The person leaves this file of pending merge `id` to the agent that
+    /// settles the merge ([`ConflictParts::to_agent`]): it waits.
+    pub fn leave_merge_file(&self, id: &str, path: &str) -> Result<PendingMerge> {
+        self.set_draft(id, path, RecDraft { picks: vec![], to_agent: true }, false)
+    }
+
+    fn set_draft(&self, id: &str, path: &str, draft: RecDraft, decided: bool) -> Result<PendingMerge> {
+        let path = fsutil::normalize_rel_path(path)?;
         let _g = self.inner.merges.lock();
         let mut rec = self.load_record(id)?.ok_or_else(|| no_such_merge(id))?;
         let k = file_index(&rec, id, &path)?;
-        rec.files[k].question = Some(RecQuestion {
-            by: crate::object::author_to_string(&by),
-            text: text.to_string(),
-            time_ms: mlc_protocol::now_ms(),
-        });
+        rec.files[k].draft = Some(draft);
+        if !decided {
+            rec.files[k].resolution = None;
+            rec.landing = None;
+        }
         self.persist_record(&rec)?;
         Ok(self.present(&rec))
+    }
+
+    /// What pending merge `id` changes on its target in the files both sides
+    /// changed: those decided so far and those combined line by line. (What
+    /// only one side changed is not listed.)
+    pub fn merge_result(&self, id: &str) -> Result<Vec<FileChange>> {
+        let rec = self.load_record(id)?.ok_or_else(|| no_such_merge(id))?;
+        let store = &self.inner.store;
+        let ours = self.tree_of(&rec.ours)?;
+        let at = |tree: &ObjectId, path: &str| -> Result<Option<FileMeta>> {
+            Ok(tree_ops::lookup(store, tree, path)?.filter(|e| e.kind != EntryKind::Dir).map(|e| FileMeta::of_entry(&e)))
+        };
+        let mut changes = Vec::new();
+        for f in &rec.files {
+            if let Some(r) = &f.resolution {
+                changes.push((f.path.clone(), f.content(MergeSide::Ours).file().copied(), r.result.file().copied()));
+            }
+        }
+        for p in &rec.premerged {
+            changes.push((p.clone(), at(&ours, p)?, at(&rec.tree, p)?));
+        }
+        changes.retain(|(_, a, b)| match (a, b) {
+            (Some(a), Some(b)) => !a.same_content(b),
+            (a, b) => a.is_some() != b.is_some(),
+        });
+        changes.sort_by(|a, b| a.0.cmp(&b.0));
+        self.file_changes(changes)
+    }
+
+    /// A conflicted file of pending merge `id`, conflict by conflict: what the
+    /// line merge settled, and the stretches both sides changed. For a file that
+    /// can only be decided as a whole, [`ConflictParts::whole`] says why. With
+    /// what was chosen so far ([`Repo::pick_merge_parts`]).
+    pub fn merge_file_parts(&self, id: &str, path: &str) -> Result<ConflictParts> {
+        let path = fsutil::normalize_rel_path(path)?;
+        let rec = self.load_record(id)?.ok_or_else(|| no_such_merge(id))?;
+        let f = &rec.files[file_index(&rec, id, &path)?];
+        let ancestor = f.content(MergeSide::Ancestor).file().copied().filter(|_| !f.ambiguous_ancestor);
+        let mut p = self.parts_between(&f.path, f.content(MergeSide::Ours), f.content(MergeSide::Theirs), ancestor)?;
+        p.to_agent = f.draft.as_ref().is_some_and(|d| d.to_agent);
+        if p.whole.is_none() {
+            p.picks = f.draft.as_ref().map(|d| d.picks.clone()).filter(|v| v.len() == p.conflicts()).unwrap_or_else(|| vec![None; p.conflicts()]);
+        }
+        Ok(p)
+    }
+
+    /// The parts of a file `ours` and `theirs` both changed since `ancestor`,
+    /// with nothing chosen.
+    pub(crate) fn parts_between(&self, path: &str, ours: MergeContent, theirs: MergeContent, ancestor: Option<FileMeta>) -> Result<ConflictParts> {
+        let path = path.to_string();
+        let whole = |why: &str| ConflictParts { path: path.clone(), parts: vec![], whole: Some(why.to_string()), picks: vec![], to_agent: false };
+        let (o, t) = match (ours, theirs) {
+            (MergeContent::File(o), MergeContent::File(t)) => (o, t),
+            (MergeContent::Missing, _) => return Ok(whole("the target has no such file")),
+            (_, MergeContent::Missing) => return Ok(whole("the incoming side has no such file")),
+            _ => return Ok(whole("it is a folder on one side and a file on the other")),
+        };
+        if o.kind != EntryKind::File || t.kind != EntryKind::File {
+            return Ok(whole("it is a link on one side"));
+        }
+        let store = &self.inner.store;
+        let read = |m: &FileMeta| store.get_kind(&m.hash, ObjectKind::Blob);
+        let (ob, tb) = (read(&o)?, read(&t)?);
+        let (Some(ours), Some(theirs)) = (lines::mergeable(&ob), lines::mergeable(&tb)) else {
+            return Ok(whole(if ob.len().max(tb.len()) > crate::MAX_DIFF_INPUT { "it is too large to compare by lines" } else { "it is a binary file" }));
+        };
+        let base = match ancestor {
+            Some(a) if a.kind == EntryKind::File => Some(read(&a)?),
+            _ => None,
+        };
+        let parts = match base.as_deref().and_then(lines::mergeable) {
+            Some(base) => lines::merge3(base, ours, theirs),
+            None => lines::merge2(ours, theirs),
+        };
+        Ok(ConflictParts { path, parts, whole: None, picks: vec![], to_agent: false })
+    }
+
+    /// Turn pending merge `id` around: instead of its branch waiting to land
+    /// on the target, the target is merged into the branch, where whoever
+    /// works on it can settle the files and try the result. Decisions already
+    /// taken are kept (each side keeps meaning the same contents); if none is
+    /// left to take, the turned merge lands on the branch at once.
+    ///
+    /// `keep`: merge `id` goes on waiting as it is, for whoever began it.
+    /// Otherwise it is gone afterwards ([`MergeOutcome::replaced`] names it).
+    pub fn turn_merge(&self, id: &str, author: Author, keep: bool) -> Result<MergeOutcome> {
+        let _busy = self.porcelain_op();
+        let _ticket = self.inner.store.write_ticket();
+        let _g = self.inner.merges.lock();
+        let rec = self.load_record(id)?.ok_or_else(|| no_such_merge(id))?;
+        let Some(branch) = rec.from.clone() else {
+            return Err(VcsError::Other("this merge brings in a single change, not a branch".into()));
+        };
+        let target = self.head(&rec.into)?;
+        let message = format!("merge {} into {branch}", rec.into);
+        let mut out = self.merge_into(&target, Some(&rec.into), &branch, author, &message, None)?;
+        if let Some(next) = out.pending.clone() {
+            let mut turned = self.load_record(&next)?.ok_or_else(|| no_such_merge(&next))?;
+            self.keep_decisions(&mut turned, &[rec.turned()])?;
+            self.persist_record(&turned)?;
+            out.conflicts = turned.unresolved();
+            if out.conflicts.is_empty() {
+                let replaced = std::mem::take(&mut out.replaced);
+                out = self.finish_merge(&next)?;
+                out.replaced.extend(replaced);
+            }
+        }
+        if !keep {
+            self.remove_record(id)?;
+            out.replaced.insert(0, id.to_string());
+        }
+        Ok(out)
     }
 
     /// The contents of one version of a conflicted file of pending merge
@@ -1146,6 +1337,8 @@ mod tests {
                     time_ms: 9,
                 }),
                 question: None,
+                ambiguous_ancestor: false,
+                draft: None,
             }],
             premerged: vec![],
             landing: Some(ChangesetId([8; 32])),
@@ -1158,6 +1351,30 @@ mod tests {
         let mut old = rec.clone();
         old.format = 99;
         assert!(record_roots(&rmp_serde::to_vec_named(&old).unwrap()).is_none(), "unknown formats are not read");
+    }
+
+    /// Records from when an agent could leave a question for a person: the question is still shown, and keeps nobody
+    /// from deciding.
+    #[test]
+    fn a_question_in_an_older_record_stays_readable() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = Repo::open_with(d.path(), RepoOptions { fsync: false, ..Default::default() }).unwrap();
+        let put = |b: &str, f: &str| {
+            repo.commit_files(b, &[("f".to_string(), Some(f.as_bytes().to_vec()))], Author::Human, "c").unwrap()
+        };
+        repo.create_empty_branch("main", None).unwrap();
+        put("main", "f\n");
+        repo.create_branch("A", "main", None).unwrap();
+        put("A", "fa\n");
+        put("main", "fm\n");
+        let id = repo.merge("A", "main").unwrap().pending.unwrap();
+        let mut rec = repo.load_record(&id).unwrap().unwrap();
+        rec.files[0].question = Some(RecQuestion { by: "human".into(), text: "which one?".into(), time_ms: 7 });
+        repo.persist_record(&rec).unwrap();
+        let q = repo.pending_merge(&id).unwrap().files[0].question.clone().unwrap();
+        assert_eq!((q.text.as_str(), q.time_ms), ("which one?", 7));
+        repo.resolve_merge_file(&id, "f", MergeChoice::Side(MergeSide::Theirs), Author::Human, "").unwrap();
+        assert!(!repo.finish_merge(&id).unwrap().is_pending());
     }
 
     /// A merge whose record is written after a GC cycle collected its roots,

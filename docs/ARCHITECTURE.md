@@ -46,7 +46,7 @@ Hard rules:
 * Core library crates (store, auth, providers, claude-code, adk, policy, vcs, index, memory, search, agent) **do not
   depend on each other**, except `providers → auth`, `claude-code → client` and `memory → index`
   (DECISIONS 48). `mlc-search` depends only on `mlc-protocol`. `mlc-adk` depends only on `mlc-protocol` and `mlc-llm`
-  (DECISIONS 337); `mlc-cli` has it as a dev-dependency only (a test pins `mlc adk`'s copy of the ADK version to it). `mlc-when` (times in English: hron, interim, jiff) is a leaf crate
+  (DECISIONS 337); `mlc-cli` has it as a dev-dependency only (a test pins `mlc adk`'s copy of the ADK version to it), and `mlc-daemon` too (`mlc merge` is tested against the real one). `mlc-when` (times in English: hron, interim, jiff) is a leaf crate
   that only `mlc-protocol` depends on; it is re-exported as `mlc_protocol::when`. Only
   `mlc-daemon` wires them together (it is the one crate that depends on `mlc-search`). `mlc-release` (signed releases) is not one of them and depends only on
   `mlc-protocol`; the exceptions are that `mlc-daemon`, `mlc-cli` and `mlc-subzero` depend on it, the first two with
@@ -448,12 +448,12 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   has its own history (Mercurial filelog style) and its own common ancestor. Explicit moves
   (`commit_changes(.., moves, ..)`, `WorkspaceHandle::move_file`) and exact-content renames carry history.
 * **Merge:** per file, Mercurial style (§5): same contents → only one side changed since the file's own
-  ancestor → descendant wins → line premerge (`diffy`) → otherwise the file *waits for a decision*. No conflict
+  ancestor → descendant wins → line merge (`lines.rs`) → otherwise the file *waits for a decision*. No conflict
   markers are ever written. A waiting merge is a durable record (`merges/<id>.merge`, a GC root) with, per file,
   the candidate versions shown as the change that introduced them (author, message), and a pick with who and
-  why. `resolve_merge_file`, `ask_merge_file`, `finish_merge` (refuses while anything waits) and `abort_merge`.
-  The agent whose branch is involved proposes picks; a person sees and can change them, and finishes merges into
-  other branches (§6.1).
+  why. `resolve_merge_file`, `merge_file_parts` (conflict by conflict), `finish_merge` (refuses while anything waits),
+  `turn_merge`, `land` and `abort_merge`. Agents bring branches into their own, settle both sides there and land on
+  `main` with `merge_branch` (`mlc-daemon/src/landing.rs`, §6.1); a merge a person starts is the person's.
 * **API:** `Repo::init_or_open(dir)`, `import_dir(root, branch, author, msg)` (respects
   .gitignore and skips `.git`), `branches`, `head`, `create_branch(name, from, owner)`,
   `log(branch, limit) -> Vec<ChangesetInfo>`, `diff(cs) -> Vec<FileChange>`, `read_file(cs, path)`,
@@ -920,7 +920,9 @@ uv venv and `google-adk[mcp]==<pin>` into `<data>/adk/venv`, Bounded and tagged,
 `perm ls|allow|deny`, `policy check <cat> <cmd>|blocks|block "<match>" [--instead …]|unblock|instead|reset <name>|
 approvals ls|add|revoke|timeout [<duration>|none|default] [--kind …]|plans @agent [ask|next|always]`,
 `goal set|show|clear|ls`, `nudge set|off|ls`, `watch ls|add|rm|pause|resume` (all in English; docs/specs/autonomy.md §3.5),
-`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
+`search`, `grep`, `map`, `merge [<branch>|@agent|<merge id>] [--into <branch>]` (`merge/`: what can be merged, merging it, and settling conflicts one
+by one on the terminal or with flags in a script; exit code 2 when files wait; VCS_FINGERPRINT_PLAN.md §6.1),
+`vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
 `memory search|get|add|review|seed-aliases <project|global> …`,
 `schedule add every weekday at 9:30 "<command>" [--to project/#channel|@agent] [--label …]|ls [--cron]|remove|pause|resume <n>`
 (the time in English, without quotes; a quoted cron still works)
@@ -1159,7 +1161,7 @@ unit-tested there.
   are idle, no commit, merge or checkout is in flight, and the store has grown by more than 50k objects, holds more
   than 64 segments, or was last collected 6 h ago. Errors back off exponentially; a cycle that would hold up a
   writer longer than `GATE_BUDGET` gives up and retries. There is no GC request, command or setting, and reports
-  only reach `tracing` logs. Recovery is porcelain: `mlc vcs undo <project> [branch]`, `mlc vcs deleted <project>`
+  only reach `tracing` logs. Recovery is porcelain: `mlc vcs undo <project> [branch] [--change <id>]`, `mlc vcs deleted <project>`
   and `mlc vcs recover <project> <branch>` (`VcsUndo`, `DeletedBranches`, `RecoverBranch`). Chat is not a root: an
   old commit card whose change was released says "This change is no longer available." Diagnostics (`fsck`,
   dry-run reports) live in the developer-only `mlc-vcs-dev` binary.

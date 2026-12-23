@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 /// Files bigger than this are skipped by [`Repo::import_dir`].
-pub const MAX_IMPORT_FILE: u64 = 256 << 20;
+pub use mlc_protocol::merge::MAX_PROJECT_FILE as MAX_IMPORT_FILE;
 
 /// Tuning knobs for [`Repo::open_with`].
 #[derive(Clone, Debug)]
@@ -88,6 +88,32 @@ pub struct MergeOutcome {
     /// same target again, or the merge being finished (their decisions on
     /// files whose versions did not change were kept). They no longer wait.
     #[serde(default)]
+    pub replaced: Vec<String>,
+    /// Files both sides had changed that were combined line by line (empty
+    /// while the merge waits: [`crate::PendingMerge::premerged`]).
+    #[serde(default)]
+    pub premerged: Vec<String>,
+}
+
+/// How a merge would go ([`Repo::preview_merge`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergePreview {
+    /// What the branch changed, sorted.
+    pub files: Vec<String>,
+    /// What would need a decision, sorted. Empty: it merges cleanly.
+    pub conflicts: Vec<String>,
+    /// How many places in them ask for a choice: the conflicts of a text
+    /// file, one for a file that goes as a whole.
+    pub places: usize,
+}
+
+/// What [`Repo::land`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Landed {
+    /// The target's head before and after (the same: it had everything).
+    pub before: ChangesetId,
+    pub head: ChangesetId,
+    /// Waiting merges of the same branch into the target, now over.
     pub replaced: Vec<String>,
 }
 
@@ -569,6 +595,102 @@ impl Repo {
         let cur = self.head(branch)?;
         self.inner.refs.cas(branch, cur, target, "undo", &format!("undo to {}", target.short()))?;
         Ok(target)
+    }
+
+    /// Undo the one step that brought `branch` to `change` (a landed merge, a
+    /// commit), wherever the branch is by now. Returns the new head.
+    ///
+    /// The step is backed out with a new change on top: every file it changed
+    /// goes back to what it was before, and what came later stays. The branch
+    /// never just steps back: the work is still on the branch it was made on,
+    /// and would return with that one's next landing. A new change goes into
+    /// every branch that has the step, like any other. Lines that later
+    /// changes built on cannot be taken out: then nothing happens and
+    /// [`VcsError::BuiltOn`] names the files. Undoing the new change brings
+    /// the step back.
+    pub fn undo_change(&self, branch: &str, change: &ChangesetId, author: Author) -> Result<ChangesetId> {
+        let _busy = self.porcelain_op();
+        let _ticket = self.inner.store.write_ticket();
+        let step = self.inner.refs.entries(Some(branch), 0)?.into_iter().find(|e| {
+            e.new == *change && !matches!(e.op.as_str(), "undo" | "create" | "delete" | crate::refs::OP_SNAPSHOT)
+        });
+        let Some(before) = step.map(|e| e.old) else {
+            return Err(VcsError::NotFound(format!("a step of {branch} to change {}", change.short())));
+        };
+        if before != ChangesetId::NULL {
+            self.touch_changeset(&before)?;
+        }
+        let store = &self.inner.store;
+        let undone = self.changeset(change)?;
+        let (from_tree, to_tree) = (self.tree_of(change)?, self.tree_of(&before)?);
+        let message = format!("undo \"{}\"", undone.message.lines().next().unwrap_or_default());
+        loop {
+            let head = self.head(branch)?;
+            if !self.is_ancestor(change, &head)? {
+                return Err(VcsError::NothingToUndo(branch.to_string())); // undone already
+            }
+            let head_tree = self.tree_of(&head)?;
+            let now = tree_ops::flatten(store, &head_tree)?;
+            let mut w = store.writer();
+            let mut changes: BTreeMap<String, Option<FileMeta>> = BTreeMap::new();
+            // A file that comes back continues its own history.
+            let mut explicit: HashMap<String, FileMeta> = HashMap::new();
+            let mut built_on = Vec::new();
+            for (path, new, old) in tree_ops::diff_trees(store, &from_tree, &to_tree)? {
+                let cur = now.get(&path);
+                let same = |a: Option<&FileMeta>, b: Option<&FileMeta>| match (a, b) {
+                    (Some(a), Some(b)) => a.same_content(b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if same(cur, old.as_ref()) {
+                    continue;
+                }
+                let put = |m: FileMeta| FileMeta { version: None, ..m };
+                if same(cur, new.as_ref()) && (cur.is_some() || !tree_ops::blocked(&now, &path)) {
+                    if let (None, Some(o)) = (cur, old) {
+                        explicit.insert(path.clone(), o);
+                    }
+                    changes.insert(path, old.map(put));
+                    continue;
+                }
+                let texts = match (new, cur, old) {
+                    (Some(n), Some(c), Some(o)) if [n.kind, c.kind, o.kind].iter().all(|k| *k == EntryKind::File) => {
+                        let read = |m: &FileMeta| store.get_kind(&m.hash, ObjectKind::Blob);
+                        crate::lines::merge_clean(&read(&n)?, &read(c)?, &read(&o)?).map(|text| (text, *c))
+                    }
+                    _ => None,
+                };
+                match texts {
+                    Some((text, c)) => {
+                        let hash = w.put(ObjectKind::Blob, text.as_bytes())?;
+                        if hash != c.hash {
+                            changes.insert(path, Some(FileMeta { hash, version: None, ..c }));
+                        }
+                    }
+                    None => built_on.push(path),
+                }
+            }
+            if !built_on.is_empty() {
+                return Err(VcsError::BuiltOn(built_on));
+            }
+            if changes.is_empty() {
+                return Err(VcsError::NothingToUndo(branch.to_string()));
+            }
+            let gone: Vec<&String> = changes.iter().filter(|(_, m)| m.is_none()).map(|(p, _)| p).collect();
+            let deleted = tree_ops::lookup_files(store, &head_tree, gone)?;
+            let header = ChangeHeader::new(vec![head], &author, branch, &message);
+            let mut versions = header.versions(deleted, explicit);
+            let tree = tree_ops::apply_changes(store, &mut w, &head_tree, &changes, Some(&mut versions))?;
+            let (id, _) = self.write_changeset(&mut w, header, tree, vec![])?;
+            self.sync_session(&mut w)?;
+            drop(w);
+            match self.inner.refs.cas(branch, head, id, "commit", &message) {
+                Ok(()) => return Ok(id),
+                Err(VcsError::Stale { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     // ───────────────────────────── changesets ─────────────────────────────
@@ -1105,7 +1227,7 @@ impl Repo {
         }
         let done = |head: ChangesetId, fast_forward: bool, up_to_date: bool| -> Result<MergeOutcome> {
             let replaced = self.drop_replaced(into, from, replacing)?;
-            Ok(MergeOutcome { head, conflicts: vec![], fast_forward, up_to_date, pending: None, replaced })
+            Ok(MergeOutcome { head, conflicts: vec![], fast_forward, up_to_date, pending: None, replaced, premerged: vec![] })
         };
         loop {
             let dst = self.head(into)?;
@@ -1143,10 +1265,82 @@ impl Repo {
             self.sync_session(&mut w)?;
             drop(w);
             match self.inner.refs.cas(into, dst, id, "merge", message) {
-                Ok(()) => return done(id, false, false),
+                Ok(()) => return Ok(MergeOutcome { premerged: res.premerged, ..done(id, false, false)? }),
                 Err(VcsError::Stale { .. }) => continue,
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    /// How merging change `src` (a branch's head, or what a waiting merge
+    /// brings) into `into` would go, without doing it: the files it changed
+    /// since both had the same state, and those that would wait for a
+    /// decision. `None` when `into` has all of it.
+    pub fn preview_merge(&self, src: &ChangesetId, into: &str) -> Result<Option<MergePreview>> {
+        let _busy = self.porcelain_op();
+        // What the merge engine writes on the way stays unreferenced and goes with the next sweep.
+        let _ticket = self.inner.store.write_ticket();
+        let (src, dst) = (*src, self.head(into)?);
+        if self.is_ancestor(&src, &dst)? {
+            return Ok(None);
+        }
+        let store = &self.inner.store;
+        let base = self.merge_base(&src, &dst)?;
+        let (bt, ot, tt) = (self.tree_of(&base)?, self.tree_of(&dst)?, self.tree_of(&src)?);
+        let files: Vec<String> = tree_ops::diff_trees(store, &bt, &tt)?.into_iter().map(|(p, ..)| p).collect();
+        let (mut conflicts, mut places) = (Vec::new(), 0);
+        if base != dst {
+            let mut w = store.writer();
+            let header = ChangeHeader {
+                parents: vec![dst, src],
+                author: author_to_string(&Author::System),
+                branch: into.to_string(),
+                message: String::new(),
+                // Fixed, so that asking again writes nothing new.
+                time_ms: self.load_changeset(&src)?.time_ms,
+            };
+            let res = merge_trees(store, &mut w, &bt, &ot, &tt, &mut header.versions([], HashMap::new()))?;
+            for c in res.unresolved {
+                let ancestor = c.ancestor.filter(|_| !c.ambiguous_ancestor);
+                places += self.parts_between(&c.path, c.ours, c.theirs, ancestor)?.conflicts().max(1);
+                conflicts.push(c.path);
+            }
+        }
+        Ok(Some(MergePreview { files, conflicts, places }))
+    }
+
+    /// Move `into` to change `src` of branch `from`, if `src` already holds
+    /// everything `into` has: what was tried on `from` is exactly what lands.
+    /// `None` when it does not (bring `into` into `from` first).
+    ///
+    /// Waiting merges of `from` into `into` are over with it, but not one in
+    /// which somebody has chosen something: that one is theirs to finish, and
+    /// nothing lands ([`VcsError::MergeBegun`]).
+    pub fn land(&self, src: &ChangesetId, from: &str, into: &str, message: &str) -> Result<Option<Landed>> {
+        let _busy = self.porcelain_op();
+        let _ticket = self.inner.store.write_ticket();
+        self.touch_changeset(src)?;
+        // Held to the end: a choice made meanwhile waits, then finds the merge landed.
+        let _g = self.inner.merges.lock();
+        loop {
+            let dst = self.head(into)?;
+            let up_to_date = self.is_ancestor(src, &dst)?;
+            if !up_to_date {
+                if !self.is_ancestor(&dst, src)? {
+                    return Ok(None);
+                }
+                if self.pending_merges()?.iter().any(|m| m.brings(from, into) && m.chosen) {
+                    return Err(VcsError::MergeBegun { from: from.to_string(), into: into.to_string() });
+                }
+                match self.inner.refs.cas(into, dst, *src, "merge", message) {
+                    Ok(()) => {}
+                    Err(VcsError::Stale { .. }) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            let head = if up_to_date { dst } else { *src };
+            let replaced = self.drop_replaced(into, Some(from), None)?;
+            return Ok(Some(Landed { before: dst, head, replaced }));
         }
     }
 

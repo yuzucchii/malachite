@@ -258,14 +258,32 @@ fn expand_tilde(p: PathBuf) -> PathBuf {
 
 // ───────────────────────────── undo ─────────────────────────────
 
-/// `VcsUndo`: move `branch` back to before its last change and return the new head.
+/// The change a person names by its id or the first digits of it, among the steps `branch` took.
+fn step_of(repo: &mlc_vcs::Repo, branch: &str, change: &str) -> RpcResult<ChangesetId> {
+    let want = change.trim().to_ascii_lowercase();
+    if want.len() < 4 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(RpcError::bad_request(format!("`{}` is not the id of a change (at least its first 4 digits)", change.trim())));
+    }
+    let mut hits: Vec<ChangesetId> = repo.oplog(Some(branch), 0).map_err(vcs_err)?.into_iter().map(|e| e.new).filter(|id| id.to_hex().starts_with(&want)).collect();
+    hits.sort_unstable_by_key(|id| id.0);
+    hits.dedup();
+    match hits.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(RpcError::new(ErrorCode::NotFound, format!("{branch} never went to a change `{want}` (`mlc vcs log` lists its changes)"))),
+        _ => Err(RpcError::bad_request(format!("several changes start with `{want}`: give more digits"))),
+    }
+}
+
+/// `VcsUndo`: move `branch` back to before its last change and return the new head. With `change` (`UndoChange`): undo
+/// the step that brought the branch there with a new change, also when more came since
+/// ([`mlc_vcs::Repo::undo_change`]), and tell the agent whose work it was.
 ///
 /// If a live agent works on `branch`, its working copy must follow the new
 /// head. That is only safe while the agent is idle and its working copy is
 /// clean: a dirty copy committed later would be merged with the undone head
 /// and bring the undone change back. So the undo is refused otherwise, and the
 /// working copy is moved to the new head right after.
-pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str) -> RpcResult<ChangesetInfo> {
+pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str, change: Option<String>) -> RpcResult<ChangesetInfo> {
     let rt = core.cat_rt(category)?;
     let agent = core
         .agents
@@ -290,11 +308,19 @@ pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str) -
     }
     let b = branch.to_string();
     let repo = rt.repo.clone();
-    let head = blocking(move || {
-        let head = repo.undo(&b).map_err(vcs_err)?;
+    let (head, undone) = blocking(move || {
+        let mut undone = None;
+        let head = match change {
+            Some(c) => {
+                let id = step_of(&repo, &b, &c)?;
+                undone = Some(repo.changeset(&id).map_err(vcs_err)?);
+                repo.undo_change(&b, &id, Author::Human).map_err(vcs_err)?
+            }
+            None => repo.undo(&b).map_err(vcs_err)?,
+        };
         if head == ChangesetId::NULL {
             // Back to the branch's empty start: there is no changeset to describe.
-            return Ok(ChangesetInfo {
+            let empty = ChangesetInfo {
                 id: ChangesetId::NULL,
                 parents: vec![],
                 author: Author::System,
@@ -302,9 +328,10 @@ pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str) -
                 message: String::new(),
                 created_ms: now_ms(),
                 files_changed: 0,
-            });
+            };
+            return Ok((empty, undone));
         }
-        repo.changeset(&head).map_err(vcs_err)
+        Ok((repo.changeset(&head).map_err(vcs_err)?, undone))
     })
     .await?;
     if let Some(a) = agent {
@@ -314,6 +341,15 @@ pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str) -
         }
         core.touch_agent_index(a.handle.id());
     }
-    tracing::info!("undid the last change on {branch} in category {category}; head is now {}", head.id.short());
+    // The branch moved: whoever follows it (the live widgets of the system category) looks again.
+    if head.id != ChangesetId::NULL {
+        core.publish(Event::Committed { category, changeset: head.clone() });
+    }
+    if let Some(undone) = undone.filter(|_| branch == mlc_vcs::MAIN_BRANCH)
+        && let Err(e) = crate::landing::taken_back(core, category, undone, head.id).await
+    {
+        tracing::warn!("tell an agent that its work was taken off {branch}: {}", e.message);
+    }
+    tracing::info!("undid a change on {branch} in category {category}; head is now {}", head.id.short());
     Ok(head)
 }

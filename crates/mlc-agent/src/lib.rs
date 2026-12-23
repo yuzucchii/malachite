@@ -60,14 +60,14 @@
 //! ([`AgentEnv::task_form`], [`AgentEnv::task_report`]); every word they and
 //! the orchestrator read from the engine is made in [`swarm`].
 //!
-//! ## Merges that wait for decisions
-//! The agent whose branch a pending merge involves proposes a decision per
-//! file (`docs/VCS_FINGERPRINT_PLAN.md` §6, [`prompt::MERGE_GUIDELINE`]):
-//! `merge_conflicts` (versions shown as change, author, message),
-//! `show_version` (contents on request), `resolve_conflict` (pick a version
-//! or a combined version written with the normal sandboxed edit tools, with a
-//! one-line why), `ask_about_conflict` (leave it to a person) and
-//! `finish_merge` (merges into its own branch only).
+//! ## Merging
+//! `merge_branch` brings any branch of the project into the agent's own one,
+//! and lands its own branch on `main` (`docs/VCS_FINGERPRINT_PLAN.md` §6).
+//! What the merge engine cannot combine the agent settles itself, on its own
+//! branch ([`prompt::MERGE_GUIDELINE`]): `merge_conflicts` (versions shown as
+//! change, author, message; a file conflict by conflict), `show_version`
+//! (whole contents), `resolve_conflict` (per conflict, or a version for the
+//! whole file, with a one-line why) and `finish_merge`.
 
 mod actor;
 mod asks;
@@ -89,8 +89,8 @@ mod writer;
 
 pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentOptions};
 pub use env::{
-    fs, AgentCtx, AgentEnv, ChannelListing, CoordinatorAction, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
-    GeneratedMedia, HoldRequest, PermissionPeek, PerceiveRequest, Perceived, ReplyState, ToolReply,
+    fs, AgentCtx, AgentEnv, BroughtIn, ChannelListing, CoordinatorAction, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
+    GeneratedMedia, HoldRequest, Landed, Landing, LandingPlan, PermissionPeek, PerceiveRequest, Perceived, ReplyState, ToolReply,
 };
 /// Names of the tools of docs/specs/skills.md (wired into `ALL_TOOLS` / `EXTERNAL_TOOLS` and the defs; each group is
 /// offered only where `AgentEnv::{skills,decisions,media}_enabled()` says so).

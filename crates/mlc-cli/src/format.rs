@@ -5,6 +5,7 @@ use crate::style::*;
 use mlc_protocol::timeline::Segment;
 use mlc_protocol::*;
 use std::collections::HashMap;
+use unicode_width::UnicodeWidthStr;
 
 /// Indentation used for message bodies.
 pub const INDENT: &str = "  ";
@@ -81,6 +82,27 @@ pub fn truncate(s: &str, max: usize) -> String {
     out.push('…');
     out
 }
+
+/// A line of a file or a message as a terminal can show it: tabs as spaces, and characters that would steer the terminal or hide
+/// what stands there as something to see.
+pub fn printable(line: &str) -> String {
+    let mut out = String::new();
+    for c in line.trim_end_matches('\n').trim_end_matches('\r').chars() {
+        match c {
+            '\t' => {
+                let n = 4 - out.width() % 4;
+                out.push_str(&" ".repeat(n));
+            }
+            '\0'..='\x1f' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?')),
+            '\x7f'..='\u{9f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The first line of a change's message, at most `max` characters of it. Agents write these.
+pub fn headline(message: &str, max: usize) -> String { truncate(&printable(message.lines().next().unwrap_or("").trim()), max) }
 
 /// Collapse whitespace/newlines into one line.
 pub fn one_line(s: &str) -> String {
@@ -383,6 +405,9 @@ pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
         && let Some(t) = ["title", "file", "code"].iter().find_map(|k| input.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
     {
         return tool_input_summary("", &serde_json::json!({ "text": t }));
+    }
+    if name.strip_prefix("mcp__malachite__").unwrap_or(name) == "merge_branch" {
+        return truncate(&mlc_protocol::merge::merge_branch_line(input), 100);
     }
     const KEYS: [&str; 11] = [
         "command",

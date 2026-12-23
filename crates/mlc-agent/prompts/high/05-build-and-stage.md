@@ -32,4 +32,4 @@ stage_ui_build { "binary": "target-or-workspace path of malachite-ui", "note": "
 * When a new release no longer fits a custom build, the shipped UI takes over and the custom build is kept as stale (the human can still pick it).
 
 ### KDL and system-category work
-KDL widgets need no build or staging: write `widgets/<name>.kdl`, `commit`; when the human merges your branch into `main` the UI reloads it. A typo keeps the previous version plus an error banner, so check the syntax twice.
+KDL widgets need no build or staging: write `widgets/<name>.kdl`, `commit`; once your branch is on `main` (`merge_branch`) the UI reloads it. A typo keeps the previous version plus an error banner, so check the syntax twice.

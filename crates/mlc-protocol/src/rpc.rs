@@ -291,6 +291,26 @@ pub enum Request {
     FinishMerge { category: CategoryId, merge: String },
     /// Abandon a pending merge; the target branch is untouched. Answers `Ok`.
     AbortMerge { category: CategoryId, merge: String },
+    /// One conflicted file, conflict by conflict (settle them with `ConflictChoice::Parts`). Answers
+    /// [`Response::ConflictParts`]. Needs `caps::MERGE_SETTLE_V1`, like the next two.
+    ConflictParts { category: CategoryId, merge: String, path: String },
+    /// Leave a pending merge to an agent: it decides what is still open (decisions already taken stay) and lands it.
+    /// `agent`: one that works on either branch of the merge; `None` picks it. Answers [`Response::MergeSettling`].
+    SettleMerge { category: CategoryId, merge: String, agent: Option<AgentRef> },
+    /// A version's text from byte `offset` on, up to `MAX_VERSION_PIECE`: nothing of a long file is out of reach.
+    /// `truncated` says that more follows (go on at `offset` + the length of the text). Answers
+    /// [`Response::VersionContents`].
+    VersionText { category: CategoryId, merge: String, path: String, candidate: CandidateRef, offset: u64 },
+    /// What a pending merge changes on its target in the files both sides changed: those decided so far, and those
+    /// combined on their own. Answers [`Response::Diff`].
+    MergeResult { category: CategoryId, merge: String },
+    /// Branches with work that `into` (default `main`) does not have, newest first, and how merging each would go.
+    /// Nothing moves. `branch`: only this one, or what the waiting merge with this id brings. An empty list when `into`
+    /// has all of it and there is no more to say (`note`, `settling`). Answers [`Response::MergeableBranches`].
+    MergeableBranches { category: CategoryId, into: Option<String>, branch: Option<String> },
+    /// Undo the one step that brought `branch` (default `main`) to `change` (an id or a unique prefix) with a new change
+    /// that takes it out again, also when more landed since. Answers [`Response::Undone`].
+    UndoChange { category: CategoryId, branch: Option<String>, change: String },
 
     // ── agentic UI (docs/specs/agentic-ui.md; additive) ──
     /// Bring an agent online (start it if offline, retry if in error). `deliver`: a
@@ -681,6 +701,9 @@ pub enum Response {
     PendingMerges(Vec<PendingMerge>),
     PendingMerge(PendingMerge),
     VersionContents(VersionContents),
+    ConflictParts(ConflictParts),
+    MergeSettling(MergeSettling),
+    MergeableBranches(Vec<MergeableBranch>),
     // ── agentic UI ──
     AgentSwitched(AgentSwitch),
     AgentStatuses(Vec<AgentStatusEntry>),

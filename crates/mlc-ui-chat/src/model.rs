@@ -521,6 +521,9 @@ pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
             return truncate_chars(first_line(s), 160);
         }
     }
+    if own_tool(name) == "merge_branch" {
+        return truncate_chars(&mlc_protocol::merge::merge_branch_line(input), 160);
+    }
     const KEYS: [&str; 10] = ["command", "cmd", "file_path", "path", "pattern", "query", "url", "channel", "message", "text"];
     if let Some(obj) = input.as_object() {
         for k in KEYS {

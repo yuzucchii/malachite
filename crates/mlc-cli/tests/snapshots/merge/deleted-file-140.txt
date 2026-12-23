@@ -1,0 +1,40 @@
+ Merging agent/ann-1a2b into main                                                                                            0 of 4 settled
+ old.txt                                                                                                                        file 3 of 3
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ agent/ann-1a2b changed this file. main deleted it, or moved it somewhere else.
+
+ Current change  main, you, 2h ago: Limit the depth
+ c  leave it deleted, as on main
+ Incoming change  agent/ann-1a2b, Ann, 5m ago: Allow deep nesting
+ i  keep the file as it is on agent/ann-1a2b (8 B)
+
+ The file on agent/ann-1a2b:
+       1 │ one
+       2 │ two
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ c current   i incoming   e edit   n/p next, previous   u undo   a leave to Ann   q save and quit   ? help

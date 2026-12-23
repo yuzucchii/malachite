@@ -40,6 +40,9 @@ fn bash(command: &str) -> Step { call("bash", json!({"command": command})) }
 fn finish(summary: &str) -> Step { call("finish_task", json!({"summary": summary})) }
 fn pick(path: &str, pick: &str) -> Step { call("resolve_conflict", json!({"merge": "$MERGE", "path": path, "pick": pick, "why": "the owner's words ask for it"})) }
 fn land() -> Step { call("finish_merge", json!({"merge": "$MERGE"})) }
+/// Decide and finish the one merge that waits, whatever its id is by now.
+fn pick_it(path: &str, pick: &str) -> Step { call("resolve_conflict", json!({"path": path, "pick": pick, "why": "the owner's words ask for it"})) }
+fn land_it() -> Step { call("finish_merge", json!({})) }
 
 impl Step {
     fn after(mut self, gate: &'static str) -> Step {
@@ -399,9 +402,11 @@ async fn the_orchestrator_combines_two_versions_and_the_next_phase_sees_them() {
     assert_eq!(f.disk("shared.txt").as_deref(), Some("left and right\n"));
     assert_eq!(f.disk("right.txt").as_deref(), Some("only right\n"));
     assert_eq!(f.on("boss", "seen.txt").await.as_deref(), Some("left and right\nonly right\nREADME.md\nright.txt\nseen.txt\nshared.txt\n"), "the next phase saw exactly the merged state");
-    // It was told twice: the merge that waits, and the report. No reminder, and no turn for the worker.
+    // It was told twice: the merge that waits, and the report. No reminder, and no turn for the worker. The room also has
+    // one quiet line on what was decided, which nobody takes a turn on.
     let told = f.told().await;
-    assert_eq!((told.iter().filter(|t| t.contains(NOTICE)).count(), told.len(), f.team.turns("boss")), (1, 2, 2), "{told:#?}");
+    assert_eq!((told.iter().filter(|t| t.contains(NOTICE)).count(), told.len(), f.team.turns("boss")), (1, 3, 2), "{told:#?}");
+    assert!(told[1].starts_with("Merged `agent/right-") && told[1].ends_with(": `shared.txt` both sides combined (the owner's words ask for it)."), "{told:#?}");
     assert_eq!(f.team.turns("right"), 1, "a worker whose task is over is not woken for the merge");
     assert!(report.contains("is done: 3 of 3 tasks done, 3 agents") && !report.contains("Not merged"), "{report}");
     assert!(f.merges().await.is_empty());
@@ -461,15 +466,24 @@ async fn different_lines_of_one_file_need_no_decision() {
 /// waits again under another id. The workflow follows it to its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_merge_that_waits_again_under_another_id_is_followed() {
-    // The second time the commit has nothing new, so the finish lands.
-    let decide = vec![put("shared.txt", "mine\n"), call("commit", json!({"message": "mine first"})), pick("shared.txt", "incoming"), land(), say("Tried.")];
+    // The answer of its finish says so, and it decides once more in the same turn.
+    let decide = vec![
+        put("shared.txt", "mine\n"),
+        call("commit", json!({"message": "mine first"})),
+        pick("shared.txt", "incoming"),
+        land(),
+        pick_it("shared.txt", "incoming"),
+        land_it(),
+        say("Decided twice."),
+    ];
     let f = project(Team::new(left_and_right(), vec![(NOTICE, decide)]), &[]).await;
     f.team.open("go");
     f.start(plan(&[&["left", "right"], &["check"]], OnFailure::StopAll)).await.unwrap();
     let (w, report) = f.ended().await;
     assert_eq!((w.state, w.progress()), (WorkflowState::Done, (3, 3)), "{report}");
     let told = f.told().await;
-    assert_eq!(told.iter().filter(|t| t.contains(NOTICE)).count(), 2, "{told:#?}");
+    assert_eq!(told.iter().filter(|t| t.contains(NOTICE)).count(), 1, "no second message for what it was just told: {told:#?}");
+    assert!(f.team.results("boss").iter().any(|r| r.contains("waits again (merge ")), "{:#?}", f.team.results("boss"));
     assert_eq!(f.on("boss", "seen.txt").await.as_deref(), Some("right\nonly right\nREADME.md\nright.txt\nseen.txt\nshared.txt\n"), "{:#?}", f.team.results("boss"));
     assert_eq!(f.disk("shared.txt").as_deref(), Some("right\n"));
     assert!(f.merges().await.is_empty());
@@ -510,7 +524,7 @@ async fn nobody_decides_until_the_owner_does() {
 }
 
 /// The orchestrator ignored both reminders, then the owner decides the last file. Nothing is left to decide: the
-/// orchestrator is told to finish, as it is after a question, and the workflow does not wait for another click.
+/// orchestrator is told to finish, and the workflow does not wait for another click.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_the_owner_decided_the_last_file_the_merge_is_finished() {
     let team = Team::new(left_and_right(), vec![(NOTICE, vec![say("Later.")]), ("every file is decided", vec![land(), say("Landed.")]), (REMINDER, vec![say("Not now.")])]);
@@ -529,29 +543,6 @@ async fn after_the_owner_decided_the_last_file_the_merge_is_finished() {
     }
     let (w, report) = f.ended().await;
     assert_eq!((w.state, f.on("boss", "shared.txt").await.as_deref()), (WorkflowState::Done, Some("right\n")), "{report}");
-    f.daemon.shutdown().await;
-}
-
-/// The orchestrator asks the owner about a file: it is not reminded of it. The owner decides the file only; the
-/// orchestrator finishes the merge.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_question_to_the_owner_is_not_nagged_about() {
-    let ask = vec![call("ask_about_conflict", json!({"merge": "$MERGE", "path": "shared.txt", "question": "Left or right?"})), say("I asked.")];
-    let f = project(Team::new(left_and_right(), vec![(NOTICE, ask), (REMINDER, vec![land(), say("Landed.")])]), &[]).await;
-    f.team.open("go");
-    f.start(plan(&[&["left", "right"]], OnFailure::StopAll)).await.unwrap();
-    f.waits(WaitKind::Owner).await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let told = f.told().await;
-    assert_eq!((told.len(), f.team.turns("boss")), (1, 1), "only the merge itself was announced: {told:#?}");
-    let merge = f.merges().await.pop().unwrap().id;
-    let pick = ConflictChoice::Side { side: CandidateSide::Ours };
-    f.c.call(Request::ResolveFile { category: f.cat, merge, path: "shared.txt".into(), pick, why: "left it is".into() }).await.unwrap();
-    let (w, report) = f.ended().await;
-    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (2, 2)), "{report}");
-    assert_eq!((f.on("boss", "shared.txt").await.as_deref(), f.on("boss", "right.txt").await.as_deref()), (Some("left\n"), Some("only right\n")));
-    let told = f.told().await;
-    assert_eq!(told.iter().filter(|t| t.contains(REMINDER)).count(), 1, "one word that it is decided and has to be finished: {told:#?}");
     f.daemon.shutdown().await;
 }
 
@@ -769,7 +760,7 @@ async fn the_orchestrators_own_merge_and_the_workers_do_not_disturb_each_other()
         ("left", vec![put("shared.txt", "left\n").after("go"), finish("Wrote shared.txt.")]),
         ("check", vec![put("shared.txt", "left, checked\n").after("go on"), finish("Checked shared.txt.")]),
     ];
-    let combine = vec![put("shared.txt", "left, checked and mine\n").after("decide"), pick("shared.txt", "combined"), land(), say("Merged.")];
+    let combine = vec![put("shared.txt", "left, checked and mine\n").after("decide"), pick("shared.txt", "combined"), land(), pick_it("shared.txt", "combined"), land_it(), say("Merged.")];
     let f = project(Team::new(workers, vec![("How is it going", vec![say("Fine.")]), (NOTICE, combine)]), &[]).await;
     f.start(plan(&[&["left"], &["check"]], OnFailure::StopAll)).await.unwrap();
     assert!(!f.tool("write_file", json!({"path": "shared.txt", "content": "mine\n"})).await.is_error);

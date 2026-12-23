@@ -297,7 +297,8 @@ mlc map myproj                        # the repo map agents get
 mlc vcs branches myproj
 mlc vcs log myproj --branch agent/claude-1a2b
 mlc vcs diff myproj agent/claude-1a2b
-mlc vcs merge myproj agent/claude-1a2b          # into main; conflicts are reported, never fatal
+mlc merge                                       # work that is not on main yet, and merges that wait
+mlc merge agent/claude-1a2b                     # into main; resolve conflicts here, or leave them to the agent
 mlc vcs export myproj                           # main → git branch malachite/main in your repo
 ```
 

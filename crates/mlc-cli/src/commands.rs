@@ -19,7 +19,7 @@ use std::time::Duration;
 
 // `mlc vcs status` and `mlc vcs commit`. A path attribute because `lib.rs` is not this package's to edit.
 #[path = "vcs.rs"]
-mod vcs;
+pub(crate) mod vcs;
 
 // `mlc usage`, and the waiting state in `mlc agent ls|status` and `mlc status`. A path attribute for the same reason.
 #[path = "usage.rs"]
@@ -110,6 +110,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
         // Downloading a release or waiting for a probation takes longer than a one-shot command may.
         Cmd::Update { cmd } => update::kind(cmd),
         Cmd::Adk { cmd } => crate::adk::kind(cmd),
+        Cmd::Merge(a) => crate::merge::kind(a, cli.json),
         other => lifetime::kind_of(other),
     };
     ctx.clock.arm(kind);
@@ -301,6 +302,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         Cmd::Goal { cmd } => crate::goal::run(ctx, c, cmd).await,
         Cmd::Nudge { cmd } => crate::nudge::run(ctx, c, cmd).await,
         Cmd::Watch { cmd } => crate::watch::run(ctx, c, cmd).await,
+        Cmd::Merge(a) => crate::merge::run(ctx, c, a).await,
         Cmd::Search {
             project,
             query,
@@ -1872,7 +1874,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                     yellow(&e.id.short()),
                     dim(&ago(e.created_ms, now)),
                     names.author(&e.author),
-                    truncate(e.message.lines().next().unwrap_or(""), 72),
+                    headline(&e.message, 72),
                     merge,
                     dim(&format!("[{}] {} files", e.branch, e.files_changed)),
                 ));
@@ -1957,7 +1959,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             };
             if ctx.json {
                 out_json(&json!({ "head": head, "conflicts": conflicts, "merge": waiting }));
-            } else if conflicts.is_empty() {
+            } else if waiting.is_none() {
                 outln(&format!(
                     "merged {} into {} → {}",
                     bold(&branch),
@@ -1976,24 +1978,25 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 for f in &conflicts {
                     outln(&format!("  {} {f}", paint("1;31", "C")));
                 }
-                if let Some(id) = waiting {
-                    outln(&dim(&format!(
-                        "the merge waits as {id}; decide with: mlc vcs conflicts {project}"
-                    )));
-                }
+                outln(&dim(&format!(
+                    "settle it with: mlc merge {}{} --project {}",
+                    vcs::word(&branch),
+                    if target == "main" { String::new() } else { format!(" --into {}", vcs::word(&target)) },
+                    vcs::word(&project),
+                )));
                 return Ok(2);
             }
         }
-        VcsCmd::Undo { project, branch } => {
+        VcsCmd::Undo { project, branch, change } => {
             let cat = resolve_category(c, &project).await?;
             let b = branch.clone().unwrap_or_else(|| "main".into());
-            let head = match c
-                .call(Request::VcsUndo {
-                    category: cat.id,
-                    branch,
-                })
-                .await?
-            {
+            let what = change.as_ref().map_or_else(|| "the last change".to_string(), |c| format!("change {c}"));
+            let category = cat.id;
+            let request = match change {
+                Some(change) => Request::UndoChange { category, branch, change },
+                None => Request::VcsUndo { category, branch },
+            };
+            let head = match c.call(request).await? {
                 Response::Undone { head } => head,
                 other => return Err(unexpected(&other)),
             };
@@ -2001,15 +2004,15 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 out_json(&head);
             } else if head.id == ChangesetId::NULL {
                 outln(&format!(
-                    "undid the last change on {}; it has no changes now",
+                    "undid {what} on {}; it has no changes now",
                     bold(&b)
                 ));
             } else {
                 outln(&format!(
-                    "undid the last change on {} → {}  {}",
+                    "undid {what} on {} → {}  {}",
                     bold(&b),
                     yellow(&head.id.short()),
-                    truncate(head.message.lines().next().unwrap_or(""), 72)
+                    headline(&head.message, 72)
                 ));
             }
         }
@@ -2038,7 +2041,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                         Some(cs) => format!(
                             "{}  {}",
                             yellow(&cs.id.short()),
-                            truncate(cs.message.lines().next().unwrap_or(""), 60)
+                            headline(&cs.message, 60)
                         ),
                         None => dim("no changes"),
                     };

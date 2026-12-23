@@ -292,6 +292,7 @@ pub fn tool_label(name: &str) -> &str {
         "read_file" | "Read" => "Read",
         "bash" | "Bash" | "shell" | "exec_command" => "Run",
         "run_tests" => "Run tests",
+        "merge_branch" => "Merge",
         _ => name,
     }
 }
@@ -413,8 +414,14 @@ pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElem
 
 /// What an opened call shows as its input: a program as code, anything else as its JSON.
 fn tool_input(name: &str, input: &serde_json::Value) -> (String, String) {
+    let paths = |key: &str| input.get(key).and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|p| p.as_str()).map(str::to_string).collect::<Vec<_>>());
     match model::program_of(name, input) {
         Some((lang, code)) => (lang.to_string(), code.to_string()),
+        // What a landing changes, a file per line (the card's reason says which branch goes where).
+        None if model::own_tool(name) == "merge_branch" && paths("files").is_some() => {
+            let gone = paths("removed").unwrap_or_default().into_iter().map(|p| format!("{p} (removed)"));
+            ("Files".to_string(), paths("files").unwrap_or_default().into_iter().chain(gone).collect::<Vec<_>>().join("\n"))
+        }
         None => ("Input".to_string(), serde_json::to_string_pretty(input).unwrap_or_default()),
     }
 }
@@ -752,7 +759,10 @@ pub fn permission_card(
             .child(Label::new(tool_label(name).to_string()).mono().small())
             .child(
                 CodeBlock::new(SharedString::from(format!("perm-tool-{id}")), tool_input(name, input).1)
-                .lang(model::program_of(name, input).map_or("json", |(lang, _)| lang).to_string())
+                .lang(match tool_input(name, input).0 {
+                    kind if kind == "Input" => "json".to_string(),
+                    kind => kind,
+                })
                 .max_height(px(180.)),
             )
             .into_any_element(),
@@ -1251,6 +1261,15 @@ mod summary_tests {
         assert_eq!(summary_turns("Compacted many earlier turns"), Some(None));
         assert_eq!(summary_turns("Repository map (214 entries)"), None);
         assert_eq!(summary_turns("Compacted 99999999999 earlier turns"), Some(None), "overflow does not panic");
+    }
+
+    /// The card of a landing shows what would change, not the JSON of a call.
+    #[test]
+    fn a_landing_card_lists_its_files() {
+        let input = serde_json::json!({"branch": "agent/ann", "into": "main", "files": ["a.rs", "b.rs"], "removed": ["c.rs"]});
+        assert_eq!(tool_input("merge_branch", &input), ("Files".to_string(), "a.rs\nb.rs\nc.rs (removed)".to_string()));
+        assert_eq!(model::tool_input_summary("mcp__malachite__merge_branch", &input), "agent/ann into main");
+        assert_eq!(tool_input("merge_branch", &serde_json::json!({"branch": "@ann"})).0, "Input");
     }
 
     #[test]

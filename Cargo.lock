@@ -4411,14 +4411,17 @@ dependencies = [
  "clap",
  "libc",
  "mlc-adk",
+ "mlc-auth",
  "mlc-claude-code",
  "mlc-client",
+ "mlc-daemon",
  "mlc-protocol",
  "mlc-release",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]

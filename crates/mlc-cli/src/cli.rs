@@ -260,6 +260,7 @@ pub enum Cmd {
         #[arg(long)]
         refresh: bool,
     },
+    Merge(crate::merge::MergeArgs),
     /// Malachite VCS.
     Vcs {
         #[command(subcommand)]
@@ -995,7 +996,7 @@ pub enum VcsCmd {
         #[arg(long)]
         stat: bool,
     },
-    /// Merge a branch into another (default main).
+    /// Merge a branch into another (default main). `mlc merge <branch>` does the same and helps with conflicts.
     Merge {
         project: String,
         branch: String,
@@ -1013,6 +1014,9 @@ pub enum VcsCmd {
         project: String,
         /// Branch to undo on (default main).
         branch: Option<String>,
+        /// Undo this change instead of the last one, also when more came since (its id, from `mlc vcs log`).
+        #[arg(long, value_name = "ID")]
+        change: Option<String>,
     },
     /// Branches deleted recently enough to be recovered.
     Deleted { project: String },
@@ -1031,7 +1035,7 @@ pub enum VcsCmd {
     /// Commit your own changes in the project folder: mlc vcs commit -m "what you changed".
     ///
     /// Only what you changed is committed. Whatever agents merged into the branch meanwhile is kept, and a file you
-    /// both changed waits for your decision instead of being overwritten (see `mlc vcs conflicts`). Without
+    /// both changed waits for your decision instead of being overwritten (see `mlc merge`). Without
     /// paths every change is committed; `mlc vcs status` lists them first.
     Commit {
         /// What you changed. Repeat for a longer message (each -m is a paragraph). Nothing is ever opened to
@@ -1051,14 +1055,15 @@ pub enum VcsCmd {
     },
 
     // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
-    /// Merges waiting for a decision, one line per file and version.
+    /// Merges waiting for a decision, one line per file and version. `mlc merge` shows and settles them conflict by
+    /// conflict.
     Conflicts {
         project: String,
         /// Only this merge (its id or a unique prefix).
         #[arg(long)]
         merge: Option<String>,
     },
-    /// Choose the version of a file a waiting merge keeps.
+    /// Choose the version of a file a waiting merge keeps. Easier: `mlc merge <branch>`.
     Pick {
         project: String,
         file: String,
@@ -1074,7 +1079,7 @@ pub enum VcsCmd {
         #[arg(long)]
         merge: Option<String>,
     },
-    /// Print one version of a file in a waiting merge (default: the chosen one).
+    /// Print one version of a file in a waiting merge (default: the chosen one). `mlc merge <branch>` shows both sides.
     Show {
         project: String,
         file: String,
@@ -1084,13 +1089,13 @@ pub enum VcsCmd {
         #[arg(long)]
         merge: Option<String>,
     },
-    /// Land a merge once every file has a decision.
+    /// Land a merge once every file has a decision. The same: `mlc merge <branch> --continue`.
     Finish {
         project: String,
         #[arg(long)]
         merge: Option<String>,
     },
-    /// Abandon a waiting merge; its target stays as it is.
+    /// Abandon a waiting merge; its target stays as it is. The same: `mlc merge <branch> --abort`.
     Abort {
         project: String,
         #[arg(long)]

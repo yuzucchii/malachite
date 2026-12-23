@@ -1,5 +1,5 @@
 //! `mlc vcs conflicts|pick|show|finish|abort`: merges waiting for decisions
-//! (docs/VCS_FINGERPRINT_PLAN.md §6).
+//! (docs/VCS_FINGERPRINT_PLAN.md §6). `mlc merge` ([`crate::merge`]) is the tool to use; these are its single steps by name.
 //!
 //! A merge is addressed by `--merge <id or prefix>`, or found from the file
 //! named (the one merge waiting on it), or is the only one waiting. Versions
@@ -55,16 +55,7 @@ pub async fn cmd(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             let m = choose(&list, merge.as_deref(), Some(&file))?;
             let pick = parse_choice(&version, from.as_deref())?;
             let undo = pick == ConflictChoice::Undecided;
-            let r = c
-                .call(Request::ResolveFile {
-                    category: cat.id,
-                    merge: m.id.clone(),
-                    path: file.clone(),
-                    pick,
-                    why,
-                })
-                .await?;
-            let Response::PendingMerge(m) = r else { return Err(unexpected(&r)) };
+            let m = decide(c, cat.id, &m.id, &file, pick, why).await?;
             if ctx.json {
                 out_json(&m);
                 return Ok(0);
@@ -87,21 +78,27 @@ pub async fn cmd(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             let m = choose(&list, merge.as_deref(), Some(&file))?;
             let candidate = parse_version(&version)?;
             let r = c
-                .call(Request::ShowVersion { category: cat.id, merge: m.id.clone(), path: file.clone(), candidate })
+                .call(Request::ShowVersion { category: cat.id, merge: m.id.clone(), path: file.clone(), candidate: candidate.clone() })
                 .await?;
             let Response::VersionContents(v) = r else { return Err(unexpected(&r)) };
             if ctx.json {
                 out_json(&v);
                 return Ok(0);
             }
+            // A long file comes in pieces: all of it is printed.
+            let (mut more, mut at) = (v.truncated, v.text.as_ref().map_or(0, String::len) as u64);
             match (&v.kind, &v.text) {
                 (CandidateKind::Missing, _) => outln(&dim(&format!("{file} does not exist in this version"))),
                 (CandidateKind::Folder, _) => outln(&dim(&format!("{file} is a folder in this version"))),
                 (CandidateKind::File, None) => outln(&dim(&format!("{file} is not text ({})", bytes(v.size)))),
                 (CandidateKind::File, Some(text)) => {
                     out(text);
-                    if v.truncated {
-                        eprintln!("({file} is {}; only the first part is shown)", bytes(v.size));
+                    while more {
+                        let next = version_from(c, cat.id, &m.id, &file, candidate.clone(), at).await?;
+                        let text = next.text.unwrap_or_default();
+                        out(&text);
+                        at += text.len() as u64;
+                        more = next.truncated && !text.is_empty();
                     }
                 }
             }
@@ -148,7 +145,23 @@ pub async fn cmd(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
     Ok(0)
 }
 
-async fn pending(c: &Client, category: CategoryId) -> Result<Vec<PendingMerge>> {
+/// Decide a file of a waiting merge.
+pub(crate) async fn decide(c: &Client, category: CategoryId, merge: &str, path: &str, pick: ConflictChoice, why: String) -> Result<PendingMerge> {
+    match c.call(Request::ResolveFile { category, merge: merge.into(), path: path.into(), pick, why }).await? {
+        Response::PendingMerge(m) => Ok(m),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// One version of a file from byte `offset` on.
+pub(crate) async fn version_from(c: &Client, category: CategoryId, merge: &str, path: &str, candidate: CandidateRef, offset: u64) -> Result<VersionContents> {
+    match c.call(Request::VersionText { category, merge: merge.into(), path: path.into(), candidate, offset }).await? {
+        Response::VersionContents(v) => Ok(v),
+        other => Err(unexpected(&other)),
+    }
+}
+
+pub(crate) async fn pending(c: &Client, category: CategoryId) -> Result<Vec<PendingMerge>> {
     match c.call(Request::PendingMerges { category }).await? {
         Response::PendingMerges(v) => Ok(v),
         other => Err(unexpected(&other)),
@@ -255,7 +268,7 @@ fn candidate_text(c: &ConflictCandidate, names: &Names, now: Millis) -> String {
             side_name(c.side),
             yellow(&cs.id.short()),
             names.author(&cs.author),
-            truncate(cs.message.lines().next().unwrap_or(""), 60),
+            headline(&cs.message, 60),
             what,
             dim(&ago(cs.created_ms, now)),
         ),

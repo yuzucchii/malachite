@@ -349,7 +349,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         // upkeep itself is automatic and has no request (`crate::gc`).
         Request::VcsUndo { category, branch } => {
             let branch = branch.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
-            Response::Undone { head: ops::undo(core, category, &branch).await? }
+            Response::Undone { head: ops::undo(core, category, &branch, None).await? }
+        }
+        Request::UndoChange { category, branch, change } => {
+            let branch = branch.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+            Response::Undone { head: ops::undo(core, category, &branch, Some(change)).await? }
         }
         Request::DeletedBranches { category } => {
             let rt = core.cat_rt(category)?;
@@ -445,7 +449,12 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ResolveFile { .. }
         | Request::ShowVersion { .. }
         | Request::FinishMerge { .. }
-        | Request::AbortMerge { .. }) => return crate::merges::handle(core, req).await,
+        | Request::AbortMerge { .. }
+        | Request::ConflictParts { .. }
+        | Request::VersionText { .. }
+        | Request::MergeResult { .. }
+        | Request::MergeableBranches { .. }
+        | Request::SettleMerge { .. }) => return crate::merges::handle(core, req).await,
 
         // ── agentic UI (docs/specs/agentic-ui.md); each line replaces its stub ──
         // C1: agent lifecycle (crate::lifecycle).

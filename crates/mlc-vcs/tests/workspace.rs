@@ -90,12 +90,13 @@ async fn actor_workflow() {
     assert_eq!(ws.head().await.unwrap(), out.head);
     assert!(ws.status().await.unwrap().is_empty());
 
-    // Concurrent head move underneath a dirty workspace: commit merges.
-    repo.commit_files("agent/a", &[("other.txt".into(), Some(b"from outside\n".to_vec()))], Author::Human, "outside")
+    // Concurrent head move underneath a dirty workspace: another file changed, so the working copy takes it and the
+    // commit goes on top. (The same file changed: `landing.rs`.)
+    let outside = repo.commit_files("agent/a", &[("other.txt".into(), Some(b"from outside\n".to_vec()))], Author::Human, "outside")
         .unwrap();
     write(&wd, "mine.txt", "mine\n");
     let c = ws.commit(Author::Agent(agent), "mine").await.unwrap().unwrap();
-    assert_eq!(c.parents.len(), 2);
+    assert_eq!(c.parents, [outside.id]);
     assert_eq!(fs::read_to_string(wd.join("other.txt")).unwrap(), "from outside\n");
     assert!(ws.status().await.unwrap().is_empty());
     assert_eq!(repo.read_file(&c.id, "mine.txt").unwrap(), b"mine\n");

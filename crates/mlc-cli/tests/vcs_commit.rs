@@ -340,7 +340,7 @@ async fn files_waiting_for_a_decision_exit_with_2_and_are_named() {
     assert!(
         o.stdout.contains("notes.txt")
             && o.stdout.contains("main is unchanged")
-            && o.stdout.contains("mlc vcs conflicts demo"),
+            && o.stdout.contains("settle it with: mlc merge m1 --project demo"),
         "{}",
         o.stdout
     );

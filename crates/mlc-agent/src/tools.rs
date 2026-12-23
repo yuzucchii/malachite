@@ -18,8 +18,8 @@ pub const ALL_TOOLS: &[&str] = &[
     "finish_task", "delegate",
     // memory (docs/specs/memory-retrieval.md)
     "memory_search", "memory_get", "memory_write",
-    // merges waiting for decisions (`merge::MERGE_TOOLS`)
-    "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
+    // merging and settling what waits (`merge::MERGE_TOOLS`)
+    "merge_branch", "merge_conflicts", "show_version", "resolve_conflict", "finish_merge",
     // agents that spawn agents (`spawn::SPAWN_TOOLS`) and the web (`web::WEB_TOOLS`)
     "spawn_agent", "ask_child", "list_children", "fire_child", "web_search", "web_fetch",
     // workflows: phases of focused agents (`workflow::WORKFLOW_TOOLS`)
@@ -43,7 +43,7 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
     "read_file", "delete_file", "run_code", "stop_process", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
     "memory_search", "memory_get", "memory_write",
-    "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
+    "merge_branch", "merge_conflicts", "show_version", "resolve_conflict", "finish_merge",
     "spawn_agent", "ask_child", "list_children", "fire_child", "web_search", "web_fetch",
     "run_workflow", "steer_workflow", "workflow_status", "cancel_workflow",
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
@@ -56,7 +56,7 @@ mod code;
 pub use code::{SCRATCH_CODE_DIR, SCRATCH_DIR};
 /// `stop_process`: programs the agent left running.
 mod process;
-/// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
+/// Merging tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
 mod merge;
 
 /// Agents that spawn agents (docs/specs/providers.md §8).
@@ -503,7 +503,7 @@ pub(crate) async fn run_tool(
         other if crate::DECISION_TOOLS.contains(&other) => plan::run(env, ctx, other, &input).await,
         other if crate::MEDIA_TOOLS.contains(&other) => media::run(env, ctx, other, &input).await,
         other if GOAL_TOOLS.contains(&other) => goal::run(env, ctx, other, &input).await,
-        other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
+        other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input, ui).await {
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),
         },
@@ -1130,14 +1130,7 @@ pub(crate) async fn do_commit(env: &dyn AgentEnv, ctx: &AgentCtx, message: &str)
 async fn commit(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let message = s_arg(input, "message")?.trim();
     if message.is_empty() { return Err("commit message is empty".into()); }
-    let committed = do_commit(env, ctx, message).await.map_err(|e| {
-        let e = format!("{e:#}");
-        if e.contains("waiting for a merge decision") {
-            format!("{e}. Use merge_conflicts to see the files and decide them, then finish_merge.")
-        } else {
-            e
-        }
-    })?;
+    let committed = do_commit(env, ctx, message).await.map_err(|e| merge::hint(format!("{e:#}")))?;
     match committed {
         None => Ok(ok("Nothing to commit: the workspace has no changes.")),
         Some(cs) => {

@@ -202,7 +202,8 @@ fn fake_merge_answer(w: &World, req: Request) -> Result<Response, RpcError> {
                 ConflictChoice::Change { change } => Some(ConflictPick::Side {
                     side: f.candidate_by_change(&change).map_err(RpcError::bad_request)?.side,
                 }),
-                ConflictChoice::Combined { .. } => Some(ConflictPick::Combined),
+                ConflictChoice::Draft { .. } | ConflictChoice::ToAgent => None,
+                ConflictChoice::Combined { .. } | ConflictChoice::Parts { .. } | ConflictChoice::File { .. } => Some(ConflictPick::Combined),
             };
             f.decision = pick.map(|pick| ConflictDecision { pick, result: CandidateKind::File, by: Author::Human, why, decided_ms: now_ms() });
             Ok(Response::PendingMerge(merges[i].clone()))
@@ -459,6 +460,10 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                     }
                     _ => Err(RpcError::not_found("permission")),
                 }
+            }
+            Request::UndoChange { branch, change, .. } => {
+                let branch = branch.unwrap_or_else(|| "main".into());
+                Ok(Response::Undone { head: fake_change(&branch, &format!("undo {change}")) })
             }
             Request::VcsUndo { branch, .. } => {
                 let branch = branch.unwrap_or_else(|| "main".into());
@@ -1169,6 +1174,8 @@ async fn vcs_undo_deleted_and_recover() {
         "{}",
         o.stdout
     );
+    let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "--change", "4f2a"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "undid change 4f2a on main → abababababab  undo 4f2a\n"), "{}", o.stderr);
     let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "fresh"]).await;
     assert_eq!(o.code, 1);
     assert!(

@@ -255,7 +255,6 @@ fn merging_a_moved_branch_again_replaces_the_waiting_merge() {
     let first = repo.merge("B", "A").unwrap().pending.unwrap();
     repo.resolve_merge_file(&first, "f", MergeChoice::Contents(b"fab\n".to_vec()), Author::Human, "both").unwrap();
     repo.resolve_merge_file(&first, "h", MergeChoice::Side(MergeSide::Ours), Author::Human, "ours").unwrap();
-    repo.ask_merge_file(&first, "h", Author::Human, "really?").unwrap();
     // B keeps working: g changes, and h changes again.
     commit(&repo, "B", "g", "gb\n");
     commit(&repo, "B", "h", "hb2\n");
@@ -270,7 +269,7 @@ fn merging_a_moved_branch_again_replaces_the_waiting_merge() {
     let r = f.resolution.as_ref().unwrap();
     assert_eq!((r.pick, r.why.as_str(), r.by), (MergePick::Combined, "both", Author::Human));
     let h = pm[0].files.iter().find(|f| f.path == "h").unwrap();
-    assert!(h.resolution.is_none() && h.question.is_none());
+    assert!(h.resolution.is_none());
     assert!(matches!(repo.pending_merge(&first), Err(e) if e.is_not_found()));
     // The kept decision is written for the new merge: it lands and names it.
     repo.resolve_merge_file(second.pending.as_deref().unwrap(), "h", MergeChoice::Side(MergeSide::Theirs), Author::Human, "")
