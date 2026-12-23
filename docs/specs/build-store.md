@@ -1,8 +1,12 @@
 # The build store: builds of agents take little space
 
-Status: built (crate `mlc-buildstore`, `mlcd`, `mlc storage builds`, "Builds of agents" in Settings → Storage).
-What it is for: what agents build takes little space and is still there when they need it, and the owner chooses how much
-space against how much speed (DECISIONS 416 to 420).
+**Built and in use:** the crate `mlc-buildstore`, packing by `mlcd`, `mlc storage builds`, "Builds of agents" in Settings → Storage.
+
+**Planned:** nothing. Limits: the estimate is only an estimate (§5), and most presets are written from the tools' documentation and not tried with the
+real tool (`checked` in each file says which).
+
+What agents build takes little space and is still there when they need it, and the owner chooses how much space against how much speed. The code
+cites the section numbers.
 
 A build folder nobody uses is **packed**: cut into pieces, each distinct piece kept once for all agents and projects, and
 compressed. It is **unpacked** before the next command of its agent that needs it, so exactly that the build tool finds
@@ -188,7 +192,7 @@ folders took, and the size of the store with its index.
 
 ## 7. Numbers
 
-Measured 2026-12-22 on the owner's Mac (10 cores, 16 GB) under the load of other builds, on copies, with
+Measured on a Mac with 10 cores and 16 GB under the load of other builds, on copies, with
 `cargo run -p mlc-buildstore --example measure`. MB are 10^6 bytes.
 
 | Folder | On the disk | Packed (zstd 3, with index) | Pack / unpack |

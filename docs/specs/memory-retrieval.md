@@ -1,19 +1,27 @@
-# Spec: fuzzy-first, DAG-aware memory retrieval
+# Memory: records that agents and people search
 
-Owner's spec (2026-12-17), verbatim below the mapping. The mapping section says how it lands in Malachite and is
-the part to keep current.
+**Built and in use:** the store, the search, the agents' tools (`memory_search`, `memory_get`, `memory_write`), `mlc memory`.
 
-## Mapping onto Malachite
+**Planned, no code yet:** a Memory panel in the app (`ops-and-memory-views.md`), distance through the history of versions, pins by content
+fingerprint (last section).
 
-What landed (branch `feat/memory`). Keep this section current.
+The main rule: search comes first. There is no index of embeddings, nothing is cut into chunks, and nothing is read before somebody asks. A query is matched
+fuzzily against all records of the project, ranked, and answered with a few short hits; the full record is read by its id.
+
+```sh
+mlc memory add <project> --help
+mlc memory search <project> "<words>"
+mlc memory review <project>                  # what agents wrote and nobody accepted yet
+mlc memory seed-aliases <project>
+```
 
 **Crates and seams**
 - **Retrieval module:** `crates/mlc-memory` (`retrieval.rs`). It is pure: records come from a `MemorySource`, and
   current pin versions come from a `PinResolver`. Both are called only after the queries are checked. mlcd plugs in
   the store and the VCS (`crates/mlc-daemon/src/memory.rs`).
 - **"The existing fuzzy search"** is `mlc-index`'s nucleo matcher. Its query parsing now lives in
-  `mlc_index::fuzzy` (`FuzzyQuery`, `FuzzyMatcher`), and both code search and memory use it. `mlc-memory →
-  mlc-index` is a documented layering exception (DECISIONS 48).
+  `mlc_index::fuzzy` (`FuzzyQuery`, `FuzzyMatcher`), and both code search and memory use it. `mlc-memory`
+  depends on `mlc-index` for it.
 - **Records:** `mlc-store` migration 2 adds four tables:
   - `memory_records`: id, category (NULL means global), tier, kind (decision / constraint / session / other),
     title, body, tags, author, session room, created_ms, changeset, needs_review;
@@ -21,14 +29,14 @@ What landed (branch `feat/memory`). Keep this section current.
   - `memory_edges`: `derived_from` / `depends_on`;
   - `memory_messages`: the room messages a record points at (by id).
   Links must point at existing records, never at the record itself. Deleting a record or a project cascades.
-- **Protocol (additive):** `MemoryId`, the record and hit types in `mlc_protocol::memory`, and the requests
+- **Protocol:** `MemoryId`, the record and hit types in `mlc_protocol::memory`, and the requests
   `MemorySearch`, `MemoryGet`, `MemoryWrite`, `MemoryReview`, `MemorySeedAliases` and `MemorySeen`. `AgentEnv`
-  gained `has_memory`, `memory_search`, `memory_get`, `memory_write` and `memory_messages`, all with defaults.
+  has `has_memory`, `memory_search`, `memory_get`, `memory_write` and `memory_messages`, all with defaults.
 - **Seams:** `MemorySource::load` returns every tier of the scope. `PinResolver` has `current_version(category,
   path)` and `includes(category, change)`; the second defaults to `true`.
 
 **Scope and search**
-- **Scope (owner decision):** memory is per project, plus a global tier. A search covers one project and the
+- **Scope:** memory is per project, plus a global tier. A search covers one project and the
   global tier. With no project, it covers the global tier only.
   - A global record an agent wrote is unreviewed text from one project. Until a person accepts it, only that
     project sees it (its origin is the project of the record's session room), along with the global-only view and
@@ -105,7 +113,7 @@ What landed (branch `feat/memory`). Keep this section current.
   - a hint pointing at `aliases.toml`.
 
 **One search path (request = tool)**
-- `MemorySearch` (the CLI, the future Memory panel) and the agents' `memory_search` tool call the same function in
+- `MemorySearch` (the CLI) and the agents' `memory_search` tool call the same function in
   mlcd with the same records, ranking and staleness. The tool's text is `mlc_agent::render_memory_results` of
   that result.
 - Only the session differs. A person's search is a session that ends with the call: a record already listed by an
@@ -153,94 +161,10 @@ What landed (branch `feat/memory`). Keep this section current.
   - `review` lists the queue; `--accept <id>` and `--reject <id>` are repeatable.
   - `seed-aliases global` reads every project's sources.
 
-**Open items**
-- The UI Memory panel (`ops-and-memory-views.md`).
-- Graph distance through VCS change history.
-- Fingerprint-based pin versions once `docs/VCS_FINGERPRINT_PLAN.md` F0/F3 land. This is a resolver swap; records
-  keep `(path, version)`.
+**What is missing**
+- The Memory panel (`ops-and-memory-views.md`).
+- Distance in the graph through the history of versions; now only links between records count.
+- Pins by content fingerprint (`docs/VCS_FINGERPRINT_PLAN.md`). Only the resolver changes; records keep `(path, version)`.
 
-## Spec (verbatim)
-
-TASK: Add a fuzzy-first, DAG-aware memory retrieval layer to the harness.
-
-PRINCIPLE (hard constraint):
-Retrieval starts with fuzzy/lexical search over the DAG. Do NOT build an
-upfront embedding index or chunked RAG pipeline. Do NOT pre-scan or pre-index
-files before searching. The agent formulates a query, we fuzzy-search, we
-rank, we return a small triaged result set. Search is the entry point;
-indexing is never a prerequisite for a query.
-
-EXISTING STATE:
-The harness already fuzzy-searches DAG trees (nodes have IDs, text content,
-and graph metadata: parent/ancestor links, depth, children). Reuse that
-search function; do not replace it.
-
-WHAT TO BUILD:
-
-1. DAG-aware ranking on top of the existing fuzzy search.
-   Score each hit as a weighted sum of:
-     - string/fuzzy match score          (baseline relevance)
-     - graph distance to the current node (proximity in the DAG)
-     - recency (DAG depth; newer = higher)
-     - fan-in / fan-out (dependents count; hot spots rank higher)
-     - ancestry bonus (hits that are ancestors of the current node)
-   Expose weights as constants at the top of the module so they are tunable.
-   If any signal is unavailable for a node, treat it as neutral, not zero.
-
-2. Hard result cap with triage snippets.
-   Default top-N = 10. Each hit returns:
-     - stable node ID
-     - short snippet (bounded length) so the agent can triage without a
-       second fetch
-     - provenance: source file/changeset + pinned version
-     - staleness flag: true if the pinned version is older than the current
-       version of that source
-   If the cap is hit, include a "narrow your query" hint in the response
-   instead of paginating.
-
-3. Query batching.
-   Allow the agent to submit multiple fuzzy queries in a single call and get
-   results grouped per query. This is the main defense against token burn
-   from many small round trips.
-
-4. Tag / alias map for vocabulary mismatch.
-   A small hand-maintained map (query term -> alternate terms/tags) applied
-   before scoring. Seed it from commit messages and decision-record titles.
-   Keep it a plain file the user can edit; do not auto-generate it silently.
-
-5. Session-local dedupe.
-   Track node IDs already returned in the current session; suppress repeats
-   or mark them "already seen" rather than re-sending full payloads.
-
-6. Write tiers (to keep the searchable corpus lean):
-   - Searchable tier: short structured records (decisions, constraints,
-     one-line session summaries) with provenance fields.
-   - Non-indexed tier: verbose transcripts, referenced by ID only.
-   Agents may freely write to the non-indexed tier; writes to the searchable
-   tier must carry provenance and are flagged for review.
-
-TOOL CONTRACT (expose to the agent):
-  memory_search(query | queries[], limit=10) -> ranked hits with snippets,
-    provenance, staleness, and a narrow-query hint when truncated.
-  memory_get(id) -> full record (only called after triage).
-
-EDGE CASES:
-- Empty/very short queries: return a helpful hint, not a full dump.
-- No hits: suggest alias-map expansions and return the top near-misses
-  (lower threshold) marked as low-confidence.
-- Stale hits: still returned, but always flagged; never silently dropped.
-
-TESTS:
-- Ranking: construct a small DAG where a lexically weaker but structurally
-  closer ancestor must outrank a lexically stronger distant node.
-- Cap: a broad query returns exactly N hits + the narrow-query hint.
-- Staleness: a record pinned to an old version is flagged.
-- Dedupe: the same ID returned twice in a session is suppressed/marked.
-- Batch: two queries in one call return two correctly grouped result sets.
-- No-index guard: assert the search path performs no upfront embedding or
-  file pre-scan before returning results.
-
-DELIVERABLE:
-A single retrieval module plus the tool wiring, with the ranking weights and
-alias map in editable config. Do not add new infrastructure beyond what the
-existing fuzzy search already needs.
+**Tests:** `crates/mlc-memory/tests/retrieval.rs` (ranking, limits, stale, aliases, batches, nothing read before a query),
+`crates/mlc-daemon/tests/memory.rs`, `crates/mlc-agent/tests/memory_tools.rs`, `crates/mlc-cli/tests/cli.rs`.

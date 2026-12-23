@@ -1071,7 +1071,7 @@ from F1). F1 is the only package that other packages' tests wait for; everything
 | U3 | media client, JPEG decode, present, hidden stops | `crates/mlc-ui-sim/src/media.rs`, `decode_jpeg.rs`, `present.rs` | fake |
 | U4 | H.264 decode with VideoToolbox | `crates/mlc-ui-sim/src/decode_h264.rs` | encodes its own test video with VideoToolbox: no sim; real stream: live |
 | U5 | pointer, scroll, pinch and keyboard mapping | `crates/mlc-ui-sim/src/input.rs`, `keys.rs` | no sim |
-| U6 | toolbar, picker, empty and error states | `crates/mlc-ui-sim/src/toolbar.rs`, `picker.rs`, `states.rs` (+ the icon constant in `mlc-ui-theme` only if missing: one `icons.rs` line, requested through `contract_requests`) | no sim |
+| U6 | toolbar, picker, empty and error states | `crates/mlc-ui-sim/src/toolbar.rs`, `picker.rs`, `states.rs` (+ the icon constant in `mlc-ui-theme` only if missing: one `icons.rs` line, asked for in advance) | no sim |
 | U7 | the widget shell and the overlays | `crates/mlc-ui-sim/src/widget.rs`, `overlay.rs` | no sim |
 | U8 | app integration | `crates/mlc-ui-app/src/app/sim.rs`, the Simulator section in `crates/mlc-ui-app/src/app/settings/sim.rs` | no sim |
 | Z1 | integrate: build, clippy, tests, live proof (7.4) | anything, last | **live** |
