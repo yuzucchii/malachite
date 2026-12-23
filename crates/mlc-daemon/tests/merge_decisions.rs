@@ -184,8 +184,10 @@ async fn bit_by_bit_with_a_look_before_and_after(c: &Client, project: &std::path
     let Response::Log(l) = call(c, Request::Log { category: cat.id, branch: Some("main".into()), limit: 1 }).await else { panic!("log") };
     assert_eq!(l[0].id, head);
     let Response::Merged { merge: None, .. } = call(c, Request::FinishMerge { category: cat.id, merge: id.clone() }).await else { panic!("lands") };
-    // Only what is not committed is left of Ann's work, and that is no work to merge.
-    assert!(look(Some(ann.branch.clone())).await.is_empty());
+    // Only what is not committed is left of Ann's work. That is nothing to merge, and it is said to who asks for her branch.
+    let v = look(Some(ann.branch.clone())).await;
+    assert!(v[0].files.is_empty() && v[0].note.as_ref().is_some_and(|n| n.contains("`later.txt`")), "{v:?}");
+    assert!(look(None).await.is_empty());
 }
 
 fn project(home: &std::path::Path, name: &str) -> std::path::PathBuf {

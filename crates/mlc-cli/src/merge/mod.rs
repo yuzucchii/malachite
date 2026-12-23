@@ -24,7 +24,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::{Client, ClientError};
 use mlc_protocol::*;
 use serde_json::json;
-use session::{Act, File, Session, Side, Whole, plural};
+use session::{Act, File, Mode, Session, Side, Whole, plural};
 use std::path::{Path, PathBuf};
 use tty::{Input, Keys, Raw};
 
@@ -34,16 +34,17 @@ use tty::{Input, Keys, Raw};
 /// agent settle them; or leave them for later. Your choices are kept when you quit: the same command goes on.
 /// Nothing in your project folder changes.
 #[derive(clap::Args, Debug, Clone, Default)]
-#[command(after_help = "Without a terminal, or in a script:\n  \
+#[command(after_help = "Without a terminal, or in a script (this begins the merge, or goes on with the one that waits):\n  \
     mlc merge agent/ann --current src/a.rs --incoming logo.png --both notes.md --continue\n  \
     mlc merge agent/ann --resolve-with fixed.rs src/a.rs --continue\n  \
     mlc merge agent/ann --agent        an agent settles it and puts the result on the branch\n  \
-    mlc merge agent/ann --abort        give the waiting merge up\n\
+    mlc merge agent/ann --continue     finish the merge that waits, every file is decided\n  \
+    mlc merge agent/ann --abort        give the waiting merge up, also one that was left to an agent\n\
     Exit code 2: files wait for a decision. --json gives the same as data.")]
 pub struct MergeArgs {
     /// A branch, an @agent (its branch), or the id of a waiting merge.
     pub what: Option<String>,
-    /// The branch to merge into.
+    /// The branch to merge into, or an @agent (its branch).
     #[arg(long, value_name = "BRANCH")]
     pub into: Option<String>,
     /// The project (default: the one you are in, or the one that has the branch).
@@ -61,7 +62,7 @@ pub struct MergeArgs {
     /// Take the contents of a file of yours for PATH.
     #[arg(long, num_args = 2, value_names = ["FILE", "PATH"])]
     pub resolve_with: Vec<String>,
-    /// Finish the merge: every file has a decision.
+    /// Finish the merge: every file has a decision. Alone it begins nothing.
     #[arg(long = "continue")]
     pub go_on: bool,
     /// Give the waiting merge up. The branch stays as it is.
@@ -95,18 +96,27 @@ struct Place<'a> {
     by_name: bool,
 }
 
-pub async fn run(ctx: &Ctx, c: &Client, a: MergeArgs) -> Result<i32> {
+pub async fn run(ctx: &Ctx, c: &Client, mut a: MergeArgs) -> Result<i32> {
     crate::watch::need(c, build::caps::MERGE_SETTLE_V1)?;
     let cat = project(c, &a).await?;
     let agents = c.agents(Some(cat.id)).await?;
     let names = Names::new(&agents);
     let p = Place { ctx, c, cat, agents, names, by_name: a.project.is_some() };
     let asks = a.asks(ctx.json);
+    if let Some(into) = &a.into {
+        a.into = Some(p.branch(into).await?);
+    }
     if a.what.is_none() && !a.picks() && !a.go_on && !a.abort && a.agent.is_none() {
         return p.overview(a.into.as_deref()).await;
     }
+    let waiting = p.waiting(&a).await;
+    if waiting.is_err()
+        && let Some((b, m)) = p.settling(&a).await?
+    {
+        return if a.abort { p.take_back(&b, &m).await } else { p.say_settling(&b, &m) };
+    }
     if a.abort {
-        let m = p.waiting(&a).await?;
+        let m = waiting?;
         c.call_ok(Request::AbortMerge { category: p.cat.id, merge: m.id.clone() }).await?;
         if ctx.json {
             out_json(&json!({ "abandoned": m.id, "into": m.into, "from": m.from }));
@@ -116,17 +126,18 @@ pub async fn run(ctx: &Ctx, c: &Client, a: MergeArgs) -> Result<i32> {
         return Ok(0);
     }
     // The merge to work on: the waiting one named, or a branch, which is merged now.
-    let (from, into) = match p.waiting(&a).await {
+    let (from, into) = match waiting {
         Ok(m) if a.go_on || a.picks() || a.agent.is_some() || m.from.is_none() => (Err(m), String::new()),
-        // Merged again: the branch may have more by now. Decisions on files that did not change stay.
+        // Asked for again. mlcd makes it again from what the branch has now, unless something is chosen in it already.
         Ok(m) => (Ok(m.from.unwrap_or_default()), m.into),
-        Err(e) if a.go_on || a.what.is_none() => return Err(e),
+        Err(e) if a.what.is_none() => return Err(e),
+        Err(e) if a.go_on && !a.picks() => return Err(p.begins_nothing(&a, e).await),
         Err(_) => {
             let (from, into) = p.named(&a).await?;
             (Ok(from), into)
         }
     };
-    let (m, preview) = match from {
+    let (m, note) = match from {
         Err(m) => (m, None),
         Ok(from) => match p.start(from, into, a.picks()).await? {
             Started::Waits(waiting) => *waiting,
@@ -141,14 +152,28 @@ pub async fn run(ctx: &Ctx, c: &Client, a: MergeArgs) -> Result<i32> {
         return p.finish(m).await;
     }
     if asks {
-        return p.ask(m, preview).await;
+        return p.ask(m, note).await;
     }
-    p.say_waiting(&m)
+    p.say_waiting(&m).await
 }
 
 enum Started {
-    Waits(Box<(PendingMerge, Option<MergeableBranch>)>),
+    /// With what the branch's agent has not committed.
+    Waits(Box<(PendingMerge, Option<String>)>),
     Done(i32),
+}
+
+/// What is on the target now.
+struct Landed {
+    head: ChangesetId,
+    /// What changed there.
+    files: Vec<String>,
+    /// How many files needed a decision; `None`: it was no question.
+    settled: Option<usize>,
+    /// Files the branch has changed since: they are not in this.
+    newer: Vec<String>,
+    /// What the branch's agent has not committed.
+    note: Option<String>,
 }
 
 // ───────────────────────────── which project, branch and merge ─────────────────────────────
@@ -169,7 +194,7 @@ async fn project(c: &Client, a: &MergeArgs) -> Result<Category> {
     if let Some(what) = &a.what {
         for k in &cats {
             let agents = c.agents(Some(k.id)).await?;
-            if find_branch(&branches(c, k.id).await?, &agents, what).is_ok() {
+            if find_branch(&branches(c, k.id).await?.into_iter().map(|b| b.name).collect::<Vec<_>>(), &agents, what).is_ok() {
                 hits.push(k);
             }
         }
@@ -182,9 +207,9 @@ async fn project(c: &Client, a: &MergeArgs) -> Result<Category> {
     }
 }
 
-async fn branches(c: &Client, category: CategoryId) -> Result<Vec<String>> {
+async fn branches(c: &Client, category: CategoryId) -> Result<Vec<BranchInfo>> {
     match c.call(Request::Branches { category }).await? {
-        Response::Branches(b) => Ok(b.into_iter().map(|b| b.name).collect()),
+        Response::Branches(b) => Ok(b),
         other => Err(unexpected(&other)),
     }
 }
@@ -217,8 +242,14 @@ impl Place<'_> {
 
     fn incoming(&self, m: &PendingMerge) -> String { m.from.clone().unwrap_or_else(|| format!("a change of {}", self.names.author_plain(&m.author))) }
 
+    /// The branch a person means by `what`.
+    async fn branch(&self, what: &str) -> Result<String> {
+        find_branch(&branches(self.c, self.cat.id).await?.into_iter().map(|b| b.name).collect::<Vec<_>>(), &self.agents, what)
+    }
+
     async fn pending(&self) -> Result<Vec<PendingMerge>> { merges::pending(self.c, self.cat.id).await }
 
+    /// `branch`: one branch, or a waiting merge by its id.
     async fn preview(&self, into: &str, branch: Option<&str>) -> Result<Vec<MergeableBranch>> {
         match self.c.call(Request::MergeableBranches { category: self.cat.id, into: Some(into.into()), branch: branch.map(str::to_string) }).await? {
             Response::MergeableBranches(v) => Ok(v),
@@ -235,7 +266,7 @@ impl Place<'_> {
                 let id = what.to_ascii_lowercase();
                 let by_id: Vec<_> = list.iter().filter(|m| id.len() >= 4 && m.id.starts_with(&id)).collect();
                 if by_id.is_empty() {
-                    let branch = find_branch(&branches(self.c, self.cat.id).await?, &self.agents, what)?;
+                    let branch = self.branch(what).await?;
                     list.iter().filter(|m| m.from.as_ref() == Some(&branch) && (a.into.is_some() || m.into == MAIN)).collect()
                 } else {
                     by_id
@@ -251,12 +282,75 @@ impl Place<'_> {
         }
     }
 
+    /// The merge the arguments mean when an agent has it: it was left to it, and waits on its branch.
+    async fn settling(&self, a: &MergeArgs) -> Result<Option<(MergeableBranch, PendingMerge)>> {
+        let Some(what) = &a.what else { return Ok(None) };
+        // A name that fits nothing is told where it is needed.
+        let Ok(branch) = self.branch(what).await else { return Ok(None) };
+        let Some(b) = self.preview(a.into.as_deref().unwrap_or(MAIN), Some(&branch)).await?.pop() else { return Ok(None) };
+        let Some(id) = &b.settling else { return Ok(None) };
+        let m = self.merge(id).await?;
+        Ok(Some((b, m)))
+    }
+
+    fn agent_name(&self, b: &MergeableBranch) -> String { b.agent.map_or_else(|| "its agent".into(), |a| self.names.agent(a)) }
+
+    fn say_settling(&self, b: &MergeableBranch, m: &PendingMerge) -> Result<i32> {
+        let into = m.from.as_deref().unwrap_or(MAIN);
+        if self.ctx.json {
+            out_json(&json!({ "merged": false, "from": b.branch, "into": into, "settling": b.agent, "waiting": m }));
+            return Ok(2);
+        }
+        let name = self.agent_name(b);
+        outln(&format!("{} is settling this merge: it was left to it, and {} of {} still open. {} has not changed.", bold(&name), m.undecided().count(), plural(m.files.len(), "file"), bold(into)));
+        let flag = if into == MAIN { String::new() } else { format!(" --into {}", vcs::word(into)) };
+        outln(&dim(&format!("Watch it:     mlc tail {} -f\nTake it back: {}", vcs::word(&format!("@{}", mention::handle(&name))), self.command(&format!("{}{flag} --abort", vcs::word(&b.branch))))));
+        Ok(2)
+    }
+
+    /// `--abort` of a merge that was left to an agent.
+    async fn take_back(&self, b: &MergeableBranch, m: &PendingMerge) -> Result<i32> {
+        self.c.call_ok(Request::AbortMerge { category: self.cat.id, merge: m.id.clone() }).await?;
+        let into = m.from.as_deref().unwrap_or(MAIN);
+        if self.ctx.json {
+            out_json(&json!({ "abandoned": m.id, "into": into, "from": b.branch }));
+        } else {
+            outln(&format!("Took the merge of {} into {} back from {} and gave it up. {} is as it was.", bold(&b.branch), bold(into), self.agent_name(b), bold(into)));
+        }
+        Ok(0)
+    }
+
+    /// `--continue` where no merge waits: `e`, and why or what to do.
+    async fn begins_nothing(&self, a: &MergeArgs, e: anyhow::Error) -> anyhow::Error {
+        let what = a.what.as_deref().unwrap_or_default();
+        let into = a.into.as_deref().unwrap_or(MAIN);
+        let Ok(branch) = self.branch(what).await else { return e };
+        let Ok(found) = self.preview(into, Some(&branch)).await else { return e };
+        if found.iter().all(|b| b.files.is_empty()) {
+            return anyhow!("{e}: {into} has everything from {branch}");
+        }
+        let flag = if into == MAIN { String::new() } else { format!(" --into {}", vcs::word(into)) };
+        anyhow!("{e}. Begin it with: {}", self.command(&format!("{}{flag}", vcs::word(&branch))))
+    }
+
+    /// The branch has got more since this merge was made from it.
+    async fn moved_on(&self, m: &PendingMerge) -> Result<bool> {
+        let Some(from) = &m.from else { return Ok(false) };
+        Ok(branches(self.c, self.cat.id).await?.iter().any(|b| b.name == *from && b.head != m.theirs))
+    }
+
+    fn say_moved_on(&self, m: &PendingMerge) {
+        outln(&yellow(&format!("{} has newer changes that are not in this merge. Merge it once more after this one to get them.", self.incoming(m))));
+    }
+
     // ───────────────────────────── the list ─────────────────────────────
 
     async fn overview(&self, into: Option<&str>) -> Result<i32> {
         let into = into.unwrap_or(MAIN);
-        let waiting: Vec<PendingMerge> = self.pending().await?;
+        let mut waiting: Vec<PendingMerge> = self.pending().await?;
         let mut found = self.preview(into, None).await?;
+        // What an agent settles is its branch's line, not a merge that waits for the person.
+        waiting.retain(|m| !found.iter().any(|b| b.settling.as_ref() == Some(&m.id)));
         found.retain(|b| !waiting.iter().any(|m| m.into == into && m.from.as_ref() == Some(&b.branch)));
         if self.ctx.json {
             out_json(&json!({ "project": self.cat.name, "into": into, "branches": found, "waiting": waiting }));
@@ -272,9 +366,13 @@ impl Place<'_> {
             let rows: Vec<Vec<String>> = found
                 .iter()
                 .map(|b| {
-                    let state = if b.conflicts.is_empty() { green("clean") } else { yellow(&plural(b.conflicts.len(), "conflict")) };
+                    let state = match (&b.settling, b.conflicts.is_empty()) {
+                        (Some(_), _) => dim(&format!("{} settles it", self.agent_name(b))),
+                        (_, true) => green("clean"),
+                        (_, false) => yellow(&plural(b.places, "conflict")),
+                    };
                     let who = b.agent.map_or_else(|| self.names.author(&b.last.author), |a| name_color(&self.names.agent(a)));
-                    vec![bold(&b.branch), who, dim(&ago(b.last.created_ms, now)), plural(b.files.len(), "file"), state, b.last.message.lines().next().unwrap_or("").to_string()]
+                    vec![bold(&b.branch), who, dim(&ago(b.last.created_ms, now)), plural(b.files.len(), "file"), state, headline(&b.last.message, usize::MAX)]
                 })
                 .collect();
             out(&columns(rows, width));
@@ -290,7 +388,7 @@ impl Place<'_> {
                 .collect();
             out(&columns(rows, width));
         }
-        let next = waiting.first().map(|m| self.handle(m)).or_else(|| found.first().map(|b| vcs::word(&b.branch) + &if into == MAIN { String::new() } else { format!(" --into {}", vcs::word(into)) }));
+        let next = waiting.first().map(|m| self.handle(m)).or_else(|| found.iter().find(|b| b.settling.is_none()).map(|b| vcs::word(&b.branch) + &if into == MAIN { String::new() } else { format!(" --into {}", vcs::word(into)) }));
         if let Some(next) = next {
             outln(&dim(&format!("\n{}: {}", if waiting.is_empty() { "Merge one" } else { "Go on with one" }, self.command(&next))));
         }
@@ -302,12 +400,8 @@ impl Place<'_> {
     /// The two branches the arguments name.
     async fn named(&self, a: &MergeArgs) -> Result<(String, String)> {
         let what = a.what.as_deref().unwrap_or_default();
-        let list = branches(self.c, self.cat.id).await?;
-        let from = find_branch(&list, &self.agents, what)?;
-        let into = match &a.into {
-            Some(i) => find_branch(&list, &self.agents, i)?,
-            None => MAIN.to_string(),
-        };
+        let from = self.branch(what).await?;
+        let into = a.into.clone().unwrap_or_else(|| MAIN.to_string());
         if from == into {
             bail!("`{from}` cannot be merged into itself");
         }
@@ -316,25 +410,28 @@ impl Place<'_> {
 
     /// `picks`: the person named files to decide.
     async fn start(&self, from: String, into: String, picks: bool) -> Result<Started> {
-        let preview = self.preview(&into, Some(&from)).await?.pop();
+        let (files, note) = self.preview(&into, Some(&from)).await?.pop().map(|b| (b.files, b.note)).unwrap_or_default();
         let r = self.c.call(Request::Merge { category: self.cat.id, branch: from.clone(), into: Some(into.clone()) }).await?;
         let Response::Merged { head, merge, .. } = r else { return Err(unexpected(&r)) };
         if let Some(id) = merge {
-            return Ok(Started::Waits(Box::new((self.merge(&id).await?, preview))));
+            return Ok(Started::Waits(Box::new((self.merge(&id).await?, note))));
         }
         // Said, not passed over: the person named files to decide, and none needed it.
         if picks && !self.ctx.json {
             outln("Nothing was in conflict, so there was nothing to choose.");
         }
-        if preview.is_none() {
+        if files.is_empty() {
             if self.ctx.json {
-                out_json(&json!({ "merged": false, "up_to_date": true, "from": from, "into": into, "head": head }));
+                out_json(&json!({ "merged": false, "up_to_date": true, "from": from, "into": into, "head": head, "note": note }));
             } else {
                 outln(&format!("{} already has everything from {}.", bold(&into), bold(&from)));
+                if let Some(note) = &note {
+                    outln(&yellow(note));
+                }
             }
             return Ok(Started::Done(0));
         }
-        self.say_landed(&from, &into, head, preview.as_ref(), None);
+        self.say_landed(&from, &into, &Landed { head, files, settled: None, newer: vec![], note });
         Ok(Started::Done(0))
     }
 
@@ -345,24 +442,48 @@ impl Place<'_> {
         }
     }
 
-    /// `settled`: the files that needed a decision.
-    fn say_landed(&self, from: &str, into: &str, head: ChangesetId, preview: Option<&MergeableBranch>, settled: Option<usize>) {
+    /// What merge `m` changes on its target, now that its files are decided.
+    async fn brings(&self, m: &PendingMerge) -> Result<Vec<String>> {
+        let mut files = self.preview(&m.into, Some(&m.id)).await?.pop().map(|b| b.files).unwrap_or_default();
+        let stays = |p: &String| m.file(p).and_then(|f| f.decision.as_ref()).is_some_and(|d| d.pick == ConflictPick::Side { side: CandidateSide::Ours });
+        files.retain(|p| !stays(p));
+        Ok(files)
+    }
+
+    /// Merge `m` is on its target at `head`, with `files`. What the branch has besides is asked for now.
+    async fn landed(&self, m: &PendingMerge, head: ChangesetId, files: Vec<String>) -> Landed {
+        let rest = match &m.from {
+            // It has landed: an answer that does not come is no reason to say otherwise.
+            Some(from) => self.preview(&m.into, Some(from)).await.ok().and_then(|mut v| v.pop()),
+            None => None,
+        };
+        let (newer, note) = rest.map(|b| (b.files, b.note)).unwrap_or_default();
+        Landed { head, files, settled: Some(m.files.len()), newer, note }
+    }
+
+    fn say_landed(&self, from: &str, into: &str, l: &Landed) {
+        let head = l.head;
         let undo = format!("mlc vcs undo {}{} --change {}", vcs::word(&self.cat.name), if into == MAIN { String::new() } else { format!(" {}", vcs::word(into)) }, head.short());
         if self.ctx.json {
-            out_json(&json!({ "merged": true, "from": from, "into": into, "head": head, "files": preview.map(|p| &p.files), "note": preview.and_then(|p| p.note.as_ref()), "undo": undo }));
+            out_json(&json!({ "merged": true, "from": from, "into": into, "head": head, "files": l.files, "newer": l.newer, "note": l.note, "undo": undo }));
             return;
         }
-        let files = preview.map(|p| p.files.as_slice()).unwrap_or_default();
+        let files = &l.files;
         let count = if files.is_empty() { String::new() } else { format!(": {} changed", plural(files.len(), "file")) };
-        let settled = settled.map_or_else(String::new, |n| format!("{}{} settled", if count.is_empty() { ": " } else { ", " }, plural(n, "conflicting file")));
+        let settled = l.settled.map_or_else(String::new, |n| format!("{}{} settled", if count.is_empty() { ": " } else { ", " }, plural(n, "conflicting file")));
         outln(&format!("{} {} into {}{count}{settled}.", green("Merged"), bold(from), bold(into)));
         for f in files.iter().take(SHOWN) {
-            outln(&format!("  {f}"));
+            outln(&format!("  {}", printable(f)));
         }
         if files.len() > SHOWN {
             outln(&dim(&format!("  and {} more: mlc vcs diff {} {}", files.len() - SHOWN, vcs::word(&self.cat.name), head.short())));
         }
-        if let Some(note) = preview.and_then(|p| p.note.as_ref()) {
+        if !l.newer.is_empty() {
+            let (names, more) = (l.newer.iter().take(SHOWN).map(|f| printable(f)).collect::<Vec<_>>().join(", "), l.newer.len().saturating_sub(SHOWN));
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            outln(&yellow(&format!("{from} has newer changes that are not in this ({names}{more}). Merge it once more to get them.")));
+        }
+        if let Some(note) = &l.note {
             outln(&yellow(note));
         }
         outln(&dim(&format!("Undo: {undo}")));
@@ -372,10 +493,14 @@ impl Place<'_> {
     }
 
     /// The files that wait, and how to go on. Exit code 2.
-    fn say_waiting(&self, m: &PendingMerge) -> Result<i32> {
+    async fn say_waiting(&self, m: &PendingMerge) -> Result<i32> {
+        let moved_on = self.moved_on(m).await?;
         if self.ctx.json {
-            out_json(&json!({ "merged": false, "from": m.from, "into": m.into, "waiting": m }));
+            out_json(&json!({ "merged": false, "from": m.from, "into": m.into, "waiting": m, "moved_on": moved_on }));
             return Ok(2);
+        }
+        if moved_on {
+            self.say_moved_on(m);
         }
         let open: Vec<&ConflictFile> = m.undecided().collect();
         let handle = self.handle(m);
@@ -385,7 +510,7 @@ impl Place<'_> {
         }
         outln(&format!("{} in merging {} into {}. {} has not changed.", yellow(&conflicting(open.len())), bold(&self.incoming(m)), bold(&m.into), bold(&m.into)));
         for f in &open {
-            outln(&format!("  {}{}", f.path, dim(&format!("  {}", two_sides(f, &m.into, &self.incoming(m))))));
+            outln(&format!("  {}{}", printable(&f.path), dim(&format!("  {}", two_sides(f, &m.into, &self.incoming(m))))));
         }
         outln(&dim(&format!(
             "Resolve on a terminal:  {}\nOr choose a file each:  {}\nOr leave it to an agent: {}\nOr give it up:          {}",
@@ -401,28 +526,31 @@ impl Place<'_> {
 
     /// Take the decisions given as arguments.
     async fn apply(&self, mut m: PendingMerge, a: &MergeArgs) -> Result<PendingMerge> {
+        // All of them are checked before the first decision is taken.
         let mut picks: Vec<(String, ConflictChoice)> = Vec::new();
-        let side = |side| move |p: &String| (p.clone(), ConflictChoice::Side { side });
-        picks.extend(a.current.iter().map(side(CandidateSide::Ours)));
-        picks.extend(a.incoming.iter().map(side(CandidateSide::Theirs)));
+        let mut add = |path: &str, choice: ConflictChoice| -> Result<()> {
+            if picks.iter().any(|(p, _)| p == path) {
+                bail!("{path} is named twice: give one decision for a file");
+            }
+            picks.push((path.to_string(), choice));
+            Ok(())
+        };
+        for (paths, side) in [(&a.current, CandidateSide::Ours), (&a.incoming, CandidateSide::Theirs)] {
+            for path in paths {
+                add(in_conflict(&m, path)?, ConflictChoice::Side { side })?;
+            }
+        }
         for path in &a.both {
+            let path = in_conflict(&m, path)?;
             let f = self.parts(&m, path).await?;
-            picks.push((path.clone(), ConflictChoice::Parts { picks: vec![PartPick::Both; f.conflicts()] }));
+            if let Some(why) = &f.whole {
+                bail!("{path} has no lines to take from both sides ({why}): give it with --current, --incoming or --resolve-with");
+            }
+            add(path, ConflictChoice::Parts { picks: vec![PartPick::Both; f.conflicts()] })?;
         }
         for pair in a.resolve_with.chunks(2) {
             let [from, path] = pair else { continue };
-            picks.push((path.clone(), contents_of(Path::new(from))?));
-        }
-        let mut seen = std::collections::HashSet::new();
-        // Every path is checked before the first decision is taken.
-        for (path, _) in &picks {
-            if m.file(path).is_none() {
-                let list: Vec<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
-                bail!("{path} is not in conflict in this merge. In conflict: {}", list.join(", "));
-            }
-            if !seen.insert(path) {
-                bail!("{path} is named twice: give one decision for a file");
-            }
+            add(in_conflict(&m, path)?, contents_of(Path::new(from))?)?;
         }
         for (path, pick) in picks {
             m = merges::decide(self.c, self.cat.id, &m.id, &path, pick, String::new()).await?;
@@ -431,10 +559,6 @@ impl Place<'_> {
     }
 
     async fn parts(&self, m: &PendingMerge, path: &str) -> Result<ConflictParts> {
-        if m.file(path).is_none() {
-            // Said by `apply`, with the files there are.
-            return Ok(ConflictParts { path: path.into(), parts: vec![], whole: None, picks: vec![], to_agent: false });
-        }
         match self.c.call(Request::ConflictParts { category: self.cat.id, merge: m.id.clone(), path: path.into() }).await? {
             Response::ConflictParts(p) => Ok(p),
             other => Err(unexpected(&other)),
@@ -443,37 +567,29 @@ impl Place<'_> {
 
     async fn finish(&self, m: PendingMerge) -> Result<i32> {
         if !m.is_ready() {
-            return self.say_waiting(&m);
+            return self.say_waiting(&m).await;
         }
-        let from = self.incoming(&m);
-        let preview = self.preview_of(&m).await?;
         match self.land(&m).await? {
-            Ok(head) => {
-                self.say_landed(&from, &m.into, head, preview.as_ref(), Some(m.files.len()));
+            Ok(l) => {
+                self.say_landed(&self.incoming(&m), &m.into, &l);
                 Ok(0)
             }
             Err(next) => {
                 if !self.ctx.json {
                     outln(&yellow(&format!("{} changed meanwhile, so the merge was made again. Your decisions on files that did not change are kept.", m.into)));
                 }
-                self.say_waiting(&next)
+                self.say_waiting(&next).await
             }
         }
     }
 
-    async fn preview_of(&self, m: &PendingMerge) -> Result<Option<MergeableBranch>> {
-        match &m.from {
-            Some(f) => Ok(self.preview(&m.into, Some(f)).await?.pop()),
-            None => Ok(None),
-        }
-    }
-
-    /// Land it: the new head, or the merge that waits in its place because the target moved.
-    async fn land(&self, m: &PendingMerge) -> Result<Result<ChangesetId, PendingMerge>> {
+    /// Land it: what is there now, or the merge that waits in its place because the target moved.
+    async fn land(&self, m: &PendingMerge) -> Result<Result<Landed, PendingMerge>> {
+        let files = self.brings(m).await?;
         let r = self.c.call(Request::FinishMerge { category: self.cat.id, merge: m.id.clone() }).await?;
         let Response::Merged { head, merge, .. } = r else { return Err(unexpected(&r)) };
         Ok(match merge {
-            None => Ok(head),
+            None => Ok(self.landed(m, head, files).await),
             Some(id) => Err(self.merge(&id).await?),
         })
     }
@@ -493,11 +609,11 @@ impl Place<'_> {
                 Some(AgentRef::Id { id: a.id })
             }
         };
-        let preview = self.preview_of(m).await?;
+        let files = self.brings(m).await?;
         let r = self.c.call(Request::SettleMerge { category: self.cat.id, merge: m.id.clone(), agent }).await?;
         let Response::MergeSettling(s) = r else { return Err(unexpected(&r)) };
         if let Some(l) = &s.landed {
-            self.say_landed(&self.incoming(m), &s.into, l.id, preview.as_ref(), Some(m.files.len()));
+            self.say_landed(&self.incoming(m), &s.into, &self.landed(m, l.id, files).await);
         } else if self.ctx.json {
             out_json(&s);
         } else {
@@ -512,21 +628,24 @@ impl Place<'_> {
     // ───────────────────────────── on a terminal ─────────────────────────────
 
     /// "N files conflict": resolve here, leave it to the agent, or leave it for later.
-    async fn ask(&self, m: PendingMerge, preview: Option<MergeableBranch>) -> Result<i32> {
+    async fn ask(&self, m: PendingMerge, note: Option<String>) -> Result<i32> {
         let from = self.incoming(&m);
         let agent = self.agent_for(&m).map(|a| a.spec.name.clone());
-        let others = preview.as_ref().map_or(0, |p| p.files.iter().filter(|f| m.file(f).is_none() && !m.combined.contains(f)).count());
+        let others = self.brings(&m).await?.iter().filter(|f| m.file(f).is_none() && !m.combined.contains(f)).count();
+        if self.moved_on(&m).await? {
+            self.say_moved_on(&m);
+        }
         let open = m.undecided().count();
         if open > 0 {
             outln(&format!("{} in merging {} into {}:", yellow(&conflicting(open)), bold(&from), bold(&m.into)));
             for f in m.files.iter().take(SHOWN) {
                 let state = if f.is_decided() { green("decided") } else { dim(&two_sides(f, &m.into, &from)) };
-                outln(&format!("  {}  {state}", f.path));
+                outln(&format!("  {}  {state}", printable(&f.path)));
             }
             if m.files.len() > SHOWN {
                 outln(&dim(&format!("  and {} more", m.files.len() - SHOWN)));
             }
-            if let Some(note) = preview.as_ref().and_then(|p| p.note.as_ref()) {
+            if let Some(note) = &note {
                 outln(&yellow(note));
             }
             outln("");
@@ -545,19 +664,59 @@ impl Place<'_> {
                 _ => {}
             }
         }
+        let (handle, mut written) = (self.handle(&m), Written::default());
         let end = {
             let screen = Raw::enter(true)?;
-            self.resolve(&screen, m, agent, others, &mut keys, &mut follow).await?
+            self.resolve(&screen, m, agent, others, &mut keys, &mut follow, &mut written).await
         };
-        match end {
-            End::Landed { m, head } => {
-                self.say_landed(&from, &m.into, head, preview.as_ref(), Some(m.files.len()));
+        // However it ended: what the person wrote and mlcd does not have is not thrown away.
+        for (path, text) in written.lost.into_iter().chain(written.open) {
+            self.say_kept(&handle, &path, &text);
+        }
+        match end? {
+            End::Landed { m, landed } => {
+                self.say_landed(&from, &m.into, &landed);
                 Ok(0)
             }
             End::HandOver(m) => self.hand_over(&m, "").await,
             End::Left { m, why } => self.say_left(&m, &why),
-            End::Gone => bail!("this merge is over: somebody finished it or gave it up meanwhile"),
+            End::Gone(why) => bail!("{why}"),
         }
+    }
+
+    fn say_kept(&self, handle: &str, path: &str, text: &str) {
+        let shown = printable(path);
+        match tty::keep(path, text) {
+            Ok(file) => {
+                let file = file.display().to_string();
+                outln(&yellow(&format!("What you wrote for {shown} is not in the merge. It is kept in {file}")));
+                outln(&dim(&format!("Take it when it is as you want it: {}", self.command(&format!("{handle} --resolve-with {} {}", vcs::word(&file), vcs::word(path))))));
+            }
+            Err(e) => {
+                outln(&yellow(&format!("What you wrote for {shown} is not in the merge, and it could not be kept in a file ({e:#}). Here it is:")));
+                outln(text);
+            }
+        }
+    }
+
+    /// Merge `m` is gone: the one that was made in its place.
+    async fn made_again(&self, m: &PendingMerge) -> Result<Option<PendingMerge>> {
+        Ok(self.pending().await?.into_iter().find(|n| m.from.is_some() && n.id != m.id && n.from == m.from && n.into == m.into))
+    }
+
+    /// Merge `m` is gone, and there is none in its place: why.
+    async fn over(&self, m: &PendingMerge) -> String {
+        if let Some(from) = &m.from
+            && let Ok(found) = self.preview(&m.into, Some(from)).await
+        {
+            if let Some(b) = found.iter().find(|b| b.settling.is_some()) {
+                return format!("this merge was left to {} meanwhile", self.agent_name(b));
+            }
+            if found.iter().all(|b| b.files.is_empty()) {
+                return format!("this merge is over: {from} is on {} already", m.into);
+            }
+        }
+        "this merge is over: somebody finished it or gave it up meanwhile".into()
     }
 
     async fn menu(&self, keys: &mut Keys, follow: &mut Follow, agent: bool) -> Result<char> {
@@ -596,7 +755,8 @@ impl Place<'_> {
                 let change = c.and_then(|c| c.change.as_ref()).map_or_else(String::new, |cs| {
                     format!("{}, {}: {}", self.names.author_plain(&cs.author), ago(cs.created_ms, now), cs.message.lines().next().unwrap_or("").trim())
                 });
-                Side { branch: branch.to_string(), change, kind: c.map_or(CandidateKind::Missing, |c| c.kind), size: 0, text: None, cut: false }
+                let id = c.and_then(|c| c.change.as_ref()).map(|c| c.id);
+                Side { branch: branch.to_string(), change, id, kind: c.map_or(CandidateKind::Missing, |c| c.kind), size: 0, text: None, cut: false }
             };
             let mut file = File { current: side(CandidateSide::Ours, &m.into), incoming: side(CandidateSide::Theirs, &from), parts, whole: None };
             if !file.by_lines() {
@@ -621,13 +781,18 @@ impl Place<'_> {
     }
 
     /// The merge screen, until the person is through or leaves.
-    async fn resolve(&self, screen: &Raw, mut m: PendingMerge, agent: Option<String>, others: usize, keys: &mut Keys, follow: &mut Follow) -> Result<End> {
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve(&self, screen: &Raw, mut m: PendingMerge, agent: Option<String>, others: usize, keys: &mut Keys, follow: &mut Follow, written: &mut Written) -> Result<End> {
         let mut s = Session::new(m.into.clone(), self.incoming(&m), self.files(&m).await?, agent, others);
         // Decided earlier, all of it: only the question is left.
         let mut act = if s.open() == 0 { Act::Result } else { Act::Nothing };
         loop {
             // What the last key asks for, one step after the other.
             loop {
+                // An edit that is neither on its way to mlcd nor in question was dropped by the person.
+                if !matches!(act, Act::Save(_) | Act::Edit { .. } | Act::Leave) && !matches!(s.mode, Mode::BadEdit { .. }) {
+                    written.open = None;
+                }
                 act = match std::mem::replace(&mut act, Act::Nothing) {
                     Act::Nothing => break,
                     Act::Leave => return Ok(End::Left { m, why: "Your choices are saved.".into() }),
@@ -636,9 +801,21 @@ impl Place<'_> {
                         match merges::decide(self.c, self.cat.id, &m.id, s.files[i].path(), s.files[i].choice(), String::new()).await {
                             Ok(now) => {
                                 m = now;
+                                written.open = None;
                                 if undone { Act::Nothing } else { s.go_on() }
                             }
-                            Err(e) if is_gone(&e) => return Ok(End::Gone),
+                            Err(e) if is_gone(&e) => match self.made_again(&m).await? {
+                                Some(next) => {
+                                    m = next;
+                                    let act = s.again(self.files(&m).await?, Some(i));
+                                    if act == Act::Nothing && let Some(text) = written.open.take() {
+                                        written.lost.push(text);
+                                        s.note = s.note.take().map(|n| format!("{n} What you wrote is kept: you get it when you leave."));
+                                    }
+                                    act
+                                }
+                                None => return Ok(End::Gone(self.over(&m).await)),
+                            },
                             Err(e) => return Err(e.context("the last choice could not be saved")),
                         }
                     }
@@ -647,7 +824,10 @@ impl Place<'_> {
                         let edited = in_editor(screen, s.file().path(), &text, line);
                         follow.touch();
                         match edited {
-                            Ok(Some(now)) => s.edited(&text, now),
+                            Ok(Some(now)) => {
+                                written.open = Some((s.file().path().to_string(), now.clone()));
+                                s.edited(&text, now)
+                            }
                             Ok(None) => {
                                 s.note = Some("The editor ended with an error, so nothing was taken over.".into());
                                 Act::Nothing
@@ -666,19 +846,30 @@ impl Place<'_> {
                         Ok(other) => return Err(unexpected(&other)),
                         Err(e) => {
                             let e = anyhow!(e);
-                            return if is_gone(&e) { Ok(End::Gone) } else { Err(e.context("the result cannot be shown")) };
+                            if !is_gone(&e) {
+                                return Err(e.context("the result cannot be shown"));
+                            }
+                            let Some(next) = self.made_again(&m).await? else { return Ok(End::Gone(self.over(&m).await)) };
+                            m = next;
+                            s.again(self.files(&m).await?, None)
                         }
                     },
                     Act::Finish if s.to_agent().next().is_some() => return Ok(End::HandOver(m)),
                     Act::Finish => match self.land(&m).await {
-                        Ok(Ok(head)) => return Ok(End::Landed { m, head }),
+                        Ok(Ok(landed)) => return Ok(End::Landed { m, landed }),
                         Ok(Err(next)) => {
                             m = next;
                             let note = format!("{} changed meanwhile. {} to decide again; your other choices are kept.", m.into, plural(m.undecided().count(), "file"));
                             s.renew(self.files(&m).await?, note);
                             Act::Nothing
                         }
-                        Err(e) if is_gone(&e) => return Ok(End::Gone),
+                        Err(e) if is_gone(&e) => match self.made_again(&m).await? {
+                            Some(next) => {
+                                m = next;
+                                s.again(self.files(&m).await?, None)
+                            }
+                            None => return Ok(End::Gone(self.over(&m).await)),
+                        },
                         Err(e) => return Err(e),
                     },
                 };
@@ -701,10 +892,20 @@ impl Place<'_> {
 }
 
 enum End {
-    Landed { m: PendingMerge, head: ChangesetId },
+    Landed { m: PendingMerge, landed: Landed },
     HandOver(PendingMerge),
     Left { m: PendingMerge, why: String },
-    Gone,
+    /// And why.
+    Gone(String),
+}
+
+/// What the person wrote in the editor and mlcd does not have: the file's path, and the text.
+#[derive(Default)]
+struct Written {
+    /// Of the edit at hand: about to be saved, or still in question.
+    open: Option<(String, String)>,
+    /// It could not be taken over any more.
+    lost: Vec<(String, String)>,
 }
 
 /// Most files listed under a merge.
@@ -750,8 +951,20 @@ fn columns(rows: Vec<Vec<String>>, width: Option<usize>) -> String {
     out
 }
 
+/// The conflicted file a person means by `path`.
+fn in_conflict<'a>(m: &'a PendingMerge, path: &str) -> Result<&'a str> {
+    let plain = path.trim_start_matches("./").trim_end_matches('/');
+    match m.file(plain) {
+        Some(f) => Ok(&f.path),
+        None => bail!("{path} is not in conflict in this merge. In conflict: {}", m.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join(", ")),
+    }
+}
+
 /// The contents of a person's file as a decision.
 fn contents_of(path: &Path) -> Result<ConflictChoice> {
+    if std::fs::metadata(path).is_ok_and(|f| f.len() > MAX_PROJECT_FILE) {
+        bail!("{} is larger than {} MB, the most a file of a project can have", path.display(), MAX_PROJECT_FILE >> 20);
+    }
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     Ok(match String::from_utf8(bytes) {
         Ok(text) if text.len() <= MAX_VERSION_PIECE => ConflictChoice::Combined { text },

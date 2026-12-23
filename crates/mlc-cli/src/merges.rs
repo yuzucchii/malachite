@@ -268,7 +268,7 @@ fn candidate_text(c: &ConflictCandidate, names: &Names, now: Millis) -> String {
             side_name(c.side),
             yellow(&cs.id.short()),
             names.author(&cs.author),
-            truncate(cs.message.lines().next().unwrap_or(""), 60),
+            headline(&cs.message, 60),
             what,
             dim(&ago(cs.created_ms, now)),
         ),

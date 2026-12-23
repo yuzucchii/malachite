@@ -165,6 +165,32 @@ impl Fixture {
         o.stdout
     }
 
+    /// The output of a command that ends with `code`.
+    async fn ok_code(&self, code: i32, args: &[&str]) -> String {
+        let o = self.mlc(args).await;
+        assert_eq!(o.code, code, "{args:?}: {}{}", o.stdout, o.stderr);
+        o.stdout
+    }
+
+    /// An editor that says it is open (`open`) and waits for `go`; then the file is `text`. For `EDITOR`.
+    fn slow_editor(&self, text: &str) -> PathBuf {
+        let p = self.dir.path().join("slow");
+        std::fs::write(self.dir.path().join("typed"), text).unwrap();
+        std::fs::write(&p, "#!/bin/sh\ntouch \"$HOME/open\"\nwhile [ ! -e \"$HOME/go\" ]; do sleep 0.02; done\nrm \"$HOME/go\" \"$HOME/open\"\ncp \"$HOME/typed\" \"$1\"\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    async fn editor_is_open(&self) {
+        let end = Instant::now() + WAIT;
+        while !self.dir.path().join("open").exists() {
+            assert!(Instant::now() < end, "the editor never opened");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    fn editor_saves(&self) { std::fs::write(self.dir.path().join("go"), "").unwrap(); }
+
     async fn json(&self, args: &[&str]) -> (i32, Value) {
         let o = self.mlc(&[&["--json"], args].concat()).await;
         (o.code, serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}{}", o.stdout, o.stderr)))
@@ -352,7 +378,7 @@ async fn the_list_says_what_can_be_merged_and_how_it_would_go() {
     let line = |of: &str| out.lines().find(|l| l.contains(of)).unwrap_or_else(|| panic!("{of} in\n{out}")).to_string();
     assert!(out.starts_with("Work that is not on main (my game)\n"), "{out}");
     let l = line(&ann.branch);
-    assert!(l.contains("Ann") && l.contains("4 files") && l.contains("3 conflicts") && l.contains("Ann's round"), "{l}");
+    assert!(l.contains("Ann") && l.contains("4 files") && l.contains("4 conflicts") && l.contains("Ann's round"), "{l}");
     let l = line(&cleo.branch);
     assert!(l.contains("1 file ") && l.contains("clean") && l.contains("Calm it down"), "{l}");
     assert!(!out.contains("agent/bob"), "everything of Bob is on main: {out}");
@@ -407,7 +433,7 @@ async fn a_script_decides_every_file_and_finishes() {
     assert_eq!(std::fs::read(main.join("logo.png")).unwrap(), std::fs::read(&mine).unwrap());
     assert_eq!((read(&main, "old.txt"), read(&main, "new.txt")), ("old, by Ann\n".into(), "new\n".into()));
     let o = f.mlc(&["merge", "@ann", "--continue"]).await;
-    assert!(o.code == 1 && o.stderr.contains("no merge of `@ann` is waiting"), "{}", o.stderr);
+    assert!(o.code == 1 && o.stderr.contains(&format!("no merge of `@ann` is waiting for a decision: main has everything from {}", ann.branch)), "{}", o.stderr);
     f.d.shutdown().await;
 }
 
@@ -431,6 +457,109 @@ async fn giving_up_and_handing_over() {
     assert_eq!((m.len(), m[0].into.as_str(), m[0].undecided().count()), (1, ann.branch.as_str(), 2));
     let o = f.mlc(&["merge", "--agent=zoe"]).await;
     assert!(o.code == 1 && o.stderr.contains("no agent `zoe` works on"), "{}", o.stderr);
+
+    // By the name it was handed over with it is seen, not begun a second time, and taken back.
+    for more in [&["merge", "@ann"][..], &["merge", "@ann", "--current", "old.txt", "--continue"], &["merge", "@ann", "--agent"]] {
+        let o = f.mlc(more).await;
+        assert!(o.code == 2 && o.stdout.contains("Ann is settling this merge: it was left to it, and 2 of 3 files still open."), "{more:?}: {}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains(&format!("Take it back: mlc merge {} --abort", ann.branch)), "{}", o.stdout);
+    }
+    assert_eq!(f.waiting().await, m);
+    let out = f.ok(&["merge"]).await;
+    assert!(out.contains("Ann settles it") && !out.contains("Waiting for a decision"), "{out}");
+    let out = f.ok(&["merge", "@ann", "--abort"]).await;
+    assert!(out.contains(&format!("Took the merge of {} into main back from Ann and gave it up.", ann.branch)) && f.waiting().await.is_empty(), "{out}");
+    assert_eq!(f.mlc(&["merge", "@ann"]).await.code, 2, "it can be begun again");
+    f.d.shutdown().await;
+}
+
+/// What the text after a merge says landed is what landed: not what came on the branch while it waited, and not a file that
+/// stays as it is on main. The rest is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_what_landed_is_said_to_have_landed() {
+    let (f, ann) = both_changed().await;
+    assert_eq!(f.mlc(&["merge", "@ann"]).await.code, 2);
+    f.ok_code(2, &["merge", "@ann", "--current", "logo.png"]).await;
+    f.work(&ann, &[("extra.txt", b"x\n")], &[], "One more").await;
+    // Going on is going on with the same merge, and it says so.
+    let id = f.waiting().await[0].id.clone();
+    let out = f.ok_code(2, &["merge", "@ann"]).await;
+    assert!(out.contains(&format!("{} has newer changes that are not in this merge.", ann.branch)) && out.contains("2 files conflict"), "{out}");
+    assert_eq!(f.waiting().await[0].id, id);
+    let out = f.ok(&["merge", "@ann", "--incoming", "old.txt", "--both", "src/code.txt", "--continue"]).await;
+    assert!(out.starts_with(&format!("Merged {} into main: 3 files changed, 3 conflicting files settled.\n  new.txt\n  old.txt\n  src/code.txt\n", ann.branch)), "{out}");
+    assert!(out.contains("has newer changes that are not in this (extra.txt). Merge it once more to get them."), "{out}");
+    assert!(!f.main().await.join("extra.txt").exists());
+    let (code, v) = f.json(&["merge", "@ann"]).await;
+    assert_eq!((code, v["files"].clone(), v["newer"].clone()), (0, json!(["extra.txt"]), json!([])), "{v}");
+
+    // Nothing to merge, but not everything either.
+    std::fs::write(ann.workdir.join("work.txt"), "w\n").unwrap();
+    let out = f.ok(&["merge", "@ann"]).await;
+    assert!(out.contains("main already has everything from") && out.contains("@ann has 1 file it has not committed (`work.txt`)"), "{out}");
+    f.d.shutdown().await;
+}
+
+/// `--into @agent` means that agent's branch at every step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_target_can_be_named_by_its_agent() {
+    let f = Fixture::new(&[("a.txt", b"a\n")]).await;
+    let (ann, bob) = (f.agent("Ann").await, f.agent("Bob").await);
+    f.work(&ann, &[("a.txt", b"ann\n")], &[], "Ann's").await;
+    f.work(&bob, &[("a.txt", b"bob\n")], &[], "Bob's").await;
+    let out = f.ok(&["merge", "--into", "@bob"]).await;
+    assert!(out.contains(&format!("Work that is not on {}", bob.branch)) && out.contains(&ann.branch), "{out}");
+    let into = ["merge", "@ann", "--into", "@bob"];
+    f.ok_code(2, &into).await;
+    f.ok(&[&into[..], &["--abort"]].concat()).await;
+    f.ok_code(2, &into).await;
+    let out = f.ok(&[&into[..], &["--incoming", "a.txt", "--continue"]].concat()).await;
+    assert!(out.contains(&format!("into {}: 1 file changed", bob.branch)), "{out}");
+    let o = f.mlc(&["merge", "@ann", "--into", "@nobody"]).await;
+    assert!(o.code == 1 && o.stderr.contains("no branch or agent `@nobody`"), "{}", o.stderr);
+    f.d.shutdown().await;
+}
+
+/// The lines in `--help` work as they stand, on a branch nobody has begun to merge; and one wrong file stops all of them
+/// before anything is decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_command_merges_from_the_beginning() {
+    let (f, ann) = both_changed().await;
+    let o = f.mlc(&["merge", "@ann", "--continue"]).await;
+    assert!(o.code == 1 && o.stderr.contains(&format!("Begin it with: mlc merge {}", ann.branch)) && f.waiting().await.is_empty(), "{}", o.stderr);
+    let o = f.mlc(&["merge", "@ann", "--current", "src/code.txt", "--both", "logo.png", "--continue"]).await;
+    assert!(o.code == 1 && o.stderr.contains("logo.png has no lines to take from both sides (it is a binary file)"), "{}", o.stderr);
+    let o = f.mlc(&["merge", "@ann", "--current", "old.txt", "--incoming", "./old.txt"]).await;
+    assert!(o.code == 1 && o.stderr.contains("old.txt is named twice"), "{}", o.stderr);
+    assert!(f.waiting().await[0].files.iter().all(|f| !f.is_decided()));
+    f.ok(&["merge", "@ann", "--abort"]).await;
+    let out = f.ok(&["merge", &ann.branch, "--current", "logo.png", "--incoming", "old.txt", "--both", "./src/code.txt", "--continue"]).await;
+    assert!(out.contains("3 conflicting files settled"), "{out}");
+    assert_eq!(read(&f.main().await, "src/code.txt"), poem_both());
+    f.d.shutdown().await;
+}
+
+/// An agent writes the messages of its changes. None of them steers the terminal of the person who reads them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_cannot_steer_the_terminal() {
+    let f = Fixture::new(&[("a.txt", b"a\n")]).await;
+    let (ann, bob) = (f.agent("Ann").await, f.agent("Bob").await);
+    f.on_main(&bob, &[("a.txt", b"bob\n")], &[], "Bob's").await;
+    f.work(&ann, &[("a.txt", b"ann\n")], &[], "x\x1b]0;OWNED\x07y").await;
+    let safe = |s: &str| !s.contains("\x1b]") && !s.contains('\x07') && s.contains("␛]0;OWNED␇y");
+    for args in [&["merge"][..], &["vcs", "log", "my game", "--branch", &ann.branch]] {
+        let out = f.ok(args).await;
+        assert!(safe(&out), "{out:?}");
+    }
+    let mut t = Terminal::start(f.command(&["merge", "@ann"]), 80, 24);
+    t.said("leave it for now").await;
+    t.press("r");
+    t.see("OWNED").await;
+    assert!(safe(&t.raw()), "{:?}", t.raw());
+    t.press("q");
+    t.end().await;
+    let out = f.ok(&["vcs", "conflicts", "my game"]).await;
+    assert!(safe(&out), "{out:?}");
     f.d.shutdown().await;
 }
 
@@ -531,7 +660,7 @@ async fn a_person_resolves_quits_goes_on_and_lands() {
     t.press("\r");
     let (code, last) = t.end().await;
     assert_eq!(code, 0, "{last}");
-    assert!(last.contains("4 files changed, 3 conflicting files settled.") || last.contains("3 conflicting files settled."), "{last}");
+    assert!(last.contains("3 files changed, 3 conflicting files settled.") && !last.contains("old.txt"), "old.txt stays as it is on main: {last}");
     assert!(last.contains("Undo: mlc vcs undo 'my game' --change "), "{last}");
     let main = f.main().await;
     assert_eq!(read(&main, "src/code.txt"), std::fs::read_to_string(&new).unwrap());
@@ -633,5 +762,116 @@ async fn the_target_moves_under_an_open_screen() {
     t.press("c");
     let (code, last) = t.end().await;
     assert!(code == 1 && last.contains("somebody finished it or gave it up meanwhile"), "{code} {last}");
+    f.d.shutdown().await;
+}
+
+/// The file `mlc` says it has kept a text in.
+fn kept(last: &str) -> String {
+    let file = last.lines().find_map(|l| l.split("It is kept in ").nth(1)).unwrap_or_else(|| panic!("no file named in {last}"));
+    let text = std::fs::read_to_string(file).unwrap();
+    std::fs::remove_dir_all(Path::new(file).parent().unwrap()).unwrap();
+    text
+}
+
+/// While an editor is open the merge is made again from another window: the text goes into the new one when the file asks
+/// the same there. Otherwise, and when mlcd is gone, it is in a file and the person is told which.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_written_in_the_editor_is_never_lost() {
+    const TYPED: &str = "1\nHALF AN HOUR OF MY WORK\n3\n";
+    let f = Fixture::new(&[("a.txt", b"1\n2\n3\n")]).await;
+    let (ann, bob) = (f.agent("Ann").await, f.agent("Bob").await);
+    f.on_main(&bob, &[("a.txt", b"1\nbob\n3\n")], &[], "Bob's").await;
+    f.work(&ann, &[("a.txt", b"1\nann\n3\n")], &[], "Ann's").await;
+    let slow = f.slow_editor(TYPED);
+    let editing = async || {
+        let mut c = f.command(&["merge", "@ann"]);
+        c.env("EDITOR", &slow);
+        let mut t = Terminal::start(c, 100, 24);
+        t.said("leave it for now").await;
+        t.press("r");
+        t.see("conflict 1 of 1").await;
+        t.press("e");
+        f.editor_is_open().await;
+        t
+    };
+    // Another file came on the branch: the same question, so the text is the answer to it.
+    let mut t = editing().await;
+    let first = f.waiting().await[0].id.clone();
+    f.work(&ann, &[("extra.txt", b"x\n")], &[], "More").await;
+    f.ok_code(2, &["merge", "@ann"]).await;
+    assert_ne!(f.waiting().await[0].id, first);
+    f.editor_saves();
+    let s = t.see("Merge agent/ann").await;
+    assert!(s.contains("HALF AN HOUR") && s.contains("1 of 1 settled"), "{s}");
+    t.press("q");
+    let (code, last) = t.end().await;
+    assert!(code == 2 && last.contains("1 of 1 file decided") && !last.contains("It is kept in"), "{code} {last}");
+    f.ok(&["merge", "@ann", "--abort"]).await;
+
+    // The same file changed: the question is another one.
+    let mut t = editing().await;
+    f.work(&ann, &[("a.txt", b"1\nann again\n3\n")], &[], "Again").await;
+    f.ok_code(2, &["merge", "@ann"]).await;
+    f.editor_saves();
+    let s = t.see("a.txt is different in it").await;
+    assert!(s.contains("you get it when you leave") && s.contains("ann again") && s.contains("0 of 1 settled"), "{s}");
+    t.press("q");
+    let (code, last) = t.end().await;
+    assert!(code == 2 && last.contains("What you wrote for a.txt is not in the merge") && last.contains("--resolve-with "), "{last}");
+    assert_eq!(kept(&last), TYPED);
+
+    // Given up meanwhile.
+    let mut t = editing().await;
+    f.ok(&["merge", "@ann", "--abort"]).await;
+    f.editor_saves();
+    let (code, last) = t.end().await;
+    assert!(code == 1 && last.contains("somebody finished it or gave it up meanwhile"), "{code} {last}");
+    assert_eq!(kept(&last), TYPED);
+
+    // A marker is left in the text, and the person leaves at the question.
+    let half = "1\n<<<<<<< current change (main), conflict 1\nMY WORK\n3\n";
+    for key in ["\x03", "q"] {
+        f.slow_editor(half);
+        let mut t = editing().await;
+        f.editor_saves();
+        t.see("drop the edit").await;
+        t.press(key);
+        let (code, last) = t.end().await;
+        assert!(code == 2 && last.contains("0 of 1 file decided") && last.contains("What you wrote for a.txt is not in the merge"), "{code} {last}");
+        assert_eq!(kept(&last), half);
+    }
+
+    // mlcd is gone.
+    f.slow_editor(TYPED);
+    let mut t = editing().await;
+    f.d.shutdown().await;
+    f.editor_saves();
+    let (code, last) = t.end().await;
+    assert_eq!((code, kept(&last)), (1, TYPED.to_string()), "{last}");
+}
+
+/// The agent of the branch goes on while its merge is on the screen: it brings main into its branch and tries to land. The
+/// owner's screen and choices are as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agent_goes_on_while_the_owner_resolves() {
+    let (f, ann) = both_changed().await;
+    let mut t = Terminal::start(f.command(&["merge", &ann.branch]), 80, 24);
+    t.said("leave it for now").await;
+    t.press("r");
+    for (at, key) in [("logo.png", "i"), ("old.txt", "i"), ("conflict 1 of 2", "b")] {
+        t.see(at).await;
+        t.press(key);
+    }
+    t.see("conflict 2 of 2").await;
+    f.tool(&ann, "merge_branch", json!({ "branch": "main" })).await;
+    let r = f.call(Request::InvokeTool { agent: ann.id, name: "merge_branch".into(), input: json!({ "into": "main" }) }).await;
+    assert!(matches!(&r, Response::ToolOutput(o) if o.is_error && o.output.contains("the owner is merging")), "{r:?}");
+    t.press("b");
+    let s = t.see("Merge agent/ann").await;
+    assert!(s.contains("4 of 4 settled"), "{s}");
+    t.press("\r");
+    let (code, last) = t.end().await;
+    assert!(code == 0 && last.contains("3 conflicting files settled"), "{code} {last}");
+    assert_eq!(read(&f.main().await, "src/code.txt"), poem_both());
     f.d.shutdown().await;
 }

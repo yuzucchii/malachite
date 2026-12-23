@@ -2,6 +2,7 @@
 //! in height is counted and can be scrolled to. Colour is only added: without it every side has its name and letter.
 
 use super::session::{File, Mode, Session, Side, Whole, plural};
+use crate::format::printable;
 use mlc_protocol::{CandidateKind, CandidateSide, ConflictPart, FileChange, FileChangeKind, PartPick};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -69,24 +70,6 @@ fn cut(text: &str, width: usize, more: bool) -> String {
     }
     if width > 0 {
         out.push('…');
-    }
-    out
-}
-
-/// A line of a file as a terminal can show it: tabs as spaces, and characters that would steer the terminal or hide
-/// what stands there as something to see.
-fn printable(line: &str) -> String {
-    let mut out = String::new();
-    for c in line.trim_end_matches('\n').trim_end_matches('\r').chars() {
-        match c {
-            '\t' => {
-                let n = 4 - out.width() % 4;
-                out.push_str(&" ".repeat(n));
-            }
-            '\0'..='\x1f' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?')),
-            '\x7f'..='\u{9f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
-            c => out.push(c),
-        }
     }
     out
 }
@@ -164,7 +147,7 @@ impl Body {
         let code = if taken == Some(false) { DIM } else { look.color };
         let mark = if taken == Some(true) { "✓ " } else { "" };
         let change = if side.change.is_empty() { String::new() } else { format!(", {}", side.change) };
-        self.rows.push(Row::new().and(&format!("{BOLD};{code}"), format!(" {mark}{}", look.name)).and(code, format!("  {}{change}", side.branch)).fit(self.width));
+        self.rows.push(Row::new().and(&format!("{BOLD};{code}"), format!(" {mark}{}", look.name)).and(code, printable(&format!("  {}{change}", side.branch))).fit(self.width));
         code
     }
 
@@ -428,7 +411,7 @@ fn foot(s: &Session, width: usize) -> Vec<Row> {
             if then.is_some() {
                 keys.extend(k(&[("k", "keep it as it is")]));
             }
-            keys.extend(k(&[("d", "drop the edit")]));
+            keys.extend(k(&[("d", "drop the edit"), ("q", "quit, your text stays in a file")]));
             keys
         }
         Mode::Result(_) => {
@@ -667,6 +650,23 @@ mod tests {
         let last = draw(&mut s, 80, 24, false);
         s.key(Key::Up);
         assert_ne!(draw(&mut s, 80, 24, false), last);
+    }
+
+    /// An agent writes the messages of its changes: they cannot steer the terminal either, or make a line too wide.
+    #[test]
+    fn what_a_message_holds_cannot_steer_the_terminal() {
+        for w in 20..100 {
+            let mut s = session();
+            for f in &mut s.files {
+                f.incoming.change = "Ann, 5m ago: x\x1b]0;OWNED\x07\u{9b}2J\u{202e}y and more of it\r".into();
+            }
+            for key in "nnnf".chars() {
+                for l in draw(&mut s, w, 24, false) {
+                    assert!(!l.contains(['\x1b', '\x07', '\r', '\u{9b}', '\u{202e}']) && l.width() <= w, "{w}: {l:?}");
+                }
+                s.key(Key::Char(key));
+            }
+        }
     }
 
     #[test]

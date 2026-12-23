@@ -21,4 +21,4 @@
 ────────────────────────────────────────────────────────────────────────────────
  You also changed lines outside the conflicts, while 2 conflicts still have
  their markers. Settle them in the editor too, or put those lines back.
- e edit again   d drop the edit
+ e edit again   d drop the edit   q quit, your text stays in a file

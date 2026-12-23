@@ -1874,7 +1874,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                     yellow(&e.id.short()),
                     dim(&ago(e.created_ms, now)),
                     names.author(&e.author),
-                    truncate(e.message.lines().next().unwrap_or(""), 72),
+                    headline(&e.message, 72),
                     merge,
                     dim(&format!("[{}] {} files", e.branch, e.files_changed)),
                 ));
@@ -1959,7 +1959,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             };
             if ctx.json {
                 out_json(&json!({ "head": head, "conflicts": conflicts, "merge": waiting }));
-            } else if conflicts.is_empty() {
+            } else if waiting.is_none() {
                 outln(&format!(
                     "merged {} into {} → {}",
                     bold(&branch),
@@ -2012,7 +2012,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                     "undid {what} on {} → {}  {}",
                     bold(&b),
                     yellow(&head.id.short()),
-                    truncate(head.message.lines().next().unwrap_or(""), 72)
+                    headline(&head.message, 72)
                 ));
             }
         }
@@ -2041,7 +2041,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                         Some(cs) => format!(
                             "{}  {}",
                             yellow(&cs.id.short()),
-                            truncate(cs.message.lines().next().unwrap_or(""), 60)
+                            headline(&cs.message, 60)
                         ),
                         None => dim("no changes"),
                     };

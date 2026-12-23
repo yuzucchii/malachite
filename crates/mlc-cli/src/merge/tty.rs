@@ -6,8 +6,9 @@ use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 
@@ -217,17 +218,32 @@ fn editor() -> String {
 /// Open `text` in the editor and wait for it; `name` is the file's name (its ending chooses the colours). `None`: the
 /// editor failed, and nothing counts. Call it outside of [`Raw`].
 pub fn edit(name: &str, text: &str, line: usize) -> Result<Option<String>> {
-    // Only the person may read it, and it goes away again.
-    let dir = std::env::temp_dir().join(format!("mlc-merge-{}-{}", std::process::id(), mlc_protocol::now_ms()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let dir = own_dir()?;
     let r = edit_in(&dir, name, text, line);
     let _ = std::fs::remove_dir_all(&dir);
     r
 }
 
+/// A new folder that only the person may read.
+fn own_dir() -> Result<PathBuf> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!("mlc-merge-{}-{}-{}", std::process::id(), mlc_protocol::now_ms(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    Ok(dir)
+}
+
+fn file_in(dir: &Path, name: &str) -> PathBuf { dir.join(Path::new(name).file_name().unwrap_or(std::ffi::OsStr::new("merge"))) }
+
+/// Put what a person wrote for `name` in a file of its own, which stays.
+pub fn keep(name: &str, text: &str) -> Result<PathBuf> {
+    let file = file_in(&own_dir()?, name);
+    std::fs::write(&file, text).with_context(|| format!("cannot write {}", file.display()))?;
+    Ok(file)
+}
+
 fn edit_in(dir: &Path, name: &str, text: &str, line: usize) -> Result<Option<String>> {
     use mlc_protocol::subzero::{LifetimeKind, ProcOwner, tag_env_here};
-    let file = dir.join(Path::new(name).file_name().unwrap_or(std::ffi::OsStr::new("merge")));
+    let file = file_in(dir, name);
     std::fs::write(&file, text).with_context(|| format!("cannot write {}", file.display()))?;
     let editor = editor();
     let program = editor.split_whitespace().next().and_then(|p| p.rsplit('/').next()).unwrap_or("");

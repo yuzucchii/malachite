@@ -37,4 +37,4 @@
 \e[2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\e[0m
  \e[1mYou also changed lines outside the conflicts, while 2 conflicts still have their markers. Settle them in the editor too, or put those\e[0m
  \e[1mlines back.\e[0m
- \e[1me\e[0m edit again   \e[1md\e[0m drop the edit
+ \e[1me\e[0m edit again   \e[1md\e[0m drop the edit   \e[1mq\e[0m quit, your text stays in a file

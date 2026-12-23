@@ -2,7 +2,7 @@
 //! Nothing here draws, waits or talks to mlcd; a key that needs that answers with an [`Act`].
 
 use super::markers::{self, Edited, Marked};
-use mlc_protocol::{CandidateKind, CandidateSide, ConflictChoice, ConflictPart, ConflictParts, FileChange, PartPick};
+use mlc_protocol::{CandidateKind, ChangesetId, CandidateSide, ConflictChoice, ConflictPart, ConflictParts, FileChange, PartPick};
 
 /// One side of a conflicted file.
 #[derive(Clone, Debug, PartialEq)]
@@ -11,6 +11,7 @@ pub struct Side {
     pub branch: String,
     /// Who made it, when and why: "Ann, 5m ago: Add the API". Empty when that is not known.
     pub change: String,
+    pub id: Option<ChangesetId>,
     pub kind: CandidateKind,
     /// Of a file that goes as a whole: its size, and its text when it is one (`cut`: only the beginning).
     pub size: u64,
@@ -58,6 +59,12 @@ impl File {
             _ if self.parts.picks.iter().any(Option::is_some) => ConflictChoice::Draft { picks: self.parts.picks.clone() },
             _ => ConflictChoice::Undecided,
         }
+    }
+
+    /// The same question: a choice made in the one means the same in the other.
+    fn asks_like(&self, other: &File) -> bool {
+        let side = |a: &Side, b: &Side| a.id == b.id && a.kind == b.kind;
+        self.parts.parts == other.parts.parts && self.parts.whole == other.parts.whole && side(&self.current, &other.current) && side(&self.incoming, &other.incoming)
     }
 
     /// The conflict with number `k`.
@@ -202,6 +209,23 @@ impl Session {
     pub fn renew(&mut self, files: Vec<File>, note: String) {
         *self = Session::new(self.into.clone(), self.from.clone(), files, self.agent.clone(), self.others);
         self.note = Some(note);
+    }
+
+    /// The merge was made again while the screen was open, and this one is gone. `unsaved`: the file with a choice that did
+    /// not reach mlcd. It is made again in the new merge ([`Act::Save`]) if the file asks the same there.
+    pub fn again(&mut self, files: Vec<File>, unsaved: Option<usize>) -> Act {
+        let old = unsaved.map(|i| self.files.swap_remove(i));
+        self.renew(files, "The merge was made again meanwhile. Your choices on files that did not change are kept.".into());
+        let Some(old) = old else { return Act::Nothing };
+        match self.files.iter().position(|f| f.asks_like(&old)) {
+            Some(i) => {
+                let new = &mut self.files[i];
+                (new.parts.picks, new.parts.to_agent, new.whole) = (old.parts.picks, old.parts.to_agent, old.whole);
+                self.go(Stop { file: i, conflict: 0 });
+                Act::Save(i)
+            }
+            None => self.say(format!("The merge was made again meanwhile, and {} is different in it: your last choice there is not taken over.", old.path())),
+        }
     }
 
     fn say(&mut self, note: impl Into<String>) -> Act {
@@ -382,10 +406,19 @@ impl Session {
             (Mode::WholeFile, Key::Char('c')) => return self.choose_whole(Whole::Side(CandidateSide::Ours)),
             (Mode::WholeFile, Key::Char('i')) => return self.choose_whole(Whole::Side(CandidateSide::Theirs)),
             (Mode::WholeFile, _) => {}
-            (Mode::BadEdit { text, .. }, Key::Char('e') | Key::Enter) => return Act::Edit { text, line: 1 },
+            (Mode::BadEdit { why, text, then }, Key::Char('e') | Key::Enter) => {
+                // The question stands until the editor gives something else.
+                self.mode = Mode::BadEdit { why, text: text.clone(), then };
+                return Act::Edit { text, line: 1 };
+            }
             (Mode::BadEdit { then: Some(then), text, .. }, Key::Char('k')) => return self.take(*then, text),
             (Mode::BadEdit { .. }, Key::Char('d')) => return self.say("The edit was dropped."),
-            (bad @ Mode::BadEdit { .. }, _) => self.mode = bad,
+            (bad @ Mode::BadEdit { .. }, key) => {
+                self.mode = bad;
+                if key == Key::Char('q') {
+                    return Act::Leave;
+                }
+            }
             (Mode::Result(_), Key::Enter | Key::Char('y')) => return Act::Finish,
             (Mode::Result(_), Key::Char('p' | 'n') | Key::Left | Key::Esc) => self.scroll = 0,
             (Mode::Result(_), Key::Char('u')) => return self.undo(),
@@ -425,7 +458,7 @@ impl Session {
 pub(super) mod tests {
     use super::*;
 
-    pub fn side(branch: &str, change: &str) -> Side { Side { branch: branch.into(), change: change.into(), kind: CandidateKind::File, size: 0, text: None, cut: false } }
+    pub fn side(branch: &str, change: &str) -> Side { Side { branch: branch.into(), change: change.into(), id: None, kind: CandidateKind::File, size: 0, text: None, cut: false } }
 
     pub fn conflict(ours: &str, theirs: &str, ours_line: u32, theirs_line: u32) -> ConflictPart {
         ConflictPart::Conflict { ours: ours.into(), theirs: theirs.into(), ancestor: None, ours_line, theirs_line }
@@ -570,8 +603,10 @@ pub(super) mod tests {
         assert!(matches!(&s.mode, Mode::BadEdit { then: None, .. }));
         assert_eq!(s.key(Key::Char('k')), Act::Nothing, "there is nothing to keep");
         assert!(matches!(&s.mode, Mode::BadEdit { .. }));
-        // Again, with the text as the person left it.
-        assert_eq!(s.key(Key::Char('e')), Act::Edit { text: half, line: 1 });
+        assert_eq!(s.key(Key::Char('q')), Act::Leave);
+        // Again, with the text as the person left it. Until the editor gives another one, it is not forgotten.
+        assert_eq!(s.key(Key::Char('e')), Act::Edit { text: half.clone(), line: 1 });
+        assert!(matches!(&s.mode, Mode::BadEdit { text, .. } if *text == half));
         assert_eq!(s.edited(&text, "zero\nboth\n-\nagain\n".into()), Act::Save(0));
         assert_eq!(s.files[0].choice(), ConflictChoice::Combined { text: "zero\nboth\n-\nagain\n".into() });
         assert_eq!(s.go_on(), Act::Nothing);
@@ -579,6 +614,30 @@ pub(super) mod tests {
         // An image has no text to edit.
         assert_eq!(s.key(Key::Char('e')), Act::Nothing);
         assert!(s.note.as_ref().unwrap().contains("--resolve-with"));
+    }
+
+    #[test]
+    fn a_choice_goes_along_into_the_merge_that_was_made_again() {
+        let mut s = session();
+        press(&mut s, 'b');
+        s.key(Key::Char('i'));
+        // The choice on a.rs is known there up to the last one; c.rs is in no conflict any more.
+        let fresh = |change: bool| {
+            let mut v = session().files;
+            v.pop();
+            v[0].parts.picks[0] = Some(PartPick::Both);
+            if change {
+                v[0].incoming.id = Some(ChangesetId([1; 32]));
+            }
+            v
+        };
+        let mut other = s.clone();
+        assert_eq!(s.again(fresh(false), Some(0)), Act::Save(0));
+        assert_eq!(s.files[0].choice(), ConflictChoice::Draft { picks: vec![Some(PartPick::Both), Some(PartPick::Theirs)] });
+        s.go_on();
+        assert_eq!(at(&s), (1, 0));
+        assert_eq!(other.again(fresh(true), Some(0)), Act::Nothing);
+        assert!(other.note.as_ref().unwrap().contains("a.rs is different in it") && other.is_open(Stop { file: 0, conflict: 1 }));
     }
 
     #[test]

@@ -322,7 +322,7 @@ fn print_commit(cat: &Category, r: &PersonCommit) {
                 files(r.added + r.modified + r.deleted),
                 bold(&r.branch),
                 yellow(&cs.id.short()),
-                truncate(cs.message.lines().next().unwrap_or(""), 72)
+                headline(&cs.message, 72)
             ));
             outln(&dim(&what));
         }

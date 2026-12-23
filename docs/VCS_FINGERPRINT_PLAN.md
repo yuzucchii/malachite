@@ -373,11 +373,14 @@ Where this differs from the sketch above, the code wins. Decisions made without 
   the record; the file waits until no place is open), and `leave_merge_file` marks a file as left to an agent. Both stay
   when the merge is made again and the file's versions are the same. A whole-file decision replaces a draft, and turning a
   merge round drops it: half a decision is no decision for somebody else;
-- `preview_merge(branch, into)` says which files a merge would change and which would wait, and moves nothing.
+- `preview_merge(change, into)` says which files a merge would change, which would wait and in how many places, and moves
+  nothing.
   `merge_result(id)` compares the target with what a waiting merge would put on it in the files both sides changed;
-- `turn_merge(id, author)` does a waiting merge the other way round, into the branch it came from, and keeps the decisions
-  that were made. `land(src, from, into, msg)` moves `into` to `src` only when it already holds `into` and `from` still
-  stands where it was read. `undo_change(branch, change, author)` takes one change back wherever it is in the branch.
+- `turn_merge(id, author, keep)` does a waiting merge the other way round, into the branch it came from, and takes the
+  decisions that were made along; with `keep` the merge itself goes on waiting. `land(src, from, into, msg)` moves `into` to
+  `src` only when it already holds `into`, `from` still stands where it was read, and no merge of `from` into `into` waits in
+  which somebody has chosen something (`MergeBegun`). `undo_change(branch, change, author)` takes one change back wherever it
+  is in the branch, always with a new change on top.
 
 **Protocol** (additive, `mlc_protocol::merge`): `PendingMerges { category }`, `Conflicts { category, merge }`,
 `ResolveFile { category, merge, path, pick, why }` (`pick`: a side, a change id or unique prefix, `combined`
@@ -404,11 +407,15 @@ say "a merge `id` waiting for decisions" and never use storage words.
   Uncommitted files are named and refused. When `main` has new work it is brought into the branch first, and when that left
   files to decide, or files combined line by line that nobody has tried, the tool stops so that the agent runs its check
   before it lands. `main` therefore only moves to a state that stood in a working copy;
-- after a landing the room gets one line: what landed and `mlc vcs undo <project> --change <id>`. A settled merge gets one
+- after a landing the room gets one line: what landed and `mlc vcs undo <project> --change <id>`. When it is taken back, the
+  agent whose work it was is told. A settled merge gets one
   line too, with each file, what was taken and why;
 - a merge a person starts is the person's: no agent is woken. `SettleMerge { category, merge, agent }` leaves it to an agent:
   the merge is turned round into that agent's branch with the person's decisions kept, the agent settles the rest and may land
-  it once without a question. A merge that is completely decided simply lands;
+  it once without a question. That order belongs to this merge: it ends when the work is on the target, whoever put it there,
+  and when the merge is given up. A merge that is completely decided simply lands;
+- a merge in which the person has chosen something stays theirs while the agent works on. The agent may bring `main` into its
+  branch meanwhile, but its landing is refused until the person's merge is over;
 - agents see and decide only merges into their own branch. When their own commit raced the branch, or a person merged
   something into it that needs decisions, they get a short notice;
 - nothing here writes into the project folder. What the owner has not committed there stays as it is; their next
@@ -424,9 +431,10 @@ the file from the agent's working copy; plus `why`) and `finish_merge`. `merge` 
 guideline is `prompt::MERGE_GUIDELINE`, in every agent prompt (harness and external).
 
 **CLI: `mlc merge`** (`mlc-cli/src/merge/`; DECISIONS 417) is the tool a person merges with:
-- without a name it lists the branches with work `main` (or `--into`) does not have (agent, age, files, clean or N conflicts)
+- without a name it lists the branches with work `main` (or `--into`) does not have (agent, age, files, clean, N conflicts, or that its agent settles it)
   and the merges that wait. With a branch, an `@agent` or the id of a waiting merge it merges: clean is done, with the files
-  and the undo command; else it exits with 2 and the merge waits. The project is `--project`, else the one of the current
+  and the undo command; else it exits with 2 and the merge waits. A merge that was left to an agent is found by its branch
+  too: it says how far the agent is, and `--abort` takes it back. The project is `--project`, else the one of the current
   folder, else the only one, else the one that has the branch, so the line copied from the app works anywhere;
 - on a terminal it asks first (resolve here, let the agent settle it, leave it) and then shows conflict after conflict: both
   sides under each other with branch, author, message and line numbers, three settled lines around them. Keys: `c` `i` `b`
@@ -434,13 +442,17 @@ guideline is `prompt::MERGE_GUIDELINE`, in every agent prompt (harness and exter
   whole file from one side; `a` leave the file to the agent; `q` save and quit; `?` help. A file without lines to choose from
   is one question in words. At the end the result is shown and confirmed once;
 - **every choice is saved in mlcd when it is made**, so `q`, Ctrl-C, a closed window or ten minutes without a key lose nothing,
-  and the same command goes on. When the target moved, the merge is made again and only files that changed are asked again;
+  and the same command goes on. When the target moved, the merge is made again and only files that changed are asked again.
+  Text from the editor that cannot be saved (the file is another one by now, the merge is over, mlcd is gone, or the person
+  leaves while it is still in question) is written to a file, and the command names it;
+- what it says landed is what changed on the target. Work that came on the branch after the merge was begun is named as not in it;
 - the file in the editor (`markers.rs`) has markers around what is open; what is settled stands as it will be. When it comes
   back it becomes a choice per conflict again, or the whole file if other lines changed too. Markers are longer than seven
   characters when the file itself has such lines. Text that is only half settled is never taken: the tool says why and offers
   to edit on;
 - in a script: `--current|--incoming|--both <path>`, `--resolve-with <file> <path>`, `--continue`, `--abort`, `--agent[=name]`,
-  `--json`. Every path is checked before the first decision is taken;
+  `--json`. It begins the merge when none waits (only `--continue` alone does not). Everything is checked before the first
+  decision is taken;
 - "current everywhere" is the target's file byte for byte when the other side changed nothing outside of the conflicts; else
   its other changes stay combined, as with git. The whole file of one side (`f`, `--current`) always is that file.
 
