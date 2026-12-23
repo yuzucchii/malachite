@@ -181,6 +181,42 @@ fn the_budget_is_an_amount_or_no_limit(cx: &mut TestAppContext) {
     assert_eq!(held(vcx), Some(50_000_000));
 }
 
+/// Deleting passes "50" and "5" on the way to nothing, however slowly. An amount that is left like that is one once the field
+/// is left, also with the dialog.
+#[gpui::test]
+fn deleting_the_budget_is_not_an_amount_until_the_field_is_left(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    daemon.store(PRAGMA_BUDGET_USD, json!(500));
+    let (store, vcx) = open(cx, &daemon);
+    let held = |cx: &mut VisualTestContext| store.read_with(cx, |s, _| s.pragma.settings.budget_micro_usd);
+    let delete = |cx: &mut VisualTestContext, n: usize, pause: u64| {
+        click(cx, "pragma:budget:amount");
+        cx.simulate_keystrokes("end");
+        for _ in 0..n {
+            cx.simulate_keystrokes("backspace");
+            wait(cx, pause);
+        }
+    };
+    for pause in [50, 1_200] {
+        delete(vcx, 3, pause);
+        wait(vcx, 1_200);
+        assert!(shown(vcx, "pragma:budget:hint"), "nothing is no amount");
+        vcx.simulate_keystrokes("enter");
+        wait(vcx, 1_200);
+        assert!(!shown(vcx, "pragma:budget:hint"), "the amount that holds is back");
+        assert_eq!((daemon.written(PRAGMA_BUDGET_USD), held(vcx)), (vec![], Some(500_000_000)), "{pause} ms between the keys");
+    }
+    delete(vcx, 1, 50);
+    vcx.simulate_keystrokes("enter");
+    wait(vcx, 50);
+    assert_eq!((daemon.written(PRAGMA_BUDGET_USD), held(vcx)), (vec![json!(50.0)], Some(50_000_000)));
+    delete(vcx, 1, 50);
+    vcx.simulate_keystrokes("escape");
+    wait(vcx, 1_200);
+    assert!(!shown(vcx, "pragma:budget:amount"), "the dialog is closed");
+    assert_eq!(held(vcx), Some(5_000_000));
+}
+
 #[gpui::test]
 fn a_refused_limit_is_shown_as_it_was(cx: &mut TestAppContext) {
     let daemon = Daemon::new();

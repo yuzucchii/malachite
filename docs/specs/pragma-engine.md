@@ -227,6 +227,9 @@ report and a question have at most 24,000 characters; summaries shrink first, th
 | agents a plan may ask for / phases | 200 / 20 | | — |
 | agents of all workflows at once | 64 | | — |
 
+The budget field of Settings writes a typed amount a second after the last key. Deleting passes amounts nobody means ("50" and
+"5" of "500"): what it leaves is written on Return or when the field is left, and an empty field changes nothing.
+
 `PragmaSettings::read` reads them, `pragma::check_setting` refuses what would not be read as meant. A subscription costs
 nothing here: `AgentSpend` books only money the owner pays.
 
@@ -286,6 +289,8 @@ The card in the orchestrator's chat (`pragma.md` §8), for 3 tasks and for 200:
   agent), *Take it as it is*, *Go on without it*. A task the orchestrator decides shows "@atlas decides" and the same three in
   its menu.
 * `pace`, `waiting` and `paused` as one line each, in words, with what can be done ("Raise by $50", "No limit", "Resume").
+* A change made elsewhere (`mlc workflow`, another window) is drawn when it comes (`WorkflowsState::revision`), also while the
+  workflow is paused and the card's clock stands still.
 * Phases; a task with a list is one line ("handler: 23 of 40, 2 failed") that opens; failed and waiting ones come first. A
   task's line: state, name, `note` or first line of the report, "2nd agent", "checked" / "not checked" / "holds", time. Its
   checkers are below it, one click deeper.
