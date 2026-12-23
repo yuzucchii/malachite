@@ -451,7 +451,8 @@ A leaf crate (depends only on `mlc-protocol`; only `mlc-daemon` uses it) that pa
   1 MB of new ones together (zstd), reads everything back, compares it, and only then records the pack. `Store::swap` takes
   the folder away; `Store::unpack` makes it again: contents, times, permissions, links, attributes.
 * A crash leaves the folder or its pack whole; what is there wins. `settle` and `tidy` win space back.
-* `kinds.toml` says which folders are builds, `in_use.rs` whether a program uses one, `estimate.rs` what a level would save.
+* `presets/*.toml` (one file per language, read by `presets.rs`; the owner's and learned ones in `<data>/languages`) say which
+  folders are builds and how they come back, `learn.rs` learns the ones nobody wrote down, `in_use.rs` whether a program uses one, `estimate.rs` what a level would save.
 * Tests: `tests/store.rs` (exactness, sharing, a kill at every step, damage), `tests/cargo.rs` (cargo compiles nothing).
   `examples/measure.rs` makes the numbers of the spec.
 

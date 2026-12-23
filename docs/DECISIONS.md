@@ -1837,3 +1837,12 @@ Taken while the parts were put together:
      deleted. "Smallest", an age and a limit delete, never a build in use, never a finished result, never a folder the
      version history has files in. Estimates are called that and may be too high, not too good; what was saved is measured.
      Agents cannot change these settings (`mlc` and the policy refuse).
+430. **Languages are data, and nothing is deleted that nobody said how to make again** (2026-12-22, the owner's ruling 18). 55
+     files, each with the pages it is from; eleven were tried with the real tools here, the others say "documentation". A folder is
+     deleted only when its preset says how it comes back and what that needs is beside it: a Python environment without a list of
+     packages, CMake's options without a preset file and Terraform's chosen workspace would be lost. `dist`, `build` and `out` of a
+     Node project are finished results and are left alone, though most of them could be built again.
+431. **What makes a build is learned from the time of its files, not from its name** (2026-12-22, ruling 19). Every file has to
+     have changed while a command ran that does not only fetch or copy. Written again by the same command: packed. Came back
+     after it was gone, or in another agent's fresh copy: may be deleted, if the owner chose that. Agents may add presets, but
+     not what deletes builds or changes the commands of other agents.

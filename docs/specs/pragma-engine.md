@@ -253,7 +253,8 @@ nobody off and are turned off by nobody but their workflow: `room()` and the set
   cmake, go, gradle, mvn, tsc, npm/pnpm/yarn/bun builds, tests and installs) of workflow agents, their checks included. The
   wait comes before the command's timeout, shows as `note` ("waits for its turn to build") and counts as a sign of life. A chat agent waits in
   `DaemonEnv::exec`, Claude Code in the answer to its permission request. Other agents of the owner never wait.
-* Workflow agents build with `CARGO_BUILD_JOBS` = cores / slots, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`. Never one shared
+* Workflow agents build with `CARGO_BUILD_JOBS` = cores / slots, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0` (the last two
+  from the Rust preset, build-store.md §1). Never one shared
   target dir. A task keeps its build dir until it is settled, so its check is no cold build.
 * **sub-zero** takes an agent's share only as a limit while the whole tree is over 85 % of its budget: a build in a swarm of 40
   is not ended while the Mac has room. A share of the cores that is exceeded lowers priority and never ends a process.

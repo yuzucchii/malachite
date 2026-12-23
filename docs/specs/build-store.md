@@ -2,7 +2,7 @@
 
 Status: built (crate `mlc-buildstore`, `mlcd`, `mlc storage builds`, the row `mlc_ui_nav::BuildSpace`).
 What it is for: what agents build takes little space and is still there when they need it, and the owner chooses how much
-space against how much speed (DECISIONS 428, 429).
+space against how much speed (DECISIONS 428 to 431).
 
 A build folder nobody uses is **packed**: cut into pieces, each distinct piece kept once for all agents and projects, and
 compressed. It is **unpacked** before the next command of its agent that needs it, so exactly that the build tool finds
@@ -11,11 +11,70 @@ gone and can be made again takes no space at all; the texts never promise more.
 
 ## 1. What a build is
 
-`crates/mlc-buildstore/src/kinds.toml`: Rust `target`, Node `node_modules`, Python `.venv` and `venv`, Swift `.build`. A
-folder counts when something beside or in it says so (`known_by`) and the version history has nothing in it, whatever it
-is called and whatever the ignore files say (`mlc_vcs::records_from`, `Repo::list_files`). Per kind the file also names
-the parts that only speed up the next build (`speed`), the finished results that stay when a build is deleted
-(`results`), and how it is made again (`again`; a folder without it is never deleted).
+What is known about a language or a tool is data: one file each in `crates/mlc-buildstore/presets/`, read by `presets.rs`. The
+owner's files are in `<data>/languages/<name>.toml` and hold as soon as they are written. A file with the name of a shipped one
+replaces it as a whole; one that cannot be read is named, and the shipped one holds. `mlc storage languages show <name>` prints one
+to start from.
+
+```toml
+name = "kc"                      # the file's name, and what rules per language go by
+title = "Klingon"
+covers = ["kpm"]                 # what else people call it
+checked = "documentation"        # or "run": tried with the real tool (then checked_with = "kc 1.2, 2026-12-22")
+sources = ["https://…"]          # the tool's own pages
+project = ["kc.toml", "*.kcproj"] # one of these says that a folder is such a project
+
+[[folder]]
+path = "out"                     # a name, or a path below the project; * is any part of a name
+is = "build"                     # build, dependencies, cache; result: finished work, neither packed nor deleted
+beside = ["kc.toml"]             # one of these is beside it (missing: `project`; []: does not matter)
+inside = ["kc.lock"]             # and one of these is in it
+unless = ["main.kl"]             # and none of these
+speed = ["cache"]                # parts that only make the next build faster
+results = ["bin/**"]             # what stays when it is deleted (results_run = true: only programs)
+again = "kc build makes it again" # without this it is packed and never deleted
+again_needs = ["kc.lock"]        # and it is deleted only with one of these beside it
+compression = 1                  # for files that are compressed already; the owner's own choice goes first
+
+[[setting]]                      # an environment variable that saves space or work and changes no result
+name = "KC_FRUGAL"
+value = "1"
+why = "…"
+program = "kcache"               # only where this is installed
+workflow_only = true             # only for agents of a workflow
+
+[[cache]]                        # one outside of projects
+name = "modules"
+places = ["~/.kc"]               # the user's own: shown, never touched
+env = "KC_HOME"                  # agents share another one instead, <data>/sandbox/cache/<agents>
+agents = "kc"
+clean = "kc clean --all"         # the tool's own command
+```
+
+Whatever a preset says, a folder is no build when the version history has or would take something of it
+(`mlc_vcs::records_from`, `Repo::list_files`). A folder that is a result for one preset is one for all; a name goes before any
+name (`*`). Every shipped preset has a made-up project in `tests/presets.rs`, sources with the names of builds included.
+`tests/tools.rs` tries the ones whose tools are here: build, pack, unpack, nothing to do again, delete, build again.
+
+`Presets::what_is(project, path, has)` answers for one folder from names alone, for whoever else has to tell builds from work.
+
+**What no preset knows is learned** (`learn.rs`). While an agent rests, the outermost folders of its copy that the project ignores
+and nobody knows are looked at, from 8 MB on. The time each file last changed is compared with the commands that ran; the system
+sets that time, not the program. When every file was written by commands, and none of them only fetches, copies or edits
+(`builds::made_by`):
+
+* the same command wrote in it again: `learned-<program>.toml` is written; the folder is packed from now on, never deleted;
+* it was gone, or another agent's copy never had it, and the same command made it again, much like before: the file also says
+  `again`, and what the owner chose about deleting holds for it.
+
+It holds for that place in that project. A file in it that no command wrote takes that copy out: it is not deleted until it was
+made afresh. The owner can change the file (then it is theirs and not written again) or delete it (then it is not learned again).
+What was seen so far is in `.learned.toml` beside it. The commands themselves are remembered only while `mlcd` runs: after a
+restart a folder that was not learned yet has to be made afresh to be learned.
+
+**Settings and shared caches** go into the environment of agents' commands (`mlc-daemon/src/languages.rs`). Most tools have no setting
+that saves something without changing the result, and then the preset has none. A cache whose
+documentation says that several programs must not use it at once (Terraform's plugins, Conan's) is not shared.
 
 Builds belong to one agent: its `CARGO_TARGET_DIR` (`categories/<id>/target/<agent>/`) and the folders in its working copy.
 Before, the target dir was deleted when a task finished; now it stays, and is packed. Agents of a workflow never build
@@ -60,7 +119,7 @@ written again (`Store::tidy`).
   at a time, on half of the cores, in the background class of macOS. With less than 20 GB free, builds at rest are packed
   without waiting.
 * A folder that would free less than 8 MB, or that shares three quarters of its bytes with others (clones and hard links of
-  pnpm or uv), stays as it is.
+  pnpm or uv), stays as it is. One below 1 MB is not even listed.
 
 ## 4. What the owner chooses
 
@@ -92,8 +151,12 @@ folders took, and the size of the store with its index.
 * `mlc storage builds`, `estimate`, `set <level> [--limit …] [--compress-after …] [--delete-after …] [--compression …] [--language l |
   --project p] [--clear]`, `compress [agent]`, `restore <agent>`, `delete <agent>…`; `--json`. What changes something is refused to
   agents, by `mlc` and by the policy.
+* `mlc storage languages` (`--caches`: how large the Mac's own caches are, and each tool's command that clears it), `show <name>`,
+  `check <file> [--in <folder>]`, `add <file>`, `remove <name>`. An agent may add a preset that names folders. What lets a build be
+  deleted (`again`), settings, caches, a file that is there already and `remove` are the owner's. The shell of an agent in the
+  sandbox does not reach `mlcd`: there the agent tells the owner.
 * `mlc_ui_nav::BuildSpace`: the row for Settings, an entity a page makes when it opens.
-* Protocol: `Request::Builds`, `Response::Builds` (capability `builds.v1`). A request to compress answers with what stayed and why.
+* Protocol: `Request::Builds`, `Request::Languages` and their answers (capability `builds.v1`). A request to compress answers with what stayed and why.
 
 ## 7. Numbers
 
