@@ -10,6 +10,8 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+mlc-mcp.workspace = true
+mlc-lsp.workspace = true
 mlc-protocol.workspace = true
 mlc-release = { workspace = true, features = ["fetch"] }
 mlc-search.workspace = true

@@ -135,7 +135,8 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, cctx: &CommandCtx, name: &str, 
         n if n.starts_with("mcp__malachite__") => {
             // Only the tools the bridge actually offers (and the prompt tool itself).
             let tool = &n["mcp__malachite__".len()..];
-            if tool == "authorize" || mlc_agent::EXTERNAL_TOOLS.contains(&tool) || mlc_agent::COORDINATOR_TOOLS.contains(&tool) {
+            // A tool of an MCP server of the owner: `InvokeTool` offers it only if the agent has it, and asks there.
+            if tool == "authorize" || tool.contains("__") || mlc_agent::EXTERNAL_TOOLS.contains(&tool) || mlc_agent::COORDINATOR_TOOLS.contains(&tool) {
                 Verdict::Allow
             } else {
                 Verdict::Deny(format!("`{n}` is not a tool Malachite offers to Claude Code"))

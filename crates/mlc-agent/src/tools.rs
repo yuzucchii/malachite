@@ -1,6 +1,6 @@
 //! The stable Malachite tool set (also exported over MCP to Claude Code).
 
-use crate::env::{new_permission_request, AgentCtx, AgentEnv, DelegateRequest, ExecRequest, PermissionPeek, ReplyState, ToolReply};
+use crate::env::{new_permission_request, AgentCtx, AgentEnv, CodeQuery, DelegateRequest, ExecRequest, PermissionPeek, ReplyState, ToolReply};
 use mlc_protocol::plural;
 use mlc_protocol::skills::hold;
 use mlc_protocol::{
@@ -11,6 +11,9 @@ use mlc_protocol::{
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+/// The tools answered by a language server.
+pub const LSP_TOOLS: &[&str] = &["code_diagnostics", "code_definition", "code_references", "code_hover"];
 
 /// Every tool name, in a stable order.
 pub const ALL_TOOLS: &[&str] = &[
@@ -30,6 +33,8 @@ pub const ALL_TOOLS: &[&str] = &[
     "remove_background",
     // goals (docs/specs/autonomy.md §3.3; `goal::GOAL_TOOLS`), offered only to an agent with an active goal
     "goal_done",
+    // language servers (docs/specs/lsp.md), offered only in a Rust or Swift project
+    "code_diagnostics", "code_definition", "code_references", "code_hover",
 ];
 
 /// The memory tools, offered only when [`AgentEnv::has_memory`].
@@ -50,6 +55,7 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
     "remove_background",
     "goal_done",
+    "code_diagnostics", "code_definition", "code_references", "code_hover",
 ];
 
 /// `run_code`: programs in a scratchpad.
@@ -265,6 +271,20 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
     all.extend(plan::defs());
     all.extend(media::defs());
     all.extend(goal::defs());
+    let file = json!({"type": "string", "description": "A .rs or .swift file of your workspace."});
+    all.push(def("code_diagnostics",
+        "Errors and warnings of one Rust or Swift file, from its language server (rust-analyzer with cargo check, or sourcekit-lsp). Use it after editing, before a full build. The first call in a project can take minutes.",
+        obj(json!({ "path": file.clone() }), &["path"])));
+    let at = |name: &str, what: &str| {
+        def(name, what, obj(json!({
+            "path": file.clone(),
+            "line": {"type": "integer", "minimum": 1, "description": "The line the symbol is on (1-based)."},
+            "symbol": {"type": "string", "description": "The name as written on that line."},
+        }), &["path", "line", "symbol"]))
+    };
+    all.push(at("code_definition", "Where a symbol used in a Rust or Swift file is defined (resolved by the language server, unlike a text search)."));
+    all.push(at("code_references", "Every use of a symbol in the project, resolved by the language server."));
+    all.push(at("code_hover", "The type, signature and documentation of a symbol, from the language server."));
     if for_external {
         all.into_iter()
             .filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str()))
@@ -321,17 +341,21 @@ pub fn agent_tool_defs_for(env: &dyn AgentEnv, ctx: &AgentCtx, for_external: boo
         let has_goal = futures::FutureExt::now_or_never(goal::offered(env, ctx)).unwrap_or(true);
         // The workflow tools only where they work: an agent on Pragma (docs/specs/pragma.md §3).
         let workflows = env.workflows_offered(ctx);
+        let languages = env.language_servers(ctx);
         // An agent of a workflow reports findings, answers and lists as data.
         let form = env.task_form(ctx);
-        return agent_tool_defs(env, for_external)
+        let mut defs: Vec<ToolDef> = agent_tool_defs(env, for_external)
             .into_iter()
             .filter(|d| has_goal || !GOAL_TOOLS.contains(&d.name.as_str()))
             .filter(|d| workflows || !workflow::WORKFLOW_TOOLS.contains(&d.name.as_str()))
+            .filter(|d| languages || !LSP_TOOLS.contains(&d.name.as_str()))
             .map(|d| match &form {
                 Some(f) if d.name == "finish_task" => finish::def_for(f),
                 _ => d,
             })
             .collect();
+        defs.extend(env.external_tools(ctx));
+        return defs;
     }
     let mut defs: Vec<ToolDef> = tool_defs(false)
         .into_iter()
@@ -492,6 +516,7 @@ pub(crate) async fn run_tool(
         "grep" => grep(env, ctx, &input).await,
         "repo_map" => repo_map(env, ctx, &input).await,
         "outline" => outline(env, ctx, &input).await,
+        n if LSP_TOOLS.contains(&n) => code_query(env, ctx, n, &input).await,
         "list_channels" => list_channels(env, ctx).await,
         "read_channel" => read_channel(env, ctx, &input).await,
         "post_message" => post_message(env, ctx, &input).await,
@@ -518,6 +543,8 @@ pub(crate) async fn run_tool(
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),
         },
+        // No built-in name has `__`: these are the tools of the owner's MCP servers.
+        other if other.contains("__") && !coordinator => external(env, ctx, other, &input, ui).await,
         other => Err(format!("unknown tool `{other}`. Available: {}", ALL_TOOLS.join(", "))),
     };
     match r {
@@ -1207,6 +1234,36 @@ async fn stage_ui_build(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: O
         "Staged UI build {} as a candidate. The human now sees an \"Apply new UI\" card and decides when to switch; do not try to apply, launch or install it yourself. If the new UI crashes within 30 s of being applied, sub-zero rolls back to the previous build.",
         build.id
     )))
+}
+
+// ────────────────────────────── language servers ─────────────────────────────
+
+async fn code_query(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: &Value) -> TResult {
+    let r = resolve_path(&ctx.workdir, s_arg(input, "path")?)?;
+    if r.rel.is_none() || is_secret_path(&r.abs) {
+        return Err("`path` must be a file of your working copy".into());
+    }
+    let query = if name == "code_diagnostics" {
+        CodeQuery::Diagnostics
+    } else {
+        let line = opt_u(input, "line").filter(|n| (1..=u64::from(u32::MAX)).contains(n)).ok_or("`line` (1-based) is required")? as u32;
+        let symbol = s_arg(input, "symbol")?.to_string();
+        match name {
+            "code_definition" => CodeQuery::Definition { line, symbol },
+            "code_references" => CodeQuery::References { line, symbol },
+            _ => CodeQuery::Hover { line, symbol },
+        }
+    };
+    Ok(ok(env.code_query(ctx, &r.abs, query).await.map_err(|e| format!("{e:#}"))?))
+}
+
+// ────────────────────────────── MCP servers ──────────────────────────────────
+
+async fn external(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
+    let decision = env.check_external_tool(ctx, name);
+    authorize(env, ctx, decision, PermissionSubject::Tool { name: name.into(), input: input.clone() }, ui).await?;
+    let out = env.call_external_tool(ctx, name, input.clone()).await.map_err(|e| format!("{e:#}"))?;
+    Ok(ToolRun::new(out.output, out.is_error))
 }
 
 // ────────────────────────────── task lifecycle ───────────────────────────────

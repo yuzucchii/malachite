@@ -62,6 +62,8 @@ pub mod mac; // pragma-engine §10: what this Mac has left for a swarm
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents
 mod send_files; // agentic-ui spec: files between agents
 mod media; // skills spec §11: send_media, convert_media, media tools, generated media
+mod lsp;
+mod mcp_servers;
 mod memory;
 mod merges;
 mod ops;
@@ -194,6 +196,8 @@ impl Daemon {
         updates::start(&core);
         defaults::start(&core);
         catalog::start(&core); // providers §4: the OpenRouter catalog refresh
+        lsp::start(&core); // docs/specs/lsp.md
+        mcp_servers::start(&core); // the owner's MCP servers (docs/specs/mcp.md)
         skills::start(&core); // skills: staging cleanup, held-card recovery, owed deliveries
         let workflows = workflow::find(&core); // before anybody works again: a worker's finish belongs to its workflow
         resume::continue_cut_short(&core, &interrupted);
@@ -273,6 +277,8 @@ async fn teardown(core: &Arc<Core>) {
     workflow::stopped(core).await;
     let working = resume::note(core);
     core.stop_agents_where(|_| true).await;
+    core.mcp.stop();
+    core.lsp.stop();
     resume::note_cut(core, &working);
     subzero::stop(core);
     let c = core.clone();

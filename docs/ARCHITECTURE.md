@@ -42,6 +42,8 @@ What is built and what is not: `docs/ROADMAP.md`. Why something is as it is: `do
 | `mlc-store`, `mlc-policy`, `mlc-vcs`, `mlc-buildstore`, `mlc-index`, `mlc-search`, `mlc-skills`, `mlc-auth` | protocol | One library per part of the core |
 | `mlc-memory` | protocol, index | Search over project memory |
 | `mlc-providers` | protocol, llm, auth | Model APIs |
+| `mlc-mcp` | — | The client for MCP servers the owner adds |
+| `mlc-lsp` | — | The client for language servers |
 | `mlc-claude-code` | protocol, llm, client | The `claude` CLI as a backend, and the MCP server behind `mlc mcp` |
 | `mlc-adk`, `mlc-agent` | protocol, llm | Google ADK agents; the runtime of an agent |
 | `mlc-release` | protocol | Signed releases. With the feature `fetch` it has network code |
@@ -308,6 +310,14 @@ key-carrying request follows a redirect.
 * `SearchError` (`Unauthorized`, `RateLimited`, `Quota`, `Refused`, `Http`, `Transport`, `Protocol`, `Other`);
   `http_client()` and `http_client_no_redirect()`.
 * Tests run against hand-rolled local TCP servers.
+
+### mlc-mcp — the client for the owner's MCP servers
+Spec: `docs/specs/mcp.md`. `Connection` over `Stdio` (a process the caller prepared) or `Http` (streamable HTTP):
+`initialize`, `list_tools`, `call_tool`. No policy and no knowledge of agents. mlcd's side is `mcp_servers.rs`.
+
+### mlc-lsp — the client for language servers
+Spec: `docs/specs/lsp.md`. `Server`: framing, handshake, documents, and `settle` (the server has nothing left to do).
+mlcd's side is `lsp.rs`: one rust-analyzer or sourcekit-lsp per agent and project folder.
 
 ### mlc-claude-code — Claude Code backend + MCP bridge
 * `ClaudeCodeBackend: AgentBackend`. It locates `claude` (`which`, then `~/.local/bin/claude`).

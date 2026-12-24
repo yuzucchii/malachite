@@ -6,6 +6,8 @@ members = [
     # ── shared contract ──────────────────────────────────────────────
     "crates/mlc-protocol",
     "crates/mlc-when",
+    "crates/mlc-mcp",
+    "crates/mlc-lsp",
     "crates/mlc-llm",
     # ── headless core ────────────────────────────────────────────────
     "crates/mlc-store",
@@ -51,6 +53,8 @@ publish = false
 [workspace.dependencies]
 # internal
 mlc-protocol = { path = "crates/mlc-protocol" }
+mlc-mcp = { path = "crates/mlc-mcp" }
+mlc-lsp = { path = "crates/mlc-lsp" }
 mlc-when = { path = "crates/mlc-when" }
 mlc-llm = { path = "crates/mlc-llm" }
 mlc-store = { path = "crates/mlc-store" }

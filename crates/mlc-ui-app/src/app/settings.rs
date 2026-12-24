@@ -37,6 +37,8 @@
 mod capabilities_settings;
 #[path = "permissions_settings.rs"]
 mod permissions_settings;
+#[path = "mcp_settings.rs"]
+mod mcp_settings;
 #[path = "pragma_settings.rs"]
 mod pragma_settings;
 mod storage;
@@ -74,21 +76,25 @@ pub enum Page {
     /// Blocked commands with what agents do instead, approvals ahead of time, the approval timeout
     /// (`permissions_settings.rs`).
     Permissions,
+    /// The MCP servers agents get tools from (`mcp_settings.rs`).
+    Mcp,
     /// What Malachite uses on the disk, recommendations and cleaning (`settings/storage.rs`).
     Storage,
 }
 
-/// The tabs in order: (page, name, icon, selector slug `settings-tab:<slug>`).
-const PAGES: [(Page, &str, &str, &str); 9] = [
-    (Page::Usage, "Usage", ic::USAGE, "usage"),
-    (Page::Providers, "Providers", ic::PLUG, "providers"),
-    (Page::Keys, "API keys", ic::KEY, "keys"),
-    (Page::Models, "Models", ic::CAPABILITY, "models"),
-    (Page::Agents, "Context", ic::CONTEXT, "agents"),
-    (Page::Permissions, "Permissions", ic::SHIELD, "permissions"),
-    (Page::Layout, "Appearance", ic::PALETTE, "layout"),
-    (Page::Storage, "Storage", ic::DISK, "storage"),
-    (Page::Updates, "Updates", ic::DOWNLOAD, "updates"),
+/// The tabs in order: (page, name, icon, selector slug `settings-tab:<slug>`,
+/// the digit of its shortcut). A page without one is opened from the list: no shortcut moves for a new page.
+const PAGES: [(Page, &str, &str, &str, Option<char>); 10] = [
+    (Page::Usage, "Usage", ic::USAGE, "usage", Some('1')),
+    (Page::Providers, "Providers", ic::PLUG, "providers", Some('2')),
+    (Page::Keys, "API keys", ic::KEY, "keys", Some('3')),
+    (Page::Models, "Models", ic::CAPABILITY, "models", Some('4')),
+    (Page::Agents, "Context", ic::CONTEXT, "agents", Some('5')),
+    (Page::Permissions, "Permissions", ic::SHIELD, "permissions", Some('6')),
+    (Page::Mcp, "MCP servers", ic::PLUG, "mcp", None),
+    (Page::Layout, "Appearance", ic::PALETTE, "layout", Some('7')),
+    (Page::Storage, "Storage", ic::DISK, "storage", Some('8')),
+    (Page::Updates, "Updates", ic::DOWNLOAD, "updates", Some('9')),
 ];
 
 /// Names pages had before, which a daemon or an older message may still send.
@@ -111,7 +117,7 @@ impl Page {
         let page = page.trim();
         PAGES
             .iter()
-            .find(|(_, name, _, slug)| slug.eq_ignore_ascii_case(page) || name.eq_ignore_ascii_case(page))
+            .find(|(_, name, _, slug, _)| slug.eq_ignore_ascii_case(page) || name.eq_ignore_ascii_case(page))
             .map(|p| p.0)
             .or_else(|| FORMER_NAMES.iter().find(|(name, _)| name.eq_ignore_ascii_case(page)).map(|p| p.1))
             .unwrap_or(PAGES[0].0)
@@ -167,12 +173,9 @@ pub(super) fn page_scroll(id: &'static str, inset: f32, cx: &App) -> mlc_ui_kit:
 }
 
 /// The digit of a page's shortcut (`secondary-<digit>`): its place in the list.
-fn page_shortcut(page: Page) -> usize { PAGES.iter().position(|p| p.0 == page).map_or(0, |n| n + 1) }
+fn page_shortcut(page: Page) -> Option<char> { PAGES.iter().find(|p| p.0 == page).and_then(|p| p.4) }
 
-fn page_of_digit(digit: &str) -> Option<Page> {
-    let n: usize = digit.parse().ok()?;
-    PAGES.get(n.checked_sub(1)?).map(|p| p.0)
-}
+fn page_of_digit(digit: &str) -> Option<Page> { PAGES.iter().find(|p| p.4.is_some_and(|d| digit.chars().eq([d]))).map(|p| p.0) }
 
 /// What the Usage page measures (Cost and Limits are demo only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +238,8 @@ pub(super) struct Settings {
     models: Option<capabilities_settings::Models>,
     /// The Permissions page, made when it first opens (`permissions_settings.rs`).
     permissions: Option<permissions_settings::Permissions>,
+    /// The MCP servers page, made when it first opens (`mcp_settings.rs`).
+    mcp: Option<mcp_settings::Mcp>,
     /// The Storage page, made when it first opens (`settings/storage.rs`).
     storage: Option<Entity<storage::StoragePage>>,
     _watch: [Subscription; 2],
@@ -303,6 +308,7 @@ impl MalachiteRoot {
             pragma: None,
             models: None,
             permissions: None,
+            mcp: None,
             storage: None,
             _watch: self.watch_settings(cx),
             _refreshed: None,
@@ -323,6 +329,9 @@ impl MalachiteRoot {
         }
         if page == Page::Permissions {
             self.permissions_opened(w, cx);
+        }
+        if page == Page::Mcp {
+            self.mcp_opened(cx);
         }
         if page == Page::Storage {
             self.storage_opened(false, cx);
@@ -468,6 +477,9 @@ impl MalachiteRoot {
                 if page == Page::Permissions {
                     self.permissions_opened(w, cx);
                 }
+                if page == Page::Mcp {
+                    self.mcp_opened(cx);
+                }
                 if page == Page::Storage {
                     self.storage_opened(false, cx);
                 }
@@ -499,6 +511,9 @@ impl MalachiteRoot {
                 }
                 if page == Page::Permissions {
                     self.permissions_opened(w, cx);
+                }
+                if page == Page::Mcp {
+                    self.mcp_opened(cx);
                 }
                 if page == Page::Storage {
                     self.storage_opened(true, cx);
@@ -938,7 +953,7 @@ impl MalachiteRoot {
             .bg(c.sidebar.alpha(1.))
             .border_r_1()
             .border_color(c.border);
-        for (i, (page, label, icon, slug)) in PAGES.into_iter().enumerate() {
+        for (i, (page, label, icon, slug, _)) in PAGES.into_iter().enumerate() {
             // A name above each group; a rule in its place when the list shows icons only.
             if let Some((_, group)) = GROUPS.iter().find(|(first, _)| *first == page) {
                 if i > 0 {
@@ -966,7 +981,10 @@ impl MalachiteRoot {
                 .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                 .child(glyph(icon).w(px(18.)).text_color(if selected { c.text } else { c.text_faint }))
                 .map(|tab| if named { tab.child(div().min_w_0().truncate().child(label)) } else { tab.px_0().justify_center() })
-                .tooltip(Tooltip::with_meta(label, keys::label(&format!("secondary-{}", page_shortcut(page)))))
+                .map(|tab| match page_shortcut(page) {
+                    Some(digit) => tab.tooltip(Tooltip::with_meta(label, keys::label(&format!("secondary-{digit}")))),
+                    None => tab.tooltip(Tooltip::text(label)),
+                })
                 .on_click(cx.listener(move |root, _, w, cx| {
                     cx.stop_propagation();
                     root.settings_action(Act::Page(page), w, cx)
@@ -1009,6 +1027,7 @@ impl MalachiteRoot {
             Page::Agents => self.agents_view(d, inset, cx),
             Page::Models => self.models_view(d, inset, cx),
             Page::Permissions => self.permissions_view(d, inset, cx),
+            Page::Mcp => self.mcp_view(d, inset, cx),
             Page::Storage => storage::view(d),
         };
         let card = stack()

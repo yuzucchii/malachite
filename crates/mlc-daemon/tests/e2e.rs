@@ -248,7 +248,8 @@ async fn category_channels_index_policy_and_mock_agent() {
     let workflow = ["run_workflow", "steer_workflow", "workflow_status", "cancel_workflow"];
     assert!(workflow.iter().all(|t| mlc_agent::ALL_TOOLS.contains(t)));
     assert!(!tools.iter().any(|t| workflow.contains(&t.name.as_str())));
-    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1 - usize::from(!search) - 1 - workflow.len());
+    // The language server tools only in a Rust or Swift project.
+    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1 - usize::from(!search) - 1 - workflow.len() - mlc_agent::LSP_TOOLS.len());
     assert!(!tools.iter().any(|t| t.name == "goal_done"));
     assert!(!tools.iter().any(|t| t.name == "delegate"));
     assert!(tools.iter().any(|t| t.name == "finish_task"));

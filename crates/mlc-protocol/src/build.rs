@@ -98,6 +98,8 @@ pub mod caps {
     pub const GOOGLE_ENABLE_API_V1: &str = "google-enable-api.v1";
     /// `Request::ImportT3`: T3 Code history into forums (`crate::history`).
     pub const IMPORT_T3: &str = "import.t3";
+    /// MCP servers of the owner (`crate::mcp`): `Request::McpServers` and its kind.
+    pub const MCP_V1: &str = "mcp.v1";
 
     /// Pragma and the workflow engine (docs/specs/pragma.md): `reasoning_effort = "pragma"` is stored and works,
     /// `StartWorkflow` / `ListWorkflows` / `CancelWorkflow` answer, `WorkflowStatus::waiting`. A UI without it in the

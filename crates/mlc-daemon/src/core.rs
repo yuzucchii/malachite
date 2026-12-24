@@ -111,6 +111,10 @@ pub(crate) struct Core {
     pub storage: crate::storage::State,
     /// The builds of agents on the disk (`crate::builds`).
     pub builds: crate::builds::State,
+    /// The owner's MCP servers and the connections to them (`crate::mcp_servers`).
+    pub mcp: crate::mcp_servers::State,
+    /// Language servers running for agents (`crate::lsp`).
+    pub lsp: crate::lsp::State,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -172,6 +176,8 @@ impl Core {
             usage: Default::default(),
             storage: Default::default(),
             builds: Default::default(),
+            mcp: Default::default(),
+            lsp: Default::default(),
         }
     }
 

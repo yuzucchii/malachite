@@ -220,6 +220,15 @@ pub struct ChannelListing {
     pub threads: Vec<ForumThread>,
 }
 
+/// What is asked of a language server about one file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeQuery {
+    Diagnostics,
+    Definition { line: u32, symbol: String },
+    References { line: u32, symbol: String },
+    Hover { line: u32, symbol: String },
+}
+
 /// Capabilities the daemon provides to agents.
 ///
 /// Conventions:
@@ -413,6 +422,28 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// Subscription CLIs available for [`Self::delegate`] (e.g. `["claude"]`),
     /// auto-detected by the implementation. Default: none.
     fn delegates(&self) -> Vec<String> { Vec::new() }
+
+    /// Offer the language server tools (`code_tools::LSP_TOOLS`)? Answered without waiting. Default: no.
+    fn language_servers(&self, _ctx: &AgentCtx) -> bool { false }
+
+    /// Ask the language server of `path` (a file of the working copy).
+    async fn code_query(&self, _ctx: &AgentCtx, _path: &Path, _query: CodeQuery) -> anyhow::Result<String> {
+        anyhow::bail!("there is no language server here")
+    }
+
+    /// Tools of the owner's MCP servers that `ctx.agent` gets (docs/specs/mcp.md), named `<server>__<tool>`.
+    /// Answered without waiting. Default: none.
+    fn external_tools(&self, _ctx: &AgentCtx) -> Vec<mlc_protocol::ToolDef> { Vec::new() }
+
+    /// May `ctx.agent` call this external tool now?
+    fn check_external_tool(&self, _ctx: &AgentCtx, name: &str) -> PolicyDecision {
+        PolicyDecision::Deny { reason: format!("unknown tool `{name}`") }
+    }
+
+    /// Call an external tool.
+    async fn call_external_tool(&self, _ctx: &AgentCtx, name: &str, _input: serde_json::Value) -> anyhow::Result<mlc_protocol::ToolOutput> {
+        anyhow::bail!("unknown tool `{name}`")
+    }
 
     /// Run one self-contained sub-task on a subscription CLI as a supervised,
     /// create-wait-delete child (tagged for sub-zero, own process group,

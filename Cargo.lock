@@ -4439,6 +4439,8 @@ dependencies = [
  "mlc-client",
  "mlc-index",
  "mlc-llm",
+ "mlc-lsp",
+ "mlc-mcp",
  "mlc-memory",
  "mlc-policy",
  "mlc-protocol",
@@ -4503,6 +4505,29 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "mlc-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "mlc-lsp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "mlc-mcp"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "libc",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

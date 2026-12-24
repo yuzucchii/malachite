@@ -386,6 +386,17 @@ impl AgentEnv for DaemonEnv {
 
     fn delegates(&self) -> Vec<String> { crate::delegate::available(&self.core) }
 
+    fn language_servers(&self, ctx: &AgentCtx) -> bool { crate::lsp::offered(&ctx.workdir) }
+    async fn code_query(&self, ctx: &AgentCtx, path: &Path, query: mlc_agent::CodeQuery) -> Result<String> {
+        crate::lsp::query(&self.core, ctx, path, query).await
+    }
+
+    fn external_tools(&self, ctx: &AgentCtx) -> Vec<ToolDef> { self.core.mcp.tools_for(ctx.category) }
+    fn check_external_tool(&self, ctx: &AgentCtx, name: &str) -> PolicyDecision { crate::mcp_servers::check(&self.core, ctx, name) }
+    async fn call_external_tool(&self, ctx: &AgentCtx, name: &str, input: serde_json::Value) -> Result<ToolOutput> {
+        crate::mcp_servers::call(&self.core, ctx, name, input).await
+    }
+
     async fn session_env(&self, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
         let (mut env, write_paths) = build_env(&self.core, ctx);
         create_dirs(&write_paths).await;
@@ -629,7 +640,7 @@ const SCCACHE_IDLE_SECS: &str = "120";
 
 /// What mlcd sets for a command it runs, but for what the sandbox adds (`mlc_policy::sandbox::tool_env`), and the
 /// folders of [`build_env`].
-fn exec_env(core: &Core, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
+pub(crate) fn exec_env(core: &Core, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
     let (mut env, dirs) = build_env(core, ctx);
     if core.cfg.sandbox {
         crate::languages::shared_env(core, ctx.agent, &mut env);

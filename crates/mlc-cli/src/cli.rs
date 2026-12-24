@@ -259,6 +259,11 @@ pub enum Cmd {
         #[arg(short, long)]
         focus: Option<String>,
     },
+    /// The MCP servers agents get tools from.
+    McpServers {
+        #[command(subcommand)]
+        cmd: crate::mcp_servers::McpServersCmd,
+    },
     /// Bring in history from another harness: `mlc import t3 <statev2.sqlite>`.
     Import {
         #[command(subcommand)]

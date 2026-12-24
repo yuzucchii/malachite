@@ -127,6 +127,24 @@ pub enum Request {
     /// on `malachite/<branch>`. Answers [`Response::Exported`].
     ExportGit { category: CategoryId, branch: Option<String> },
 
+    // ── MCP servers (`crate::mcp`; capability `mcp.v1`; additive) ──
+    /// Answers `McpServers`.
+    McpServers,
+    /// Add a server, or replace the one of that name, and connect. Answers `McpServers`.
+    McpAdd { server: crate::mcp::McpServer },
+    /// Answers `McpServers`.
+    McpRemove { name: String },
+    /// Switch a server on or off, or trust it. Answers `McpServers`.
+    McpSet {
+        name: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        trust: Option<bool>,
+    },
+    /// Connect again and read the tools anew. Answers `McpServers`.
+    McpRestart { name: String },
+
     // ── history import ──
     /// Copy the projects, threads and turns of a T3 Code database (`statev2.sqlite`, read only) into Malachite
     /// (`crate::history`). Answers [`Response::T3Imported`]. Capability `import.t3`.
@@ -725,6 +743,7 @@ pub enum Response {
     /// Answer to `ExportGit`: the git commit sha and the ref it was written to
     /// (e.g. `refs/heads/malachite/main`).
     Exported { sha: String, git_ref: String },
+    McpServers(Vec<crate::mcp::McpServerStatus>),
     /// Answer to `ImportT3`.
     T3Imported(crate::history::T3ImportReport),
     AuthStatus(Vec<AuthStatus>),

@@ -55,8 +55,8 @@ async fn plain_reply() {
     // Everything but `delegate` (no subscription CLI in this env), memory (none here), spawning and the web (not
     // configured here: spawn_agent, ask_child, list_children, fire_child, run_workflow, steer_workflow, workflow_status,
     // cancel_workflow, web_search, web_fetch), the nine tools of skills, plans and media (their flags are off here) and
-    // `goal_done` (no goal).
-    assert_eq!(req.tools.len(), ALL_TOOLS.len() - 1 - MEMORY_TOOLS.len() - 10 - 9 - 1);
+    // `goal_done` (no goal) and the language server tools (no language server here).
+    assert_eq!(req.tools.len(), ALL_TOOLS.len() - 1 - MEMORY_TOOLS.len() - 10 - 9 - 1 - mlc_agent::LSP_TOOLS.len());
     assert!(req.tools.iter().all(|t| t.name != "goal_done"));
     assert!(req.tools.iter().all(|t| t.name != "delegate"));
 

@@ -304,6 +304,13 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         }
         Request::AuthorizeTool { agent, name, input } => authorize_tool(core, agent, &name, input).await?,
 
+        // ── MCP servers ──
+        Request::McpServers => Response::McpServers(core.mcp.status()),
+        Request::McpAdd { server } => Response::McpServers(crate::mcp_servers::add(core, server).await?),
+        Request::McpRemove { name } => Response::McpServers(crate::mcp_servers::remove(core, &name)?),
+        Request::McpSet { name, enabled, trust } => Response::McpServers(crate::mcp_servers::set(core, &name, enabled, trust).await?),
+        Request::McpRestart { name } => Response::McpServers(crate::mcp_servers::restart(core, &name).await?),
+
         // ── code index ──
         Request::SearchSymbols { category, query, limit } => {
             let rt = core.cat_rt(category)?;

@@ -139,6 +139,8 @@ pub fn kind_of(cmd: &Cmd) -> Kind {
         } => Kind::OneShot(ENABLE_API_TIMEOUT),
         // An import of a large history takes minutes; --for still bounds it.
         Cmd::Import { .. } => Kind::OneShot(IMPORT_TIMEOUT),
+        // Connecting may fetch the server first (`npx`, `uvx`); mlcd gives up after two minutes a step.
+        Cmd::McpServers { .. } => Kind::OneShot(ENABLE_API_TIMEOUT + ENABLE_API_TIMEOUT),
         _ => Kind::OneShot(one_shot_deadline()),
     }
 }

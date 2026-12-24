@@ -25,6 +25,7 @@ pub mod keys;
 pub mod lifetime;
 pub mod live;
 pub mod mcp;
+pub mod mcp_servers;
 pub mod nudge;
 pub mod storage;
 pub mod storage_builds;
