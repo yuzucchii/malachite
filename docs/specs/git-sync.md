@@ -31,7 +31,7 @@ it was at.
 
 | What is in the way | What happens |
 |---|---|
-| The person and the agents changed the same lines | The merge waits in Malachite: `mlc merge git`, or an agent brings `git` into `main`. Git and the folder stay as they are. |
+| The person and the agents changed the same lines | The merge waits in Malachite: `mlc merge git`, or an agent brings `git` into `main`. Git and the folder stay as they are. When the person commits in git what `main` has, or merges `malachite/main` there, that settles it, too. |
 | A file that is not committed, not in git yet, or ignored (`.env`) would be replaced | Nothing moves. The project's first room says once which file it is. |
 | Git is busy: a rebase, a merge, a lock | It is tried again every 30 seconds. |
 
@@ -56,6 +56,8 @@ The person may merge `malachite/main` with git too. What they decide in that mer
 - Files over 256 MB and names that are not UTF-8 are left out, as in every import.
 - Malachite's commits are not signed, also where the person signs theirs. A server that takes only signed ones refuses them.
 - It needs the program `git`: the one that the person's shell finds. The folder has to be the top of the repository.
+- Repositories with SHA-256 ids or in the reftable format, which git makes only when asked (`git init --object-format=sha256`,
+  `--ref-format=reftable`), cannot be read yet: nothing goes over. Git 3 is going to make them by default.
 - In the container of the Windows app it is off until `mlc vcs sync` turns it on (`MLC_GIT_SYNC=0`): git in there does not know
   the settings of the person's own git, such as `core.autocrlf` ([BUILDING.md](../BUILDING.md)).
 

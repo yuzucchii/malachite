@@ -144,10 +144,16 @@ impl Repo {
                 self.take_from_git(root, &g, commit, &mut met)?;
             }
             let main = self.head(MAIN_BRANCH)?;
-            if let Some(came) = &met.came
-                && !self.is_ancestor(came, &main)?
+            if let Some(came) = met.came
+                && !self.is_ancestor(&came, &main)?
             {
-                return Ok(GitSync::Merge { branch });
+                // Also if only a merge is left that waits for nothing any more: this takes it away.
+                if !self.is_ancestor(&self.head(GIT_BRANCH)?, &main)? || self.pending_merges()?.iter().any(|m| m.brings(GIT_BRANCH, MAIN_BRANCH)) {
+                    return Ok(GitSync::Merge { branch });
+                }
+                // They clashed, and the person has settled it in git: that has now what `main` has.
+                met.came = Some(self.merge_base(&came, &main)?);
+                self.keep_met(&met)?;
             }
             match self.give_to_git(root, &g, commit, &main, &mut met)? {
                 Ok(()) => {

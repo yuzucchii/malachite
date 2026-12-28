@@ -195,6 +195,50 @@ fn a_clash_waits_in_malachite() {
     git(&w.proj, &["merge-base", "--is-ancestor", &mine, "main"]);
 }
 
+/// They need not do it in Malachite: git may just as well get what `main` has.
+#[test]
+fn a_clash_can_be_settled_in_git() {
+    let clash = || {
+        let w = world("main");
+        w.land("before", &[("c", Some("the start\n"))]);
+        w.is_same("main");
+        w.land("theirs", &[("c", Some("main's\n"))]);
+        write(&w.proj, &[("c", "the person's\n")]);
+        git(&w.proj, &["commit", "-qam", "mine"]);
+        assert_eq!(w.sync(), GitSync::Merge { branch: "main".into() });
+        w
+    };
+    let settled = |w: World| {
+        w.land("more", &[("d/more", Some("more\n"))]);
+        w.is_same("main");
+        assert_eq!((read(&w.proj, "c"), read(&w.proj, "d/more")), ("main's\n".into(), "more\n".into()));
+        assert_eq!(w.repo.pending_merges().unwrap().len(), 0, "nothing waits any more");
+        // It is as if they had never clashed: the next one comes in, and what landed last can be undone.
+        write(&w.proj, &[("c", "again\n")]);
+        git(&w.proj, &["commit", "-qam", "again"]);
+        w.is_same("main");
+        w.land("last", &[("c", Some("last\n"))]);
+        w.repo.undo("main").unwrap();
+        w.is_same("main");
+        assert_eq!(read(&w.proj, "c"), "again\n");
+    };
+    for text in ["main's\n", "the start\n"] {
+        let w = clash();
+        write(&w.proj, &[("c", text)]);
+        git(&w.proj, &["commit", "-qam", "settled"]);
+        settled(w);
+    }
+    let w = clash();
+    w.repo.export_git("main", &w.proj).unwrap();
+    git(&w.proj, &["merge", "-q", "-X", "theirs", "--no-edit", "malachite/main"]);
+    settled(w);
+
+    let w = clash();
+    write(&w.proj, &[("c", "something else\n")]);
+    git(&w.proj, &["commit", "-qam", "no better"]);
+    assert_eq!(w.sync(), GitSync::Merge { branch: "main".into() });
+}
+
 /// Whatever is in the folder and not in a commit is the person's.
 #[test]
 fn what_is_not_committed_is_never_touched() {

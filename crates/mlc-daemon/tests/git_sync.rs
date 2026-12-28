@@ -256,6 +256,21 @@ async fn a_clash(f: &Fixture) {
     p.call(Request::FinishMerge { category: p.cat.id, merge: id }).await;
     until("they are the same again", async || p.sync(None).await.waits.is_none()).await;
     assert_eq!((p.read("b"), p.on_main("b").await.as_deref(), git(&p.root, &["status", "--porcelain"])), ("mine\n".into(), Some("mine\n"), String::new()));
+
+    // The next one they settle in git. Then nothing is left to decide here.
+    p.sync(Some(GitFollow::Off)).await;
+    p.write("b", "mine again\n");
+    p.commit("mine again");
+    p.agent_lands("b", "ann again\n").await;
+    let id = p.sync(Some(GitFollow::On)).await.merge.expect("a merge waits");
+    p.write("b", "ann again\n");
+    p.commit("Ann is right");
+    let now = tokio::time::timeout(WAIT, p.sync(None)).await.expect("it comes to an end");
+    assert_eq!(now, GitSync { branch: Some("main".into()), ..Default::default() });
+    let Response::PendingMerges(all) = p.call(Request::PendingMerges { category: p.cat.id }).await else { panic!() };
+    assert_eq!(all, vec![]);
+    let over = async { while !matches!(events.recv().await, Ok(Event::MergeFinished { merge, .. }) if merge == id) {} };
+    tokio::time::timeout(WAIT, over).await.expect("the merge is not shown any more");
 }
 
 /// `mlc vcs commit` is a commit in git, too.
