@@ -431,8 +431,7 @@ mlc search myproj total                      # find a function or type
 mlc grep myproj 'TAX'
 ```
 
-`mlc search` and `mlc grep` look in your project folder. They find merged work only after you have
-[brought it there](#your-project-folder).
+`mlc search` and `mlc grep` look in [your project folder](#your-project-folder).
 
 Agents commit by themselves at the end of a turn. Text in the app can be selected with the mouse and copied with cmd-c.
 
@@ -462,7 +461,7 @@ $ mlc merge @ben
 Merged agent/ben-wgt9 into main: 1 file changed.
   src/price.py
 Undo: mlc vcs undo myproj --change db6175b08f28
-Your project folder is as it was. To get main into its git repository: mlc vcs export myproj
+It is in your git branch main, too.
 ```
 
 A *conflict* means that two sides changed the same lines. You choose who settles it:
@@ -516,30 +515,40 @@ so merge that one.
 
 ## Your project folder
 
-Malachite changes nothing in your folder: `main` is in Malachite's own history. You move work in both directions
-yourself.
+**If it is a git repository, there is nothing to do.** Malachite keeps `main` and your git branch the same:
 
-**From Malachite to your folder.** The folder must be a git repository.
+* What lands on `main` is committed to your git branch a moment later, and your files follow.
+* What you commit with git comes to `main`, so that new agents start from it.
+
+It is the branch that was checked out when you made the project. While you work on another one, only the branch moves and
+your files stay. Malachite never pushes.
+
+Nothing of yours is overwritten. If a file that you have not committed is in the way, nothing moves, and #general says which
+one it is. Commit it or put it aside (`git stash -u`); the rest happens by itself. If you and an agent changed the same lines,
+`mlc merge git` settles it.
 
 ```sh
-mlc vcs export myproj                 # writes main as the git branch malachite/main
-git diff HEAD malachite/main          # look at it
-git restore --source malachite/main --staged --worktree -- .
-git commit -m "What the agents did"
+mlc vcs sync                          # do it now, and say where the two stand
+mlc vcs sync --branch develop         # this git branch goes with main from now on
+mlc vcs sync --off                    # keep them apart; `mlc vcs sync` turns it on again
 ```
 
-Commit or stash your own changes first: `git restore` replaces the files. It also removes files that git knows and
-`main` does not have. `git merge malachite/main` does not work, because the exported branch has a history of its own.
-
-**From your folder to Malachite.** Agents do not see what you change in your folder until you commit it to Malachite:
+**What you have not committed with git** agents do not see. To give it to them:
 
 ```sh
 mlc vcs status                        # what you changed
 mlc vcs commit -m "a line in the readme"
 ```
 
-After `git restore`, `mlc vcs status` also lists the files that came from `main`. Commit them in the same way. It is safe,
-nothing is there twice.
+That is a commit in your git branch, too. In a folder without git it is the only way, and Malachite changes nothing there.
+`git init` and a first commit are enough to have the rest.
+
+**The work of one agent as a git branch**, before it is on `main`:
+
+```sh
+mlc vcs export myproj -b agent/ann-dfvm        # the git branch malachite/agent/ann-dfvm
+git diff main...malachite/agent/ann-dfvm
+```
 
 ## Undo
 
@@ -554,7 +563,8 @@ Bring it back: mlc vcs undo myproj --change 590b7cb26f6e
 * Use the id from the message or from `mlc vcs log myproj`. Without `--change` the last change of `main` is removed, and
   each further call goes one step back, as far as an empty project.
 * The agent whose work you took back is told.
-* Undo works on Malachite's history. What you have already taken into your folder, you undo with git.
+* Your git branch gets the undo as a commit that reverses the other one. What came from your own commits you take back
+  there (`git revert`), and `main` follows.
 
 ## Storage
 

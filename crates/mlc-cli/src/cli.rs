@@ -1019,6 +1019,20 @@ pub enum VcsCmd {
         #[arg(long)]
         into: Option<String>,
     },
+    /// Bring main and your git branch to the same state now, and say where they stand.
+    ///
+    /// It happens by itself, a moment after one of them moved: what lands on main goes into your git branch, and what
+    /// you commit with git comes to main.
+    Sync {
+        /// The project (default: the one the current directory belongs to).
+        project: Option<String>,
+        /// This git branch goes with main from now on (default: the one the project began with).
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        /// Keep them apart from now on. `mlc vcs sync` turns it on again.
+        #[arg(long, conflicts_with = "branch")]
+        off: bool,
+    },
     /// Export a branch as a git commit on malachite/<branch> in the project's git repo.
     Export {
         project: String,

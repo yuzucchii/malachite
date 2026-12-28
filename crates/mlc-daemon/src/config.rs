@@ -98,6 +98,12 @@ pub struct DaemonConfig {
     pub checkpoint_interval: Duration,
     /// Keep an fs watcher per category index (default true).
     pub index_watch: bool,
+    /// Keep `main` and the git branch of a project's folder the same (`crate::git_sync`), unless the person said
+    /// otherwise for that project. Default true; `MLC_GIT_SYNC=0` is for a container, where git does not know the
+    /// settings of the person's own.
+    pub git_sync: bool,
+    /// How often every project's git repository is looked at for new commits (default 2s).
+    pub git_look: Duration,
     /// Respawn agents that were not stopped when the daemon last exited (default true).
     pub restore_agents: bool,
     /// Options for every agent actor. `agent_options.idle_stop` (default 10
@@ -149,6 +155,8 @@ impl Default for DaemonConfig {
             exec_max_output: 64 * 1024,
             checkpoint_interval: Duration::from_secs(2),
             index_watch: true,
+            git_sync: std::env::var_os("MLC_GIT_SYNC").is_none_or(|v| v != "0"),
+            git_look: Duration::from_secs(2),
             restore_agents: true,
             agent_options: AgentOptions::default(),
             create_general_channel: true,

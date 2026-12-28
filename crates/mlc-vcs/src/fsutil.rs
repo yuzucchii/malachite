@@ -263,6 +263,29 @@ fn ensure_dir(dir: &Path) -> Result<()> {
     }
 }
 
+/// The file or symlink at `rel` below `root`, whatever ignore files say. A symlink on the way is
+/// not followed: behind it is something else.
+fn look(root: &Path, rel: &str) -> std::io::Result<Option<std::fs::Metadata>> {
+    for (end, _) in rel.match_indices('/') {
+        if !std::fs::symlink_metadata(root.join(&rel[..end]))?.is_dir() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(std::fs::symlink_metadata(root.join(rel))?).filter(|md| !md.is_dir()))
+}
+
+/// The file at `rel` below `root` as [`walk`] would list it if no ignore file named it.
+pub(crate) fn file_at(root: &Path, rel: &str) -> Option<WalkedFile> {
+    let md = look(root, rel).ok().flatten()?;
+    Some(WalkedFile { rel: rel.to_string(), abs: root.join(rel), is_symlink: md.file_type().is_symlink() })
+}
+
+/// Is there a file or symlink at `rel` below `root`, whatever ignore files say? One that cannot be
+/// looked at is there.
+pub fn is_there(root: &Path, rel: &str) -> bool {
+    look(root, rel).map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |found| found.is_some())
+}
+
 /// Remove a file and then any now-empty parent directories up to `root`.
 pub(crate) fn remove_entry(root: &Path, rel: &str) -> Result<()> {
     let abs = root.join(rel);

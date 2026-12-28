@@ -44,6 +44,7 @@ mod google; // gemini.md §5: hosted:google-cloud, the Google sign-in
 mod storage; // disk space: how much of what, and cleaning
 mod resume; // turns a daemon restart cut short continue by themselves
 mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
+mod git_sync; // `main` and a branch of the project's git repository stay the same
 mod guardrails; // providers §7: which preset an agent runs with
 mod import_t3; // T3 Code history into a #t3 forum per project (mlc_protocol::history)
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
@@ -206,6 +207,7 @@ impl Daemon {
         approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
         storage::start(&core); // disk space: what a crash left half removed, cleaning by itself
         let gc_sched = gc::start(&core);
+        git_sync::start(&core);
 
         // ── background tasks ──
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);

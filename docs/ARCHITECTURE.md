@@ -520,7 +520,9 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   .gitignore and skips `.git`), `branches`, `head`, `create_branch(name, from, owner)`,
   `log(branch, limit) -> Vec<ChangesetInfo>`, `diff(cs) -> Vec<FileChange>`, `read_file(cs, path)`,
   `merge(branch, into)`, `export_git(branch, git_root) -> sha` (gix: writes a commit on branch
-  `malachite/<branch>` without touching the user's checked-out branch or worktree).
+  `malachite/<branch>` without touching the user's checked-out branch or worktree; it continues the git history from the
+  commit that was checked out when Malachite took the folder), `sync_git(git_root)` (`main` and the git branch that goes
+  with it get the same files, docs/specs/git-sync.md).
 * Tests: round-trips, a concurrency test (64 actors × 200 commits on separate branches, then merges),
   and an `#[ignore]` stress test of 1M blob writes reporting throughput.
 
@@ -738,7 +740,7 @@ The modules, by what they are about. Each begins with a description of itself.
 | Projects | `ops` (projects, channels, threads, index), `files`, `system` and `defaults` (the "Malachite" project and its widgets), `gc` |
 | Agents | `agents`, `lifecycle`, `env` (`AgentEnv`), `spawn`, `fire`, `fork`, `manage`, `routing`, `chordinator`, `watch`, `schedules`, `delegate`, `send_files`, `processes` |
 | Permissions | `authorize` (Claude Code's tools), `gate` (every request passes here), `approvals` (timeouts), `policy_edit`, `plans` (plans, questions, skill cards) |
-| Versions | `vcs_human` (a person's commits), `merges`, `landing` |
+| Versions | `vcs_human` (a person's commits), `merges`, `landing`, `git_sync` (`main` and the folder's git branch stay the same) |
 | Models | `providers`, `backends`, `catalog`, `google`, `adk`, `tuning`, `guardrails`, `compaction`, `capabilities`, `pragma`, `usage` |
 | Media, web, skills, memory | `attachments`, `media`, `perceive`, `cutout_tool`, `search`, `skills`, `memory` |
 | Workflows | `workflow`, `build_slots`, `mac` |

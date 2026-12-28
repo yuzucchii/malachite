@@ -1,5 +1,6 @@
 //! The repository: object store + refs/op log + high-level operations.
 
+use crate::MAIN_BRANCH;
 use crate::error::{IoCtx, Result, VcsError};
 use crate::filelog::VersionCtx;
 use crate::fpcache::{FpCache, Placed};
@@ -137,7 +138,7 @@ pub struct FolderScan {
 }
 
 /// One file found in a folder.
-enum FolderFile {
+pub(crate) enum FolderFile {
     File(String, FileMeta),
     Skipped(String),
     /// Vanished between the walk and the read.
@@ -146,7 +147,7 @@ enum FolderFile {
 
 /// Read one walked file. With a `store` its contents are stored (an import); without, they are only hashed
 /// (a scan), which gives the same id. `quiet`: a skipped file is not worth a warning on every scan.
-fn read_folder_file(f: &fsutil::WalkedFile, store: Option<&ObjectStore>, quiet: bool) -> Result<FolderFile> {
+pub(crate) fn read_folder_file(f: &fsutil::WalkedFile, store: Option<&ObjectStore>, quiet: bool) -> Result<FolderFile> {
     let md = match std::fs::symlink_metadata(&f.abs) {
         Ok(md) => md,
         Err(_) => return Ok(FolderFile::Gone),
@@ -604,6 +605,13 @@ impl Repo {
             break;
         }
         let target = target.ok_or_else(|| VcsError::NothingToUndo(branch.to_string()))?;
+        // Git still has what came from there: it would be back at once.
+        if branch == MAIN_BRANCH
+            && let Some(came) = self.came_from_git()?
+            && !self.is_ancestor(&came, &target)?
+        {
+            return Err(VcsError::CameFromGit);
+        }
         let _ticket = self.inner.store.write_ticket(); // touch → publish (see `create_branch`)
         // GC barrier: a compaction may drop the entry we read (and with it
         // the target's root) before our CAS; refuse a target that is gone
@@ -920,7 +928,7 @@ impl Repo {
     /// Snapshot `root` (honoring .gitignore, skipping `.git`) as a new changeset on
     /// `branch` (created if missing). If nothing changed, returns the current head.
     pub fn import_dir(&self, root: &Path, branch: &str, author: Author, msg: &str) -> Result<ChangesetInfo> {
-        self.import_dir_inner(root, branch, author, msg, None)
+        self.record_files(fsutil::walk(root)?, branch, author, msg, None)
     }
 
     /// [`Repo::import_dir`] for the files named in `only` (paths relative to `root`) and nothing else: the
@@ -928,7 +936,15 @@ impl Repo {
     /// is removed; a named file that is too large or unreadable is left as it is (never read as a deletion).
     /// This is how a person's commit records just the files they chose.
     pub fn import_dir_paths(&self, root: &Path, branch: &str, author: Author, msg: &str, only: &BTreeSet<String>) -> Result<ChangesetInfo> {
-        self.import_dir_inner(root, branch, author, msg, Some(only))
+        let files = fsutil::walk(root)?.into_iter().filter(|f| only.contains(&f.rel)).collect();
+        self.record_files(files, branch, author, msg, Some(only))
+    }
+
+    /// [`Repo::import_dir_paths`] for `files` that are in `root` or gone, whatever ignore files say. That
+    /// is not asked of the disk: to many a one, `A` and `a` are the same.
+    pub(crate) fn import_files(&self, root: &Path, branch: &str, msg: &str, files: &BTreeMap<String, bool>) -> Result<ChangesetInfo> {
+        let there = files.iter().filter(|(_, there)| **there).filter_map(|(path, _)| fsutil::file_at(root, path)).collect();
+        self.record_files(there, branch, Author::Human, msg, Some(&files.keys().cloned().collect()))
     }
 
     /// What [`Repo::import_dir`] would record for `root`, without storing anything or touching any branch:
@@ -951,15 +967,11 @@ impl Repo {
         Ok(scan)
     }
 
-    fn import_dir_inner(&self, root: &Path, branch: &str, author: Author, msg: &str, only: Option<&BTreeSet<String>>) -> Result<ChangesetInfo> {
+    fn record_files(&self, files: Vec<fsutil::WalkedFile>, branch: &str, author: Author, msg: &str, only: Option<&BTreeSet<String>>) -> Result<ChangesetInfo> {
         // Blobs go through pooled writers (sealed by the next GC cycle) and may
         // take minutes before the head moves: keep GC from condemning them.
         let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
-        let mut files = fsutil::walk(root)?;
-        if let Some(only) = only {
-            files.retain(|f| only.contains(&f.rel));
-        }
         let store = &self.inner.store;
         let found: Vec<FolderFile> = files.par_iter().map(|f| read_folder_file(f, Some(store), false)).collect::<Result<_>>()?;
         self.test_point("import:stored");

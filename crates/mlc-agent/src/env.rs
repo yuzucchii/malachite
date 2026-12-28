@@ -837,8 +837,8 @@ pub enum Landed {
         change: ChangesetInfo,
         /// The command that takes it back.
         undo: String,
-        /// The owner's command that puts the target into the git repository of their own folder.
-        export: String,
+        /// How it gets into the owner's own folder.
+        folder: String,
     },
     /// The target moved meanwhile: like [`LandingPlan::First`].
     First(Box<BroughtIn>),

@@ -97,6 +97,7 @@ Read `docs/GPUI-PITFALLS.md` first; its checklist is short. The details are in `
 * Agents never run the locked commands (rm, kill/xkill, sudo, dd, …; see `mlc-policy`). They delete files with the VCS
   tool `delete_file`, so that it can be undone.
 * Agents work in their own working copies under the data dir (macOS TCC does not protect it), never in the user's
-  project folder. Only the daemon imports from that folder and exports to it.
+  project folder. Only the daemon imports from that folder, and keeps its git branch and `main` the same
+  (`docs/specs/git-sync.md`).
 * Words of the storage (segment, pack, refs, garbage collection, …) never reach a person
   (`docs/VCS_PORCELAIN_RULE.md`). A test reads the help texts and the protocol (`mlc-cli/tests/porcelain_terms.rs`).

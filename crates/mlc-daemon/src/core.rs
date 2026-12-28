@@ -746,6 +746,10 @@ pub(crate) fn vcs_err(e: VcsError) -> RpcError {
         }
         VcsError::Dirty => RpcError::new(ErrorCode::Conflict, "the working copy has uncommitted changes"),
         VcsError::NothingToUndo(b) => RpcError::new(ErrorCode::Conflict, format!("nothing more to undo on {b}")),
+        VcsError::CameFromGit => RpcError::new(
+            ErrorCode::Conflict,
+            "the last change came from your git repository, so take it back there (`git revert`); it goes here by itself. To undo another one: `mlc vcs undo <project> --change <id>`",
+        ),
         VcsError::AlreadyUndone { branch, change } => RpcError::new(ErrorCode::Conflict, format!("change {} is undone on {branch} already", change.short())),
         VcsError::InvalidBranchName(b) => RpcError::bad_request(format!("invalid branch name: {b}")),
         VcsError::InvalidPath(p) => RpcError::bad_request(format!("invalid path: {p}")),
@@ -1063,6 +1067,7 @@ mod tests {
                 | E::ActorCrashed
                 | E::NoLongerAvailable(_)
                 | E::NothingToUndo(_)
+                | E::CameFromGit
                 | E::AlreadyUndone { .. }
                 | E::NotRecoverable(_)
                 | E::Unresolved(_)
@@ -1093,6 +1098,7 @@ mod tests {
             E::ActorCrashed,
             E::NoLongerAvailable(format!("object {}", "cd".repeat(32))),
             E::NothingToUndo("main".into()),
+            E::CameFromGit,
             E::AlreadyUndone { branch: "main".into(), change: ChangesetId([7; 32]) },
             E::NotRecoverable("agent/fix-1a2b".into()),
             E::Unresolved(vec!["src/lib.rs".into(), "README.md".into()]),

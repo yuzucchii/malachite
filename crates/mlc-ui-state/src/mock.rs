@@ -662,6 +662,7 @@ impl MockInner {
             }
             Request::VcsStatus { branch, .. } => Response::FolderChanges(FolderChanges { branch: branch.unwrap_or_else(|| "main".into()), ..Default::default() }),
             Request::VcsCommit { branch, .. } => Response::PersonCommitted(PersonCommit { branch: branch.unwrap_or_else(|| "main".into()), ..Default::default() }),
+            Request::SyncGit { .. } => Response::GitSynced(GitSync::default()),
             // The mock has no T3 database to read: it imports nothing.
             Request::ImportT3 { dry_run, .. } => Response::T3Imported(mlc_protocol::history::T3ImportReport { dry_run, projects: Vec::new() }),
             req @ (Request::McpServers | Request::McpAdd { .. } | Request::McpRemove { .. } | Request::McpSet { .. } | Request::McpRestart { .. }) => {

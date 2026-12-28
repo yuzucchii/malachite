@@ -436,7 +436,7 @@ impl Place<'_> {
             }
             return Ok(Started::Done(0));
         }
-        self.say_landed(&from, &into, &Landed { head, files, settled: None, newer: vec![], note });
+        self.say_landed(&from, &into, &Landed { head, files, settled: None, newer: vec![], note }).await;
         Ok(Started::Done(0))
     }
 
@@ -466,7 +466,7 @@ impl Place<'_> {
         Landed { head, files, settled: Some(m.files.len()), newer, note }
     }
 
-    fn say_landed(&self, from: &str, into: &str, l: &Landed) {
+    async fn say_landed(&self, from: &str, into: &str, l: &Landed) {
         let head = l.head;
         let undo = vcs::undo_command(&self.cat.name, into, &head);
         if self.ctx.json {
@@ -493,7 +493,8 @@ impl Place<'_> {
         }
         outln(&dim(&format!("Undo: {undo}")));
         if into == MAIN {
-            outln(&dim(&format!("Your project folder is as it was. To get {MAIN} into its git repository: mlc vcs export {}", vcs::word(&self.cat.name))));
+            let folder = format!("Your project folder is as it was. To get {MAIN} into its git repository: mlc vcs export {}", vcs::word(&self.cat.name));
+            outln(&vcs::in_git(self.c, &self.cat).await.unwrap_or_else(|| dim(&folder)));
         }
     }
 
@@ -576,7 +577,7 @@ impl Place<'_> {
         }
         match self.land(&m).await? {
             Ok(l) => {
-                self.say_landed(&self.incoming(&m), &m.into, &l);
+                self.say_landed(&self.incoming(&m), &m.into, &l).await;
                 Ok(0)
             }
             Err(next) => {
@@ -618,7 +619,7 @@ impl Place<'_> {
         let r = self.c.call(Request::SettleMerge { category: self.cat.id, merge: m.id.clone(), agent }).await?;
         let Response::MergeSettling(s) = r else { return Err(unexpected(&r)) };
         if let Some(l) = &s.landed {
-            self.say_landed(&self.incoming(m), &s.into, &self.landed(m, l.id, files).await);
+            self.say_landed(&self.incoming(m), &s.into, &self.landed(m, l.id, files).await).await;
         } else if self.ctx.json {
             out_json(&s);
         } else {
@@ -680,7 +681,7 @@ impl Place<'_> {
         }
         match end? {
             End::Landed { m, landed } => {
-                self.say_landed(&from, &m.into, &landed);
+                self.say_landed(&from, &m.into, &landed).await;
                 Ok(0)
             }
             End::HandOver(m) => self.hand_over(&m, "").await,

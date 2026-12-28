@@ -58,6 +58,9 @@ pub mod caps {
     /// Humans commit to the version control themselves (`mlc vcs commit -m`).
     pub const VCS_HUMAN_V1: &str = "vcs.human.v1";
 
+    /// `Request::SyncGit`: `main` and a branch of the project's git repository are kept the same (docs/specs/git-sync.md).
+    pub const GIT_SYNC_V1: &str = "git.sync.v1";
+
     /// Per-agent skill shelves: the `Skill*` requests, `Event::SkillsChanged`, the skill tools and the permission hold.
     pub const SKILLS_V1: &str = "skills.v1";
     /// Plans and forms: `submit_plan` / `ask_user`, `Part::Decision`, the decision requests and `Event::DecisionChanged`.
@@ -129,7 +132,7 @@ pub mod caps {
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
         CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1, GOOGLE_SIGNIN_V1,
         ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1, PRAGMA_V1, LIVE_TURN_V1, MERGE_SETTLE_V1, FILES_SEND_V1, STORAGE_V1, BUILDS_V1,
-        SETTING_CHANGED_V1, IMPORT_T3,
+        SETTING_CHANGED_V1, IMPORT_T3, GIT_SYNC_V1,
     ];
     /// Everything sub-zero provides (in its `Hello`).
     pub const SUBZERO: &[&str] = &[SCHEDULE_ONCE_V1];
@@ -139,7 +142,7 @@ pub mod caps {
         PRAGMA_V1, LIVE_TURN_V1, STORAGE_V1, BUILDS_V1, SETTING_CHANGED_V1,
     ];
     /// What the CLI uses.
-    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1, PRAGMA_V1, MERGE_SETTLE_V1, BUILDS_V1];
+    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1, PRAGMA_V1, MERGE_SETTLE_V1, BUILDS_V1, GIT_SYNC_V1];
 
     /// What a capability is, in words for a person (`None`: not one this build knows). The id stays in the
     /// message beside it: it is what a bug report and a search need.
@@ -154,6 +157,7 @@ pub mod caps {
             AGENTS_TUNING_V1 => "agent tuning, firing and summaries",
             SOULS_V1 => "agent souls",
             VCS_HUMAN_V1 => "committing by hand",
+            GIT_SYNC_V1 => "keeping a project's git branch and main the same",
             SKILLS_V1 => "agent skills",
             PLAN_V1 => "plans and questions from agents",
             MEDIA_V1 => "images, audio and video from agents",

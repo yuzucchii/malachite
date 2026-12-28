@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 // A person's own commit (status and commit); a path attribute because `lib.rs` is not this package's to edit.
 #[path = "vcs_human.rs"]
-mod vcs_human;
+pub(crate) mod vcs_human;
 
 fn auth_err(e: AuthError) -> RpcError {
     let code = match &e {
@@ -362,6 +362,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             let sha = blocking(move || rt.repo.export_git(&branch, &cat.root).map_err(vcs_err)).await?;
             tracing::info!("exported category {category} to git commit {sha}");
             Response::Exported { sha, git_ref }
+        }
+
+        Request::SyncGit { category, follow } => {
+            let c = core.clone();
+            return detached(async move { crate::git_sync::handle(&c, category, follow).await }).await;
         }
 
         // Recovery, expressed as intent (docs/VCS_GC_PLAN.md §3.1). Storage

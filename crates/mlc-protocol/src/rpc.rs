@@ -179,6 +179,14 @@ pub enum Request {
     /// merged meanwhile is kept, and a file both sides changed waits for a decision instead of being overwritten.
     /// Reads the folder, never writes it. Answers [`Response::PersonCommitted`]; publishes [`Event::Committed`].
     VcsCommit { category: CategoryId, branch: Option<String>, message: String, paths: Vec<String> },
+    /// Bring `main` and the git branch that goes with it to the same state now, and say where they stand
+    /// (docs/specs/git-sync.md). mlcd does it by itself when one of them moves. `follow` says which git branch goes
+    /// with `main` from now on. Answers [`Response::GitSynced`].
+    SyncGit {
+        category: CategoryId,
+        #[serde(default)]
+        follow: Option<GitFollow>,
+    },
 
     // ── auth / models ──
     AuthStatus,
@@ -764,6 +772,8 @@ pub enum Response {
     FolderChanges(FolderChanges),
     /// Answer to `VcsCommit`.
     PersonCommitted(PersonCommit),
+    /// Answer to `SyncGit`.
+    GitSynced(GitSync),
     Subzero(crate::subzero::SzResponse),
 
     // ── memory (additive) ──
@@ -1055,6 +1065,30 @@ pub struct PersonCommit {
     #[serde(default)]
     pub waiting: Vec<String>,
     /// The waiting merge (`mlc vcs conflicts`).
+    #[serde(default)]
+    pub merge: Option<String>,
+}
+
+/// Which branch of the project's git repository goes with `main` (`Request::SyncGit`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GitFollow {
+    /// The one that did, else the one that was checked out when the project was made.
+    On,
+    Branch { name: String },
+    /// None: git and `main` go their own ways.
+    Off,
+}
+
+/// Where `main` and the project's git repository stand.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSync {
+    /// The git branch that goes with `main`. None: the folder is no git repository, or the person switched it off.
+    pub branch: Option<String>,
+    /// Why one of them does not have what is new on the other yet, in words for the person. None: they are the same.
+    #[serde(default)]
+    pub waits: Option<String>,
+    /// Commits in git clash with `main`: this merge has to be settled first.
     #[serde(default)]
     pub merge: Option<String>,
 }

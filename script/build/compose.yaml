@@ -7,6 +7,15 @@ services:
     container_name: malachite
     init: true
     restart: unless-stopped
+    environment:
+      # The files belong to another user in here, and git does not see the settings of yours.
+      GIT_CONFIG_COUNT: 2
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: "*"
+      GIT_CONFIG_KEY_1: core.autocrlf
+      GIT_CONFIG_VALUE_1: ${MLC_AUTOCRLF:-false}
+      # `mlc vcs sync <project>` turns it on for a project (docs/specs/git-sync.md §4).
+      MLC_GIT_SYNC: 0
     volumes:
       - ../../dist/linux:/app:ro
       - data:/data

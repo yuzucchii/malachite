@@ -18,7 +18,8 @@ What a person and an agent can do, how it behaves, and what is not built. The ru
    file in `$VISUAL` or `$EDITOR` because the person asks for it.
 4. **The same words, another reach.** A person may act on every branch. An agent changes only its own branch, and `main`
    through a landing. It reads everything.
-5. **Export belongs to the person.** Agents cannot write to the person's git repository.
+5. **Agents cannot write to the person's git repository.** mlcd keeps one branch of it and `main` the same
+   ([specs/git-sync.md](specs/git-sync.md)).
 6. **What undo and recover promise holds after the cleaning too.**
 
 ## 3. What there is
@@ -35,6 +36,7 @@ What a person and an agent can do, how it behaves, and what is not built. The ru
 | `mlc vcs undo <project> [branch]` | Takes back the last change of a branch (default `main`); again: one further back |
 | `mlc vcs undo <project> [branch] --change <id>` | Takes back one change, also when more came since |
 | `mlc vcs deleted <project>`, `mlc vcs recover <project> <branch>` | Deleted branches, and bringing one back |
+| `mlc vcs sync [project] [--branch name] [--off]` | Brings `main` and the person's git branch to the same state now ([specs/git-sync.md](specs/git-sync.md)) |
 | `mlc vcs export <project> [-b branch]` | Writes the branch as a commit on `malachite/<branch>` of the project's git repository |
 
 `status` and `commit` find the project from the current folder; the others take its name.
@@ -57,7 +59,7 @@ says "X can no longer be recovered".
   state. What agents landed on `main` and nobody copied into the folder is therefore not shown as a deletion.
 - The commit goes to `human` and is merged into `main` (or `--branch`). A file that an agent changed too is combined line by
   line. When that is not possible, the merge waits, nothing is written over, and the answer names the files.
-- The folder is only read.
+- The folder is only read. Its git branch gets the commit afterwards ([specs/git-sync.md](specs/git-sync.md)).
 - Without `-m` the command refuses and says how to write it.
 
 ### 4.3 `undo`

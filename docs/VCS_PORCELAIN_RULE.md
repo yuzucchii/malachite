@@ -29,7 +29,8 @@ A person must be able to work without knowing how versions are stored. What cann
 | Combine work and settle conflicts | `mlc merge` |
 | Take back the last change, or one change | `mlc vcs undo <project>`, `… --change <id>` |
 | Bring back a deleted branch | `mlc vcs deleted <project>`, `mlc vcs recover <project> <branch>` |
-| Hand it to git | `mlc vcs export <project>` |
+| Have it in git | Nothing: `main` and my git branch stay the same. `mlc vcs sync` does it now and says where they stand |
+| Look at another branch in git | `mlc vcs export <project> -b <branch>` |
 
 `undo` steps the branch back and can be repeated to go further back. `undo --change` works on any change and keeps what came
 later: it adds a new change that reverses the old one, and undoing that new change brings the old one back. Both say in
@@ -47,7 +48,7 @@ words what they undid.
 5. **Getting something back is porcelain.** People see "undo" and "recover", not what makes them possible.
 6. **Diagnosis is for developers.** The storage check is in the tests and in `mlc-vcs-dev`, a program of its own that is not
    installed.
-7. **Git appears only in `export`.** That is where the work is handed over: the answer names the git branch
+7. **Git appears only where the work is handed over**: in `sync` and `export`. Their answers name the git branch
    `malachite/<branch>`.
 
 A change is named by the start of its id (`mlc vcs log` prints it). A branch can be named by `@agent` in `mlc merge`.

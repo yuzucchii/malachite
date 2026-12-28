@@ -2146,3 +2146,21 @@ Taken while the parts were put together:
 481. **gix 0.90, with only what the export to git uses.** All 11 open Dependabot alerts were in gix 0.73. mlc-vcs writes objects and one ref into a
      repository the owner chose, so checkout, the index and revisions are off; submodules and network transports were never used.
 482. **rusqlite 0.41** (SQLite 3.54.1), for RUSTSEC-2026-0459. mlcd opens databases that others wrote: `mlc import t3` does.
+
+### Git (2026-12-28, ruling of the owner)
+
+483. **`main` goes into the owner's git branch by itself, and their commits into `main`** (docs/specs/git-sync.md; replaces
+     that bringing it there is a step of the owner, 431). Malachite's `main` had stayed at the first import while the folder
+     went on for 691 commits: agents worked on old code, and git refused to merge "unrelated histories". One direction alone
+     would not have helped, so both go.
+484. **Git's branch only moves forward.** Its commits come in first, and what clashes is settled in Malachite like every
+     other merge. The other way round git would leave a half-done merge in a folder where somebody is working.
+485. **What goes over is found by content**, since they met last, not by walking histories. A rewritten history, a merge
+     done by hand and a daemon that was killed halfway need no code of their own.
+486. **The git program does what touches the owner's files.** It knows line endings, Git LFS, worktrees and sparse checkouts, and
+     refuses what would overwrite an edit. Ignored files it does overwrite unless told not to, so it is told. Hooks are off.
+487. **`mlc vcs undo` refuses a step that came from git.** It would be back 2 seconds later. `git revert` does it on both sides.
+488. **A file that is there is not deleted.** One that an ignore file names after it was committed read as deleted in `mlc vcs
+     status`; with 483 a commit of that would have removed it from the owner's folder.
+489. **An export continues the owner's history.** It was the first commit of a history of its own. Git's log of the folder says
+     what was checked out when Malachite took it.

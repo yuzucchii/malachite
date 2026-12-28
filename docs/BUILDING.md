@@ -38,5 +38,8 @@ script/build.sh linux
 MLC_PROJECTS=/path/to/projects docker compose -f script/build/compose.yaml up -d
 ```
 
+The git in the container does not know the settings of yours. If `git config core.autocrlf` says `true`, start it with
+`MLC_AUTOCRLF=true` before you keep a project and its git branch the same (`mlc vcs sync <project>`, [specs/git-sync.md](specs/git-sync.md)).
+
 The conversations are in the volume `malachite_data`: never delete it. The container is the only wall around the agents (LINUX.md §1), so do not
 start the Linux `mlcd` directly on a machine whose files matter.

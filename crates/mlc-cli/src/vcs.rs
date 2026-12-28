@@ -4,6 +4,8 @@
 //! (`mlc-daemon/src/vcs_human.rs`). This side words it: a message is required and is never written in an
 //! editor, paths are made relative to the project folder, and the answer says in plain sentences what landed,
 //! or which files wait for a decision (exit code 2, like `mlc vcs merge`).
+//!
+//! `mlc vcs sync`: `main` and the person's git branch are kept the same (`mlc-daemon/src/git_sync.rs`).
 
 use crate::cli::VcsCmd;
 use crate::commands::Ctx;
@@ -61,11 +63,48 @@ pub async fn cmd(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 out_json(&done);
             } else {
                 print_commit(&cat, &done);
+                if done.branch == "main"
+                    && done.landed.is_some()
+                    && let Some(line) = in_git(c, &cat).await
+                {
+                    outln(&line);
+                }
             }
             // Files waiting for a decision: like a merge that waits.
             Ok(if done.waiting.is_empty() { 0 } else { 2 })
         }
-        _ => Err(anyhow!("not a status or commit command")),
+        VcsCmd::Sync { project, branch, off } => {
+            let (cat, _) = project_and_paths(c, project, vec![]).await?;
+            let sync = format!("mlc vcs sync {}", word(&cat.name));
+            let follow = match branch {
+                Some(name) => GitFollow::Branch { name },
+                None if off => GitFollow::Off,
+                None => GitFollow::On,
+            };
+            let r = c.call(Request::SyncGit { category: cat.id, follow: Some(follow) }).await?;
+            let Response::GitSynced(now) = r else { return Err(unexpected(&r)) };
+            if ctx.json {
+                out_json(&now);
+            } else {
+                match (&now.branch, &now.waits) {
+                    (_, Some(why)) => outln(&yellow(why)),
+                    (Some(git), None) => outln(&format!("{} and your git branch {} have the same files. That stays so by itself.", bold("main"), bold(git))),
+                    (None, None) if off => outln(&format!("main and your git repository go their own ways from now on. `{sync}` brings them together again.")),
+                    (None, None) => bail!("the git branch that went with main is gone: `{sync} --branch NAME` says which one does from now on"),
+                }
+            }
+            Ok(if now.waits.is_none() { 0 } else { 2 })
+        }
+        _ => Err(anyhow!("not a status, commit or sync command")),
+    }
+}
+
+/// What became of new work on `main` in the person's git branch, if one goes with it.
+pub(crate) async fn in_git(c: &Client, cat: &Category) -> Option<String> {
+    match c.call(Request::SyncGit { category: cat.id, follow: None }).await {
+        Ok(Response::GitSynced(GitSync { waits: Some(why), .. })) => Some(yellow(&why)),
+        Ok(Response::GitSynced(GitSync { branch: Some(git), .. })) => Some(dim(&format!("It is in your git branch {git}, too."))),
+        _ => None,
     }
 }
 

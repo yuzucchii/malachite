@@ -57,6 +57,7 @@ they stay when a text changes.
 | [VCS_PORCELAIN_RULE.md](VCS_PORCELAIN_RULE.md) | The rule: a person never touches the inner parts of the storage |
 | [VCS_FINGERPRINT_PLAN.md](VCS_FINGERPRINT_PLAN.md) | File history, merging, working copies (built); storage in a process of its own, CI (planned) |
 | [VCS_GC_PLAN.md](VCS_GC_PLAN.md) | How the storage cleans up after itself |
+| [specs/git-sync.md](specs/git-sync.md) | `main` and a branch of the project's git repository stay the same |
 | [specs/build-store.md](specs/build-store.md) | Builds of agents are packed and come back when needed |
 
 ## Releases

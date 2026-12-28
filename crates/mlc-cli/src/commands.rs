@@ -2115,7 +2115,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             }
         }
         // ── your own changes in the project folder (vcs.rs) ──
-        cmd @ (VcsCmd::Status { .. } | VcsCmd::Commit { .. }) => return vcs::cmd(ctx, c, cmd).await,
+        cmd @ (VcsCmd::Status { .. } | VcsCmd::Commit { .. } | VcsCmd::Sync { .. }) => return vcs::cmd(ctx, c, cmd).await,
         // ── merges waiting for decisions (crate::merges) ──
         cmd @ (VcsCmd::Conflicts { .. }
         | VcsCmd::Pick { .. }

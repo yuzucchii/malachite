@@ -18,9 +18,9 @@
 //! brings the target in gets a merge of its own beside it, and does not land
 //! over choices the owner has made in theirs.
 //!
-//! The project folder is never written by any of this: what the owner changed
-//! there reaches the project with their own commit (`crate::vcs_human`), which
-//! is merged like every other change.
+//! None of this touches the project folder. What lands goes into its git branch
+//! by itself (`crate::git_sync`), and what the owner changed there comes with
+//! their own commit and is merged like every other change.
 
 use crate::agents::text_message;
 use crate::core::{Core, RpcResult, blocking, vcs_err};
@@ -40,7 +40,7 @@ const BRANCHES: usize = 20;
 fn files(n: usize) -> String { mlc_protocol::plural(n, "file") }
 
 /// Some file names in code spans, the rest counted.
-fn named(paths: &[String]) -> String {
+pub(crate) fn named(paths: &[String]) -> String {
     let mut out = paths.iter().take(NAMES).map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ");
     if paths.len() > NAMES {
         out.push_str(&format!(" and {} more", paths.len() - NAMES));
@@ -308,14 +308,24 @@ pub(crate) async fn land(core: &Arc<Core>, ctx: &AgentCtx, into: &str) -> RpcRes
         }
     };
     landed_on(core, ctx.category, into).await;
-    let (repo, before, head) = (cat.repo.clone(), landed.before, landed.head);
-    let (change, came, gone) = blocking(move || {
+    let (repo, root, before, head) = (cat.repo.clone(), cat.root.clone(), landed.before, landed.head);
+    let (change, came, gone, git) = blocking(move || {
         let (came, gone) = merges::changed_paths(&repo, &before, &head)?;
-        Ok((repo.changeset(&head).map_err(vcs_err)?, came, gone))
+        Ok((repo.changeset(&head).map_err(vcs_err)?, came, gone, repo.git_branch(&root).map_err(vcs_err)?))
     })
     .await?;
     let undo = undo_command(core, ctx.category, &change.id)?;
-    let export = format!("mlc vcs export {}", shell_word(&core.category(ctx.category)?.name));
+    // What becomes of the owner's folder, in words for the agent and for the owner.
+    let (folder, yours) = match git {
+        Some(git) => (format!("It goes into the owner's git branch `{git}` by itself."), format!("It goes into your git branch `{git}` by itself.")),
+        None => {
+            let export = format!("mlc vcs export {}", shell_word(&core.category(ctx.category)?.name));
+            (
+                format!("The owner's project folder is as it was: that is a step of theirs, `{export}`."),
+                format!("Your project folder is as it was: `{export}` puts `{into}` into its git repository when you want it there."),
+            )
+        }
+    };
     if before != head {
         core.publish(Event::Committed { category: ctx.category, changeset: change.clone() });
         for merge in landed.replaced {
@@ -323,11 +333,11 @@ pub(crate) async fn land(core: &Arc<Core>, ctx: &AgentCtx, into: &str) -> RpcRes
         }
         let gone_text = if gone.is_empty() { String::new() } else { format!(", {} removed", gone.len()) };
         let list = if came.is_empty() { String::new() } else { format!(" ({})", named(&came)) };
-        say(core, ctx.category, ctx.room, &format!("`{}` is on `{into}` now: {} changed{list}{gone_text}. Your project folder is as it was: `{export}` puts `{into}` into its git repository when you want it there. Undo: `{undo}`", ctx.branch, files(came.len())));
+        say(core, ctx.category, ctx.room, &format!("`{}` is on `{into}` now: {} changed{list}{gone_text}. {yours} Undo: `{undo}`", ctx.branch, files(came.len())));
         merges::arrived(core, ctx.category, &ctx.branch, into, before, head).await;
         tracing::info!("agent {} landed {} on {into} ({})", ctx.agent, ctx.branch, head.short());
     }
-    Ok(Landed::Done { change, undo, export })
+    Ok(Landed::Done { change, undo, folder })
 }
 
 /// The owner's command that takes `change` off `main`.
