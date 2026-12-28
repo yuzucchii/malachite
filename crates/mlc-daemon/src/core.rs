@@ -35,6 +35,8 @@ pub(crate) struct CatRt {
     pub repo: Repo,
     pub index: Option<CodeIndex>,
     pub watcher: Mutex<Option<IndexWatcher>>,
+    /// Held while something is exchanged with the hub: one at a time (`crate::remote`).
+    pub exchange: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CatRt {
@@ -777,6 +779,15 @@ pub(crate) fn vcs_err(e: VcsError) -> RpcError {
             ErrorCode::Conflict,
             format!("later changes built on {}, so this one cannot be taken out alone. Nothing was changed; ask an agent to take it out", files.join(", ")),
         ),
+        // Merges for others, and what others sent (docs/specs/remotes.md).
+        VcsError::Conflict(files) => RpcError::new(ErrorCode::Conflict, format!("both sides changed {}", files.join(", "))),
+        VcsError::NotFastForward(b) => RpcError::new(ErrorCode::Conflict, format!("{b} has changes that would be lost")),
+        VcsError::Incomplete(what) | VcsError::Invalid(what) if !has_plumbing_term(what) => RpcError::bad_request(what.clone()),
+        VcsError::TooLarge(what) if !has_plumbing_term(what) => RpcError::bad_request(format!("too large: {what}")),
+        VcsError::Incomplete(_) | VcsError::Invalid(_) | VcsError::TooLarge(_) => {
+            tracing::warn!("vcs: {e}");
+            RpcError::bad_request("a part of the history is missing or damaged (details in mlcd.log)")
+        }
         VcsError::MergePending(_) => {
             RpcError::new(ErrorCode::Conflict, "this working copy's last change is waiting for a merge decision")
         }
@@ -1072,6 +1083,11 @@ mod tests {
                 | E::NotRecoverable(_)
                 | E::Unresolved(_)
                 | E::BuiltOn(_)
+                | E::Conflict(_)
+                | E::NotFastForward(_)
+                | E::Incomplete(_)
+                | E::Invalid(_)
+                | E::TooLarge(_)
                 | E::MergeBegun { .. }
                 | E::MergePending(_)
                 | E::Other(_) => {}
@@ -1103,6 +1119,14 @@ mod tests {
             E::NotRecoverable("agent/fix-1a2b".into()),
             E::Unresolved(vec!["src/lib.rs".into(), "README.md".into()]),
             E::BuiltOn(vec!["src/lib.rs".into()]),
+            E::Conflict(vec!["src/lib.rs".into()]),
+            E::NotFastForward("main".into()),
+            E::Incomplete("a tree is missing".into()),
+            E::Incomplete("the content of a file is missing".into()),
+            E::Invalid("object abc is damaged".into()),
+            E::Invalid("the transfer broke off (reset)".into()),
+            E::TooLarge("an object of 300 MiB".into()),
+            E::TooLarge("more than 20000 changed files".into()),
             E::MergePending("0123456789abcdef".into()),
             E::Other("gc: edge sidecar of seg-1 too large; unreachable epoch mark sweep garbage".into()),
             E::Other("branch main has no changesets to export".into()),

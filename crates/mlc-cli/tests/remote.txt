@@ -1,0 +1,395 @@
+=== Before anything is set up
+
+ann$ mlc vcs push app
+error: this project is not on a hub yet. Connect it: `mlc vcs remote <project> https://<hub>/<owner>/<project>`
+[exit code 1]
+
+ann$ mlc vcs push
+error: this directory is not inside a project; name one (see `mlc ls`)
+[exit code 1]
+
+ann$ mlc vcs remote app
+app is not on a hub
+
+ann$ mlc vcs remote app https://hub.example.com/ann
+error: a project's address looks like https://host/owner/project
+[exit code 1]
+
+ann$ mlc login https:// --api-key x
+error: that is not the address of a hub: it looks like https://hub.example.com
+[exit code 1]
+
+ann$ mlc login http://example.com --api-key x
+error: a hub's address starts with https://: anybody on the way could read your access token otherwise
+[exit code 1]
+
+ann$ mlc login https://ann:pw@example.com --api-key x
+error: leave the name and password out of the address and use `mlc login <hub>`
+[exit code 1]
+
+ann$ mlc login https://example.com --api-key 'two words'
+error: that does not look like an access token
+[exit code 1]
+
+=== A wrong token, an unknown project, the address of a page
+
+ann$ mlc vcs remote app http://hub/ann/app/pulls/3
+http://hub/ann/app
+
+ann$ mlc vcs push app
+error: wrong or missing access token (sign in: `mlc login http://hub`)
+[exit code 1]
+
+ann$ mlc login http://hub --api-key wrong
+the access token for http://hub is stored (the first push or pull shows whether it is valid)
+
+ann$ mlc vcs push app
+error: wrong or missing access token (sign in: `mlc login http://hub`)
+[exit code 1]
+
+ann$ mlc login http://hub --api-key ann-and-bobs-token
+the access token for http://hub is stored (the first push or pull shows whether it is valid)
+
+bob$ mlc login http://hub --api-key ann-and-bobs-token
+the access token for http://hub is stored (the first push or pull shows whether it is valid)
+
+bob$ mlc cat clone http://hub/ann/other
+cloning into ~/other…
+error: there is no Malachite project at http://hub/ann/other. Check the address; if the project is private, sign in first: `mlc login http://hub`
+[exit code 1]
+
+bob$ mlc cat clone http://hub
+cloning into ~/hub…
+error: a project's address looks like https://host/owner/project
+[exit code 1]
+
+=== An empty project
+
+bob$ mlc cat clone http://hub/ann/app empty
+cloning into ~/empty…
+cloned project app (cat_…) into ~/empty
+It is empty: nobody has pushed anything yet.
+The directory is a git repository. What you commit there goes to main by itself, and to the hub with: mlc vcs push app
+
+bob$ mlc vcs pull app
+error: the project on the hub is empty: there is nothing to pull yet
+[exit code 1]
+
+bob$ mlc vcs push app
+error: `main` is empty: there is nothing to push
+[exit code 1]
+
+bob$ mlc vcs push app --branch nope
+error: app has no branch `nope`
+[exit code 1]
+
+bob$ mlc cat rm app --yes
+deleted project app
+
+=== Push, clone and pull
+
+ann$ mlc vcs push app
+pushed main → #1 (1 change)
+
+ann$ mlc vcs push app
+nothing to push: the hub has all of main
+
+bob$ mlc cat clone http://hub/ann/app/tree/main/src?tab=code
+cloning into ~/app…
+cloned project app (cat_…) into ~/app
+The directory is a git repository. What you commit there goes to main by itself, and to the hub with: mlc vcs push app
+
+bob$ mlc cat clone http://hub/ann/app
+cloning into ~/app…
+error: <tmp>/bob/app is not empty: clone into a new folder
+[exit code 1]
+
+ann$ mlc vcs push app
+pushed main → #2 (1 change)
+
+bob$ cd app && mlc vcs pull
+pulled main → #2 (1 change)
+It is in your git branch main, too.
+
+bob$ cd app && mlc vcs pull
+nothing to pull: main has all of the hub's changes
+
+bob$ mlc vcs pull app --branch nope
+error: the hub has no branch `nope` (merged and deleted?)
+[exit code 1]
+(~/app/README of bob: "Ann's\n")
+
+=== Both change the same files
+
+ann$ mlc vcs push app
+pushed main → #3 (1 change)
+
+bob$ cd app && mlc vcs commit -m "Bob's words"
+Committed 2 files on main → #4  Bob's words
+2 modified
+It is in your git branch main, too.
+
+bob$ mlc vcs push app
+error: the hub has changes that this branch does not have: pull first, or use --force to drop them there
+[exit code 1]
+
+bob$ mlc vcs pull app
+2 files conflict in merging hub/main into main. main has not changed.
+  README  both changed it
+  logo.png  both changed it
+Resolve on a terminal:   mlc merge hub/main --project app
+Or choose file by file:  mlc merge hub/main --current|--incoming|--both <path> … --continue --project app
+Or leave it to an agent: mlc merge hub/main --agent --project app
+Or give it up:           mlc merge hub/main --abort --project app
+[exit code 2]
+
+bob$ mlc merge hub/main --project app --current README --incoming logo.png --continue
+Merged hub/main into main: 1 file changed, 2 conflicting files settled.
+  logo.png
+Undo: mlc vcs undo app --change #5
+It is in your git branch main, too.
+
+bob$ mlc vcs log app
+#5  just now  you  merge hub/main into main (merge)  [main] 1 file
+#4  just now  you  Bob's words  [human] 2 files
+#3  just now  you  edit  [main] 2 files
+#2  just now  you  edit  [main] 1 file
+#1  just now  system  Import app  [main] 3 files
+
+bob$ mlc vcs push app
+pushed main → #5 (2 changes)
+
+ann$ mlc vcs pull app
+pulled main → #5 (2 changes)
+
+=== Bob is typing in a file that Ann has changed
+
+ann$ mlc vcs push app
+pushed main → #6 (1 change)
+
+bob$ cd app && mlc vcs pull
+pulled main → #6 (1 change)
+What is new on `main` can't go into your git branch `main` yet, because of files you have not committed: `README`. Commit them or put them aside (`git stash -u`); the rest happens by itself.
+
+bob$ cd app && mlc vcs pull --force
+error: files that you have not committed are in the way: `README`. Commit them or put them aside (`git stash -u`), then try again. Nothing was changed
+[exit code 1]
+(~/app/README of bob: "Bob is typing\n")
+
+=== Ann drops all of that, and Bob takes her version
+
+ann$ mlc vcs push app
+error: the hub has changes that this branch does not have: pull first, or use --force to drop them there
+[exit code 1]
+
+ann$ mlc vcs push app --force
+pushed main → #7 (1 change), dropped what only the hub had
+
+bob$ mlc vcs push app
+error: the hub has changes that this branch does not have: pull first, or use --force to drop them there
+[exit code 1]
+
+bob$ mlc vcs pull app
+error: the hub dropped changes of `main` that yours still has, like #6 (somebody used push --force, or this is another copy of the project). Yours was not changed.
+Take the hub's version and drop what only yours has: mlc vcs pull app --branch main --force
+Put yours there and drop what only the hub has:      mlc vcs push app --branch main --force
+[exit code 1]
+
+bob$ mlc vcs pull app --branch main --force
+pulled main → #7 (1 change), dropped 5 changes that only yours had
+It is in your git branch main, too.
+(~/app/README of bob: "hi\n")
+
+=== An older branch would bring it back
+
+bob$ mlc merge agent/x --project app
+Merged agent/x into main: 2 files changed.
+  README
+  logo.png
+Undo: mlc vcs undo app --change #8
+It is in your git branch main, too.
+
+bob$ mlc vcs push app
+error: the hub dropped changes of `main` that yours still has, like #6 (somebody used push --force, or this is another copy of the project). Yours was not changed.
+Take the hub's version and drop what only yours has: mlc vcs pull app --branch main --force
+Put yours there and drop what only the hub has:      mlc vcs push app --branch main --force
+[exit code 1]
+
+bob$ mlc vcs pull app --branch main --force
+pulled main → #7, dropped 7 changes that only yours had
+It is in your git branch main, too.
+
+=== Ann drops her new start, too, and Bob puts it there again
+
+ann$ mlc vcs push app --force
+pushed main → #1 (the hub had the changes already), dropped what only the hub had
+
+bob$ mlc vcs push app
+error: the hub dropped changes of `main` that yours still has, like #7 (somebody used push --force, or this is another copy of the project). Yours was not changed.
+Take the hub's version and drop what only yours has: mlc vcs pull app --branch main --force
+Put yours there and drop what only the hub has:      mlc vcs push app --branch main --force
+[exit code 1]
+
+bob$ mlc vcs push app --branch main --force
+pushed main → #7 (the hub had the changes already)
+
+=== The project moves
+
+bob$ mlc vcs pull app
+error: the project has moved to http://new-hub/ann/app: use that address if you trust it. Nothing was changed
+[exit code 1]
+
+bob$ mlc vcs remote app http://new-hub/ann/app
+http://new-hub/ann/app
+
+bob$ mlc vcs pull app
+error: wrong or missing access token (sign in: `mlc login http://new-hub`)
+[exit code 1]
+
+bob$ mlc login http://new-hub --api-key ann-and-bobs-token
+the access token for http://new-hub is stored (the first push or pull shows whether it is valid)
+
+bob$ mlc vcs pull app
+nothing to pull: main has all of the hub's changes
+
+=== Ann signs, also what is there already
+
+ann$ mlc vcs pull app
+pulled main → #7 (1 change)
+
+ann$ mlc vcs push app
+nothing to push: the hub has all of main
+
+ann$ mlc setting vcs.signing_key '~/.ssh/key'
+set vcs.signing_key
+
+ann$ mlc vcs push app
+nothing to push: the hub has all of main
+The hub did not accept the signature. Add the public key of ~/.ssh/key to your account there and push again.
+[exit code 1]
+
+ann$ mlc vcs push app
+signed main → #7
+
+ann$ mlc vcs push app
+pushed main → #9 (signed, 1 change)
+
+ann$ mlc setting vcs.signing_key 12345E67
+set vcs.signing_key
+
+ann$ mlc setting vcs.signing_key
+12345E67
+
+ann$ mlc vcs push app
+signed main → #9
+
+ann$ mlc setting vcs.signing_key /keys/id_ed25519
+set vcs.signing_key
+
+ann$ mlc vcs push app
+(it says: no such key)
+error: ssh-keygen could not sign with /keys/id_ed25519, so nothing was pushed (see `mlc setting vcs.signing_key`)
+[exit code 1]
+
+ann$ mlc setting vcs.signing_key id_ed25519
+set vcs.signing_key
+
+ann$ mlc vcs push app
+(it says: no such key)
+error: gpg could not sign with id_ed25519 (an SSH key needs its path, e.g. ~/.ssh/id_ed25519), so nothing was pushed (see `mlc setting vcs.signing_key`)
+[exit code 1]
+
+ann$ PATH=/no/gpg "$(command -v mlc)" vcs push app
+error: cannot start gpg to sign with id_ed25519 (an SSH key needs its path, e.g. ~/.ssh/id_ed25519), so nothing was pushed: No such file or directory (os error 2)
+[exit code 1]
+
+ann$ mlc setting vcs.signing_key ''
+set vcs.signing_key
+
+ann$ mlc vcs push app
+nothing to push: the hub has all of main
+
+=== The hub has problems
+
+ann$ mlc vcs pull app
+error: the hub failed (502 Bad Gateway). Nothing was changed
+[exit code 1]
+
+ann$ mlc vcs pull app
+error: The storage is not answering. Nothing was changed
+[exit code 1]
+
+ann$ mlc vcs pull app
+error: the connection to the hub broke off (connection closed before message completed). Nothing was changed
+[exit code 1]
+
+ann$ mlc vcs pull app
+error: the answer of the hub is too long. Nothing was changed
+[exit code 1]
+
+ann$ mlc vcs push app
+error: the hub refused that and changed nothing (413 Payload Too Large)
+[exit code 1]
+
+ann$ mlc vcs push app
+error: the hub failed (502 Bad Gateway). It is not certain whether `main` has changed there: push again to find out
+[exit code 1]
+
+ann$ mlc vcs push app
+error: somebody else pushed to this branch at the same moment, so yours was not taken: pull, then push again
+[exit code 1]
+
+ann$ mlc vcs push app
+error: not [2J for you error:  do this
+[exit code 1]
+
+ann$ mlc vcs pull app
+error: there is no Malachite project at http://hub/ann/app. Check the address; if the project is private, sign in first: `mlc login http://hub`
+[exit code 1]
+
+ann$ mlc vcs push app
+pushed main → #10 (1 change)
+
+bob$ mlc vcs pull app
+error: the hub failed (502 Bad Gateway). Nothing was changed
+[exit code 1]
+
+bob$ mlc vcs pull app
+error: the branch changed on the hub at the same moment. Nothing was changed here: try again
+[exit code 1]
+
+bob$ mlc vcs pull app
+error: what the hub sent cannot be used, so nothing was changed: the transfer broke off (unexpected end of file)
+[exit code 1]
+
+ann$ mlc vcs remote app http://127.0.0.1:1/ann/app
+http://127.0.0.1:1/ann/app
+
+ann$ mlc vcs push app
+error: cannot reach the hub at 127.0.0.1:1 (Connection refused (os error 111)): check your network and the address. Nothing was changed
+[exit code 1]
+
+ann$ mlc vcs pull app
+error: cannot reach the hub at 127.0.0.1:1 (Connection refused (os error 111)): check your network and the address. Nothing was changed
+[exit code 1]
+
+ann$ mlc cat clone http://127.0.0.1:1/ann/app copy
+cloning into ~/copy…
+error: cannot reach the hub at 127.0.0.1:1 (Connection refused (os error 111)): check your network and the address. Nothing was changed
+[exit code 1]
+
+bob$ mlc vcs pull app
+pulled main → #10 (2 changes)
+It is in your git branch main, too.
+
+=== Bob has had enough
+
+bob$ mlc vcs remote app ''
+app is not on a hub
+
+bob$ mlc vcs push app
+error: this project is not on a hub yet. Connect it: `mlc vcs remote <project> https://<hub>/<owner>/<project>`
+[exit code 1]
+
+bob$ mlc logout http://hub
+signed out of http://hub

@@ -689,10 +689,11 @@ pub fn table(header: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
-/// Colour a unified diff.
+/// Colour a unified diff. Its files may be a stranger's, so it steers no terminal; its tabs stay.
 pub fn diff_colored(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 64);
     for l in text.lines() {
+        let l = &l.split('\t').map(printable).collect::<Vec<_>>().join("\t");
         let s = if l.starts_with("+++") || l.starts_with("---") {
             bold(l)
         } else if l.starts_with('+') {
@@ -928,6 +929,7 @@ mod tests {
     #[test]
     fn diff_passthrough_without_color() {
         assert_eq!(diff_colored("+a\n-b\n c"), "+a\n-b\n c\n");
+        assert_eq!(diff_colored("+\ta\r\n-\x1b[2J\tb"), "+\ta\n-␛[2J\tb\n");
         assert_eq!(response_kind(&Response::Ok), "ok");
         assert_eq!(response_kind(&Response::Categories(vec![])), "categories");
     }

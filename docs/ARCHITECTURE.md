@@ -50,6 +50,7 @@ What is built and what is not: `docs/ROADMAP.md`. Why something is as it is: `do
 | `mlc-daemon` | all of the above | `mlcd`. The only crate that puts the core together |
 | `mlc-cli` | protocol, client, claude-code, release (`fetch`) | `mlc` |
 | `mlc-subzero` | protocol, release (without `fetch`) | `subzero`. No network code in the supervisor |
+| `mlc-engine` | protocol, vcs | The server behind a hub. Not part of an installation |
 | `mlc-ui-*` | see "UI crates" | The desktop app |
 
 `crates/mlc-sim` is no crate: it holds only data about iOS devices for a widget that is not built.
@@ -523,8 +524,24 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   `malachite/<branch>` without touching the user's checked-out branch or worktree; it continues the git history from the
   commit that was checked out when Malachite took the folder), `sync_git(git_root)` (`main` and the git branch that goes
   with it get the same files, docs/specs/git-sync.md).
+* **Exchange (`remote.rs`, docs/specs/remotes.md):** `range(want, have)` walks history from the newest changeset down to
+  what both sides have; push, pull and all checks use it. `objects(range)` lists what those changesets add, each after all
+  that it needs, and fails if something is missing or unsafe. `send_pack` streams the store's own records from the mapped
+  segments; `receive_pack` spools to a nameless file, then checks each record (size, hash, canonical encoding, safe names)
+  and stores it. `push(updates)` moves branches, all or none, compare-and-swap, and only to history that is complete and on
+  disk; `inspect` tells what it would do. For a hub's website there are `compare`, `merge_clean`, `log_page`, `list_dir`
+  and `open_file`.
 * Tests: round-trips, a concurrency test (64 actors × 200 commits on separate branches, then merges),
   and an `#[ignore]` stress test of 1M blob writes reporting throughput.
+
+### mlc-engine — the repositories behind a hub (docs/specs/remotes.md)
+* `mlc-engine --data DIR [--port 7420]`, secret in `MLC_ENGINE_SECRET`: a thin HTTP server (axum) over `mlc-vcs`, one repository
+  per project in `DIR/<uuid>`. It listens on loopback only, and the hub is its only client.
+* Routes under `/repos/<uuid>`: `PUT|DELETE /`, `refs`, `fetch`, `objects`, `inspect`, `push`, `merge`, `log`, `tree`, `blob`,
+  `changeset/<id>`, `compare`. Answers about full ids never change. Internal errors say nothing but "see the log".
+* It keeps the 64 projects used last open. A slow client costs neither a thread nor memory. Four requests and two uploads of
+  one project work at the same time, so no project holds up the rest.
+* What an upload may unpack to and what a push, diff, merge or comparison may cost has a fixed limit.
 
 ### mlc-buildstore — builds take little space (docs/specs/build-store.md)
 A leaf crate (depends only on `mlc-protocol`; only `mlc-daemon` uses it) that packs build folders and brings them back.
@@ -740,7 +757,7 @@ The modules, by what they are about. Each begins with a description of itself.
 | Projects | `ops` (projects, channels, threads, index), `files`, `system` and `defaults` (the "Malachite" project and its widgets), `gc` |
 | Agents | `agents`, `lifecycle`, `env` (`AgentEnv`), `spawn`, `fire`, `fork`, `manage`, `routing`, `chordinator`, `watch`, `schedules`, `delegate`, `send_files`, `processes` |
 | Permissions | `authorize` (Claude Code's tools), `gate` (every request passes here), `approvals` (timeouts), `policy_edit`, `plans` (plans, questions, skill cards) |
-| Versions | `vcs_human` (a person's commits), `merges`, `landing`, `git_sync` (`main` and the folder's git branch stay the same) |
+| Versions | `vcs_human` (a person's commits), `merges`, `landing`, `git_sync` (`main` and the folder's git branch stay the same), `remote` (projects on a hub) |
 | Models | `providers`, `backends`, `catalog`, `google`, `adk`, `tuning`, `guardrails`, `compaction`, `capabilities`, `pragma`, `usage` |
 | Media, web, skills, memory | `attachments`, `media`, `perceive`, `cutout_tool`, `search`, `skills`, `memory` |
 | Workflows | `workflow`, `build_slots`, `mac` |
@@ -1094,9 +1111,9 @@ sub-zero; the exceptions are named. Rooms are written `project/#channel` or `pro
 | `subzero install\|uninstall\|status` | The LaunchAgent. Only a person runs it |
 | `sz …`, `daemon [--stop\|--restart\|--foreground]` | Processes, budget, daemons and UI builds; start, stop or restart mlcd. `--foreground` runs it without supervision, for debugging |
 | `status`, `version` | Everything at a glance; the versions of `mlc`, mlcd and sub-zero and whether they fit. `version` needs neither up |
-| `login\|logout <provider>`, `auth`, `keys ls\|set\|rm\|use\|test\|import` | Sign-in and API keys. `keys set <provider> -` reads the key from stdin; a key is never printed |
+| `login\|logout <provider or address of a hub>`, `auth`, `keys ls\|set\|rm\|use\|test\|import` | Sign-in and API keys. `keys set <provider> -` reads the key from stdin; a key is never printed |
 | `providers ls\|show\|refresh\|set\|enable-api`, `models [--detail]`, `caps`, `helpers`, `adk install\|status` | What there is to run agents on: reach, settings, effort levels, price, what each model can do, helpers for what it cannot |
-| `cat new <name> <path>\|ls\|rm`, `ch …`, `thread new`, `ls` | Projects, channels (`ch icon` gives one a look), posts |
+| `cat new <name> <path>\|clone <address>\|ls\|rm`, `ch …`, `thread new`, `ls` | Projects, channels (`ch icon` gives one a look), posts |
 | `send <room> <text>`, `tail <room> [-f]`, `chat <room>` | Talk to agents. `send` says who did not get the message and exits with 3 then; it also says when an agent of another room got it, and `--wait` waits only for agents of this room |
 | `agent spawn\|ls\|on\|off\|stop\|status\|mode\|set\|fire\|rehire\|summarize` | Agents. `off` asks for `--confirm` when the agent is busy; `set` changes model, effort, thinking, speed, guardrails, summaries, key, spawning and soul |
 | `perm ls\|allow\|deny`, `policy check\|blocks\|block\|unblock\|instead\|reset\|approvals\|timeout\|plans` | Questions that wait, blocked commands, approvals ahead of time, time limits |

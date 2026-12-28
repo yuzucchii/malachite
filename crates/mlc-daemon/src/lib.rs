@@ -21,6 +21,8 @@
 //! * `auth.api_key.<provider>` (write-only) = API key string for a provider
 //!   without subscription OAuth (e.g. `auth.api_key.xai`); `""` removes it.
 //!   Same effect as `Request::SetApiKey { provider, key }`, which is preferred.
+//! * `vcs.remote.<category>` = the project on a hub that a category belongs to
+//!   (set it with `Request::Remote`, which checks the address).
 
 mod adk; // gemini.md Part 2: hosted:google-adk, agents run by Google's ADK
 mod agents;
@@ -73,6 +75,7 @@ mod processes; // `stop_process`: what an agent left running
 mod plans; // skills spec §8: plans, questions and their cards
 mod providers; // providers §3-§6: provider keys
 mod quiesce; // updates §7.3
+mod remote; // a project on a hub: clone, push and pull
 mod routing;
 mod spawn; // providers §8: agents that spawn agents
 mod schedules;

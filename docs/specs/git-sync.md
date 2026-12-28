@@ -25,7 +25,7 @@ It is the branch that was checked out when the project was made, as git's own lo
 names another one. A renamed branch is found again.
 
 A project from before meets its branch when mlcd starts. If that changed the branch, its first room says so, with the commit
-it was at.
+it was at. The folder of a clone from a hub is a git repository from the start ([remotes.md](remotes.md)).
 
 ## 2. What waits
 
@@ -46,7 +46,8 @@ The person may merge `malachite/main` with git too. What they decide in that mer
   it touches a file. Line endings and Git LFS work as they do for the person.
 - **No hook runs.** It may be a file of the project, which agents change, and mlcd has no sandbox around it.
 - **Undo goes over as well**, as a commit that reverses the other one. A step that brought commits from git is not undone
-  here, because it would come again: `git revert` takes it back on both sides.
+  here, because it would come again: `git revert` takes it back on both sides. `mlc vcs pull --force` takes what it drops
+  back in git first.
 - `mlc vcs status` and `commit` compare with what was taken last, and that moves along. What is in a commit is not asked for
   again. What `mlc vcs commit` records goes to git, too.
 

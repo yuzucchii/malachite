@@ -18,7 +18,7 @@
 //! Tests shrink the limits with `MLC_CLI_IDLE_MS` / `MLC_CLI_DEADLINE_MS`. Both
 //! are honoured only when `MLC_HOME` is set, so they can't leak into real use.
 
-use crate::cli::{AgentCmd, Cmd, SubzeroCmd};
+use crate::cli::{AgentCmd, CatCmd, Cmd, SubzeroCmd, VcsCmd};
 use crate::subzero::SUBZERO_CMD_TIMEOUT;
 use std::future::Future;
 use std::sync::Arc;
@@ -139,6 +139,9 @@ pub fn kind_of(cmd: &Cmd) -> Kind {
         } => Kind::OneShot(ENABLE_API_TIMEOUT),
         // An import of a large history takes minutes; --for still bounds it.
         Cmd::Import { .. } => Kind::OneShot(IMPORT_TIMEOUT),
+        // A large project over a slow connection, too. mlcd gives up when the hub falls silent.
+        Cmd::Cat { cmd: CatCmd::Clone { .. } }
+        | Cmd::Vcs { cmd: VcsCmd::Push { .. } | VcsCmd::Pull { .. } } => Kind::OneShot(TRANSFER_TIMEOUT),
         // Connecting may fetch the server first (`npx`, `uvx`); mlcd gives up after two minutes a step.
         Cmd::McpServers { .. } => Kind::OneShot(ENABLE_API_TIMEOUT + ENABLE_API_TIMEOUT),
         _ => Kind::OneShot(one_shot_deadline()),
@@ -147,6 +150,9 @@ pub fn kind_of(cmd: &Cmd) -> Kind {
 
 /// `mlc import`: copying a long history (T3 Code: about a thousand threads) runs for minutes.
 pub const IMPORT_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
+
+/// `mlc cat clone`, `mlc vcs push` and `pull`: the whole history of a project may travel.
+pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
 
 /// `mlc providers enable-api`: the daemon follows Google's operation for up to 2 minutes.
 pub const ENABLE_API_TIMEOUT: Duration = Duration::from_secs(180);
@@ -436,6 +442,7 @@ mod tests {
             Kind::OneShot(SUBZERO_CMD_TIMEOUT + SUBZERO_HEADROOM)
         );
         assert!(matches!(k(&["mlc", "vcs", "log", "p"]), Kind::OneShot(_)));
+        assert_eq!(k(&["mlc", "vcs", "push"]), Kind::OneShot(TRANSFER_TIMEOUT));
     }
 
     const MS: fn(u64) -> Duration = Duration::from_millis;

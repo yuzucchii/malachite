@@ -14,7 +14,7 @@ use crate::MAIN_BRANCH;
 use crate::error::{IoCtx, Result, VcsError};
 use crate::folder::PERSON_BRANCH;
 use crate::fsutil;
-use crate::git::{Fork, changes_since, exported, gerr, set_branch, tip, write_commit};
+use crate::git::{Fork, changes_since, exported, gerr, set_branch, tip, write, write_commit};
 use crate::git_run::{ask, check_in, check_out, complaint, git};
 use crate::repo::{FolderFile, Repo, read_folder_file};
 use crate::tree_ops::{TreeChange, diff_trees};
@@ -99,6 +99,20 @@ impl Repo {
         self.keep_met(&Met { branch, ..met })
     }
 
+    /// Make `root`, a new folder, a git repository whose branch goes with `main`. It begins without files:
+    /// [`Repo::sync_git`] brings them.
+    pub fn start_git(&self, root: &Path) -> Result<()> {
+        let branch = format!("refs/heads/{MAIN_BRANCH}");
+        ask(root, &["init", "--quiet"], &[], None)?;
+        ask(root, &["symbolic-ref", "HEAD", &branch], &[], None)?;
+        let g = gix::open(root).map_err(gerr)?;
+        let commit = write(&g, "An empty project".into(), gix::ObjectId::empty_tree(g.object_hash()), vec![])?.to_string();
+        ask(root, &["update-ref", &branch, &commit], &[], None)?;
+        self.create_empty_branch(GIT_BRANCH, None)?;
+        self.create_empty_branch(PERSON_BRANCH, None)?;
+        self.keep_met(&Met { branch: Some(MAIN_BRANCH.into()), commit: Some(commit), came: None })
+    }
+
     /// Did they meet, or did the person say which branch goes with `main`?
     pub fn knows_git(&self) -> Result<bool> { Ok(self.met()?.is_some()) }
 
@@ -121,7 +135,13 @@ impl Repo {
     }
 
     /// Bring `main` and the git branch that goes with it to the same state. One call at a time.
-    pub fn sync_git(&self, root: &Path) -> Result<GitSync> {
+    pub fn sync_git(&self, root: &Path) -> Result<GitSync> { self.sync_git_to(root, None) }
+
+    /// Bring git's branch to `new`, which `main` is about to be, with a commit on top that takes back whatever is not in
+    /// it. If `main` does not get there, the next [`Repo::sync_git`] brings its files again.
+    pub fn replace_in_git(&self, root: &Path, new: ChangesetId) -> Result<GitSync> { self.sync_git_to(root, Some(new)) }
+
+    fn sync_git_to(&self, root: &Path, instead: Option<ChangesetId>) -> Result<GitSync> {
         let Ok(g) = gix::open(root) else { return Ok(GitSync::Off) };
         let mut met = match self.met()? {
             Some(met) => met,
@@ -143,15 +163,16 @@ impl Repo {
             if met.commit.as_deref() != Some(&*commit.to_string()) {
                 self.take_from_git(root, &g, commit, &mut met)?;
             }
-            let main = self.head(MAIN_BRANCH)?;
+            let main = instead.map_or_else(|| self.head(MAIN_BRANCH), Ok)?;
             if let Some(came) = met.came
+                && instead.is_none()
                 && !self.is_ancestor(&came, &main)?
             {
                 // Also if only a merge is left that waits for nothing any more: this takes it away.
                 if !self.is_ancestor(&self.head(GIT_BRANCH)?, &main)? || self.pending_merges()?.iter().any(|m| m.brings(GIT_BRANCH, MAIN_BRANCH)) {
                     return Ok(GitSync::Merge { branch });
                 }
-                // They clashed, and the person has settled it in git: that has now what `main` has.
+                // The person has settled it in git, or `main` was replaced: that has now what `main` has.
                 met.came = Some(self.merge_base(&came, &main)?);
                 self.keep_met(&met)?;
             }

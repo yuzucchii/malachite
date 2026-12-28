@@ -12,6 +12,7 @@ use mlc_vcs::{GIT_BRANCH, GitSync as Step, MAIN_BRANCH, VcsError};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::OwnedMutexGuard;
 
 /// What git refused is tried again after this. A commit of the person is seen at the next look.
 const AGAIN: Duration = Duration::from_secs(30);
@@ -95,7 +96,7 @@ pub(crate) async fn handle(core: &Arc<Core>, category: CategoryId, follow: Optio
 }
 
 /// Bring both to the same state now.
-async fn run(core: &Arc<Core>, category: CategoryId) -> RpcResult<GitSync> {
+pub(crate) async fn run(core: &Arc<Core>, category: CategoryId) -> RpcResult<GitSync> {
     let _one_at_a_time = lock_of(category).lock_owned().await;
     run_locked(core, category).await
 }
@@ -142,6 +143,24 @@ pub(crate) async fn run_locked(core: &Arc<Core>, category: CategoryId) -> RpcRes
             Err(e) => return Err(vcs_err(e)),
         };
         return Ok(now);
+    }
+}
+
+/// `main` is about to become `new` and to drop what it has besides. git's branch gets that first, or nothing is to
+/// change. Until the answer is dropped nobody brings the two together, and with that the dropped changes back.
+pub(crate) async fn replace(core: &Arc<Core>, category: CategoryId, new: ChangesetId) -> RpcResult<OwnedMutexGuard<()>> {
+    let alone = lock_of(category).lock_owned().await;
+    run_locked(core, category).await?; // what is new in git is dropped, too
+    let rt = core.cat_rt(category)?;
+    match blocking(move || rt.repo.replace_in_git(&rt.root, new).map_err(vcs_err)).await? {
+        Step::Refused { branch, files, why } => {
+            let why = match files.is_empty() {
+                true => format!("your git branch `{branch}` can't take that. Git says: {}", in_words(&why)),
+                false => format!("files that you have not committed are in the way: {}. Commit them or put them aside (`git stash -u`), then try again", named(&files)),
+            };
+            Err(RpcError::new(ErrorCode::Conflict, format!("{why}. Nothing was changed")))
+        }
+        _ => Ok(alone),
     }
 }
 

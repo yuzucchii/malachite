@@ -47,7 +47,7 @@
 //!   is kept by the workspace (a GC root) until its next commit.
 
 use crate::error::{IoCtx, Result, VcsError};
-use crate::fsutil::{self, WalkedFile};
+use crate::fsutil::{self, Found, WalkedFile};
 use crate::id::{ObjectId, ObjectKind};
 use crate::object::EntryKind;
 use crate::repo::{MergeOutcome, Repo};
@@ -592,7 +592,7 @@ impl ActorState {
         std::fs::create_dir_all(&wd).at(&wd)?;
         let flat = tree_ops::flatten(&repo.inner.store, &self.base_tree)?;
         // (Below a file where a folder would be, nothing is missing: somebody put it there.)
-        let missing = |p: &str| std::fs::symlink_metadata(wd.join(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let missing = |p: &str| matches!(fsutil::find(&wd, p), Ok(Found::Nothing));
         let files: Vec<(&str, FileMeta)> = flat.iter().filter(|(p, _)| missing(p)).map(|(p, m)| (p.as_str(), *m)).collect();
         repo.place_files(&wd, &files, false)?;
         let now = now_ns();
@@ -711,7 +711,7 @@ impl ActorState {
         for (path, _, after) in &changes {
             if after.is_none() {
                 // A folder where the file was is an uncommitted edit: it stays.
-                if !self.workdir.join(path).is_dir() {
+                if let Found::File(_) = fsutil::find(&self.workdir, path)? {
                     fsutil::remove_entry(&self.workdir, path)?;
                 }
                 self.dirstate.remove(path);
@@ -741,13 +741,11 @@ impl ActorState {
         let seen: HashSet<String> = walked.iter().map(|f| f.rel.clone()).collect();
         // Tracked files that the ignore rules hide are still part of the working copy.
         for path in self.base_files.keys() {
-            if !seen.contains(path) {
-                let abs = self.workdir.join(path);
-                if let Some(md) = metadata_if_there(&abs)?
-                    && (md.is_file() || md.file_type().is_symlink())
-                {
-                    walked.push(WalkedFile { rel: path.clone(), abs, is_symlink: md.file_type().is_symlink() });
-                }
+            if !seen.contains(path)
+                && let Found::File(md) = fsutil::find(&self.workdir, path)?
+                && (md.is_file() || md.file_type().is_symlink())
+            {
+                walked.push(WalkedFile { rel: path.clone(), abs: self.workdir.join(path), is_symlink: md.file_type().is_symlink() });
             }
         }
         let mut out = FlatTree::new();
@@ -1060,16 +1058,21 @@ impl ActorState {
         self.moves.clear();
     }
 
+    /// What is at `rel` in the working copy: a file, or all files of a folder.
+    fn files_at(&self, rel: &str) -> Result<Vec<(String, PathBuf, bool)>> {
+        let abs = self.workdir.join(rel);
+        let mut files = Vec::new();
+        match fsutil::find(&self.workdir, rel)? {
+            Found::File(md) => files.push((rel.to_string(), abs, md.file_type().is_symlink())),
+            Found::Folder => collect_files(&abs, rel, &mut files)?,
+            Found::Nothing | Found::Below(_) => return Err(VcsError::NotFound(rel.to_string())),
+        }
+        Ok(files)
+    }
+
     fn delete_file(&mut self, path: &str) -> Result<Vec<String>> {
         let rel = fsutil::normalize_rel_path(path)?;
-        let abs = self.workdir.join(&rel);
-        let md = std::fs::symlink_metadata(&abs).map_err(|_| VcsError::NotFound(rel.clone()))?;
-        let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
-        if md.is_dir() {
-            collect_files(&abs, &rel, &mut files)?;
-        } else {
-            files.push((rel.clone(), abs.clone(), md.file_type().is_symlink()));
-        }
+        let files = self.files_at(&rel)?;
         // Keep the content so the deletion can always be undone.
         let repo = self.repo.clone();
         let _busy = repo.porcelain_op();
@@ -1105,15 +1108,11 @@ impl ActorState {
             return Err(VcsError::InvalidPath(format!("cannot move {from} into itself")));
         }
         let (abs_from, abs_to) = (self.workdir.join(&from), self.workdir.join(&to));
-        let md = std::fs::symlink_metadata(&abs_from).map_err(|_| VcsError::NotFound(from.clone()))?;
-        if std::fs::symlink_metadata(&abs_to).is_ok() {
-            return Err(VcsError::Other(format!("{to} already exists")));
-        }
-        let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
-        if md.is_dir() {
-            collect_files(&abs_from, &from, &mut files)?;
-        } else {
-            files.push((from.clone(), abs_from.clone(), md.file_type().is_symlink()));
+        let files = self.files_at(&from)?;
+        match fsutil::find(&self.workdir, &to)? {
+            Found::Nothing => {}
+            Found::Below(file) => return Err(VcsError::Other(format!("{file} is not a folder"))),
+            Found::File(_) | Found::Folder => return Err(VcsError::Other(format!("{to} already exists"))),
         }
         if let Some(parent) = abs_to.parent() {
             std::fs::create_dir_all(parent).at(parent)?;

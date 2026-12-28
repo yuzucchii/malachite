@@ -65,6 +65,8 @@ desktop app (`malachite` asks sub-zero to run it, `malachite-ui` runs it unsuper
 * Core library crates depend only on `mlc-protocol` (and `mlc-llm` for `mlc-agent`, `mlc-adk`, `mlc-providers`,
   `mlc-claude-code`). Exceptions: `providers → auth`, `claude-code → client`, `memory → index`. Only `mlc-daemon`
   wires them together. `mlc-agent` reaches the outside world only through its `AgentEnv` trait.
+* `mlc-engine`, the server behind a hub (`docs/specs/remotes.md`), uses `mlc-vcs` alone. What a hub or a client sends is
+  hostile until `mlc-vcs/src/remote.rs` has checked it.
 * `mlc-release` (signed releases, `docs/specs/updates.md`) depends only on `mlc-protocol`. `mlc-daemon` and `mlc-cli`
   use it with the feature `fetch`, `mlc-subzero` without: the supervisor has no network code. Only sub-zero switches
   `releases/current`; mlcd and `mlc` fetch, verify and stage.

@@ -39,6 +39,8 @@ pub(crate) fn git(root: &Path, args: &[&str], input: &[u8], index: Option<&Path>
         git.env("PATH", path);
     }
     git.envs([("LC_ALL", "C"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_LITERAL_PATHSPECS", "1")]);
+    // What `git init` makes has to be something that gix can read.
+    git.envs([("GIT_DEFAULT_HASH", "sha1"), ("GIT_DEFAULT_REF_FORMAT", "files")]);
     git.args(["-c", "core.hooksPath=/dev/null", "-C"]).arg(root).args(args);
     git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = git.spawn().map_err(|e| VcsError::Git(format!("git does not start: {e}")))?;

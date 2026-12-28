@@ -233,6 +233,15 @@ async fn set_aside(core: &Arc<Core>, info: AgentInfo) -> RpcResult<()> {
     Ok(())
 }
 
+/// A new project gets its `@chordinator`, unless that is switched off.
+pub(crate) async fn welcome(core: &Arc<Core>, cat: &Category) {
+    if core.cfg.chordinator
+        && let Err(e) = ensure(core, cat.id).await
+    {
+        tracing::warn!("@chordinator of {}: {}", cat.name, e.message);
+    }
+}
+
 /// `category` has its `@chordinator`, online: created if missing, brought
 /// back if offline or in error, moved off the `custom:mock` fallback once a
 /// real default provider exists (or onto the provider the setting names).

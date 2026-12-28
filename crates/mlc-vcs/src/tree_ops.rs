@@ -66,6 +66,43 @@ pub(crate) fn read_tree(store: &ObjectStore, id: &ObjectId) -> Result<Tree> {
     Tree::decode(&store.get_kind(id, ObjectKind::Tree)?)
 }
 
+/// Longest path a snapshot from outside may hold, in bytes (what macOS can open). It
+/// also bounds how deep the functions here recurse.
+pub(crate) const MAX_PATH: usize = 1024;
+
+/// What it costs to read a directory, in bytes. Even the smallest one takes its time.
+pub(crate) fn tree_cost(store: &ObjectStore, id: &ObjectId) -> Result<u64> {
+    if id.is_null() { Ok(0) } else { Ok(store.body_len(id)? + 1024) }
+}
+
+/// Reads directories for one piece of work until its budget is used up. One that
+/// contains the same directory many times over takes a few bytes to store, and
+/// going through all of it would never end.
+pub(crate) struct Trees<'a> {
+    store: &'a ObjectStore,
+    left: u64,
+}
+
+impl<'a> Trees<'a> {
+    /// Room for a few million files.
+    const BUDGET: u64 = 512 << 20;
+
+    pub(crate) fn new(store: &'a ObjectStore) -> Self {
+        Trees { store, left: Self::BUDGET }
+    }
+
+    pub(crate) fn read(&mut self, id: &ObjectId) -> Result<Tree> {
+        self.spend(tree_cost(self.store, id)?)?;
+        read_tree(self.store, id)
+    }
+
+    fn spend(&mut self, bytes: u64) -> Result<()> {
+        let too_large = || VcsError::TooLarge("more files and directories than there is room for (a few million)".into());
+        self.left = self.left.checked_sub(bytes).ok_or_else(too_large)?;
+        Ok(())
+    }
+}
+
 /// Store a tree; the empty tree is represented by [`ObjectId::NULL`] and not stored.
 pub(crate) fn write_tree(w: &mut WriteSession<'_>, t: &Tree) -> Result<ObjectId> {
     if t.entries.is_empty() {
@@ -87,16 +124,17 @@ fn dir_of(e: Option<&TreeEntry>) -> ObjectId {
 
 pub(crate) fn flatten(store: &ObjectStore, root: &ObjectId) -> Result<FlatTree> {
     let mut out = FlatTree::new();
-    flatten_rec(store, root, "", &mut out)?;
+    flatten_rec(&mut Trees::new(store), root, "", &mut out)?;
     Ok(out)
 }
 
-fn flatten_rec(store: &ObjectStore, id: &ObjectId, prefix: &str, out: &mut FlatTree) -> Result<()> {
-    for e in read_tree(store, id)?.entries {
+fn flatten_rec(trees: &mut Trees<'_>, id: &ObjectId, prefix: &str, out: &mut FlatTree) -> Result<()> {
+    for e in trees.read(id)?.entries {
         let path = join(prefix, &e.name);
         match e.kind {
-            EntryKind::Dir => flatten_rec(store, &e.hash, &path, out)?,
+            EntryKind::Dir => flatten_rec(trees, &e.hash, &path, out)?,
             _ => {
+                trees.spend(path.len() as u64)?;
                 out.insert(path, FileMeta::of_entry(&e));
             }
         }
@@ -110,10 +148,11 @@ fn join(prefix: &str, name: &str) -> String {
 
 /// Find the entry at `path` (file or dir).
 pub(crate) fn lookup(store: &ObjectStore, root: &ObjectId, path: &str) -> Result<Option<TreeEntry>> {
+    let mut trees = Trees::new(store);
     let mut cur = *root;
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     for (i, part) in parts.iter().enumerate() {
-        let t = read_tree(store, &cur)?;
+        let t = trees.read(&cur)?;
         let Some(e) = t.get(part) else { return Ok(None) };
         if i + 1 == parts.len() {
             return Ok(Some(e.clone()));
@@ -241,18 +280,24 @@ fn apply_rec(
 /// path. Only changes a working copy would show count (contents, kind, mode):
 /// a path whose version alone differs is not listed.
 pub(crate) fn diff_trees(store: &ObjectStore, a: &ObjectId, b: &ObjectId) -> Result<Vec<TreeChange>> {
+    diff_trees_within(store, a, b, usize::MAX)
+}
+
+/// The same for a list that people look at: beyond `limit` changes it is
+/// [`VcsError::TooLarge`].
+pub(crate) fn diff_trees_within(store: &ObjectStore, a: &ObjectId, b: &ObjectId, limit: usize) -> Result<Vec<TreeChange>> {
     let mut out = Vec::new();
-    diff_rec(store, "", a, b, &mut out)?;
+    diff_rec(&mut Trees::new(store), "", a, b, limit, &mut out)?;
     out.sort_by(|x, y| x.0.cmp(&y.0));
     Ok(out)
 }
 
-fn diff_rec(store: &ObjectStore, prefix: &str, a: &ObjectId, b: &ObjectId, out: &mut Vec<TreeChange>) -> Result<()> {
+fn diff_rec(trees: &mut Trees<'_>, prefix: &str, a: &ObjectId, b: &ObjectId, limit: usize, out: &mut Vec<TreeChange>) -> Result<()> {
     if a == b {
         return Ok(());
     }
-    let ta = read_tree(store, a)?;
-    let tb = read_tree(store, b)?;
+    let ta = trees.read(a)?;
+    let tb = trees.read(b)?;
     let mut names: Vec<&str> = ta.entries.iter().chain(tb.entries.iter()).map(|e| e.name.as_str()).collect();
     names.sort_unstable();
     names.dedup();
@@ -265,7 +310,7 @@ fn diff_rec(store: &ObjectStore, prefix: &str, a: &ObjectId, b: &ObjectId, out: 
         let path = join(prefix, name);
         let (da, db) = (dir_of(ea), dir_of(eb));
         if da != db {
-            diff_rec(store, &path, &da, &db, out)?;
+            diff_rec(trees, &path, &da, &db, limit, out)?;
         }
         let fa = ea.and_then(file_of);
         let fb = eb.and_then(file_of);
@@ -275,6 +320,10 @@ fn diff_rec(store: &ObjectStore, prefix: &str, a: &ObjectId, b: &ObjectId, out: 
             _ => false,
         };
         if !same {
+            if out.len() >= limit {
+                return Err(VcsError::TooLarge(format!("more than {limit} changed files")));
+            }
+            trees.spend(path.len() as u64)?;
             out.push((path, fa, fb));
         }
     }

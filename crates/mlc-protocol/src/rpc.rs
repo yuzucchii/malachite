@@ -188,6 +188,41 @@ pub enum Request {
         follow: Option<GitFollow>,
     },
 
+    // ── a hub (docs/specs/remotes.md): a project can belong to one at `https://<hub>/<owner>/<project>` ──
+    /// Keep the access token for the hub at `url`; an empty one forgets it. It is never readable back. Answers `Ok`.
+    HubLogin { url: String, token: String },
+    /// Get the project at `url` into the new or empty folder `root`, which becomes a git repository whose branch goes
+    /// with `main` ([`Request::SyncGit`]). Answers [`Response::Category`].
+    CloneCategory { url: String, root: PathBuf },
+    /// The project on a hub that `category` belongs to. `url`: from now on this one, `""` none. Answers
+    /// [`Response::Remote`].
+    Remote {
+        category: CategoryId,
+        #[serde(default)]
+        url: Option<String>,
+    },
+    /// Move `branch` on the hub to `changeset`. Without `force` nothing is dropped that the hub has, and nothing comes
+    /// back that somebody dropped there ([`ErrorCode::Dropped`]). When it is there already only the `signature` is new.
+    /// Answers [`Response::Pushed`].
+    Push {
+        category: CategoryId,
+        branch: String,
+        changeset: ChangesetId,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        signature: Option<Signature>,
+    },
+    /// Get `branch` of the hub, which is `hub/<branch>` here, and merge it into the one of the same name. Refused with
+    /// [`ErrorCode::Dropped`] when the hub has dropped history that is still here. With `force` ours becomes what the
+    /// hub has. Answers [`Response::Pulled`].
+    Pull {
+        category: CategoryId,
+        branch: String,
+        #[serde(default)]
+        force: bool,
+    },
+
     // ── auth / models ──
     AuthStatus,
     /// Starts an OAuth flow. Returns `Response::AuthUrl`; completion is pushed
@@ -774,6 +809,29 @@ pub enum Response {
     PersonCommitted(PersonCommit),
     /// Answer to `SyncGit`.
     GitSynced(GitSync),
+    /// Answer to `Remote`: the address of the project on its hub.
+    Remote(Option<String>),
+    /// Answer to `Push`: the hub's branch went from `old` to `new`, and `changes` were sent.
+    Pushed {
+        old: ChangesetId,
+        new: ChangesetId,
+        changes: u32,
+        /// What only the hub had is gone there.
+        dropped: bool,
+        /// The hub did not accept the signature: it does not know the key, for example.
+        unverified: bool,
+    },
+    /// Answer to `Pull`: our branch went from `old` to `new`, and `changes` came. Ours lost `dropped` that only it had.
+    /// `conflicts` and `merge` are as in `Merged`: it waits for decisions, and nothing has moved.
+    Pulled {
+        old: ChangesetId,
+        new: ChangesetId,
+        changes: u32,
+        dropped: u32,
+        conflicts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merge: Option<String>,
+    },
     Subzero(crate::subzero::SzResponse),
 
     // ── memory (additive) ──
@@ -974,6 +1032,8 @@ pub enum ErrorCode {
     BadRequest,
     NotFound,
     Conflict,
+    /// The hub has dropped history of a branch that ours still has. Only a `Push` or a `Pull` with `force` goes on.
+    Dropped,
     Unauthorized,
     PermissionDenied,
     Unavailable,

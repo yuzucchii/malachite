@@ -17,6 +17,7 @@ Contents:
 [Seeing changes](#seeing-changes) ·
 [Merging](#merging) ·
 [Your project folder](#your-project-folder) ·
+[Working with others](#working-with-others) ·
 [Undo](#undo) ·
 [Storage](#storage) ·
 [Updates](#updates) ·
@@ -30,7 +31,7 @@ Contents:
 * You start **agents** in the project. Each agent has its own branch and its own copy of the files. Agents cannot
   disturb each other, and they never change your folder.
 * You talk to an agent in its **room** (a channel or a forum post).
-* Finished work is **merged** into `main`. You bring `main` into your folder when you want to.
+* Finished work is **merged** into `main`. Your git branch gets it by itself.
 
 Three programs work together. `sub-zero` keeps the others running. `mlcd` runs the agents and stores everything.
 `malachite` (the app) and `mlc` (the terminal) only show it, so agents go on when you close the window.
@@ -549,6 +550,33 @@ That is a commit in your git branch, too. In a folder without git it is the only
 mlc vcs export myproj -b agent/ann-dfvm        # the git branch malachite/agent/ann-dfvm
 git diff main...malachite/agent/ann-dfvm
 ```
+
+## Working with others
+
+A hub is a website where a team keeps its projects and looks at each other's work. Make an access token there, then:
+
+```sh
+mlc login https://hub.example.com                          # asks for the token, once per hub
+mlc vcs remote myproj https://hub.example.com/me/myproj    # put a project of yours there ...
+mlc vcs push myproj
+mlc cat clone https://hub.example.com/ann/theirs           # ... or get one from there, into ./theirs
+```
+
+From then on `mlc vcs pull` brings in what others have pushed, and `mlc vcs push` sends what is on `main`. In the folder of
+the project they need no name.
+
+* **Both changed the same lines?** `pull` asks you about them like `mlc merge`. If somebody pushed before you, `push` says to
+  pull first.
+* **For a pull request** push the branch of the agent, then open the request on the website:
+  `mlc vcs push myproj --branch agent/ann-dfvm`.
+* **`--force` drops changes**: `push --force` those that only the hub has, `pull --force` those that only you have. When
+  somebody else did that, the next `push` or `pull` stops and names both ways out.
+* **To sign what you push**: `mlc setting vcs.signing_key ~/.ssh/id_ed25519`, or the id of a gpg key. Add the public key to your
+  account on the website.
+* `mlc logout https://hub.example.com` forgets the token.
+
+The folder of a cloned project is a git repository like your own: what you commit there goes to `main`. How to run a hub
+yourself is in [specs/remotes.md](specs/remotes.md).
 
 ## Undo
 

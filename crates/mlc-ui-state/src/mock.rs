@@ -672,6 +672,10 @@ impl MockInner {
                 let branch = branch.unwrap_or_else(|| "main".into());
                 Response::Exported { sha: "0".repeat(40), git_ref: format!("refs/heads/malachite/{branch}") }
             }
+            Request::Remote { .. } => Response::Remote(None),
+            Request::HubLogin { .. } | Request::CloneCategory { .. } | Request::Push { .. } | Request::Pull { .. } => {
+                return Err(rpc_err(ErrorCode::Unavailable, "the mock has no hub"));
+            }
 
             // ── memory (docs/specs/memory-retrieval.md): the mock has no records ──
             Request::MemorySearch { queries, .. } => Response::MemoryResults(MemorySearchResult {

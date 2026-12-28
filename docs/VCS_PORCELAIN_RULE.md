@@ -31,6 +31,7 @@ A person must be able to work without knowing how versions are stored. What cann
 | Bring back a deleted branch | `mlc vcs deleted <project>`, `mlc vcs recover <project> <branch>` |
 | Have it in git | Nothing: `main` and my git branch stay the same. `mlc vcs sync` does it now and says where they stand |
 | Look at another branch in git | `mlc vcs export <project> -b <branch>` |
+| Work on it with others | `mlc vcs push`, `mlc vcs pull`; `mlc cat clone <address>` gets a project of theirs |
 
 `undo` steps the branch back and can be repeated to go further back. `undo --change` works on any change and keeps what came
 later: it adds a new change that reverses the old one, and undoing that new change brings the old one back. Both say in

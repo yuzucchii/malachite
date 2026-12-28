@@ -4,7 +4,7 @@
 //! stretches ([`crate::Repo::merge_file_parts`]), so both always agree on
 //! what the conflict is.
 
-use crate::diff::{MAX_DIFF_INPUT, is_binary};
+use crate::diff::{MAX_DIFF_INPUT, is_binary, line_pairs};
 use imara_diff::intern::InternedInput;
 use imara_diff::sources::lines_with_terminator;
 use imara_diff::{Algorithm, diff};
@@ -32,6 +32,14 @@ pub(crate) fn merge_clean(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Str
         }
     }
     Some(out)
+}
+
+/// How much work finding the changes from `base` to `side` takes at worst, in pairs of
+/// lines compared. Every line is hashed and compared a few times, even if nobody changed it.
+pub(crate) fn merge_work(base: &[u8], side: &[u8]) -> u64 {
+    let (Some(base), Some(side)) = (mergeable(base), mergeable(side)) else { return 0 };
+    let input = InternedInput::new(lines_with_terminator(base), lines_with_terminator(side));
+    line_pairs(&input) + 25 * (input.before.len() + input.after.len()) as u64
 }
 
 /// A changed stretch: lines `base` became lines `side`.

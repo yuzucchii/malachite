@@ -28,11 +28,20 @@
 //!   `objects/gc.state`. A cycle may condemn only records below the
 //!   *previous* watermark, in segments that are sealed (no writer). Everything
 //!   present when the store was opened is below an implicit watermark.
+//!
+//! Power cuts and full disks: [`ObjectStore::sync`] covers what every writer
+//! has written, an index checkpoint names only what is on disk, open checks
+//! whatever came after it, and a write that fails halfway is taken back.
+//! Records as they travel to and from another repository are in `records`.
+
+mod records;
+
+pub(crate) use records::{MAX_CHANGESET, MAX_OBJECT};
 
 use crate::error::{IoCtx, Result, VcsError};
 use crate::gc::barrier::GcHooks;
 use crate::id::{IdBuildHasher, ObjectId, ObjectKind};
-use dashmap::DashMap;
+use dashmap::{DashMap, Entry};
 use memmap2::Mmap;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -99,11 +108,34 @@ struct Segment {
     /// insert races the checkpoint's iteration are rescanned on open instead
     /// of being skipped.
     indexed: AtomicU64,
+    /// How far it is written, and how much of that is known to be on disk.
+    written: AtomicU64,
+    synced: Mutex<u64>,
 }
 
 impl Segment {
     fn new(name: String, path: PathBuf, state: u8) -> Arc<Segment> {
-        Arc::new(Segment { name, path, map: RwLock::new(None), state: AtomicU8::new(state), indexed: AtomicU64::new(0) })
+        Arc::new(Segment {
+            name,
+            path,
+            map: RwLock::new(None),
+            state: AtomicU8::new(state),
+            indexed: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            synced: Mutex::new(0),
+        })
+    }
+
+    /// Make everything written so far durable. Whoever comes second waits for the
+    /// running fsync, to know that it went well. Nobody who writes waits for one.
+    fn sync(&self) -> Result<()> {
+        let mut synced = self.synced.lock();
+        let written = self.written.load(Ordering::Acquire);
+        if *synced < written {
+            File::open(&self.path).and_then(|f| crate::fsutil::fsync(&f)).at(&self.path)?;
+            *synced = written;
+        }
+        Ok(())
     }
 }
 
@@ -117,7 +149,6 @@ struct Writer {
     len: u64,
     writer: String,
     n: u32,
-    dirty: bool,
     compressor: zstd::bulk::Compressor<'static>,
     buf: Vec<u8>,
 }
@@ -210,6 +241,9 @@ pub struct ObjectStore {
     current_gen: AtomicU64,
     /// Multi-step writes in flight: generation at their start -> count.
     tickets: Mutex<BTreeMap<u64, usize>>,
+    /// Whoever stores what another repository sent has one of these places
+    /// ([`records::MAX_UPLOADS`]), so that one repository cannot hold up all others.
+    pub(crate) uploads: Arc<tokio::sync::Semaphore>,
 }
 
 /// A multi-step write in flight (store objects, then publish them by a head
@@ -285,6 +319,7 @@ impl ObjectStore {
             ckpt_lock: Mutex::new(()),
             current_gen: AtomicU64::new(0),
             tickets: Mutex::new(BTreeMap::new()),
+            uploads: Arc::new(tokio::sync::Semaphore::new(records::MAX_UPLOADS)),
             dir,
         };
         store.rebuild_index()?;
@@ -321,10 +356,25 @@ impl ObjectStore {
             let f = File::open(&seg.path).at(&seg.path)?;
             // SAFETY: segments are append-only and never truncated while open.
             let map = unsafe { Mmap::map(&f) }.at(&seg.path)?;
+            // Nothing after the checkpoint is known to have reached the disk. An
+            // object damaged in a crash must not count as present: it would never
+            // be written again.
+            let mut damaged = 0u32;
             let pos = scan_records(&map, start[i] as usize, |id, off, len, flags| {
-                self.index.entry(id).or_insert(Loc { seg: i as u32, off, len, flags });
+                let kind = ObjectKind::from_u8(flags >> 4);
+                let body = decode_payload(&id, flags, &map[off as usize..off as usize + len as usize]);
+                match (kind, body) {
+                    (Some(kind), Ok(body)) if ObjectId::compute(kind, &body) == id => {
+                        self.index.entry(id).or_insert(Loc { seg: i as u32, off, len, flags });
+                    }
+                    _ => damaged += 1,
+                }
             });
+            if damaged > 0 {
+                tracing::warn!("{}: {damaged} objects were damaged in a crash and are left out", seg.path.display());
+            }
             seg.indexed.store(pos as u64, Ordering::Relaxed);
+            seg.written.store(map.len() as u64, Ordering::Release);
         }
         Ok(())
     }
@@ -420,7 +470,8 @@ impl ObjectStore {
     /// closed segment is listed as fully scanned even if no entry points into
     /// it any more (a GC sweep's sources between relocation and retirement):
     /// its dead records are never re-indexed, and once it is gone the loader
-    /// skips its row.
+    /// skips its row. Whatever lies below a scan start is on disk: open takes
+    /// it as it is.
     pub(crate) fn checkpoint_locked(&self) -> Result<()> {
         let slots = self.segments.read().clone();
         // slot -> position in the checkpoint's segment table
@@ -434,12 +485,14 @@ impl ObjectStore {
                 ends.push(s.indexed.load(Ordering::Acquire));
             }
         }
+        live.iter().try_for_each(|s| s.sync())?;
         let mut entries = Vec::with_capacity(self.index.len() * 49 + 64);
         let mut n = 0u64;
         for e in self.index.iter() {
             let loc = *e.value();
             let Some(&p) = pos.get(loc.seg as usize) else { continue };
-            if p == u32::MAX {
+            // Written since: the next open finds it behind the scan start.
+            if p == u32::MAX || loc.off >= ends[p as usize] {
                 continue;
             }
             entries.extend_from_slice(&e.key().0);
@@ -545,16 +598,11 @@ impl ObjectStore {
         WriteSession { store: self, w: None }
     }
 
-    /// fsync every pooled writer that has unsynced data.
+    /// Make every object in the store durable, whoever wrote it: a branch that
+    /// moves may rely on what somebody else has stored and not synced yet.
     pub fn sync(&self) -> Result<()> {
-        let mut pool = self.pool.lock();
-        for w in pool.iter_mut() {
-            if w.dirty {
-                crate::fsutil::fsync(&w.file).at(self.dir.join(&w.writer))?;
-                w.dirty = false;
-            }
-        }
-        Ok(())
+        let segs = self.segments.read().clone();
+        segs.iter().flatten().try_for_each(|s| s.sync())
     }
 
     fn take_writer(&self) -> Result<Writer> {
@@ -584,12 +632,10 @@ impl ObjectStore {
         self.close_writer(w);
     }
 
-    /// Close a writer for good (fsync first: a caller's later
-    /// [`ObjectStore::sync`] would no longer see it).
+    /// Close a writer for good, synced: the sweep reads closed segments. If that
+    /// fails, the next [`ObjectStore::sync`] tries again.
     fn close_writer(&self, w: Writer) {
-        if w.dirty
-            && let Err(e) = crate::fsutil::fsync(&w.file)
-        {
+        if let Err(e) = w.segment.sync() {
             tracing::warn!("fsync of {} failed: {e}", w.segment.name);
         }
         drop(w); // -> SEG_CLOSED
@@ -613,7 +659,6 @@ impl ObjectStore {
             len: 0,
             writer,
             n,
-            dirty: false,
             compressor,
             buf: Vec::new(),
         })
@@ -640,23 +685,43 @@ impl ObjectStore {
         let plen = (w.buf.len() - HEADER) as u32;
         w.buf[32..36].copy_from_slice(&plen.to_le_bytes());
         w.buf[36] = flags;
-        if w.len > 0 && w.len + w.buf.len() as u64 > SEGMENT_MAX {
-            if w.dirty {
-                let _ = crate::fsutil::fsync(&w.file);
-            }
+        let rec = std::mem::take(&mut w.buf);
+        let r = self.append(w, id, &rec);
+        w.buf = rec;
+        r
+    }
+
+    /// Append the finished record `rec` of object `id` and index it.
+    fn append(&self, w: &mut Writer, id: ObjectId, rec: &[u8]) -> Result<()> {
+        if w.len > 0 && w.len + rec.len() as u64 > SEGMENT_MAX {
+            w.segment.sync()?;
             let comp = std::mem::replace(&mut w.compressor, zstd::bulk::Compressor::new(self.level)?);
-            let buf = std::mem::take(&mut w.buf);
-            let mut nw = self.new_segment(w.writer.clone(), w.n + 1, comp)?;
-            nw.buf = buf;
-            *w = nw; // the full segment's writer is dropped: SEG_CLOSED
+            *w = self.new_segment(w.writer.clone(), w.n + 1, comp)?; // the full segment's writer is dropped: SEG_CLOSED
         }
-        w.file.write_all(&w.buf).at(self.dir.join(&w.writer))?;
-        let loc = Loc { seg: w.seg, off: w.len + HEADER as u64, len: plen, flags };
-        w.len += w.buf.len() as u64;
-        w.dirty = true;
-        self.bytes_written.fetch_add(w.buf.len() as u64, Ordering::Relaxed);
+        if let Err(e) = w.file.write_all(rec) {
+            // Disk full: take half a record back, or every later one is misplaced.
+            let _ = w.file.set_len(w.len);
+            return Err(e).at(&w.segment.path);
+        }
+        let loc = Loc { seg: w.seg, off: w.len + HEADER as u64, len: (rec.len() - HEADER) as u32, flags: rec[36] };
+        w.len += rec.len() as u64;
+        // Before anybody can find the object: whoever relies on it syncs it, too.
+        w.segment.written.store(w.len, Ordering::Release);
+        self.bytes_written.fetch_add(rec.len() as u64, Ordering::Relaxed);
         self.new_objects.fetch_add(1, Ordering::Relaxed);
-        self.index.insert(id, loc);
+        // If two wrote it at the same time the first copy counts: a checkpoint that
+        // is being saved may know only that one. But one that a GC finalize is
+        // about to take out of the index makes way.
+        let replace = self.gc.is_condemned(&id);
+        match self.index.entry(id) {
+            Entry::Occupied(mut e) if replace => {
+                e.insert(loc);
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(e) => {
+                e.insert(loc);
+            }
+        }
         // Only this writer stores here; a checkpoint reads it (scan start).
         w.segment.indexed.store(w.len, Ordering::Release);
         // During a cycle a new record is a barrier root too, so whatever it
@@ -1052,15 +1117,10 @@ impl WriteSession<'_> {
         Ok(id)
     }
 
-    /// fsync this session's segment.
+    /// Make what this session stored durable, and what it found stored: another
+    /// writer may not have synced that yet ([`ObjectStore::sync`]).
     pub fn sync(&mut self) -> Result<()> {
-        if let Some(w) = self.w.as_mut()
-            && w.dirty
-        {
-            crate::fsutil::fsync(&w.file).at(self.store.dir.join(&w.writer))?;
-            w.dirty = false;
-        }
-        Ok(())
+        self.store.sync()
     }
 }
 
@@ -1649,5 +1709,111 @@ mod tests {
         drop(s);
         let s = ObjectStore::open(d.path()).unwrap();
         assert_eq!(s.len(), ids.len());
+    }
+
+    #[test]
+    fn an_object_damaged_in_a_crash_is_written_again() {
+        let d = tempfile::tempdir().unwrap();
+        let bodies: [&[u8]; 3] = [b"first", b"second", &[b'x'; 5000]];
+        let ids = {
+            let s = ObjectStore::open(d.path()).unwrap();
+            bodies.map(|b| s.put(ObjectKind::Blob, b).unwrap())
+        };
+        let seg = std::fs::read_dir(d.path()).unwrap().next().unwrap().unwrap().path();
+        let mut data = std::fs::read(&seg).unwrap();
+        let second = HEADER + bodies[0].len() + HEADER;
+        data[second..second + bodies[1].len()].fill(0);
+        std::fs::write(&seg, data).unwrap();
+
+        let s = ObjectStore::open(d.path()).unwrap();
+        assert_eq!(ids.map(|id| s.contains(&id)), [true, false, true]);
+        s.put(ObjectKind::Blob, bodies[1]).unwrap();
+        s.checkpoint().unwrap();
+        drop(s);
+        let s = ObjectStore::open(d.path()).unwrap();
+        for (id, body) in ids.iter().zip(bodies) {
+            assert_eq!(s.get(id).unwrap().1, body);
+            assert_eq!(s.body_len(id).unwrap(), body.len() as u64);
+        }
+    }
+
+    fn is_synced(s: &Segment) -> bool { *s.synced.lock() == s.written.load(Ordering::Acquire) }
+
+    /// The power fails right after the index was saved, while others were writing.
+    #[test]
+    fn the_saved_index_knows_only_what_is_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ObjectStore::open(d.path()).unwrap();
+        let (mut a, mut b) = (s.writer(), s.writer());
+        let early = a.put(ObjectKind::Blob, b"early").unwrap();
+        b.put(ObjectKind::Blob, b"in the other segment").unwrap();
+        let segs: Vec<Arc<Segment>> = s.segments.read().iter().flatten().cloned().collect();
+        // The segments are synced one after the other. Stop before the second...
+        let stop = segs[1].synced.lock();
+        let (late, on_disk) = std::thread::scope(|t| {
+            let saving = t.spawn(|| s.checkpoint().unwrap());
+            while !is_synced(&segs[0]) && !saving.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(s.ckpt_lock.is_locked(), "somebody else could save at the same time");
+            // ...and write to the first, which is done: something new, and once
+            // more what somebody else has stored at the same time.
+            let on_disk = std::fs::metadata(&segs[0].path).unwrap().len() as usize;
+            let late = a.put(ObjectKind::Blob, b"late").unwrap();
+            s.write_record(a.w.as_mut().unwrap(), early, ObjectKind::Blob, b"early").unwrap();
+            drop(stop);
+            saving.join().unwrap();
+            (late, on_disk)
+        });
+        drop((a, b));
+        drop(s);
+        let mut data = std::fs::read(&segs[0].path).unwrap();
+        data[on_disk..].fill(0);
+        std::fs::write(&segs[0].path, data).unwrap();
+        let s = ObjectStore::open(d.path()).unwrap();
+        assert_eq!([early, late].map(|id| s.contains(&id)), [true, false]);
+    }
+
+    /// Somebody else has written a file and not synced it yet. Whoever moves a branch
+    /// may rely on that.
+    #[tokio::test]
+    async fn a_branch_moves_only_to_what_is_on_disk() {
+        use crate::{RefUpdate, Repo};
+        use mlc_protocol::Author::Human;
+        let d = tempfile::tempdir().unwrap();
+        let repo = Repo::init_or_open(d.path().join("vcs")).unwrap();
+        let dir = d.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("imported"), "").unwrap();
+        repo.create_empty_branch("main", None).unwrap();
+        let commit = |branch: &str, file: &str| repo.commit_files(branch, &[(file.into(), Some(b"1".to_vec()))], Human, "edit").unwrap().id;
+        let one = commit("main", "one");
+        for branch in ["beside", "work"] {
+            repo.create_branch(branch, "main", None).unwrap();
+        }
+        commit("beside", "beside");
+        let two = commit("main", "two");
+        let work = repo.workspace("work", d.path().join("work")).await.unwrap();
+        std::fs::write(d.path().join("work/new"), "").unwrap();
+        let mut other = repo.store().writer();
+        let mut check = |what: &str| {
+            let all_synced = || repo.store().segments.read().iter().flatten().all(|s| is_synced(s));
+            assert!(all_synced(), "{what}");
+            other.put(ObjectKind::Blob, what.as_bytes()).unwrap();
+            assert!(!all_synced());
+        };
+        repo.store().sync().unwrap();
+        check("at first");
+        commit("main", "three");
+        check("a commit");
+        work.commit(Human, "new").await.unwrap().unwrap();
+        check("the commit of a working copy");
+        repo.import_dir(&dir, "imported", Human, "import").unwrap();
+        check("an import");
+        repo.merge("main", "beside").unwrap();
+        check("a merge");
+        repo.reset_branch("main", one).unwrap();
+        repo.push(&[RefUpdate { branch: "main".into(), old: one, new: two, force: false }]).unwrap();
+        check("a push");
     }
 }

@@ -155,6 +155,10 @@ pub(crate) fn write_commit(
     if let Some(Fork { commit, folder }) = fork {
         message.push_str(&format!("{FORK}{commit} {}\n", folder.to_hex()));
     }
+    write(g, message, tree, parents)
+}
+
+pub(crate) fn write(g: &gix::Repository, message: String, tree: gix::ObjectId, parents: Vec<gix::ObjectId>) -> Result<gix::ObjectId> {
     let commit = gix::objs::Commit {
         tree,
         parents: parents.into(),

@@ -1,7 +1,7 @@
 //! `main` and a branch of the project's git repository stay the same, whoever goes on where.
 
 use mlc_protocol::{Author, ChangesetId};
-use mlc_vcs::{GIT_BRANCH, GitSync, MergeChoice, MergeSide, PERSON_BRANCH, Repo, RepoOptions, VcsError};
+use mlc_vcs::{GIT_BRANCH, GitSync, MergeChoice, MergeSide, PERSON_BRANCH, RefUpdate, Repo, RepoOptions, VcsError};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -91,7 +91,8 @@ impl World {
     fn is_same(&self, branch: &str) {
         assert_eq!(self.sync(), same(branch));
         let here = self.repo.list_files(&self.main()).unwrap();
-        let there: BTreeSet<String> = git(&self.proj, &["ls-tree", "-r", "--name-only", branch]).lines().map(str::to_string).collect();
+        let there = git(&self.proj, &["ls-tree", "-r", "-z", "--name-only", branch]);
+        let there: BTreeSet<String> = there.split_terminator('\0').map(str::to_string).collect();
         assert_eq!(here.iter().filter(|p| *p != "untracked").cloned().collect::<BTreeSet<_>>(), there);
         for path in &there {
             let theirs = run(&self.proj, &["cat-file", "blob", &format!("{branch}:{path}")]).stdout;
@@ -104,7 +105,8 @@ impl World {
         if git(&self.proj, &["branch", "--show-current"]) == branch {
             assert_eq!(git(&self.proj, &["status", "--porcelain"]), "?? untracked");
             assert_eq!(self.repo.folder_as_taken().unwrap(), self.main());
-            assert_eq!(self.repo.scan_dir(&self.proj).unwrap().files.keys().cloned().collect::<Vec<_>>(), here);
+            let in_folder: Vec<_> = self.repo.scan_dir(&self.proj).unwrap().files.into_keys().filter(|p| p != "untracked").collect();
+            assert_eq!(in_folder, here.into_iter().filter(|p| p != "untracked").collect::<Vec<_>>());
         }
     }
 }
@@ -237,6 +239,62 @@ fn a_clash_can_be_settled_in_git() {
     write(&w.proj, &[("c", "something else\n")]);
     git(&w.proj, &["commit", "-qam", "no better"]);
     assert_eq!(w.sync(), GitSync::Merge { branch: "main".into() });
+}
+
+/// `main` takes somebody else's version instead of its own, as `mlc vcs pull --force` does. Git takes back what is
+/// dropped with a commit on top, and nothing of it returns.
+#[test]
+fn main_is_replaced() {
+    let w = world("main");
+    let theirs = w.land("theirs", &[("theirs", Some("1\n"))]);
+    w.is_same("main");
+    let replace = || {
+        let at = w.repo.replace_in_git(&w.proj, theirs).unwrap();
+        if matches!(at, GitSync::Same { .. }) {
+            w.repo.push(&[RefUpdate { branch: "main".into(), old: w.main(), new: theirs, force: true }]).unwrap();
+        }
+        at
+    };
+    write(&w.proj, &[("mine", "1\n")]);
+    git(&w.proj, &["add", "mine"]);
+    git(&w.proj, &["commit", "-qm", "mine"]);
+    w.land("agents", &[("agents", Some("1\n")), ("theirs", Some("2\n"))]);
+    w.is_same("main");
+
+    // The person is editing: neither moves.
+    write(&w.proj, &[("theirs", "typing\n")]);
+    let state = || (w.repo.git_state(&w.proj).unwrap(), w.repo.head(GIT_BRANCH).unwrap());
+    let before = state();
+    assert!(matches!(replace(), GitSync::Refused { files, .. } if files == ["theirs"]));
+    assert_eq!((state(), read(&w.proj, "theirs")), (before, "typing\n".into()));
+
+    // What they commit now is dropped with the rest.
+    git(&w.proj, &["commit", "-qam", "typed"]);
+    let typed = git(&w.proj, &["rev-parse", "main"]);
+    assert!(matches!(replace(), GitSync::Same { moved: Some(was), .. } if was == typed));
+    w.is_same("main");
+    assert_eq!((w.main(), read(&w.proj, "theirs")), (theirs, "1\n".into()));
+    assert!(!w.proj.join("mine").exists() && !w.proj.join("agents").exists());
+    git(&w.proj, &["merge-base", "--is-ancestor", &typed, "main"]);
+
+    // So is a clash that waits, and both go on as before.
+    let settled = w.land("agents", &[("b", Some("agents\n"))]);
+    write(&w.proj, &[("b", "mine\n")]);
+    git(&w.proj, &["commit", "-qam", "mine"]);
+    assert!(matches!(w.sync(), GitSync::Merge { .. }));
+    assert!(matches!(replace(), GitSync::Same { .. }));
+    w.is_same("main");
+    assert_eq!((w.main(), read(&w.proj, "b"), w.repo.pending_merges().unwrap().len()), (theirs, "b\n".into(), 0));
+    write(&w.proj, &[("b", "again\n")]);
+    git(&w.proj, &["commit", "-qam", "again"]);
+    w.is_same("main");
+    assert_eq!(w.repo.read_file(&w.main(), "b").unwrap(), b"again\n");
+
+    // Stopped before `main` moved: it is as if nothing had happened.
+    w.repo.replace_in_git(&w.proj, settled).unwrap();
+    assert_eq!(read(&w.proj, "b"), "agents\n");
+    w.is_same("main");
+    assert_eq!(read(&w.proj, "b"), "again\n");
 }
 
 /// Whatever is in the folder and not in a commit is the person's.
@@ -555,6 +613,36 @@ fn merged_by_hand_is_fine() {
         w.land("meanwhile", &[("a", Some("agents\n"))]);
         w.is_same("main");
         assert_eq!((read(&w.proj, "a"), read(&w.proj, "b"), read(&w.proj, "new")), ("agents\n".into(), "mine\n".into(), "new\n".into()));
+    }
+}
+
+/// The folder of a project that came from somewhere else.
+#[test]
+fn a_new_folder_begins_with_git() {
+    for (is_empty, name) in [(false, "new"), (true, "empty")] {
+        let mut w = world("main");
+        w.proj = w.root.join(name);
+        w.repo = Repo::open_with(w.root.join(format!("vcs-{name}")), RepoOptions { fsync: false, ..Default::default() }).unwrap();
+        w.repo.create_empty_branch("main", None).unwrap();
+        if !is_empty {
+            w.land("one", &[("a", Some(LINES)), ("d/e/f", Some("f\n"))]);
+            w.land("two", &[("line\nbreak", Some("odd\n")), (".gitignore", Some(".env\n"))]);
+        }
+        fs::create_dir(&w.proj).unwrap();
+        w.repo.start_git(&w.proj).unwrap();
+        assert!(w.repo.knows_git().unwrap());
+        assert_eq!(w.sync(), same("main"));
+        write(&w.proj, &[("untracked", "the person's\n")]);
+        w.is_same("main");
+        assert_eq!(git(&w.proj, &["rev-list", "--count", "HEAD"]), if is_empty { "1" } else { "2" });
+        assert_eq!(w.repo.scan_dir(&w.proj).unwrap().files.len(), if is_empty { 1 } else { 5 });
+        // From then on it is like every other.
+        write(&w.proj, &[("mine", "1\n")]);
+        git(&w.proj, &["add", "mine"]);
+        git(&w.proj, &["commit", "-qm", "mine"]);
+        w.land("agents", &[("theirs", Some("2\n"))]);
+        w.is_same("main");
+        assert_eq!((read(&w.proj, "theirs"), w.repo.read_file(&w.main(), "mine").unwrap()), ("2\n".into(), b"1\n".to_vec()));
     }
 }
 

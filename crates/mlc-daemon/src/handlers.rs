@@ -131,11 +131,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             Response::Category(detached(async move {
                 let cat = ops::create_category(&c, &name, root).await?;
                 // C2: every project has its @chordinator.
-                if c.cfg.chordinator
-                    && let Err(e) = crate::chordinator::ensure(&c, cat.id).await
-                {
-                    tracing::warn!("@chordinator of {}: {}", cat.name, e.message);
-                }
+                crate::chordinator::welcome(&c, &cat).await;
                 Ok(cat)
             })
             .await?)
@@ -368,6 +364,16 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             let c = core.clone();
             return detached(async move { crate::git_sync::handle(&c, category, follow).await }).await;
         }
+
+        // A hub (crate::remote, docs/specs/remotes.md).
+        Request::HubLogin { url, token } => {
+            crate::remote::login(core, &url, &token)?;
+            Response::Ok
+        }
+        Request::CloneCategory { url, root } => Response::Category(crate::remote::clone(core, &url, root).await?),
+        Request::Remote { category, url } => Response::Remote(crate::remote::remote(core, category, url).await?),
+        Request::Push { category, branch, changeset, force, signature } => return crate::remote::push(core, category, branch, changeset, force, signature).await,
+        Request::Pull { category, branch, force } => return crate::remote::pull(core, category, branch, force).await,
 
         // Recovery, expressed as intent (docs/VCS_GC_PLAN.md §3.1). Storage
         // upkeep itself is automatic and has no request (`crate::gc`).

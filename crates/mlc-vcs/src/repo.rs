@@ -1,21 +1,24 @@
 //! The repository: object store + refs/op log + high-level operations.
 
 use crate::MAIN_BRANCH;
+use crate::diff::{MAX_DIFF_PAIRS, unified_diff_within};
 use crate::error::{IoCtx, Result, VcsError};
 use crate::filelog::VersionCtx;
 use crate::fpcache::{FpCache, Placed};
 use crate::fsutil;
 use crate::id::{ObjectId, ObjectKind};
-use crate::merge::merge_trees;
-use crate::object::{Changeset, EntryKind, author_to_string, change_key};
+use crate::merge::{MergeResult, merge_trees};
+use crate::object::{Changeset, EntryKind, TreeEntry, author_to_string, change_key};
 use crate::refs::{OpLogEntry, Refs};
-use crate::store::{ObjectStore, WriteSession};
+use crate::remote::RefUpdate;
+use crate::store::{MAX_CHANGESET, ObjectStore, WriteSession};
 use crate::tree_ops::{self, FileMeta, FlatTree};
 use dashmap::DashMap;
 use mlc_protocol::{AgentId, Author, BranchInfo, ChangesetId, ChangesetInfo, FileChange, FileChangeKind};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,6 +27,15 @@ use std::time::{Duration, SystemTime};
 
 /// Files bigger than this are skipped by [`Repo::import_dir`].
 pub use mlc_protocol::merge::MAX_PROJECT_FILE as MAX_IMPORT_FILE;
+/// Changed files that [`Repo::compare`] & co. list ([`VcsError::TooLarge`] beyond).
+pub const MAX_DIFF_FILES: usize = 20_000;
+/// Content compared for one such list, in bytes. Files that do not fit in any more
+/// are listed without their diff.
+const MAX_DIFF_TOTAL: u64 = 8 << 20;
+/// Memory for the changesets that are kept decoded.
+const MAX_KEPT: usize = 32 << 20;
+/// Size of a page of history, however few changesets that are.
+const MAX_PAGE: usize = 8 << 20;
 
 /// Tuning knobs for [`Repo::open_with`].
 #[derive(Clone, Debug)]
@@ -44,6 +56,14 @@ pub struct RepoOptions {
     /// Floor: the last this-many entries of every live branch survive
     /// compaction regardless of age (default 50). Deleted branches get no floor.
     pub oplog_keep_per_branch: usize,
+    /// Bytes that one received pack may unpack to, besides 50 times its own size
+    /// (default: no limit). For a hub: a clone brings in one pack what the hub
+    /// accepted in many.
+    pub max_unpacked: u64,
+    /// Work one merge may take, in bytes read and pairs of lines compared (default:
+    /// no limit). A file that needs more than is left has to be decided by somebody.
+    /// For a hub, which merges what anybody sends.
+    pub max_work: u64,
 }
 
 /// Default [`RepoOptions::oplog_retention`]: 30 days.
@@ -59,6 +79,8 @@ impl Default for RepoOptions {
             fp_cache: None,
             oplog_retention: DEFAULT_OPLOG_RETENTION,
             oplog_keep_per_branch: DEFAULT_OPLOG_KEEP_PER_BRANCH,
+            max_unpacked: u64::MAX,
+            max_work: u64::MAX,
         }
     }
 }
@@ -109,6 +131,25 @@ pub struct MergePreview {
     /// How many places in them ask for a choice: the conflicts of a text
     /// file, one for a file that goes as a whole.
     pub places: usize,
+}
+
+/// One page of history ([`Repo::log_page`]), newest first.
+pub struct LogPage {
+    pub changesets: Vec<(ChangesetId, Arc<Changeset>)>,
+    /// Where the next page starts; empty at the end.
+    pub next: Vec<ChangesetId>,
+}
+
+/// What one changeset has on top of another ([`Repo::compare`]).
+#[derive(Clone, Debug)]
+pub struct Comparison {
+    pub merge_base: ChangesetId,
+    /// Newest first.
+    pub changesets: Vec<ChangesetId>,
+    /// Changes since the merge base.
+    pub files: Vec<FileChange>,
+    /// Files that a merge would leave for a decision, sorted.
+    pub conflicts: Vec<String>,
 }
 
 /// What [`Repo::land`] did.
@@ -229,6 +270,7 @@ pub(crate) struct Inner {
     pub(crate) refs: Refs,
     pub(crate) opts: RepoOptions,
     cs_cache: DashMap<ChangesetId, Arc<Changeset>>,
+    cs_memory: AtomicUsize,
     /// GC single flight and pins (the gate and barrier log are in the store).
     pub(crate) gc: Arc<crate::gc::GcState>,
     pub(crate) git_tree_cache: DashMap<(PathBuf, ObjectId), gix::ObjectId>,
@@ -258,6 +300,9 @@ impl Drop for Inner {
         #[cfg(test)]
         if self.crashed.load(std::sync::atomic::Ordering::Relaxed) {
             return;
+        }
+        if !self.refs.is_current() {
+            return; // deleted: there may be a new repository in its place
         }
         if let Err(e) = self.store.checkpoint() {
             tracing::warn!("object index checkpoint failed: {e}");
@@ -295,22 +340,27 @@ impl Repo {
         std::fs::create_dir_all(&dir).at(&dir)?;
         let dir = dir.canonicalize().at(&dir)?;
         // One live instance per directory per process: a second open shares it
-        // (two independent instances would each miss the other's writes).
-        static OPEN: OnceLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> = OnceLock::new();
-        let mut open = OPEN.get_or_init(Default::default).lock();
-        if let Some(inner) = open.get(&dir).and_then(Weak::upgrade) {
+        // (two independent instances would each miss the other's writes). Only
+        // who wants the same one waits while it is opened.
+        static OPEN: OnceLock<DashMap<PathBuf, Arc<Mutex<Weak<Inner>>>>> = OnceLock::new();
+        let open = OPEN.get_or_init(Default::default);
+        open.retain(|_, slot| Arc::strong_count(slot) > 1 || slot.lock().strong_count() > 0);
+        let slot = open.entry(dir.clone()).or_default().clone();
+        let mut live = slot.lock();
+        // Unless that one was deleted and somebody is still reading it.
+        if let Some(inner) = live.upgrade().filter(|i| i.refs.is_current()) {
             return Ok(Repo { inner });
         }
-        open.retain(|_, w| w.strong_count() > 0);
         let store = ObjectStore::open_with_level(dir.join("objects"), opts.zstd_level)?;
         let refs = Refs::open_with(&dir, opts.fsync, Some(store.gc_hooks().clone()))?;
         let fp_cache = FpCache::open(&opts.fp_cache.clone().unwrap_or_else(|| dir.join("cache").join("fp")))?;
         let inner = Arc::new(Inner {
-            dir: dir.clone(),
+            dir,
             store,
             refs,
             opts,
             cs_cache: DashMap::new(),
+            cs_memory: AtomicUsize::new(0),
             gc: Default::default(),
             git_tree_cache: DashMap::new(),
             actors: DashMap::new(),
@@ -322,7 +372,7 @@ impl Repo {
             #[cfg(test)]
             test_hook: Mutex::new(None),
         });
-        open.insert(dir, Arc::downgrade(&inner));
+        *live = Arc::downgrade(&inner);
         fp_cache.register(Arc::downgrade(&inner));
         Ok(Repo { inner })
     }
@@ -355,6 +405,11 @@ impl Repo {
     pub fn checkpoint(&self) -> Result<()> {
         self.inner.store.checkpoint()?;
         self.inner.refs.persist()
+    }
+
+    /// Everything written so far, by anybody, is on disk after this.
+    pub(crate) fn sync(&self) -> Result<()> {
+        if self.inner.opts.fsync { self.inner.store.sync() } else { Ok(()) }
     }
 
     // ───────────────────────────── branches ─────────────────────────────
@@ -587,6 +642,8 @@ impl Repo {
     /// Stops at the branch's creation, a deletion, or the compaction snapshot.
     pub fn undo(&self, branch: &str) -> Result<ChangesetId> {
         let entries = self.inner.refs.entries(Some(branch), 0)?;
+        // Not where it is when we are done: somebody may have moved it since.
+        let cur = entries.first().map_or(ChangesetId::NULL, |e| e.new);
         let mut skip = 0usize;
         let mut target = None;
         for e in entries {
@@ -623,7 +680,6 @@ impl Repo {
             }
         }
         self.test_point("publish:touched");
-        let cur = self.head(branch)?;
         self.inner.refs.cas(branch, cur, target, "undo", &format!("undo to {}", target.short()))?;
         Ok(target)
     }
@@ -761,13 +817,24 @@ impl Repo {
             }
         };
         let cs = Arc::new(Changeset::decode(&body)?);
-        self.inner.cs_cache.insert(*id, cs.clone());
+        self.keep(*id, &cs);
         // A GC finalize may have removed the object (and purged the cache)
         // between our read and the insert: never cache what the store lacks.
         if !self.inner.store.contains(&oid) {
             self.inner.cs_cache.remove(id);
         }
         Ok(cs)
+    }
+
+    /// Keep a decoded changeset for the next one who asks, and start over when that
+    /// takes too much memory.
+    fn keep(&self, id: ChangesetId, cs: &Arc<Changeset>) {
+        let size = cs.memory();
+        if self.inner.cs_memory.fetch_add(size, Ordering::Relaxed) + size > MAX_KEPT {
+            self.inner.cs_cache.clear();
+            self.inner.cs_memory.store(size, Ordering::Relaxed);
+        }
+        self.inner.cs_cache.insert(id, cs.clone());
     }
 
     /// Drop `ids` from the changeset cache (GC finalize, plan §2.5 step 2,
@@ -801,7 +868,7 @@ impl Repo {
         Ok(self.load_changeset(id)?.tree)
     }
 
-    fn generation(&self, id: &ChangesetId) -> Result<u64> {
+    pub(crate) fn generation(&self, id: &ChangesetId) -> Result<u64> {
         if *id == ChangesetId::NULL {
             return Ok(0);
         }
@@ -836,9 +903,13 @@ impl Repo {
             files_changed,
             conflicts,
         };
-        let id: ChangesetId = w.put(ObjectKind::Changeset, &cs.encode())?.into();
+        let body = cs.encode();
+        if body.len() > MAX_CHANGESET {
+            return Err(VcsError::TooLarge("the message has more than 1 MB".into())); // no hub would take it
+        }
+        let id: ChangesetId = w.put(ObjectKind::Changeset, &body)?.into();
         let cs = Arc::new(cs);
-        self.inner.cs_cache.insert(id, cs.clone());
+        self.keep(id, &cs);
         Ok((id, cs))
     }
 
@@ -1050,29 +1121,35 @@ impl Repo {
     }
 
     pub fn log_from(&self, start: &ChangesetId, limit: usize) -> Result<Vec<ChangesetInfo>> {
-        let mut out = Vec::new();
-        if *start == ChangesetId::NULL {
-            return Ok(out);
-        }
+        Ok(self.log_page(&[*start], limit)?.changesets.into_iter().map(|(id, cs)| cs.info(id)).collect())
+    }
+
+    /// `from` and its ancestors, newest first; [`LogPage::next`] is the `from` of
+    /// the next page. `limit == 0` = unlimited; otherwise long messages make a page shorter.
+    pub fn log_page(&self, from: &[ChangesetId], limit: usize) -> Result<LogPage> {
+        // A changeset sorts after everything that descends from it, so what is
+        // left in the heap when a page is full is all the next one needs.
         let mut heap = BinaryHeap::new();
         let mut seen = HashSet::new();
-        let cs = self.load_changeset(start)?;
-        heap.push((cs.generation, cs.time_ms, *start));
-        seen.insert(*start);
-        while let Some((_, _, id)) = heap.pop() {
-            let cs = self.load_changeset(&id)?;
-            out.push(cs.info(id));
-            if limit != 0 && out.len() >= limit {
-                break;
-            }
-            for p in &cs.parents {
-                if seen.insert(*p) {
-                    let pc = self.load_changeset(p)?;
-                    heap.push((pc.generation, pc.time_ms, *p));
+        let (mut changesets, mut size) = (Vec::new(), 0);
+        let mut found = from.to_vec();
+        loop {
+            for id in found.drain(..).filter(|id| *id != ChangesetId::NULL) {
+                if seen.insert(id) {
+                    let cs = self.load_changeset(&id)?;
+                    heap.push((cs.generation, cs.time_ms, id));
                 }
             }
+            if limit != 0 && (changesets.len() >= limit || size > MAX_PAGE) {
+                break;
+            }
+            let Some((_, _, id)) = heap.pop() else { break };
+            let cs = self.load_changeset(&id)?;
+            size += cs.memory();
+            found.extend(&cs.parents);
+            changesets.push((id, cs));
         }
-        Ok(out)
+        Ok(LogPage { changesets, next: heap.into_iter().map(|(_, _, id)| id).collect() })
     }
 
     /// Is `a` an ancestor of (or equal to) `b`?
@@ -1141,12 +1218,38 @@ impl Repo {
 
     /// Read a file at a changeset.
     pub fn read_file(&self, cs: &ChangesetId, path: &str) -> Result<Vec<u8>> {
+        self.inner.store.get_kind(&self.find_file(cs, path)?, ObjectKind::Blob)
+    }
+
+    /// Size and content of a file, to be read piece by piece ([`ObjectStore::open_blob`]).
+    pub fn open_file(&self, cs: &ChangesetId, path: &str) -> Result<(u64, Box<dyn Read + Send>)> {
+        self.inner.store.open_blob(&self.find_file(cs, path)?)
+    }
+
+    fn find_file(&self, cs: &ChangesetId, path: &str) -> Result<ObjectId> {
         let path = fsutil::normalize_rel_path(path)?;
-        let tree = self.tree_of(cs)?;
-        match tree_ops::lookup(&self.inner.store, &tree, &path)? {
-            Some(e) if e.kind != EntryKind::Dir => self.inner.store.get_kind(&e.hash, ObjectKind::Blob),
-            _ => Err(VcsError::NotFound(format!("{path} at {}", cs.short()))),
+        let found = tree_ops::lookup(&self.inner.store, &self.tree_of(cs)?, &path)?;
+        let file = found.filter(|e| e.kind != EntryKind::Dir);
+        Ok(file.ok_or_else(|| VcsError::NotFound(format!("{path} at {}", cs.short())))?.hash)
+    }
+
+    /// Entries of the directory `path` ("" = the top one) at a changeset, with
+    /// the size of each file.
+    pub fn list_dir(&self, cs: &ChangesetId, path: &str) -> Result<Vec<(TreeEntry, u64)>> {
+        let store = &self.inner.store;
+        let mut dir = self.tree_of(cs)?;
+        if !path.is_empty() {
+            let path = fsutil::normalize_rel_path(path)?;
+            dir = match tree_ops::lookup(store, &dir, &path)? {
+                Some(e) if e.kind == EntryKind::Dir => e.hash,
+                _ => return Err(VcsError::NotFound(format!("directory {path} at {}", cs.short()))),
+            };
         }
+        let with_size = |e: TreeEntry| {
+            let size = if e.kind == EntryKind::Dir { 0 } else { store.body_len(&e.hash)? };
+            Ok((e, size))
+        };
+        tree_ops::read_tree(store, &dir)?.entries.into_iter().map(with_size).collect()
     }
 
     /// All file paths at a changeset (sorted).
@@ -1188,17 +1291,34 @@ impl Repo {
         changes
             .into_par_iter()
             .map(|(path, before, after)| {
-                let kind = match (&before, &after) {
-                    (None, Some(_)) => FileChangeKind::Added,
-                    (Some(_), None) => FileChangeKind::Removed,
-                    _ => FileChangeKind::Modified,
-                };
+                let kind = change_kind(&before, &after);
                 let old = before.map(|m| store.get_kind(&m.hash, ObjectKind::Blob)).transpose()?;
                 let new = after.map(|m| store.get_kind(&m.hash, ObjectKind::Blob)).transpose()?;
                 let diff = crate::diff::unified_diff(&path, old.as_deref(), new.as_deref());
                 Ok(FileChange { path, kind, diff: Some(diff) })
             })
             .collect()
+    }
+
+    /// [`Repo::diff_between`] for a hub: one file after the other, so that a long list
+    /// does not hold up the projects of others, and all of them share what it may cost
+    /// ([`MAX_DIFF_FILES`], [`MAX_DIFF_TOTAL`]).
+    pub fn list_changes(&self, from: &ChangesetId, to: &ChangesetId) -> Result<Vec<FileChange>> {
+        let store = &self.inner.store;
+        let (mut left, mut pairs) = (MAX_DIFF_TOTAL, MAX_DIFF_PAIRS);
+        let change = |(path, before, after): tree_ops::TreeChange| {
+            let size = [&before, &after].into_iter().flatten().map(|m| store.body_len(&m.hash)).sum::<Result<u64>>()?;
+            let kind = change_kind(&before, &after);
+            if size > left {
+                return Ok(FileChange { path, kind, diff: None });
+            }
+            left -= size;
+            let read = |m: Option<FileMeta>| m.map(|m| store.get_kind(&m.hash, ObjectKind::Blob)).transpose();
+            let diff = unified_diff_within(&path, read(before)?.as_deref(), read(after)?.as_deref(), &mut pairs);
+            Ok(FileChange { path, kind, diff: Some(diff) })
+        };
+        let changes = tree_ops::diff_trees_within(store, &self.tree_of(from)?, &self.tree_of(to)?, MAX_DIFF_FILES)?;
+        changes.into_iter().map(change).collect()
     }
 
     // ───────────────────────────── merge ─────────────────────────────
@@ -1288,15 +1408,7 @@ impl Repo {
             let base = self.merge_base(src, &dst)?;
             let mut w = self.inner.store.writer();
             let header = ChangeHeader::new(vec![dst, *src], &author, into, message);
-            let mut versions = header.versions([], HashMap::new());
-            let res = merge_trees(
-                &self.inner.store,
-                &mut w,
-                &self.tree_of(&base)?,
-                &self.tree_of(&dst)?,
-                &self.tree_of(src)?,
-                &mut versions,
-            )?;
+            let res = self.merge_heads(&mut w, &header, &base, &dst, src)?;
             if !res.unresolved.is_empty() {
                 self.sync_session(&mut w)?;
                 drop(w);
@@ -1325,29 +1437,92 @@ impl Repo {
         if self.is_ancestor(&src, &dst)? {
             return Ok(None);
         }
-        let store = &self.inner.store;
         let base = self.merge_base(&src, &dst)?;
-        let (bt, ot, tt) = (self.tree_of(&base)?, self.tree_of(&dst)?, self.tree_of(&src)?);
-        let files: Vec<String> = tree_ops::diff_trees(store, &bt, &tt)?.into_iter().map(|(p, ..)| p).collect();
+        let changes = tree_ops::diff_trees(&self.inner.store, &self.tree_of(&base)?, &self.tree_of(&src)?)?;
+        let files: Vec<String> = changes.into_iter().map(|(p, ..)| p).collect();
         let (mut conflicts, mut places) = (Vec::new(), 0);
         if base != dst {
-            let mut w = store.writer();
-            let header = ChangeHeader {
-                parents: vec![dst, src],
-                author: author_to_string(&Author::System),
-                branch: into.to_string(),
-                message: String::new(),
-                // Fixed, so that asking again writes nothing new.
-                time_ms: self.load_changeset(&src)?.time_ms,
-            };
-            let res = merge_trees(store, &mut w, &bt, &ot, &tt, &mut header.versions([], HashMap::new()))?;
-            for c in res.unresolved {
+            for c in self.try_merge(&base, &dst, &src)?.unresolved {
                 let ancestor = c.ancestor.filter(|_| !c.ambiguous_ancestor);
                 places += self.parts_between(&c.path, c.ours, c.theirs, ancestor)?.conflicts().max(1);
                 conflicts.push(c.path);
             }
         }
         Ok(Some(MergePreview { files, conflicts, places }))
+    }
+
+    /// Merge the files of `theirs` into those of `ours`, for a change with this `header`.
+    fn merge_heads(&self, w: &mut WriteSession<'_>, header: &ChangeHeader, base: &ChangesetId, ours: &ChangesetId, theirs: &ChangesetId) -> Result<MergeResult> {
+        let (base, ours, theirs) = (self.tree_of(base)?, self.tree_of(ours)?, self.tree_of(theirs)?);
+        let mut versions = header.versions([], HashMap::new());
+        merge_trees(&self.inner.store, w, &base, &ours, &theirs, &mut versions, self.inner.opts.max_work)
+    }
+
+    /// [`Self::merge_heads`], only to see how it goes.
+    fn try_merge(&self, base: &ChangesetId, ours: &ChangesetId, theirs: &ChangesetId) -> Result<MergeResult> {
+        let header = ChangeHeader {
+            parents: vec![*ours, *theirs],
+            author: author_to_string(&Author::System),
+            branch: String::new(),
+            message: String::new(),
+            // Fixed, so that asking again writes nothing new.
+            time_ms: self.load_changeset(theirs)?.time_ms,
+        };
+        self.merge_heads(&mut self.inner.store.writer(), &header, base, ours, theirs)
+    }
+
+    /// What `head` has that `base` does not, and what a merge of the two would leave
+    /// for a decision.
+    pub fn compare(&self, base: &ChangesetId, head: &ChangesetId) -> Result<Comparison> {
+        let _ticket = self.inner.store.write_ticket();
+        let merge_base = self.merge_base(base, head)?;
+        // First: it has a limit, which then holds for the merge as well.
+        let files = self.list_changes(&merge_base, head)?;
+        let conflicts = if merge_base == *base || merge_base == *head { vec![] } else { self.try_merge(&merge_base, base, head)?.unresolved };
+        Ok(Comparison {
+            merge_base,
+            changesets: self.range(&[*head], &[*base])?,
+            files,
+            conflicts: conflicts.into_iter().map(|c| c.path).collect(),
+        })
+    }
+
+    /// Like [`Repo::merge_changeset`], for a merge somebody looked at first: the
+    /// branch stays as it is if its head is not `expected` any more
+    /// ([`VcsError::Stale`]) or if a file needs a decision ([`VcsError::Conflict`]:
+    /// no merge is left waiting for it). `src` is checked like something that was pushed.
+    pub fn merge_clean(&self, src: &ChangesetId, into: &str, expected: ChangesetId, author: Author, message: &str) -> Result<MergeOutcome> {
+        let _busy = self.porcelain_op();
+        let _ticket = self.inner.store.write_ticket();
+        self.head(into)?;
+        self.inspect(&[RefUpdate { branch: into.into(), old: expected, new: *src, force: false }])?;
+        let done = |head, fast_forward, up_to_date, premerged| MergeOutcome {
+            head,
+            conflicts: vec![],
+            fast_forward,
+            up_to_date,
+            pending: None,
+            replaced: vec![],
+            premerged,
+        };
+        if self.is_ancestor(src, &expected)? {
+            return Ok(done(expected, false, true, vec![]));
+        }
+        if self.is_ancestor(&expected, src)? {
+            self.sync()?;
+            self.inner.refs.cas(into, expected, *src, "merge", &format!("fast-forward: {message}"))?;
+            return Ok(done(*src, true, false, vec![]));
+        }
+        let mut w = self.inner.store.writer();
+        let header = ChangeHeader::new(vec![expected, *src], &author, into, message);
+        let res = self.merge_heads(&mut w, &header, &self.merge_base(src, &expected)?, &expected, src)?;
+        if !res.unresolved.is_empty() {
+            return Err(VcsError::Conflict(res.unresolved.into_iter().map(|c| c.path).collect()));
+        }
+        let (id, _) = self.write_changeset(&mut w, header, res.tree, vec![])?;
+        self.sync_session(&mut w)?;
+        self.inner.refs.cas(into, expected, id, "merge", message)?;
+        Ok(done(id, false, false, res.premerged))
     }
 
     /// Move `into` to change `src` of branch `from`, if `src` already holds
@@ -1411,19 +1586,18 @@ impl Repo {
         let _busy = self.porcelain_op();
         let cache = &self.inner.fp_cache;
         cache.note_used(files.iter().filter(|(_, m)| m.kind == EntryKind::File).map(|(_, m)| m.hash));
-        if !replace {
-            std::fs::create_dir_all(root).at(root)?;
-            let mut dirs: Vec<&str> = files.iter().filter_map(|(p, _)| p.rsplit_once('/').map(|d| d.0)).collect();
-            dirs.sort_unstable();
-            dirs.dedup();
-            for d in dirs {
-                let abs = root.join(d);
-                std::fs::create_dir_all(&abs).at(&abs)?;
-            }
-        }
+        // Every folder on the way has to be a real one: behind a symlink a file would
+        // land somewhere else. So new symlinks come last, the deepest first: for a Mac,
+        // the folder `a` of one file can be the symlink `A`.
+        std::fs::create_dir_all(root).at(root)?;
+        let dirs: BTreeSet<&str> = files.iter().flat_map(|(p, _)| p.match_indices('/').map(|(i, _)| &p[..i])).collect();
+        dirs.iter().try_for_each(|d| fsutil::real_dir(&root.join(d)))?;
         let store = &self.inner.store;
-        let placed: Vec<Placed> =
-            files.par_iter().map(|(p, m)| cache.place(store, m, &root.join(p), replace)).collect::<Result<_>>()?;
+        let place = |(p, m): &(&str, FileMeta)| cache.place(store, m, &root.join(p), replace);
+        let (mut links, regular): (Vec<_>, Vec<_>) = files.iter().partition(|(_, m)| m.kind == EntryKind::Symlink);
+        links.sort_by_key(|(p, _)| std::cmp::Reverse(p.matches('/').count()));
+        let placed: Vec<Placed> = regular.par_iter().map(place).collect::<Result<_>>()?;
+        links.iter().try_for_each(|link| place(link).map(|_| ()))?;
         Ok(placed.iter().filter(|p| **p == Placed::Cloned).count())
     }
 
@@ -1437,9 +1611,97 @@ impl Repo {
     }
 }
 
+fn change_kind(before: &Option<FileMeta>, after: &Option<FileMeta>) -> FileChangeKind {
+    match (before, after) {
+        (None, Some(_)) => FileChangeKind::Added,
+        (Some(_), None) => FileChangeKind::Removed,
+        _ => FileChangeKind::Modified,
+    }
+}
+
 /// The owner `branch` had according to the newest `create` (or compaction
 /// snapshot) among `older` (newest first): `delete` entries written before
 /// they carried the owner.
 fn owner_before(older: &[OpLogEntry], branch: &str) -> Option<AgentId> {
     older.iter().filter(|e| e.branch == branch).find(|e| e.op == "create" || e.op == crate::refs::OP_SNAPSHOT)?.owner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Long messages fill neither the memory nor a page of history.
+    #[test]
+    fn long_messages_have_their_limits() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = Repo::open_with(t.path(), RepoOptions { fsync: false, ..Default::default() }).unwrap();
+        repo.create_empty_branch("main", None).unwrap();
+        let commit = |size: usize| repo.commit_files("main", &[], Author::Human, &"x".repeat(size));
+        assert!(matches!(commit(1 << 20), Err(VcsError::TooLarge(_))));
+        let ids: Vec<_> = (0..100).map(|_| commit(1_000_000).unwrap().id).collect();
+        let mut most = 0;
+        for id in ids.iter().chain(&ids) {
+            assert_eq!(repo.load_changeset(id).unwrap().message.len(), 1_000_000);
+            most = most.max(repo.inner.cs_cache.iter().map(|cs| cs.memory()).sum());
+        }
+        assert!((MAX_KEPT / 2..=MAX_KEPT).contains(&most), "{most}");
+        let (mut from, mut found) = (vec![repo.head("main").unwrap()], vec![]);
+        while !from.is_empty() {
+            let page = repo.log_page(&from, 50).unwrap();
+            assert!((1..=9).contains(&page.changesets.len()), "{}", page.changesets.len());
+            found.extend(page.changesets.into_iter().map(|(id, _)| id));
+            from = page.next;
+        }
+        assert!(found.iter().rev().eq(&ids));
+        assert_eq!(repo.log("main", 0).unwrap().len(), 100, "all, if somebody wants all");
+    }
+
+    /// The diffs of one list share what they may cost.
+    #[test]
+    fn a_list_of_diffs_ends_soon() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = Repo::open_with(t.path(), RepoOptions { fsync: false, ..Default::default() }).unwrap();
+        repo.create_empty_branch("main", None).unwrap();
+        // Every line of one side may have to be compared with every line of the other.
+        let commit = |line: &str| {
+            let files: Vec<_> = (0..8).map(|i| (format!("f{i}"), Some(format!("{i}{line}\n").repeat(20_000).into_bytes()))).collect();
+            repo.commit_files("main", &files, Author::Human, "edit").unwrap().id
+        };
+        let (one, two) = (commit("a"), commit("b"));
+        let list = repo.list_changes(&one, &two).unwrap();
+        let too_large: Vec<bool> = list.iter().map(|f| f.diff.as_ref().unwrap().contains("too large to diff")).collect();
+        assert_eq!(too_large, [false, false, false, false, false, true, true, true]);
+    }
+
+    /// Somebody commits during an undo: it never takes back that commit as well.
+    #[test]
+    fn an_undo_takes_back_what_it_saw() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = Repo::open_with(t.path(), RepoOptions { fsync: false, ..Default::default() }).unwrap();
+        repo.create_empty_branch("main", None).unwrap();
+        let commit = || drop(repo.commit_files("main", &[], Author::Human, "edit").unwrap());
+        let together = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..100 {
+                    commit();
+                    together.wait();
+                    commit();
+                    together.wait();
+                }
+            });
+            for _ in 0..100 {
+                together.wait();
+                let undone = repo.undo("main");
+                assert!(matches!(undone, Ok(_) | Err(VcsError::Stale { .. })), "{undone:?}");
+                together.wait();
+            }
+        });
+        repo.undo("main").unwrap();
+        for steps in repo.oplog(Some("main"), 0).unwrap().windows(2) {
+            if (&*steps[0].op, &*steps[1].op) == ("undo", "commit") {
+                assert_eq!(steps[0].new, steps[1].old);
+            }
+        }
+    }
 }

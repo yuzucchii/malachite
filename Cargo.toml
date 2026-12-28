@@ -17,6 +17,7 @@ members = [
     "crates/mlc-adk",
     "crates/mlc-policy",
     "crates/mlc-vcs",
+    "crates/mlc-engine",
     "crates/mlc-buildstore",
     "crates/mlc-index",
     "crates/mlc-memory",
@@ -64,6 +65,7 @@ mlc-claude-code = { path = "crates/mlc-claude-code" }
 mlc-adk = { path = "crates/mlc-adk" }
 mlc-policy = { path = "crates/mlc-policy" }
 mlc-vcs = { path = "crates/mlc-vcs" }
+mlc-engine = { path = "crates/mlc-engine" }
 mlc-buildstore = { path = "crates/mlc-buildstore" }
 mlc-index = { path = "crates/mlc-index" }
 mlc-memory = { path = "crates/mlc-memory" }
@@ -132,6 +134,7 @@ unicode-width = "0.2"
 rusqlite = { version = "0.41", features = ["bundled"] }
 
 # http / auth
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
 url = "2"
 base64 = "0.22"

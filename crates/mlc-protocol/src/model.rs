@@ -466,6 +466,22 @@ pub struct ChangesetInfo {
     pub files_changed: u32,
 }
 
+/// Who vouches for a changeset: a detached signature of the line
+/// `malachite-changeset <id>`, so the changeset itself stays as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signature {
+    pub format: SignatureFormat,
+    /// Armored, as `ssh-keygen -Y sign -n malachite` or `gpg --detach-sign --armor` print it.
+    pub signature: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureFormat {
+    Ssh,
+    Openpgp,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BranchInfo {
     pub name: String,

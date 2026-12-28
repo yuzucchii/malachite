@@ -38,8 +38,12 @@ What a person and an agent can do, how it behaves, and what is not built. The ru
 | `mlc vcs deleted <project>`, `mlc vcs recover <project> <branch>` | Deleted branches, and bringing one back |
 | `mlc vcs sync [project] [--branch name] [--off]` | Brings `main` and the person's git branch to the same state now ([specs/git-sync.md](specs/git-sync.md)) |
 | `mlc vcs export <project> [-b branch]` | Writes the branch as a commit on `malachite/<branch>` of the project's git repository |
+| `mlc vcs push [project] [-b branch] [--force]` | Sends a branch to the hub that the project is on ([specs/remotes.md](specs/remotes.md)) |
+| `mlc vcs pull [project] [-b branch] [--force]` | Gets the branch from there and merges it into ours |
+| `mlc vcs remote <project> [address]` | Which project on a hub this is |
+| `mlc cat clone <address> [folder]` | Makes a project from one on a hub |
 
-`status` and `commit` find the project from the current folder; the others take its name.
+`status`, `commit`, `sync`, `push` and `pull` find the project from the current folder; the others take its name.
 
 Agents have the tools `vcs_status`, `vcs_diff`, `commit`, `delete_file`, `merge_branch`, `merge_conflicts`, `show_version`,
 `resolve_conflict` and `finish_merge`. What an agent changed is committed at the end of
@@ -86,11 +90,11 @@ An agent can bring any branch into its own, settle the conflicts and land its wo
 | Tools for agents to read the log and to undo on their own branch | |
 | A browser for changes in the terminal | The app has the changes view. |
 
-Not wanted: `add`, `forget`, `rename`, `copy` (moves are found), `init`, `clone`, `shelve` (a branch costs nothing), `pull`,
-`push` and other commands for remotes.
+Not wanted: `add`, `forget`, `rename`, `copy` (moves are found), `init`, `shelve` (a branch costs nothing).
 
 ## 6. Tests
 
 `crates/mlc-cli/tests/porcelain_terms.rs` (words), `crates/mlc-cli/tests/vcs_commit.rs` and
 `crates/mlc-daemon/tests/vcs_commit.rs` (commit), `crates/mlc-daemon/tests/vcs_recovery.rs` (undo and recover),
-`crates/mlc-vcs/tests/oplog_compaction.rs` (after the cleaning), `crates/mlc-cli/tests/merge.rs` (`mlc merge`).
+`crates/mlc-vcs/tests/oplog_compaction.rs` (after the cleaning), `crates/mlc-cli/tests/merge.rs` (`mlc merge`),
+`crates/mlc-cli/tests/remote.rs` (push, pull and clone).

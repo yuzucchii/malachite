@@ -45,6 +45,7 @@ blake3.workspace = true
 rusqlite.workspace = true
 ulid.workspace = true
 libc.workspace = true
+reqwest.workspace = true
 # Disk space (src/storage): the index between two looks, and what a project ignores.
 rmp-serde.workspace = true
 ignore.workspace = true

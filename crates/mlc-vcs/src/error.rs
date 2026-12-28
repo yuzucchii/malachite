@@ -28,6 +28,19 @@ pub enum VcsError {
     Dirty,
     #[error("corrupt repository data: {0}")]
     Corrupt(String),
+    /// A merge that has to be clean is not: the conflicting paths.
+    #[error("conflicts in {}", .0.join(", "))]
+    Conflict(Vec<String>),
+    #[error("branch {0} has changesets that this would drop (not a fast-forward)")]
+    NotFastForward(String),
+    /// History from outside refers to something that was not sent.
+    #[error("incomplete history: {0}")]
+    Incomplete(String),
+    /// Data from outside that is malformed or unsafe to use.
+    #[error("refused: {0}")]
+    Invalid(String),
+    #[error("too large: {0}")]
+    TooLarge(String),
     #[error("git: {0}")]
     Git(String),
     #[error("not a git repository: {0}")]

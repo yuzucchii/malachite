@@ -2164,3 +2164,24 @@ Taken while the parts were put together:
      status`; with 483 a commit of that would have removed it from the owner's folder.
 489. **An export continues the owner's history.** It was the first commit of a history of its own. Git's log of the folder says
      what was checked out when Malachite took it.
+
+### Remotes (2026-12-28, ruling of the owner)
+
+490. **A project can be on a hub: `mlc cat clone`, `mlc vcs push`, `pull`, `remote`** (docs/specs/remotes.md; replaces that remotes are
+     not wanted). Behind the website is `mlc-engine` with the storage that mlcd has, so records travel as they are stored.
+491. **What a branch has on the hub is the branch `hub/<name>` here.** It is merged like every other one, and a conflict waits like
+     every other one. `pull` has no rules of its own.
+492. **The folder of a clone is a git repository.** The automatic merge (483) then brings the files and keeps them up to date. There
+     is no second way in which Malachite writes into a folder of the owner.
+493. **Dropped history does not come back by accident.** Whoever still has it would push it again without noticing, as with git. mlcd
+     remembers where the branches of the hub were, stops, and names both ways out.
+494. **`pull --force` changes git's branch first.** Git still had what was dropped, and 483 would have brought it back.
+495. **`mlc` signs, mlcd does not.** A daemon has no terminal to ask for a passphrase, and it need not know a key.
+496. **What comes from outside is hostile until it is checked, and work is counted, not timed.** A few kilobytes can describe folders,
+     files or merges without end. Counting gives the same answer on a busy machine.
+497. **The engine knows no people.** The website decides who may do what. That is one place to check, and it needs no Rust.
+498. **A working copy never goes through a symlink.** An agent could put one in the place of a folder, and commits, merges and undos
+     then read, wrote and deleted outside its copy.
+499. **What was said to be stored is there, also after a full disk.** One failed write put everything that came after it in the wrong
+     place, half a line in the log took the next one with it, and a damaged object was never written again.
+500. **`undo` takes back the step it looked at.** A commit that came in the same moment went with it.

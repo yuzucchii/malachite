@@ -31,6 +31,11 @@ async-trait.workspace = true
 futures.workspace = true
 tempfile.workspace = true
 mlc-auth.workspace = true
+# A hub: the engine with a small web server in front of it (`tests/remote.rs`).
+mlc-engine.workspace = true
+mlc-vcs.workspace = true
+axum.workspace = true
+reqwest.workspace = true
 
 [lib]
 name = "mlc_cli"

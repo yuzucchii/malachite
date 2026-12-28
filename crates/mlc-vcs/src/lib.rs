@@ -34,6 +34,9 @@
 //! * [`Repo::export_git`]: gix export to `refs/heads/malachite/<branch>`, on top of
 //!   the commit the project's folder had when Malachite took it over.
 //!   [`Repo::sync_git`]: a git branch and `main` stay the same by themselves.
+//! * Exchange with other repositories (`docs/specs/remotes.md`): [`Repo::range`]
+//!   and [`Repo::objects`] find what the other side lacks, [`Repo::send_pack`] and
+//!   [`Repo::receive_pack`] carry it over, [`Repo::push`] moves the branches.
 //! * [`gc`]: snapshot + parallel mark, write barrier and generations,
 //!   [`Repo::fsck`], [`Repo::gc`] (dry run by default; a sweep repacks,
 //!   moves retired segments to `objects/cruft/` and expires them, see
@@ -63,6 +66,7 @@ mod merge;
 mod object;
 mod pending;
 mod refs;
+mod remote;
 mod repo;
 mod store;
 mod tree_ops;
@@ -82,7 +86,10 @@ pub use pending::{
     MergeCandidate, MergeChoice, MergeFile, MergePick, MergeQuestion, MergeResolution, MergeSide, MergeVersion, PendingMerge,
 };
 pub use refs::OpLogEntry;
-pub use repo::{FolderScan, Landed, MAX_IMPORT_FILE, MergeOutcome, MergePreview, Repo, RepoOptions};
+pub use remote::{Inspected, PACK_TYPE, RefUpdate};
+pub use repo::{
+    Comparison, FolderScan, Landed, LogPage, MAX_DIFF_FILES, MAX_IMPORT_FILE, MergeOutcome, MergePreview, Repo, RepoOptions,
+};
 pub use store::{ObjectStore, StoreStats, WriteSession};
 pub use tree_ops::{FileMeta, FlatTree};
 pub use workspace::{PutAway, UnsavedIn, WorkspaceHandle};
