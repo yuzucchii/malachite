@@ -7,6 +7,17 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Once;
+
+/// The git that Malachite runs finds nothing of the person who runs the tests.
+fn environment() {
+    static SET: Once = Once::new();
+    // SAFETY: every test does this first, and nothing here reads another value.
+    SET.call_once(|| unsafe {
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+    });
+}
 
 fn run(dir: &Path, args: &[&str]) -> Output {
     let user = ["-c", "user.name=T", "-c", "user.email=t@t", "-c", "protocol.file.allow=always"];
@@ -17,6 +28,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
     let out = run(dir, args);
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap().trim_end().to_string()
+}
+
+/// `git init` for a person T. What is set here counts before the settings of whoever runs the tests: their key signs nothing.
+fn init(dir: &Path, branch: &str) {
+    git(dir, &["init", "-q", "-b", branch]);
+    for (name, value) in [("user.name", "T"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+        git(dir, &["config", name, value]);
+    }
 }
 
 fn write(dir: &Path, files: &[(&str, &str)]) {
@@ -46,11 +65,12 @@ const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n";
 
 /// A folder with git on `branch` that became a project.
 fn world(branch: &str) -> World {
+    environment();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let proj = root.join("proj");
     write(&proj, &[("a", LINES), ("b", "b\n"), ("d/e/f", "f\n"), (".gitignore", ".env\nout/\n")]);
-    git(&proj, &["init", "-q", "-b", branch]);
+    init(&proj, branch);
     commit(&proj, "start");
     write(&proj, &[("untracked", "the person's\n")]);
     let repo = Repo::open_with(root.join("vcs"), RepoOptions { fsync: false, ..Default::default() }).unwrap();
@@ -145,13 +165,41 @@ fn commits_come_in_and_landed_work_goes_out() {
     w.land("Agents' words\n\nand why", &[("a", Some("agents\n")), ("new/file", Some("new\n")), ("run", None)]);
     w.is_same("main");
     let words = git(&w.proj, &["log", "-1", "--format=%P%n%an%n%B", "main"]);
-    assert!(words.starts_with(&format!("{mine}\nMalachite\nAgents' words\n\nand why\n\nMalachite-Branch: main\n")), "{words}");
+    assert!(words.starts_with(&format!("{mine}\nT\nAgents' words\n\nand why\n\nMalachite-Branch: main\n")), "{words}");
     assert_eq!((read(&w.proj, "a"), read(&w.proj, "new/file"), w.proj.join("run").exists()), ("agents\n".into(), "new\n".into(), false));
     w.land("first", &[("a", Some("1\n"))]);
     w.land("second", &[("a", Some("2\n"))]);
     w.is_same("main");
     assert!(git(&w.proj, &["log", "-1", "--format=%B", "main"]).starts_with("second (and 1 more)\n\n* second\n* first\n\n"));
     git(&w.proj, &["fsck", "--no-progress"]);
+}
+
+/// Who signs their commits gets signed ones, and never one without a signature.
+#[test]
+fn commits_are_signed_like_the_persons() {
+    let w = world("main");
+    w.is_same("main");
+    let key = w.root.join("key");
+    assert!(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).status().unwrap().success());
+    let signers = w.root.join("signers");
+    fs::write(&signers, format!("t@t {}", fs::read_to_string(w.root.join("key.pub")).unwrap())).unwrap();
+    let not_there = w.root.join("not-there");
+    let set = |name: &str, value: &str| drop(git(&w.proj, &["config", name, value]));
+    set("gpg.format", "ssh");
+    set("gpg.ssh.allowedSignersFile", signers.to_str().unwrap());
+    set("commit.gpgsign", "true");
+    set("user.signingkey", not_there.to_str().unwrap());
+
+    let before = git(&w.proj, &["rev-parse", "main"]);
+    w.land("agents", &[("b", Some("agents\n"))]);
+    let e = w.repo.sync_git(&w.proj).unwrap_err();
+    assert!(matches!(&e, VcsError::Git(why) if why.starts_with("the commit could not be signed as yours: ")), "{e}");
+    assert_eq!((git(&w.proj, &["rev-parse", "main"]), read(&w.proj, "b")), (before, "b\n".into()), "nothing goes over without it");
+
+    set("user.signingkey", key.to_str().unwrap());
+    w.is_same("main");
+    assert_eq!(git(&w.proj, &["log", "-1", "--format=%G? %an <%ae> %cn <%ce> %s", "main"]), "G T <t@t> T <t@t> agents");
+    assert_eq!(read(&w.proj, "b"), "agents\n");
 }
 
 /// Both went on: it is merged in Malachite, and git's branch goes on from the person's commit.
@@ -505,7 +553,7 @@ fn a_submodule_is_followed_and_never_changed() {
     let w = world("main");
     let lib = w.root.join("lib");
     write(&lib, &[("x", "x\n"), ("old", "old\n")]);
-    git(&lib, &["init", "-q", "-b", "main"]);
+    init(&lib, "main");
     commit(&lib, "lib");
     w.is_same("main");
     git(&w.proj, &["submodule", "--quiet", "add", lib.to_str().unwrap(), "deep/lib"]);
@@ -635,6 +683,7 @@ fn a_new_folder_begins_with_git() {
         write(&w.proj, &[("untracked", "the person's\n")]);
         w.is_same("main");
         assert_eq!(git(&w.proj, &["rev-list", "--count", "HEAD"]), if is_empty { "1" } else { "2" });
+        assert_eq!(git(&w.proj, &["log", "-1", "--format=%an <%ae>"]), "Malachite <malachite@localhost>", "the person has no name in git");
         assert_eq!(w.repo.scan_dir(&w.proj).unwrap().files.len(), if is_empty { 1 } else { 5 });
         // From then on it is like every other.
         write(&w.proj, &[("mine", "1\n")]);
@@ -652,7 +701,7 @@ fn a_folder_without_git_is_left_alone() {
     fs::rename(w.proj.join(".git"), w.root.join("git")).unwrap();
     assert_eq!((w.sync(), w.repo.git_state(&w.proj).unwrap()), (GitSync::Off, None));
     // Git comes later: the branch that is there then.
-    git(&w.proj, &["init", "-q", "-b", "trunk"]);
+    init(&w.proj, "trunk");
     assert_eq!(w.sync(), GitSync::Off);
     w.land("agents", &[("b", Some("agents\n"))]);
     git(&w.proj, &["add", "a", "b", "d", ".gitignore"]);

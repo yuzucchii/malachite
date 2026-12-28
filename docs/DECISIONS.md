@@ -2185,3 +2185,10 @@ Taken while the parts were put together:
 499. **What was said to be stored is there, also after a full disk.** One failed write put everything that came after it in the wrong
      place, half a line in the log took the next one with it, and a damaged object was never written again.
 500. **`undo` takes back the step it looked at.** A commit that came in the same moment went with it.
+
+### Whose commits (2026-12-28, ruling of the owner)
+
+501. **What `main` gives to git is committed in the owner's name, and signed if they sign theirs** (docs/specs/git-sync.md §3). It was
+     `Malachite <malachite@localhost>` without a signature, so the owner had to make the commits again before a push. The git program
+     writes them, and with that the owner's `gpg` or `ssh-keygen` signs. 495 stays: mlcd sees no key, and what goes to a hub `mlc` signs.
+     A signature that fails stops the commit. One without it would only be noticed on the server.

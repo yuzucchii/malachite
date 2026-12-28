@@ -901,6 +901,10 @@ async fn main_goes_into_git() {
     let o = f.mlc(&["vcs", "sync", "my game"]).await;
     assert!(o.code == 1 && o.stderr.contains("not a git repository"), "{}", o.stderr);
     git(&["init", "-q", "-b", "trunk"]);
+    // Before the settings of whoever runs the tests: their key signs nothing.
+    for (name, value) in [("user.name", "T"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+        git(&["config", name, value]);
+    }
     git(&["add", "."]);
     git(&["commit", "-qm", "start"]);
     let same = "main and your git branch trunk have the same files. That stays so by itself.\n";

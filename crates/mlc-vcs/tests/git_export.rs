@@ -16,6 +16,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// `git init` for a person T. What is set here counts before the settings of whoever runs the tests: their key signs nothing.
+fn init(dir: &Path, branch: &str) {
+    git(dir, &["init", "-q", "-b", branch]);
+    for (name, value) in [("user.name", "T"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+        git(dir, &["config", name, value]);
+    }
+}
+
 #[test]
 fn export_git_writes_side_branch_only() {
     if Command::new("git").arg("--version").output().is_err() {
@@ -27,7 +35,7 @@ fn export_git_writes_side_branch_only() {
     fs::create_dir_all(proj.join("src")).unwrap();
     fs::write(proj.join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(proj.join(".gitignore"), "target/\n").unwrap();
-    git(&proj, &["init", "-q", "-b", "trunk"]);
+    init(&proj, "trunk");
     git(&proj, &["-c", "user.name=T", "-c", "user.email=t@t", "add", "."]);
     git(&proj, &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "initial"]);
     let head_before = git(&proj, &["rev-parse", "HEAD"]);
@@ -107,7 +115,7 @@ fn agent(repo: &Repo, files: &[(&str, Option<&str>)]) {
 fn imported(t: &Path) -> (std::path::PathBuf, Repo, String) {
     let proj = t.join("proj");
     fs::create_dir(&proj).unwrap();
-    git(&proj, &["init", "-q", "-b", "trunk"]);
+    init(&proj, "trunk");
     write(&proj, &[("a", "1\n2\n3\n4\n5\n"), ("b", "b\n"), (".gitignore", "made/\n"), ("made/by-hand", "tracked\n")]);
     git(&proj, &["add", "-f", "made/by-hand"]);
     let start = commit_at(&proj, -100, "start");
@@ -196,7 +204,7 @@ fn a_submodule_stays_one() {
     let t = tempfile::tempdir().unwrap();
     let lib = t.path().join("lib");
     fs::create_dir(&lib).unwrap();
-    git(&lib, &["init", "-q", "-b", "trunk"]);
+    init(&lib, "trunk");
     write(&lib, &[("x", "x\n")]);
     let pinned = commit_at(&lib, -200, "lib");
     let (proj, _, _) = imported(t.path());
@@ -221,7 +229,7 @@ fn a_folder_without_git_has_no_fork() {
     write(&proj, &[("a", "a\n")]);
     let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
     repo.import_dir(&proj, "main", Author::System, "Import proj").unwrap();
-    git(&proj, &["init", "-q", "-b", "trunk"]);
+    init(&proj, "trunk");
     for text in ["b\n", "c\n"] {
         let sha = repo.export_git("main", &proj).unwrap();
         assert_eq!(git(&proj, &["log", "--format=%P", &sha]).trim(), "");

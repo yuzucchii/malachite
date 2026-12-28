@@ -20,6 +20,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim_end().to_string()
 }
 
+/// `git init` for a person T. What is set here counts before the settings of whoever runs the tests: their key signs nothing.
+fn init(dir: &Path, branch: &str) {
+    git(dir, &["init", "-q", "-b", branch]);
+    for (name, value) in [("user.name", "T"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+        git(dir, &["config", name, value]);
+    }
+}
+
 async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     let end = Instant::now() + WAIT;
     while !done().await {
@@ -80,7 +88,7 @@ impl Fixture {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a"), "a\n").unwrap();
         std::fs::write(root.join("b"), "b\n").unwrap();
-        git(&root, &["init", "-q", "-b", "main"]);
+        init(&root, "main");
         git(&root, &["add", "."]);
         git(&root, &["commit", "-qm", "start"]);
         let Response::Category(cat) = self.c.call(Request::CreateCategory { name: name.into(), root: root.clone() }).await.unwrap() else { panic!() };

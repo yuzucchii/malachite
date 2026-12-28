@@ -518,7 +518,8 @@ so merge that one.
 
 **If it is a git repository, there is nothing to do.** Malachite keeps `main` and your git branch the same:
 
-* What lands on `main` is committed to your git branch a moment later, and your files follow.
+* What lands on `main` is committed to your git branch a moment later, and your files follow. The commit has your name, and your
+  signature if you sign yours.
 * What you commit with git comes to `main`, so that new agents start from it.
 
 It is the branch that was checked out when you made the project. While you work on another one, only the branch moves and

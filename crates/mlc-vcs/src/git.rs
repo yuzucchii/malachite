@@ -6,7 +6,7 @@
 //! `git merge malachite/<branch>` brings what is new in Malachite and nothing else.
 
 use crate::error::{Result, VcsError};
-use crate::git_run::check_in;
+use crate::git_run::{check_in, commit_as_person};
 use crate::id::{ObjectId, ObjectKind};
 use crate::object::{Changeset, EntryKind};
 use crate::repo::Repo;
@@ -158,19 +158,13 @@ pub(crate) fn write_commit(
     write(g, message, tree, parents)
 }
 
+/// A commit in the person's name ([`commit_as_person`]).
 pub(crate) fn write(g: &gix::Repository, message: String, tree: gix::ObjectId, parents: Vec<gix::ObjectId>) -> Result<gix::ObjectId> {
-    let commit = gix::objs::Commit {
-        tree,
-        parents: parents.into(),
-        author: signature(),
-        committer: signature(),
-        encoding: None,
-        message: message.into(),
-        extra_headers: Vec::new(),
-    };
-    Ok(g.write_object(&commit).map_err(gerr)?.detach())
+    let parents: Vec<String> = parents.iter().map(|p| p.to_string()).collect();
+    commit_as_person(g.workdir().unwrap_or(g.path()), &message, &tree.to_string(), &parents)?.parse().map_err(gerr)
 }
 
+/// Who moved a branch, in git's log of it.
 fn signature() -> gix::actor::Signature {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -520,7 +520,7 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
 * **API:** `Repo::init_or_open(dir)`, `import_dir(root, branch, author, msg)` (respects
   .gitignore and skips `.git`), `branches`, `head`, `create_branch(name, from, owner)`,
   `log(branch, limit) -> Vec<ChangesetInfo>`, `diff(cs) -> Vec<FileChange>`, `read_file(cs, path)`,
-  `merge(branch, into)`, `export_git(branch, git_root) -> sha` (gix: writes a commit on branch
+  `merge(branch, into)`, `export_git(branch, git_root) -> sha` (a commit in the person's name on branch
   `malachite/<branch>` without touching the user's checked-out branch or worktree; it continues the git history from the
   commit that was checked out when Malachite took the folder), `sync_git(git_root)` (`main` and the git branch that goes
   with it get the same files, docs/specs/git-sync.md).

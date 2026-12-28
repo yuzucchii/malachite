@@ -16,8 +16,9 @@ the same state:
 
 1. **Git comes in first.** What is new there becomes one change of the person, with the words of the commits, on the branch
    `git`. That one is merged into `main` like every other branch.
-2. **`main` goes out.** What it has besides becomes one commit by Malachite on top of git's branch, with the words of the
-   changes. It is `malachite/main`, and git's branch moves forward to it. Where that branch is checked out, the files follow.
+2. **`main` goes out.** What it has besides becomes one commit on top of git's branch, with the words of the changes and
+   in the person's name (§3). It is `malachite/main`, and git's branch moves forward to it. Where that branch is checked out,
+   the files follow.
 
 So git's branch only ever moves forward and loses nothing. Nothing is pushed.
 
@@ -45,6 +46,10 @@ The person may merge `malachite/main` with git too. What they decide in that mer
 - **Git moves the files itself**: `git merge --ff-only --no-overwrite-ignore`. It refuses when something is in the way, before
   it touches a file. Line endings and Git LFS work as they do for the person.
 - **No hook runs.** It may be a file of the project, which agents change, and mlcd has no sandbox around it.
+- **The commits are the person's.** `git commit-tree` writes them with the name in their git settings, and signs them if they
+  sign theirs (`commit.gpgsign`). `Malachite-Author` in the message says who did the work. Their git runs their `gpg` or
+  `ssh-keygen`, which may ask them to unlock the key; mlcd never sees it. Without the signature nothing goes over: after
+  60 seconds the question ends, the project's first room says it, and it is tried again. Without a name in git it is Malachite's.
 - **Undo goes over as well**, as a commit that reverses the other one. A step that brought commits from git is not undone
   here, because it would come again: `git revert` takes it back on both sides. `mlc vcs pull --force` takes what it drops
   back in git first.
@@ -55,7 +60,7 @@ The person may merge `malachite/main` with git too. What they decide in that mer
 
 - Agents have the files of a submodule. What they change there stays in Malachite: it belongs to another repository.
 - Files over 256 MB and names that are not UTF-8 are left out, as in every import.
-- Malachite's commits are not signed, also where the person signs theirs. A server that takes only signed ones refuses them.
+- A key that only a terminal can unlock (`pinentry-curses`, `pinentry-tty`) cannot sign here: mlcd has none.
 - It needs the program `git`: the one that the person's shell finds. The folder has to be the top of the repository.
 - Repositories with SHA-256 ids or in the reftable format, which git makes only when asked (`git init --object-format=sha256`,
   `--ref-format=reftable`), cannot be read yet: nothing goes over. Git 3 is going to make them by default.

@@ -10,12 +10,17 @@ use crate::tree_ops::TreeChange;
 use gix::bstr::ByteSlice;
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
 
 /// The tree without files: git knows it in every repository.
 const NO_FILES: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// How long the person has to unlock their signing key.
+const TO_UNLOCK: Duration = Duration::from_secs(60);
 
 static PATH: OnceLock<fn() -> Option<String>> = OnceLock::new();
 
@@ -28,6 +33,11 @@ pub fn find_git_in(path: fn() -> Option<String>) {
 /// Run git in `root`. No hook runs: it may be a file of the project, which agents change. Nobody is
 /// asked for a password. `index`: one of ours instead of the person's.
 pub(crate) fn git(root: &Path, args: &[&str], input: &[u8], index: Option<&Path>) -> Result<Output> {
+    let child = start(command(root, args, index), input)?;
+    Ok(child.wait_with_output()?)
+}
+
+fn command(root: &Path, args: &[&str], index: Option<&Path>) -> Command {
     let mut git = Command::new("git");
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         git.env_remove(name);
@@ -43,10 +53,60 @@ pub(crate) fn git(root: &Path, args: &[&str], input: &[u8], index: Option<&Path>
     git.envs([("GIT_DEFAULT_HASH", "sha1"), ("GIT_DEFAULT_REF_FORMAT", "files")]);
     git.args(["-c", "core.hooksPath=/dev/null", "-C"]).arg(root).args(args);
     git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    git
+}
+
+fn start(mut git: Command, input: &[u8]) -> Result<Child> {
     let mut child = git.spawn().map_err(|e| VcsError::Git(format!("git does not start: {e}")))?;
     // Git may stop before it has read all of it; then it says why.
     let _ = child.stdin.take().expect("it is a pipe").write_all(input);
-    Ok(child.wait_with_output()?)
+    Ok(child)
+}
+
+/// [`git`] that ends after `limit`, with everything it has started. None: it had to be ended.
+fn git_within(limit: Duration, root: &Path, args: &[&str], input: &[u8]) -> Result<Option<Output>> {
+    let mut git = command(root, args, None);
+    git.process_group(0);
+    let child = start(git, input)?;
+    let group = child.id() as libc::pid_t;
+    let (done, ended) = mpsc::channel::<()>();
+    let watch = std::thread::spawn(move || {
+        let late = ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
+        if late {
+            // SAFETY: a signal to the group of our own child, which nobody has waited for yet.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        late
+    });
+    let out = child.wait_with_output();
+    drop(done);
+    let late = watch.join().expect("it does not panic");
+    Ok((!late).then_some(out?))
+}
+
+/// Write a commit as the person's own git does: with their name, and signed if they sign theirs (`commit.gpgsign`).
+/// Their git runs their gpg or ssh-keygen, which may ask them to unlock the key; we never see it. Without a signature
+/// that they want there is no commit. Who has no name in git yet gets Malachite's.
+pub(crate) fn commit_as_person(root: &Path, message: &str, tree: &str, parents: &[String]) -> Result<String> { commit_within(TO_UNLOCK, root, message, tree, parents) }
+
+fn commit_within(limit: Duration, root: &Path, message: &str, tree: &str, parents: &[String]) -> Result<String> {
+    let set = |args: &[&str]| Ok::<_, VcsError>(git(root, &[&["config"], args].concat(), &[], None)?.stdout.trim().to_vec());
+    let mut args = Vec::new();
+    if set(&["--get", "user.name"])?.is_empty() || set(&["--get", "user.email"])?.is_empty() {
+        args.extend(["-c", "user.name=Malachite", "-c", "user.email=malachite@localhost"]);
+    }
+    let signed = set(&["--type=bool", "--get", "commit.gpgsign"])? == b"true";
+    args.extend(["commit-tree", tree, "-F", "-"]);
+    args.extend(parents.iter().flat_map(|p| ["-p", p.as_str()]));
+    if signed {
+        args.push("-S");
+    }
+    let why = match git_within(limit, root, &args, message.as_bytes())? {
+        Some(out) if out.status.success() => return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+        Some(out) => complaint(&out.stderr),
+        None => "nobody unlocked the key in time".into(),
+    };
+    Err(VcsError::Git(if signed { format!("the commit could not be signed as yours: {}", why.trim_end_matches(':')) } else { why }))
 }
 
 /// [`git`] that has to work: what it prints.
@@ -141,4 +201,29 @@ pub(crate) fn check_in(repo: &Repo, root: &Path, commit: gix::ObjectId, changes:
     }
     let tree = ask(root, &["write-tree"], &[], Some(&index))?;
     String::from_utf8_lossy(&tree).trim().parse().map_err(|e| VcsError::Git(format!("{e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    /// A key that nobody unlocks: it ends, with the program that asks, and there is no commit without a signature.
+    #[test]
+    fn a_signature_is_not_waited_for_without_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, asks) = (dir.path(), dir.path().join("asks"));
+        std::fs::write(&asks, "#!/bin/sh\nsleep 300\n").unwrap();
+        std::fs::set_permissions(&asks, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ask(root, &["init", "--quiet"], &[], None).unwrap();
+        for (name, value) in [("user.name", "T"), ("user.email", "t@t"), ("user.signingkey", "k"), ("commit.gpgsign", "true"), ("gpg.format", "openpgp"), ("gpg.program", asks.to_str().unwrap())] {
+            ask(root, &["config", name, value], &[], None).unwrap();
+        }
+        let tree = String::from_utf8(ask(root, &["write-tree"], &[], None).unwrap()).unwrap();
+        let began = Instant::now();
+        let e = commit_within(Duration::from_millis(300), root, "m", tree.trim(), &[]).unwrap_err();
+        assert!(e.to_string().contains("nobody unlocked the key in time"), "{e}");
+        assert!(began.elapsed() < Duration::from_secs(30), "the program that asks was ended, too");
+    }
 }
