@@ -12,7 +12,7 @@ install -d -m 755 /etc/malachite
 {
   echo "MLC_HOME=/data"
   echo "MLC_AGENT_DOCKER=/run/agents-docker/docker.sock"
-  echo "PATH=/opt/malachite/current:/home/malachite/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  echo "PATH=/opt/malachite/current:/home/malachite/.local/bin:/home/malachite/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   # On a drive of Windows every file belongs to somebody else. `mlc vcs sync <project>` turns the sync on (docs/specs/git-sync.md §4).
   printf 'GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=safe.directory\nGIT_CONFIG_VALUE_0="*"\n'
   printf 'MLC_GIT_CONFIG=/etc/malachite/gitconfig\nMLC_GIT_SYNC=0\n'

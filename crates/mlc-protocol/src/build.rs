@@ -134,7 +134,7 @@ pub mod caps {
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
         CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1, GOOGLE_SIGNIN_V1,
         ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1, PRAGMA_V1, LIVE_TURN_V1, MERGE_SETTLE_V1, FILES_SEND_V1, STORAGE_V1, BUILDS_V1,
-        SETTING_CHANGED_V1, IMPORT_T3, GIT_SYNC_V1, HUB_V1,
+        SETTING_CHANGED_V1, IMPORT_T3, GIT_SYNC_V1, HUB_V1, MCP_V1,
     ];
     /// Everything sub-zero provides (in its `Hello`).
     pub const SUBZERO: &[&str] = &[SCHEDULE_ONCE_V1];
@@ -144,7 +144,7 @@ pub mod caps {
         PRAGMA_V1, LIVE_TURN_V1, STORAGE_V1, BUILDS_V1, SETTING_CHANGED_V1,
     ];
     /// What the CLI uses.
-    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1, PRAGMA_V1, MERGE_SETTLE_V1, BUILDS_V1, GIT_SYNC_V1, HUB_V1];
+    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1, PRAGMA_V1, MERGE_SETTLE_V1, BUILDS_V1, GIT_SYNC_V1, HUB_V1, MCP_V1];
 
     /// What a capability is, in words for a person (`None`: not one this build knows). The id stays in the
     /// message beside it: it is what a bug report and a search need.
@@ -161,6 +161,7 @@ pub mod caps {
             VCS_HUMAN_V1 => "committing by hand",
             GIT_SYNC_V1 => "keeping a project's git branch and main the same",
             HUB_V1 => "projects on a hub",
+            MCP_V1 => "MCP servers",
             SKILLS_V1 => "agent skills",
             PLAN_V1 => "plans and questions from agents",
             MEDIA_V1 => "images, audio and video from agents",
@@ -513,6 +514,18 @@ mod tests {
         assert!(ui.caps.is_empty());
         assert_eq!(compat(&ui, &d), Compat::Ok, "this build's GUI fits this build's daemon");
         assert!(d.release_id().contains('+'));
+    }
+
+    /// A capability nobody announces switches its feature off everywhere, as if mlcd were too old.
+    #[test]
+    fn every_capability_is_announced_and_has_words() {
+        let caps = include_str!("build.rs").split_once("pub mod caps {").unwrap().1.split_once("pub const DAEMON").unwrap().0;
+        let ids: Vec<&str> = caps.lines().filter(|l| l.trim_start().starts_with("pub const ")).filter_map(|l| l.split('"').nth(1)).collect();
+        assert!(ids.len() > 30, "{ids:?}");
+        for id in ids {
+            assert!(caps::DAEMON.contains(&id) || caps::SUBZERO.contains(&id), "nobody provides {id}");
+            assert!(caps::describe(id).is_some(), "{id} has no words");
+        }
     }
 
     #[test]
