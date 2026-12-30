@@ -183,7 +183,7 @@ fn a_swarm_is_one_row_under_its_orchestrator() {
         let pending = requests(state);
         let agents = panel_agents(state, AgentScope::All, "", AgentFilter::All, sort, &pending);
         let open = open.iter().map(|s| s.to_string()).collect();
-        PanelRow::collect_folded(&agents, &pending, sort, &Default::default(), Some((state, &open)))
+        PanelRow::collect_folded(&agents, &pending, sort, Some((state, &open)))
     };
     let words = |state: &mlc_ui_state::StoreState, rows: &[PanelRow]| {
         rows.iter().map(|r| (r.swarm.as_ref().map_or_else(|| state.agents[&r.id].spec.name.clone(), |s| s.label.clone()), r.depth)).collect::<Vec<_>>()
@@ -193,7 +193,6 @@ fn a_swarm_is_one_row_under_its_orchestrator() {
         let r = rows(&f.state, &[], sort);
         assert_eq!(words(&f.state, &r), folded("csv-reports: 4 agents, 3 at work"));
         assert!(r[1..].iter().all(|r| r.section.is_none()), "they stay in the group of their orchestrator");
-        assert_eq!(r[0].descendants.total, 6);
     }
     let r = rows(&f.state, &["wf_a"], AgentSort::Name);
     let names: Vec<_> = words(&f.state, &r);

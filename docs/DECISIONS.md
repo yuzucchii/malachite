@@ -2313,4 +2313,5 @@ Taken while the parts were put together:
 548. **What an agent wrote cannot steer what the owner reads.** In a request, control characters and the invisible ones of Unicode are shown as
      their code points, and the command is shown whole.
 549. **A started agent hangs from its parent's picture**: a line leads from it to each child, a child's picture is smaller, and the button for
-     its details stands on the line. The indentation alone looked like the same level.
+     its details stands on the line. The indentation alone looked like the same level. The list of children has no fold of its own: only the
+     agents of a workflow are one row until it is opened.

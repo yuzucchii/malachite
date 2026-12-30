@@ -1,6 +1,6 @@
 //! A row says who, where and in what state. Only requests and the details somebody asked for
 //! use extra height. GPUI's variable-height list creates the visible rows.
-use super::model::{SwarmRow, spawned_by, toggle_collapsed};
+use super::model::{SwarmRow, spawned_by};
 use super::*;
 use mlc_protocol::pragma::is_pragma;
 use mlc_ui_kit::layout::{column as stack, row as line};
@@ -319,7 +319,6 @@ impl AgentsWidget {
                     .child(self.identity(a, activity, held, state_text, picture_size(depth), cx))
                     .when(!compact, |d| d.child(row_buttons(a, row.activity.is_live(), group, cursor, cx))),
             )
-            .children(self.fold(row, cx).filter(|_| !compact).map(|fold| line().pl(under_name).child(fold)))
             .children(self.badges(a, expanded, cx).filter(|_| !compact).map(|badges| badges.pl(under_name)))
             .children(pending)
             .when(expanded, |d| d.child(self.inspector(a, cx)));
@@ -335,56 +334,6 @@ impl AgentsWidget {
                 .tooltip(format!("{} · {}", if expanded { "Hide details" } else { "Details" }, keys::label("alt-d")))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_details(id, cx))),
         )
-    }
-
-    /// Hides and lists the agents that this one started. A folded one says how many need attention: hiding them must
-    /// never hide a request or a failure.
-    fn fold(&self, row: &PanelRow, cx: &Context<Self>) -> Option<AnyElement> {
-        let d = row.descendants;
-        if d.total == 0 {
-            return None;
-        }
-        let t = cx.theme();
-        let c = &t.colors;
-        let (id, folded, hover, focus) = (row.id, row.collapsed, c.hover, c.focus);
-        let mut text = format!("{} spawned", d.total);
-        if d.working > 0 {
-            text.push_str(&format!(" · {} working", d.working));
-        }
-        if d.attention > 0 {
-            text.push_str(&format!(" · {} need attention", d.attention));
-        }
-        let tip = if folded { "Show the agents it started" } else { "Hide the agents it started" };
-        let fold = line()
-            .id(SharedString::from(format!("agent-fold-{id}")))
-            .debug_selector(move || format!("agent-fold-{id}"))
-            .role(gpui::Role::Button)
-            .aria_label(format!("{tip} ({text})"))
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.border_color(focus))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            // The text begins under the name; its hover background reaches past it.
-            .ml(px(-(CARD_INSET + 1.)))
-            .gap(px(4.))
-            .px(px(CARD_INSET))
-            .py(px(1.))
-            .rounded(t.metrics.radius_sm)
-            .cursor_pointer()
-            .text_size(t.metrics.text_xs)
-            .text_color(if d.attention > 0 { c.warning } else { c.text_muted })
-            .hover(move |s| s.bg(hover))
-            .tooltip(Tooltip::text(tip))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                toggle_collapsed(id);
-                // The rows are rebuilt from the fold set on the next render.
-                this.reset_cursor_to(id);
-                cx.notify();
-            }))
-            .child(glyph(if folded { icons::CARET_RIGHT } else { icons::CARET_DOWN }, 14.))
-            .child(div().min_w_0().truncate().child(text));
-        Some(fold.into_any_element())
     }
 
     /// What the agent was told to be, with its details: who started it, its guardrail preset, fast mode and skills.
@@ -435,13 +384,6 @@ impl AgentsWidget {
         (!chips.is_empty()).then(|| line().flex_wrap().gap(px(6.)).children(chips))
     }
 
-    /// Keeps the keyboard cursor on the row that was folded.
-    fn reset_cursor_to(&mut self, id: AgentId) {
-        if let Some(i) = self.rows.iter().position(|r| r.id == id && r.swarm.is_none()) {
-            self.cursor = i;
-        }
-    }
-
     /// The button that is most of the row: the picture, the name, the room and the state. It opens the room.
     fn identity(&self, a: &AgentInfo, activity: AgentActivity, held: bool, status: String, picture: f32, cx: &App) -> AnyElement {
         let t = cx.theme();
@@ -463,7 +405,9 @@ impl AgentsWidget {
         let accent = c.focus;
         // A fired agent is dimmed and says why instead of where it sits.
         let fired = super::review::fired_note(a);
-        let subtitle = fired.clone().unwrap_or_else(|| context.clone());
+        // A post made for the agent has its name: that would only be said twice.
+        let own_post = fired.is_none() && self.last_project.is_some() && context.ends_with(&format!("› {}", a.spec.name));
+        let subtitle = (!own_post).then(|| fired.clone().unwrap_or_else(|| context.clone()));
         // What works, waits or failed says it in a line of its own; "Idle" and "Stopped" fit beside the room.
         let sign = match activity {
             AgentActivity::Error => Some(icons::WARNING),
@@ -515,17 +459,20 @@ impl AgentsWidget {
                             .text_color(c.text)
                             .child(a.spec.name.clone()),
                     )
-                    .child(
-                        line()
-                            .text_size(t.metrics.text_sm)
-                            .text_color(c.text_muted)
-                            .gap(px(6.))
-                            .when(room.thread.is_some(), |d| d.child(glyph(icons::POST, 14.)))
-                            .child(div().min_w_0().truncate().child(subtitle))
-                            .children(quiet.map(|text| {
-                                div().flex_none().debug_selector(move || format!("agent-status-{id}")).child(format!("· {text}"))
-                            })),
-                    )
+                    .when(subtitle.is_some() || quiet.is_some(), |d| {
+                        let dot = if subtitle.is_some() { "· " } else { "" };
+                        d.child(
+                            line()
+                                .text_size(t.metrics.text_sm)
+                                .text_color(c.text_muted)
+                                .gap(px(6.))
+                                .children(subtitle.as_ref().filter(|_| room.thread.is_some()).map(|_| glyph(icons::POST, 14.)))
+                                .children(subtitle.map(|subtitle| div().min_w_0().truncate().child(subtitle)))
+                                .children(quiet.map(|text| {
+                                    div().flex_none().debug_selector(move || format!("agent-status-{id}")).child(format!("{dot}{text}"))
+                                })),
+                        )
+                    })
                     .children(sign.map(|icon| {
                         line()
                             .items_start()

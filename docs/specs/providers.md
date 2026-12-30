@@ -572,7 +572,7 @@ marked underperforming (it can still be fired by hand).
 * **Agent dialogs and inspector** (`mlc-ui-nav`): the spawn dialog and the agent editor ("Model and tuning...") share
   one form: provider, model, effort, thinking, fast, guardrail preset with its default for the model, and (collapsed)
   summaries, key slot, spawning permission; the editor sends only what changed, and mlcd refuses a change while the
-  agent works. The agents list nests children under their parent (a fold control "N spawned"; chips for who spawned
+  agent works. The agents list nests children under their parent (a line leads to each; chips for who spawned
   an agent, its preset, fast mode and effort); Fire, the Fired filter, Rehire and the Performance block (turns, failure rate, tool errors, loops stopped, compactions, tokens saved,
   average turn).
 * **Composer**: `/compact` (listed with the other slash suggestions); a notice in the transcript when a summary was

@@ -301,13 +301,7 @@ pub(super) fn spawned_by(state: &StoreState, a: &AgentInfo) -> Option<String> {
 }
 
 thread_local! {
-    /// Parents whose children are folded away. One set for every agents panel (the interface runs on one
-    /// thread): folding a parent in one panel folds it in the other, which is what people expect of an agent.
-    static COLLAPSED: RefCell<HashSet<AgentId>> = RefCell::new(HashSet::new());
-}
-
-thread_local! {
-    /// Workflows whose agents are listed (folded otherwise), like [`COLLAPSED`] for every panel.
+    /// Workflows whose agents are listed (folded otherwise), the same in every panel.
     static OPEN_SWARMS: RefCell<HashSet<WorkflowId>> = RefCell::new(HashSet::new());
 }
 
@@ -317,22 +311,6 @@ pub(super) fn toggle_swarm(id: &str) {
         if !set.remove(id) {
             set.insert(id.to_string());
         }
-    })
-}
-
-pub(super) fn collapsed_ids() -> HashSet<AgentId> {
-    COLLAPSED.with(|c| c.borrow().clone())
-}
-
-/// Folds or unfolds the children of `id`; returns whether they are folded now.
-pub(super) fn toggle_collapsed(id: AgentId) -> bool {
-    COLLAPSED.with(|c| {
-        let mut set = c.borrow_mut();
-        let folded = set.insert(id);
-        if !folded {
-            set.remove(&id);
-        }
-        folded
     })
 }
 
@@ -371,15 +349,6 @@ fn presence(agent: &AgentInfo, pending: &Requests<'_>) -> AgentActivity {
     } else {
         AgentActivity::of_agent(agent)
     }
-}
-
-/// What an agent has spawned (all generations) among the listed agents.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Descendants {
-    pub total: usize,
-    pub working: usize,
-    /// Waiting for approval or failed: shown even while the children are folded.
-    pub attention: usize,
 }
 
 /// The row the agents of one workflow are folded into.
@@ -428,22 +397,19 @@ pub(super) struct PanelRow {
     pub group: AgentActivity,
     /// Someone in the family asks for an approval (a Waiting family may only be on hold, for a limit or a cap).
     pub asks: bool,
-    pub descendants: Descendants,
-    /// The children of this row exist but are folded away.
-    pub collapsed: bool,
 }
 
 impl PanelRow {
-    /// Rows for `agents` (in the order `panel_agents` returns them) with the parents folded in the panels. The agents of a
+    /// Rows for `agents` (in the order `panel_agents` returns them). The agents of a
     /// workflow are one row until it is opened; `searching` lists what was found instead.
     pub fn collect(state: &StoreState, agents: &[&AgentInfo], pending: &Requests<'_>, sort: AgentSort, searching: bool) -> Vec<Self> {
         let open = OPEN_SWARMS.with(|c| c.borrow().clone());
-        Self::collect_folded(agents, pending, sort, &collapsed_ids(), (!searching).then_some((state, &open)))
+        Self::collect_folded(agents, pending, sort, (!searching).then_some((state, &open)))
     }
 
     #[cfg(test)]
-    pub fn collect_with(agents: &[&AgentInfo], pending: &Requests<'_>, sort: AgentSort, collapsed: &HashSet<AgentId>) -> Vec<Self> {
-        Self::collect_folded(agents, pending, sort, collapsed, None)
+    pub fn collect_with(agents: &[&AgentInfo], pending: &Requests<'_>, sort: AgentSort) -> Vec<Self> {
+        Self::collect_folded(agents, pending, sort, None)
     }
 
     /// The same place in the list (it stays under the cursor).
@@ -460,20 +426,14 @@ impl PanelRow {
         agents: &[&AgentInfo],
         pending: &Requests<'_>,
         sort: AgentSort,
-        collapsed: &HashSet<AgentId>,
         swarms: Option<(&StoreState, &HashSet<WorkflowId>)>,
     ) -> Vec<Self> {
         let n = agents.len();
         let parent = parents(agents);
         let activity: Vec<_> = agents.iter().map(|a| presence(a, pending)).collect();
         let mut best = activity.clone();
-        let mut below = vec![Descendants::default(); n];
         for (i, act) in activity.iter().enumerate() {
             for p in ancestors(&parent, i) {
-                let d = &mut below[p];
-                d.total += 1;
-                d.working += usize::from(*act == AgentActivity::Busy);
-                d.attention += usize::from(matches!(act, AgentActivity::Waiting | AgentActivity::Error));
                 if activity_rank(*act) < activity_rank(best[p]) {
                     best[p] = *act;
                 }
@@ -497,7 +457,7 @@ impl PanelRow {
                 depth[i] = depth[p] + 1;
                 group[i] = group[p];
                 asks[i] = asks[p];
-                hidden[i] = hidden[p] || collapsed.contains(&agents[p].id);
+                hidden[i] = hidden[p];
             }
         }
         // Runs of agents of one workflow with the same parent (`together` made them so): one row above each.
@@ -540,8 +500,6 @@ impl PanelRow {
                         depth: depth[i] - 1,
                         group: group[i],
                         asks: asks[i],
-                        descendants: Descendants::default(),
-                        collapsed: false,
                     };
                 }
                 PanelRow {
@@ -553,8 +511,6 @@ impl PanelRow {
                     depth: depth[i],
                     group: group[i],
                     asks: asks[i],
-                    descendants: below[i],
-                    collapsed: below[i].total > 0 && collapsed.contains(&a.id),
                 }
             })
             .collect();
@@ -632,10 +588,10 @@ mod family_tests {
                 .map(|a| a.spec.name.clone())
                 .collect()
         }
-        fn rows(&self, sort: AgentSort, collapsed: &[AgentId]) -> Vec<(String, usize)> {
+        fn rows(&self, sort: AgentSort) -> Vec<(String, usize)> {
             let pending = requests(&self.f.state);
             let agents = panel_agents(&self.f.state, AgentScope::All, "", AgentFilter::All, sort, &pending);
-            PanelRow::collect_with(&agents, &pending, sort, &collapsed.iter().copied().collect())
+            PanelRow::collect_with(&agents, &pending, sort)
                 .into_iter()
                 .map(|r| (self.f.state.agents[&r.id].spec.name.clone(), r.depth))
                 .collect()
@@ -658,7 +614,7 @@ mod family_tests {
         fam.add("Zinc", Some(zed), AgentState::Idle, 7);
         let _ = c2;
         assert_eq!(
-            fam.rows(AgentSort::Name, &[]),
+            fam.rows(AgentSort::Name),
             vec![
                 row("Atlas", 0),
                 row("Beryl", 1),
@@ -673,31 +629,6 @@ mod family_tests {
             // Newest root first; inside Atlas the newest child first.
             vec!["Zed", "Zinc", "Atlas", "Cobalt", "Beryl", "Deep"]
         );
-    }
-
-    #[test]
-    fn folding_a_parent_hides_every_generation_below_it() {
-        let mut fam = Family::new();
-        let atlas = fam.f.agent;
-        let kid = fam.add("Beryl", Some(atlas), AgentState::Thinking, 8);
-        fam.add("Deep", Some(kid), AgentState::Thinking, 9);
-        fam.add("Other", None, AgentState::Idle, 20);
-        assert_eq!(fam.rows(AgentSort::Name, &[atlas]), vec![row("Atlas", 0), row("Other", 0)]);
-        // Folding only the child keeps the parent's other lines.
-        assert_eq!(
-            fam.rows(AgentSort::Name, &[kid]),
-            vec![row("Atlas", 0), row("Beryl", 1), row("Other", 0)]
-        );
-        let pending = requests(&fam.f.state);
-        let agents = panel_agents(&fam.f.state, AgentScope::All, "", AgentFilter::All, AgentSort::Name, &pending);
-        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Name, &HashSet::from([atlas]));
-        assert!(rows[0].collapsed);
-        assert_eq!(rows[0].descendants, Descendants { total: 2, working: 2, attention: 0 });
-        // The heading counts what is listed, so keyboard "n / m" stays true.
-        assert_eq!(rows[0].section, Some(("Agents", 2)));
-        // A leaf that is "folded" has nothing to fold.
-        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Name, &HashSet::from([kid, atlas]));
-        assert_eq!(rows.len(), 2);
     }
 
     #[test]
@@ -731,8 +662,6 @@ mod family_tests {
             depth,
             group: AgentActivity::Idle,
             asks: false,
-            descendants: Descendants::default(),
-            collapsed: false,
         };
         let rows: Vec<_> = [0, 1, 2, 2, 1, 0, 1].map(row).into();
         let lines: Vec<_> = (0..rows.len()).map(|ix| super::super::row::branches(&rows, ix)).collect();
@@ -760,7 +689,7 @@ mod family_tests {
         fam.f.state.agents.get_mut(&kid).unwrap().category = other;
         let pending = requests(&fam.f.state);
         let listed = panel_agents(&fam.f.state, AgentScope::Pinned(other), "", AgentFilter::All, AgentSort::Name, &pending);
-        let rows = PanelRow::collect_with(&listed, &pending, AgentSort::Name, &HashSet::new());
+        let rows = PanelRow::collect_with(&listed, &pending, AgentSort::Name);
         assert_eq!(rows.iter().map(|r| (r.id, r.depth)).collect::<Vec<_>>(), vec![(kid, 0)]);
         assert_eq!(spawned_by(&fam.f.state, &fam.f.state.agents[&kid]).as_deref(), Some("spawned by @Atlas"));
         // A parent the store has never heard of.
@@ -770,11 +699,11 @@ mod family_tests {
             Some("spawned by an unknown agent")
         );
         assert_eq!(spawned_by(&fam.f.state, &fam.f.state.agents[&atlas]), None);
-        assert_eq!(fam.rows(AgentSort::Name, &[]).iter().filter(|r| r.0 == "Ghost child").map(|r| r.1).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(fam.rows(AgentSort::Name).iter().filter(|r| r.0 == "Ghost child").map(|r| r.1).collect::<Vec<_>>(), vec![0]);
     }
 
     #[test]
-    fn a_child_that_needs_approval_surfaces_its_family_even_when_folded() {
+    fn a_child_that_needs_approval_surfaces_its_family() {
         let mut fam = Family::new();
         let atlas = fam.f.agent;
         let kid = fam.add("Beryl", Some(atlas), AgentState::Idle, 8);
@@ -795,13 +724,12 @@ mod family_tests {
         fam.f.state.set_permissions(None, vec![perm]);
         let pending = requests(&fam.f.state);
         let agents = panel_agents(&fam.f.state, AgentScope::All, "", AgentFilter::All, AgentSort::Activity, &pending);
-        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Activity, &HashSet::from([atlas]));
+        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Activity);
         // Atlas is idle but its family comes first, under the heading that says why.
-        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![atlas, agents[2].id]);
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![atlas, kid, agents[2].id]);
         assert_eq!(rows[0].activity, AgentActivity::Idle);
-        assert_eq!(rows[0].section, Some(("Needs approval", 1)));
-        assert_eq!(rows[0].descendants.attention, 1);
-        assert_eq!(rows[1].section, Some(("Available", 1)));
+        assert_eq!(rows[0].section, Some(("Needs approval", 2)));
+        assert_eq!(rows[2].section, Some(("Available", 1)));
     }
 
     #[test]
@@ -817,7 +745,7 @@ mod family_tests {
         ));
         let pending = requests(&fam.f.state);
         let agents = panel_agents(&fam.f.state, AgentScope::All, "", AgentFilter::All, AgentSort::Activity, &pending);
-        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Activity, &HashSet::new());
+        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Activity);
         // Not "Available" (it does not take work now) and not "Needs approval" (nobody asks for one).
         assert_eq!(rows[0].id, held);
         assert_eq!((rows[0].activity, rows[0].section), (AgentActivity::Waiting, Some(("Waiting", 1))));
@@ -827,7 +755,7 @@ mod family_tests {
         let kid = fam.add("Asker", None, AgentState::AwaitingPermission { request: PermissionId::new() }, 10);
         let pending = requests(&fam.f.state);
         let agents = panel_agents(&fam.f.state, AgentScope::All, "", AgentFilter::All, AgentSort::Activity, &pending);
-        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Activity, &HashSet::new());
+        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Activity);
         assert!(rows.iter().take(2).any(|r| r.id == kid));
         assert_eq!(rows[0].section, Some(("Needs approval", 2)));
     }
@@ -844,7 +772,7 @@ mod family_tests {
         let mut names = fam.names("", AgentFilter::All, AgentSort::Name);
         names.sort();
         assert_eq!(names, vec!["A", "Atlas", "B", "Me"]);
-        assert_eq!(fam.rows(AgentSort::Name, &[]).len(), 4);
+        assert_eq!(fam.rows(AgentSort::Name).len(), 4);
     }
 
     #[test]
