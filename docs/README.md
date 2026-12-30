@@ -31,6 +31,8 @@ they stay when a text changes.
 
 | Document | What it is |
 |---|---|
+| [specs/mcp.md](specs/mcp.md) | MCP servers you add: their tools for agents, asking, sandbox, secrets |
+| [specs/lsp.md](specs/lsp.md) | rust-analyzer and sourcekit-lsp for agents, and the sandbox |
 | [specs/autonomy.md](specs/autonomy.md) | Goals, nudges, schedules in plain English, watches, blocked commands, approvals |
 | [specs/pragma.md](specs/pragma.md) | The effort level "pragma": an agent that runs others in phases |
 | [specs/pragma-engine.md](specs/pragma-engine.md) | The workflow engine under it |
@@ -55,6 +57,8 @@ they stay when a text changes.
 | [VCS_PORCELAIN_RULE.md](VCS_PORCELAIN_RULE.md) | The rule: a person never touches the inner parts of the storage |
 | [VCS_FINGERPRINT_PLAN.md](VCS_FINGERPRINT_PLAN.md) | File history, merging, working copies (built); storage in a process of its own, CI (planned) |
 | [VCS_GC_PLAN.md](VCS_GC_PLAN.md) | How the storage cleans up after itself |
+| [specs/git-sync.md](specs/git-sync.md) | `main` and a branch of the project's git repository stay the same |
+| [specs/remotes.md](specs/remotes.md) | A project on a hub: clone, push, pull, signing, the protocol, running a hub |
 | [specs/build-store.md](specs/build-store.md) | Builds of agents are packed and come back when needed |
 
 ## Releases

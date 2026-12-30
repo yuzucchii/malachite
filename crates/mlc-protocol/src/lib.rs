@@ -65,6 +65,7 @@ pub mod machine;
 pub mod manage;
 pub mod media;
 pub mod memory;
+pub mod mcp;
 pub mod mention;
 pub mod merge;
 pub mod model;
@@ -140,6 +141,7 @@ pub use workflow::{
     WorkflowState, WorkflowStatus, WorkflowWait,
 };
 pub use web::{FetchRequest, FetchedPage, SearchHit, SearchQuery, SearchResults, WebSource};
+pub use mcp::{McpServer, McpServerStatus, McpState, McpToolInfo, McpTransport, valid_mcp_name};
 pub use mention::{MentionOutcome, MentionedBy, PostResult};
 pub use routing::RouteOutcome;
 pub use storage::{

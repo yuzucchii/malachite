@@ -28,6 +28,19 @@ pub enum VcsError {
     Dirty,
     #[error("corrupt repository data: {0}")]
     Corrupt(String),
+    /// A merge that has to be clean is not: the conflicting paths.
+    #[error("conflicts in {}", .0.join(", "))]
+    Conflict(Vec<String>),
+    #[error("branch {0} has changesets that this would drop (not a fast-forward)")]
+    NotFastForward(String),
+    /// History from outside refers to something that was not sent.
+    #[error("incomplete history: {0}")]
+    Incomplete(String),
+    /// Data from outside that is malformed or unsafe to use.
+    #[error("refused: {0}")]
+    Invalid(String),
+    #[error("too large: {0}")]
+    TooLarge(String),
     #[error("git: {0}")]
     Git(String),
     #[error("not a git repository: {0}")]
@@ -45,6 +58,9 @@ pub enum VcsError {
     /// Undo has nothing left on the branch (creation, deletion or the history window).
     #[error("nothing more to undo on {0}")]
     NothingToUndo(String),
+    /// The last step of `main` brought commits of the project's git repository ([`crate::Repo::sync_git`]).
+    #[error("the last change came from git")]
+    CameFromGit,
     /// The branch has nothing of this change any more: it was undone before.
     #[error("{branch} has nothing of change {} any more", .change.short())]
     AlreadyUndone { branch: String, change: ChangesetId },

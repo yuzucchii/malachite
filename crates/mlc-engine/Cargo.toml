@@ -1,0 +1,27 @@
+[package]
+name = "mlc-engine"
+description = "Serves Malachite repositories to the hub over loopback HTTP."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlc-protocol.workspace = true
+mlc-vcs.workspace = true
+axum.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+parking_lot.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true

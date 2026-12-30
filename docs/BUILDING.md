@@ -52,3 +52,6 @@ been run yet since this script exists.
 * Folders that no agent may ever read go into `/data/policy.toml` (`[defaults] never_read`, docs/LINUX.md §6).
 * The terminal of the app runs on Windows itself, in the Bash of Git for Windows when `git` is on the search path.
 * `MLC_WSL_DISTRO` names another distribution, for tests.
+* The git in there reads `/etc/malachite/gitconfig`: line endings, name, e-mail and whether you sign, as your git on Windows had them when
+  this version was installed. `main` and your git branch are kept the same only after `mlc vcs sync <project>`
+  ([specs/git-sync.md](specs/git-sync.md)).

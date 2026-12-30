@@ -127,6 +127,24 @@ pub enum Request {
     /// on `malachite/<branch>`. Answers [`Response::Exported`].
     ExportGit { category: CategoryId, branch: Option<String> },
 
+    // ── MCP servers (`crate::mcp`; capability `mcp.v1`; additive) ──
+    /// Answers `McpServers`.
+    McpServers,
+    /// Add a server, or replace the one of that name, and connect. Answers `McpServers`.
+    McpAdd { server: crate::mcp::McpServer },
+    /// Answers `McpServers`.
+    McpRemove { name: String },
+    /// Switch a server on or off, or trust it. Answers `McpServers`.
+    McpSet {
+        name: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        trust: Option<bool>,
+    },
+    /// Connect again and read the tools anew. Answers `McpServers`.
+    McpRestart { name: String },
+
     // ── history import ──
     /// Copy the projects, threads and turns of a T3 Code database (`statev2.sqlite`, read only) into Malachite
     /// (`crate::history`). Answers [`Response::T3Imported`]. Capability `import.t3`.
@@ -161,6 +179,49 @@ pub enum Request {
     /// merged meanwhile is kept, and a file both sides changed waits for a decision instead of being overwritten.
     /// Reads the folder, never writes it. Answers [`Response::PersonCommitted`]; publishes [`Event::Committed`].
     VcsCommit { category: CategoryId, branch: Option<String>, message: String, paths: Vec<String> },
+    /// Bring `main` and the git branch that goes with it to the same state now, and say where they stand
+    /// (docs/specs/git-sync.md). mlcd does it by itself when one of them moves. `follow` says which git branch goes
+    /// with `main` from now on. Answers [`Response::GitSynced`].
+    SyncGit {
+        category: CategoryId,
+        #[serde(default)]
+        follow: Option<GitFollow>,
+    },
+
+    // ── a hub (docs/specs/remotes.md): a project can belong to one at `https://<hub>/<owner>/<project>` ──
+    /// Keep the access token for the hub at `url`; an empty one forgets it. It is never readable back. Answers `Ok`.
+    HubLogin { url: String, token: String },
+    /// Get the project at `url` into the new or empty folder `root`, which becomes a git repository whose branch goes
+    /// with `main` ([`Request::SyncGit`]). Answers [`Response::Category`].
+    CloneCategory { url: String, root: PathBuf },
+    /// The project on a hub that `category` belongs to. `url`: from now on this one, `""` none. Answers
+    /// [`Response::Remote`].
+    Remote {
+        category: CategoryId,
+        #[serde(default)]
+        url: Option<String>,
+    },
+    /// Move `branch` on the hub to `changeset`. Without `force` nothing is dropped that the hub has, and nothing comes
+    /// back that somebody dropped there ([`ErrorCode::Dropped`]). When it is there already only the `signature` is new.
+    /// Answers [`Response::Pushed`].
+    Push {
+        category: CategoryId,
+        branch: String,
+        changeset: ChangesetId,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        signature: Option<Signature>,
+    },
+    /// Get `branch` of the hub, which is `hub/<branch>` here, and merge it into the one of the same name. Refused with
+    /// [`ErrorCode::Dropped`] when the hub has dropped history that is still here. With `force` ours becomes what the
+    /// hub has. Answers [`Response::Pulled`].
+    Pull {
+        category: CategoryId,
+        branch: String,
+        #[serde(default)]
+        force: bool,
+    },
 
     // ── auth / models ──
     AuthStatus,
@@ -725,6 +786,7 @@ pub enum Response {
     /// Answer to `ExportGit`: the git commit sha and the ref it was written to
     /// (e.g. `refs/heads/malachite/main`).
     Exported { sha: String, git_ref: String },
+    McpServers(Vec<crate::mcp::McpServerStatus>),
     /// Answer to `ImportT3`.
     T3Imported(crate::history::T3ImportReport),
     AuthStatus(Vec<AuthStatus>),
@@ -745,6 +807,31 @@ pub enum Response {
     FolderChanges(FolderChanges),
     /// Answer to `VcsCommit`.
     PersonCommitted(PersonCommit),
+    /// Answer to `SyncGit`.
+    GitSynced(GitSync),
+    /// Answer to `Remote`: the address of the project on its hub.
+    Remote(Option<String>),
+    /// Answer to `Push`: the hub's branch went from `old` to `new`, and `changes` were sent.
+    Pushed {
+        old: ChangesetId,
+        new: ChangesetId,
+        changes: u32,
+        /// What only the hub had is gone there.
+        dropped: bool,
+        /// The hub did not accept the signature: it does not know the key, for example.
+        unverified: bool,
+    },
+    /// Answer to `Pull`: our branch went from `old` to `new`, and `changes` came. Ours lost `dropped` that only it had.
+    /// `conflicts` and `merge` are as in `Merged`: it waits for decisions, and nothing has moved.
+    Pulled {
+        old: ChangesetId,
+        new: ChangesetId,
+        changes: u32,
+        dropped: u32,
+        conflicts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merge: Option<String>,
+    },
     Subzero(crate::subzero::SzResponse),
 
     // ── memory (additive) ──
@@ -945,6 +1032,8 @@ pub enum ErrorCode {
     BadRequest,
     NotFound,
     Conflict,
+    /// The hub has dropped history of a branch that ours still has. Only a `Push` or a `Pull` with `force` goes on.
+    Dropped,
     Unauthorized,
     PermissionDenied,
     Unavailable,
@@ -1036,6 +1125,30 @@ pub struct PersonCommit {
     #[serde(default)]
     pub waiting: Vec<String>,
     /// The waiting merge (`mlc vcs conflicts`).
+    #[serde(default)]
+    pub merge: Option<String>,
+}
+
+/// Which branch of the project's git repository goes with `main` (`Request::SyncGit`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GitFollow {
+    /// The one that did, else the one that was checked out when the project was made.
+    On,
+    Branch { name: String },
+    /// None: git and `main` go their own ways.
+    Off,
+}
+
+/// Where `main` and the project's git repository stand.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSync {
+    /// The git branch that goes with `main`. None: the folder is no git repository, or the person switched it off.
+    pub branch: Option<String>,
+    /// Why one of them does not have what is new on the other yet, in words for the person. None: they are the same.
+    #[serde(default)]
+    pub waits: Option<String>,
+    /// Commits in git clash with `main`: this merge has to be settled first.
     #[serde(default)]
     pub merge: Option<String>,
 }

@@ -27,34 +27,35 @@
 //!   and keeps its decisions on files that did not change again.
 //! * **The folder is only read.** No code here, nor the two library calls it makes (`scan_dir`,
 //!   `import_dir_paths`), writes into it.
+//! * **With git** the branch that goes with `main` is taken over by itself, and moves this line along where it is
+//!   checked out (`crate::git_sync`). What is left to commit here is what the person has not committed there.
 //! * **A commit onto another branch** (`--branch`) records the same delta and merges `human` into that branch.
 //!   `human` still moves, so `status` for the other branch reports "an earlier commit is not on it" until it is
 //!   merged there; `mlc vcs merge human` brings it.
 //! * **Not covered, on purpose:** an undone or abandoned commit stays recorded on `human` (the folder still has
 //!   the edit, and committing it again needs `mlc vcs merge human`, which `status` points to); a file the person
-//!   puts in `.gitignore` after it was committed reads as deleted, because the walk is the import's walk.
+//!   puts in `.gitignore` after it was committed stays as it was committed, because the walk is the import's walk.
 //!
 //! Commits of one project run one at a time (a lock per project); everything blocking runs off the async
 //! threads, and the commit itself in a detached task so a client that disconnects does not stop it halfway.
 
 use crate::core::{Core, RpcResult, blocking, vcs_err};
 use mlc_protocol::*;
-use mlc_vcs::{FileMeta, FlatTree, MAIN_BRANCH, Repo};
+use mlc_vcs::{FileMeta, FlatTree, MAIN_BRANCH, PERSON_BRANCH, Repo};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
-/// The person's own line of work: its head is the project folder as last committed.
-pub(crate) const PERSON_BRANCH: &str = "human";
 /// Most paths one commit may name.
 const MAX_SELECTORS: usize = 10_000;
 /// Longest path a selector may be.
 const MAX_SELECTOR_LEN: usize = 4096;
 
 /// One commit at a time per project: two would both read the same head of `human`.
+/// `crate::git_sync` moves it too.
 static LOCKS: LazyLock<parking_lot::Mutex<HashMap<CategoryId, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
-fn lock_of(id: CategoryId) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn lock_of(id: CategoryId) -> Arc<tokio::sync::Mutex<()>> {
     LOCKS.lock().entry(id).or_default().clone()
 }
 
@@ -91,51 +92,21 @@ struct Delta {
     skipped: u32,
 }
 
-/// The oldest change on `main`'s own line, when it is the import that made the project (made by the system, no
-/// parent). Projects created before `human` existed have no other record of what their folder looked like.
-fn first_import(repo: &Repo) -> RpcResult<Option<ChangesetId>> {
-    if !repo.has_branch(MAIN_BRANCH) {
-        return Ok(None);
-    }
-    let mut id = repo.head(MAIN_BRANCH).map_err(vcs_err)?;
-    while id != ChangesetId::NULL {
-        let info = repo.changeset(&id).map_err(vcs_err)?;
-        match info.parents.first().copied().filter(|p| *p != ChangesetId::NULL) {
-            Some(parent) => id = parent,
-            None => return Ok((info.author == Author::System).then_some(id)),
-        }
-    }
-    Ok(None)
-}
-
-/// Where the person's line stands, without creating it.
-fn line_head(repo: &Repo) -> RpcResult<ChangesetId> {
-    if repo.has_branch(PERSON_BRANCH) {
-        return repo.head(PERSON_BRANCH).map_err(vcs_err);
-    }
-    Ok(first_import(repo)?.unwrap_or(ChangesetId::NULL))
-}
-
-/// [`line_head`], creating the branch at the import on first use. With no import to start from, the first
-/// commit creates it.
+/// Where the person's line stands, creating the branch at the import on first use. With no import to start
+/// from, the first commit creates it.
 fn ensure_line(repo: &Repo) -> RpcResult<ChangesetId> {
-    if repo.has_branch(PERSON_BRANCH) {
-        return repo.head(PERSON_BRANCH).map_err(vcs_err);
+    let line = repo.folder_as_taken().map_err(vcs_err)?;
+    if line != ChangesetId::NULL && !repo.has_branch(PERSON_BRANCH) {
+        repo.create_branch(PERSON_BRANCH, &line.to_hex(), None).map_err(vcs_err)?;
     }
-    match first_import(repo)? {
-        Some(id) => {
-            repo.create_branch(PERSON_BRANCH, &id.to_hex(), None).map_err(vcs_err)?;
-            Ok(id)
-        }
-        None => Ok(ChangesetId::NULL),
-    }
+    Ok(line)
 }
 
 fn person_delta(repo: &Repo, root: &Path) -> RpcResult<Delta> {
     if !root.is_dir() {
         return Err(RpcError::new(ErrorCode::Unavailable, format!("the project folder {} is not there, so there is nothing to compare", root.display())));
     }
-    let line = line_head(repo)?;
+    let line = repo.folder_as_taken().map_err(vcs_err)?;
     let base = repo.flat_tree(&line).map_err(vcs_err)?;
     let scan = repo.scan_dir(root).map_err(vcs_err)?;
     let mut items = Vec::new();
@@ -147,8 +118,8 @@ fn person_delta(repo: &Repo, root: &Path) -> RpcResult<Delta> {
         }
     }
     for path in base.keys() {
-        // A file that is there but could not be read is not a deletion.
-        if !scan.files.contains_key(path) && scan.skipped.binary_search(path).is_err() {
+        // A file that is there is not deleted: it could not be read, or an ignore file names it since.
+        if !scan.files.contains_key(path) && !mlc_vcs::is_there(root, path) {
             items.push((path.clone(), Kind::Deleted));
         }
     }
@@ -246,6 +217,10 @@ async fn commit(core: &Arc<Core>, category: CategoryId, branch: Option<String>, 
     }
     let rt = core.cat_rt(category)?;
     let _one_at_a_time = lock_of(category).lock_owned().await;
+    // What the person has committed with git is not told again in the words of this commit.
+    if let Err(e) = crate::git_sync::run_locked(core, category).await {
+        tracing::info!("git before a commit of the person: {}", e.message);
+    }
     let done = blocking(move || commit_blocking(&rt.repo, &rt.root, branch, &message, &paths)).await?;
     // Announced like every other change on a branch (`crate::merges::merge`), in the same order.
     if let Some(changeset) = done.landed {

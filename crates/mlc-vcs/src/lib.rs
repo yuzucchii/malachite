@@ -31,7 +31,12 @@
 //!   [`RepoOptions::fp_cache`]), so copies share disk blocks; moving to
 //!   another change re-links only the changed paths. GC releases entries no
 //!   head or workspace needs. See `docs/VCS_FINGERPRINT_PLAN.md` §4.
-//! * [`Repo::export_git`]: gix export to `refs/heads/malachite/<branch>`.
+//! * [`Repo::export_git`]: gix export to `refs/heads/malachite/<branch>`, on top of
+//!   the commit the project's folder had when Malachite took it over.
+//!   [`Repo::sync_git`]: a git branch and `main` stay the same by themselves.
+//! * Exchange with other repositories (`docs/specs/remotes.md`): [`Repo::range`]
+//!   and [`Repo::objects`] find what the other side lacks, [`Repo::send_pack`] and
+//!   [`Repo::receive_pack`] carry it over, [`Repo::push`] moves the branches.
 //! * [`gc`]: snapshot + parallel mark, write barrier and generations,
 //!   [`Repo::fsck`], [`Repo::gc`] (dry run by default; a sweep repacks,
 //!   moves retired segments to `objects/cruft/` and expires them, see
@@ -48,16 +53,20 @@
 mod diff;
 mod error;
 mod filelog;
+mod folder;
 mod fpcache;
 mod fsutil;
 pub mod gc;
 mod git;
+mod git_run;
+mod git_sync;
 mod id;
 mod lines;
 mod merge;
 mod object;
 mod pending;
 mod refs;
+mod remote;
 mod repo;
 mod store;
 mod tree_ops;
@@ -65,8 +74,11 @@ mod workspace;
 
 pub use diff::{MAX_DIFF_INPUT, MAX_DIFF_OUTPUT, is_binary, unified_diff};
 pub use error::{Result, VcsError};
-pub use fsutil::{is_ignored, normalize_rel_path, recorded_in};
+pub use folder::PERSON_BRANCH;
+pub use fsutil::{is_ignored, is_there, normalize_rel_path, recorded_in};
 pub use gc::{FsckReport, GcOptions, GcReport, PinGuard};
+pub use git_run::find_git_in;
+pub use git_sync::{GIT_BRANCH, GitSync};
 pub use id::{ObjectId, ObjectKind};
 pub use merge::MergeContent;
 pub use object::{Changeset, EntryKind, FileVersion, Tree, TreeEntry, change_key};
@@ -74,7 +86,10 @@ pub use pending::{
     MergeCandidate, MergeChoice, MergeFile, MergePick, MergeQuestion, MergeResolution, MergeSide, MergeVersion, PendingMerge,
 };
 pub use refs::OpLogEntry;
-pub use repo::{FolderScan, Landed, MAX_IMPORT_FILE, MergeOutcome, MergePreview, Repo, RepoOptions};
+pub use remote::{Inspected, PACK_TYPE, RefUpdate};
+pub use repo::{
+    Comparison, FolderScan, Landed, LogPage, MAX_DIFF_FILES, MAX_IMPORT_FILE, MergeOutcome, MergePreview, Repo, RepoOptions,
+};
 pub use store::{ObjectStore, StoreStats, WriteSession};
 pub use tree_ops::{FileMeta, FlatTree};
 pub use workspace::{PutAway, UnsavedIn, WorkspaceHandle};

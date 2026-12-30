@@ -263,6 +263,55 @@ fn ensure_dir(dir: &Path) -> Result<()> {
     }
 }
 
+/// What is at a path below a folder ([`find`]).
+pub(crate) enum Found {
+    Nothing,
+    /// A file, or a symlink as such.
+    File(std::fs::Metadata),
+    Folder,
+    /// Nothing can be there: this path above it is a file or a symlink.
+    Below(String),
+}
+
+/// Look what is at `rel` below `root`. A symlink on the way is not followed: behind it
+/// is something else, which is never ours to read or change.
+pub(crate) fn find(root: &Path, rel: &str) -> Result<Found> {
+    let ends = rel.match_indices('/').map(|(i, _)| i).chain([rel.len()]);
+    for end in ends {
+        let at = root.join(&rel[..end]);
+        match std::fs::symlink_metadata(&at) {
+            Ok(md) if md.is_dir() => {}
+            Ok(md) if end == rel.len() => return Ok(Found::File(md)),
+            Ok(_) => return Ok(Found::Below(rel[..end].to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Found::Nothing),
+            Err(e) => return Err(e).at(at),
+        }
+    }
+    Ok(Found::Folder)
+}
+
+/// Make `dir` a real directory: a file or symlink in its place goes. Its parent is there.
+pub(crate) fn real_dir(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) if md.is_dir() => return Ok(()),
+        Ok(_) => std::fs::remove_file(dir).at(dir)?,
+        Err(_) => {}
+    }
+    std::fs::create_dir(dir).at(dir)
+}
+
+/// The file at `rel` below `root` as [`walk`] would list it if no ignore file named it.
+pub(crate) fn file_at(root: &Path, rel: &str) -> Option<WalkedFile> {
+    let Ok(Found::File(md)) = find(root, rel) else { return None };
+    Some(WalkedFile { rel: rel.to_string(), abs: root.join(rel), is_symlink: md.file_type().is_symlink() })
+}
+
+/// Is there a file or symlink at `rel` below `root`, whatever ignore files say? One that cannot be
+/// looked at is there.
+pub fn is_there(root: &Path, rel: &str) -> bool {
+    matches!(find(root, rel), Ok(Found::File(_)) | Err(_))
+}
+
 /// Remove a file and then any now-empty parent directories up to `root`.
 pub(crate) fn remove_entry(root: &Path, rel: &str) -> Result<()> {
     let abs = root.join(rel);

@@ -35,6 +35,8 @@ pub(crate) struct CatRt {
     pub repo: Repo,
     pub index: Option<CodeIndex>,
     pub watcher: Mutex<Option<IndexWatcher>>,
+    /// Held while something is exchanged with the hub: one at a time (`crate::remote`).
+    pub exchange: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CatRt {
@@ -111,6 +113,10 @@ pub(crate) struct Core {
     pub storage: crate::storage::State,
     /// The builds of agents on the disk (`crate::builds`).
     pub builds: crate::builds::State,
+    /// The owner's MCP servers and the connections to them (`crate::mcp_servers`).
+    pub mcp: crate::mcp_servers::State,
+    /// Language servers running for agents (`crate::lsp`).
+    pub lsp: crate::lsp::State,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -174,6 +180,8 @@ impl Core {
             usage: Default::default(),
             storage: Default::default(),
             builds: Default::default(),
+            mcp: Default::default(),
+            lsp: Default::default(),
         }
     }
 
@@ -742,6 +750,10 @@ pub(crate) fn vcs_err(e: VcsError) -> RpcError {
         }
         VcsError::Dirty => RpcError::new(ErrorCode::Conflict, "the working copy has uncommitted changes"),
         VcsError::NothingToUndo(b) => RpcError::new(ErrorCode::Conflict, format!("nothing more to undo on {b}")),
+        VcsError::CameFromGit => RpcError::new(
+            ErrorCode::Conflict,
+            "the last change came from your git repository, so take it back there (`git revert`); it goes here by itself. To undo another one: `mlc vcs undo <project> --change <id>`",
+        ),
         VcsError::AlreadyUndone { branch, change } => RpcError::new(ErrorCode::Conflict, format!("change {} is undone on {branch} already", change.short())),
         VcsError::InvalidBranchName(b) => RpcError::bad_request(format!("invalid branch name: {b}")),
         VcsError::InvalidPath(p) => RpcError::bad_request(format!("invalid path: {p}")),
@@ -769,6 +781,15 @@ pub(crate) fn vcs_err(e: VcsError) -> RpcError {
             ErrorCode::Conflict,
             format!("later changes built on {}, so this one cannot be taken out alone. Nothing was changed; ask an agent to take it out", files.join(", ")),
         ),
+        // Merges for others, and what others sent (docs/specs/remotes.md).
+        VcsError::Conflict(files) => RpcError::new(ErrorCode::Conflict, format!("both sides changed {}", files.join(", "))),
+        VcsError::NotFastForward(b) => RpcError::new(ErrorCode::Conflict, format!("{b} has changes that would be lost")),
+        VcsError::Incomplete(what) | VcsError::Invalid(what) if !has_plumbing_term(what) => RpcError::bad_request(what.clone()),
+        VcsError::TooLarge(what) if !has_plumbing_term(what) => RpcError::bad_request(format!("too large: {what}")),
+        VcsError::Incomplete(_) | VcsError::Invalid(_) | VcsError::TooLarge(_) => {
+            tracing::warn!("vcs: {e}");
+            RpcError::bad_request("a part of the history is missing or damaged (details in mlcd.log)")
+        }
         VcsError::MergePending(_) => {
             RpcError::new(ErrorCode::Conflict, "this working copy's last change is waiting for a merge decision")
         }
@@ -1060,10 +1081,16 @@ mod tests {
                 | E::ActorCrashed
                 | E::NoLongerAvailable(_)
                 | E::NothingToUndo(_)
+                | E::CameFromGit
                 | E::AlreadyUndone { .. }
                 | E::NotRecoverable(_)
                 | E::Unresolved(_)
                 | E::BuiltOn(_)
+                | E::Conflict(_)
+                | E::NotFastForward(_)
+                | E::Incomplete(_)
+                | E::Invalid(_)
+                | E::TooLarge(_)
                 | E::MergeBegun { .. }
                 | E::MergePending(_)
                 | E::Other(_) => {}
@@ -1090,10 +1117,19 @@ mod tests {
             E::ActorCrashed,
             E::NoLongerAvailable(format!("object {}", "cd".repeat(32))),
             E::NothingToUndo("main".into()),
+            E::CameFromGit,
             E::AlreadyUndone { branch: "main".into(), change: ChangesetId([7; 32]) },
             E::NotRecoverable("agent/fix-1a2b".into()),
             E::Unresolved(vec!["src/lib.rs".into(), "README.md".into()]),
             E::BuiltOn(vec!["src/lib.rs".into()]),
+            E::Conflict(vec!["src/lib.rs".into()]),
+            E::NotFastForward("main".into()),
+            E::Incomplete("a tree is missing".into()),
+            E::Incomplete("the content of a file is missing".into()),
+            E::Invalid("object abc is damaged".into()),
+            E::Invalid("the transfer broke off (reset)".into()),
+            E::TooLarge("an object of 300 MiB".into()),
+            E::TooLarge("more than 20000 changed files".into()),
             E::MergePending("0123456789abcdef".into()),
             E::Other("gc: edge sidecar of seg-1 too large; unreachable epoch mark sweep garbage".into()),
             E::Other("branch main has no changesets to export".into()),

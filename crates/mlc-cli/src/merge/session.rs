@@ -91,6 +91,7 @@ pub struct Stop {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
+    Backspace,
     Enter,
     Esc,
     Up,

@@ -12,14 +12,11 @@ use std::sync::Arc;
 /// Open (or create) the VCS repo and code index of a category. With
 /// `import`, the project root is snapshotted into `main` first.
 pub(crate) async fn open_category_rt(core: &Arc<Core>, id: CategoryId, root: &Path, import: Option<String>) -> RpcResult<Arc<CatRt>> {
-    let vcs_dir = core.cfg.vcs_dir(id);
+    let core = core.clone();
     let index_dir = core.cfg.index_dir(id);
-    let fp_cache = core.cfg.fp_cache_dir();
     let root = root.to_path_buf();
     blocking(move || {
-        // Every category's working copies are cloned from one shared cache.
-        let opts = RepoOptions { fp_cache: Some(fp_cache), ..Default::default() };
-        let repo = Repo::open_with(&vcs_dir, opts).map_err(vcs_err)?;
+        let repo = open_repo(&core, id)?;
         if let Some(msg) = import {
             repo.import_dir(&root, MAIN_BRANCH, Author::System, &msg)
                 .map_err(|e| RpcError::bad_request(format!("cannot import {}: {}", root.display(), vcs_err(e).message)))?;
@@ -39,9 +36,15 @@ pub(crate) async fn open_category_rt(core: &Arc<Core>, id: CategoryId, root: &Pa
             tracing::warn!("category root {} is missing; index disabled", root.display());
             None
         };
-        Ok(Arc::new(CatRt { id, root, repo, index, watcher: Mutex::new(None) }))
+        Ok(Arc::new(CatRt { id, root, repo, index, watcher: Mutex::new(None), exchange: Default::default() }))
     })
     .await
+}
+
+/// The history of a category. The working copies of all of them are cloned from one shared cache.
+pub(crate) fn open_repo(core: &Core, id: CategoryId) -> RpcResult<Repo> {
+    let opts = RepoOptions { fp_cache: Some(core.cfg.fp_cache_dir()), ..Default::default() };
+    Repo::open_with(core.cfg.vcs_dir(id), opts).map_err(vcs_err)
 }
 
 /// Refresh the index in the background (→ `IndexUpdated`), then watch the root.
@@ -98,28 +101,43 @@ pub(crate) async fn create_category_with(core: &Arc<Core>, name: &str, root: Pat
     if name.is_empty() {
         return Err(RpcError::bad_request("category name is empty"));
     }
-    let root = expand_tilde(root);
-    if !root.is_absolute() {
-        return Err(RpcError::bad_request(format!("project root must be an absolute path: {}", root.display())));
-    }
+    let root = absolute(root)?;
     let root = tokio::fs::canonicalize(&root).await.map_err(|e| RpcError::bad_request(format!("{}: {e}", root.display())))?;
     if !root.is_dir() {
         return Err(RpcError::bad_request(format!("{} is not a directory", root.display())));
     }
-    let id = CategoryId::new();
-    let rt = match open_category_rt(core, id, &root, Some(format!("Import {name}"))).await {
-        Ok(rt) => rt,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(core.cfg.category_dir(id));
-            return Err(e);
-        }
-    };
-    let cat = Category { id, name, root, position: core.store.next_category_position()?, created_ms: now_ms() };
-    if let Err(e) = core.store.insert_category(&cat) {
-        drop(rt);
-        let _ = std::fs::remove_dir_all(core.cfg.category_dir(id));
-        return Err(e.into());
+    let import = Some(format!("Import {name}"));
+    add_category(core, NewCategory::new(core), name, root, import, general_channel).await
+}
+
+/// The data of a category that is still being made. It goes again unless [`add_category`] gets to the end.
+pub(crate) struct NewCategory {
+    pub id: CategoryId,
+    dir: Option<PathBuf>,
+}
+
+impl NewCategory {
+    pub fn new(core: &Core) -> Self {
+        let id = CategoryId::new();
+        NewCategory { id, dir: Some(core.cfg.category_dir(id)) }
     }
+}
+
+impl Drop for NewCategory {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Make `new` a category. With `import` it begins with the files in `root`.
+pub(crate) async fn add_category(core: &Arc<Core>, mut new: NewCategory, name: String, root: PathBuf, import: Option<String>, general_channel: bool) -> RpcResult<Category> {
+    let id = new.id;
+    let rt = open_category_rt(core, id, &root, import).await?;
+    let cat = Category { id, name, root, position: core.store.next_category_position()?, created_ms: now_ms() };
+    core.store.insert_category(&cat)?;
+    new.dir = None;
     core.cats.write().insert(id, rt.clone());
     core.publish(Event::CategoryUpserted(cat.clone()));
     if general_channel {
@@ -139,8 +157,10 @@ pub(crate) async fn delete_category(core: &Arc<Core>, id: CategoryId) -> RpcResu
         drop(w);
     }
     core.store.delete_category(id)?;
-    if let Err(e) = core.store.delete_setting(&crate::chordinator::marker_key(id)) {
-        tracing::debug!("forget the coordinator of category {id}: {e}");
+    for of_it in [crate::chordinator::marker_key(id), crate::remote::setting(id)] {
+        if let Err(e) = core.store.delete_setting(&of_it) {
+            tracing::debug!("forget {of_it}: {e}");
+        }
     }
     crate::builds::forget_project(core, id);
     let dir = core.cfg.category_dir(id);
@@ -256,13 +276,13 @@ pub(crate) fn create_thread_as(core: &Core, id: ThreadId, forum: ChannelId, titl
     Ok(th)
 }
 
-fn expand_tilde(p: PathBuf) -> PathBuf {
-    if let Ok(rest) = p.strip_prefix("~")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    p
+/// The path of a project folder. A relative one would depend on where mlcd runs.
+pub(crate) fn absolute(p: PathBuf) -> RpcResult<PathBuf> {
+    let p = match (p.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => p,
+    };
+    if p.is_absolute() { Ok(p) } else { Err(RpcError::bad_request(format!("project root must be an absolute path: {}", p.display()))) }
 }
 
 // ───────────────────────────── undo ─────────────────────────────

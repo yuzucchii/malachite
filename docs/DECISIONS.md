@@ -2147,6 +2147,52 @@ Taken while the parts were put together:
      repository the owner chose, so checkout, the index and revisions are off; submodules and network transports were never used.
 482. **rusqlite 0.41** (SQLite 3.54.1), for RUSTSEC-2026-0459. mlcd opens databases that others wrote: `mlc import t3` does.
 
+### Git (2026-12-28, ruling of the owner)
+
+483. **`main` goes into the owner's git branch by itself, and their commits into `main`** (docs/specs/git-sync.md; replaces
+     that bringing it there is a step of the owner, 431). Malachite's `main` had stayed at the first import while the folder
+     went on for 691 commits: agents worked on old code, and git refused to merge "unrelated histories". One direction alone
+     would not have helped, so both go.
+484. **Git's branch only moves forward.** Its commits come in first, and what clashes is settled in Malachite like every
+     other merge. The other way round git would leave a half-done merge in a folder where somebody is working.
+485. **What goes over is found by content**, since they met last, not by walking histories. A rewritten history, a merge
+     done by hand and a daemon that was killed halfway need no code of their own.
+486. **The git program does what touches the owner's files.** It knows line endings, Git LFS, worktrees and sparse checkouts, and
+     refuses what would overwrite an edit. Ignored files it does overwrite unless told not to, so it is told. Hooks are off.
+487. **`mlc vcs undo` refuses a step that came from git.** It would be back 2 seconds later. `git revert` does it on both sides.
+488. **A file that is there is not deleted.** One that an ignore file names after it was committed read as deleted in `mlc vcs
+     status`; with 483 a commit of that would have removed it from the owner's folder.
+489. **An export continues the owner's history.** It was the first commit of a history of its own. Git's log of the folder says
+     what was checked out when Malachite took it.
+
+### Remotes (2026-12-28, ruling of the owner)
+
+490. **A project can be on a hub: `mlc cat clone`, `mlc vcs push`, `pull`, `remote`** (docs/specs/remotes.md; replaces that remotes are
+     not wanted). Behind the website is `mlc-engine` with the storage that mlcd has, so records travel as they are stored.
+491. **What a branch has on the hub is the branch `hub/<name>` here.** It is merged like every other one, and a conflict waits like
+     every other one. `pull` has no rules of its own.
+492. **The folder of a clone is a git repository.** The automatic merge (483) then brings the files and keeps them up to date. There
+     is no second way in which Malachite writes into a folder of the owner.
+493. **Dropped history does not come back by accident.** Whoever still has it would push it again without noticing, as with git. mlcd
+     remembers where the branches of the hub were, stops, and names both ways out.
+494. **`pull --force` changes git's branch first.** Git still had what was dropped, and 483 would have brought it back.
+495. **`mlc` signs, mlcd does not.** A daemon has no terminal to ask for a passphrase, and it need not know a key.
+496. **What comes from outside is hostile until it is checked, and work is counted, not timed.** A few kilobytes can describe folders,
+     files or merges without end. Counting gives the same answer on a busy machine.
+497. **The engine knows no people.** The website decides who may do what. That is one place to check, and it needs no Rust.
+498. **A working copy never goes through a symlink.** An agent could put one in the place of a folder, and commits, merges and undos
+     then read, wrote and deleted outside its copy.
+499. **What was said to be stored is there, also after a full disk.** One failed write put everything that came after it in the wrong
+     place, half a line in the log took the next one with it, and a damaged object was never written again.
+500. **`undo` takes back the step it looked at.** A commit that came in the same moment went with it.
+
+### Whose commits (2026-12-28, ruling of the owner)
+
+501. **What `main` gives to git is committed in the owner's name, and signed if they sign theirs** (docs/specs/git-sync.md §3). It was
+     `Malachite <malachite@localhost>` without a signature, so the owner had to make the commits again before a push. The git program
+     writes them, and with that the owner's `gpg` or `ssh-keygen` signs. 495 stays: mlcd sees no key, and what goes to a hub `mlc` signs.
+     A signature that fails stops the commit. One without it would only be noticed on the server.
+
 ### Attachments on Windows (2026-12-27)
 
 502. **The Windows app copies attachments between Windows and the Linux mlcd runs in.** mlcd answers with a path of its own system, which Windows
@@ -2224,3 +2270,12 @@ Taken while the parts were put together:
 533. **`PATH` of `mlcd` loses the folders of Windows**: their programs do not run in the sandbox, and a `codex` of Windows found first would
      stand before the right one.
 534. **Tests of the sandbox fail on Linux where there is none.** `script/build.sh test` starts its container with the options that bubblewrap needs.
+
+### The two lines of work together (2026-12-29)
+
+535. **Language servers and MCP servers run in the sandbox of the commands on Linux, too**, but without the agents' Docker, and Swift's server
+     as well: only on macOS SourceKit cannot work in one. An MCP server sees the files that its command names, also on a drive of Windows
+     or in `/tmp`, and nothing beside them. A whole folder is not shown because of a name in it: beside a script may lie keys.
+536. **The app hands the settings of the git on Windows to its Linux** (line endings, name, e-mail, whether commits are signed) with each
+     version it installs, in a file that only mlcd's own git reads (`MLC_GIT_CONFIG`). In the environment, agents would have checked out
+     scripts with the line endings of Windows. The key is not handed over, so where commits have to be signed the sync stops and says so.

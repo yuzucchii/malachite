@@ -6,7 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxi-dev libxrandr-dev \
     libvulkan-dev libwayland-dev libasound2-dev libzstd-dev \
     && rm -rf /var/lib/apt/lists/*
-RUN rustup component add clippy rustfmt
+# The tests run as this user; ssh-keygen wants to know who it is for. Not the $USER of the tests: their home folder is another one.
+RUN rustup component add clippy rustfmt rust-analyzer rust-src && useradd -u 1000 -M -s /bin/sh tests
 
 # Cross build for Windows with mingw-w64: no Microsoft SDK needed.
 FROM linux AS windows

@@ -18,7 +18,8 @@ What a person and an agent can do, how it behaves, and what is not built. The ru
    file in `$VISUAL` or `$EDITOR` because the person asks for it.
 4. **The same words, another reach.** A person may act on every branch. An agent changes only its own branch, and `main`
    through a landing. It reads everything.
-5. **Export belongs to the person.** Agents cannot write to the person's git repository.
+5. **Agents cannot write to the person's git repository.** mlcd keeps one branch of it and `main` the same
+   ([specs/git-sync.md](specs/git-sync.md)).
 6. **What undo and recover promise holds after the cleaning too.**
 
 ## 3. What there is
@@ -35,9 +36,14 @@ What a person and an agent can do, how it behaves, and what is not built. The ru
 | `mlc vcs undo <project> [branch]` | Takes back the last change of a branch (default `main`); again: one further back |
 | `mlc vcs undo <project> [branch] --change <id>` | Takes back one change, also when more came since |
 | `mlc vcs deleted <project>`, `mlc vcs recover <project> <branch>` | Deleted branches, and bringing one back |
+| `mlc vcs sync [project] [--branch name] [--off]` | Brings `main` and the person's git branch to the same state now ([specs/git-sync.md](specs/git-sync.md)) |
 | `mlc vcs export <project> [-b branch]` | Writes the branch as a commit on `malachite/<branch>` of the project's git repository |
+| `mlc vcs push [project] [-b branch] [--force]` | Sends a branch to the hub that the project is on ([specs/remotes.md](specs/remotes.md)) |
+| `mlc vcs pull [project] [-b branch] [--force]` | Gets the branch from there and merges it into ours |
+| `mlc vcs remote <project> [address]` | Which project on a hub this is |
+| `mlc cat clone <address> [folder]` | Makes a project from one on a hub |
 
-`status` and `commit` find the project from the current folder; the others take its name.
+`status`, `commit`, `sync`, `push` and `pull` find the project from the current folder; the others take its name.
 
 Agents have the tools `vcs_status`, `vcs_diff`, `commit`, `delete_file`, `merge_branch`, `merge_conflicts`, `show_version`,
 `resolve_conflict` and `finish_merge`. What an agent changed is committed at the end of
@@ -57,7 +63,7 @@ says "X can no longer be recovered".
   state. What agents landed on `main` and nobody copied into the folder is therefore not shown as a deletion.
 - The commit goes to `human` and is merged into `main` (or `--branch`). A file that an agent changed too is combined line by
   line. When that is not possible, the merge waits, nothing is written over, and the answer names the files.
-- The folder is only read.
+- The folder is only read. Its git branch gets the commit afterwards ([specs/git-sync.md](specs/git-sync.md)).
 - Without `-m` the command refuses and says how to write it.
 
 ### 4.3 `undo`
@@ -84,11 +90,11 @@ An agent can bring any branch into its own, settle the conflicts and land its wo
 | Tools for agents to read the log and to undo on their own branch | |
 | A browser for changes in the terminal | The app has the changes view. |
 
-Not wanted: `add`, `forget`, `rename`, `copy` (moves are found), `init`, `clone`, `shelve` (a branch costs nothing), `pull`,
-`push` and other commands for remotes.
+Not wanted: `add`, `forget`, `rename`, `copy` (moves are found), `init`, `shelve` (a branch costs nothing).
 
 ## 6. Tests
 
 `crates/mlc-cli/tests/porcelain_terms.rs` (words), `crates/mlc-cli/tests/vcs_commit.rs` and
 `crates/mlc-daemon/tests/vcs_commit.rs` (commit), `crates/mlc-daemon/tests/vcs_recovery.rs` (undo and recover),
-`crates/mlc-vcs/tests/oplog_compaction.rs` (after the cleaning), `crates/mlc-cli/tests/merge.rs` (`mlc merge`).
+`crates/mlc-vcs/tests/oplog_compaction.rs` (after the cleaning), `crates/mlc-cli/tests/merge.rs` (`mlc merge`),
+`crates/mlc-cli/tests/remote.rs` (push, pull and clone).

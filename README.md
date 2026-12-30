@@ -1,7 +1,7 @@
 # Malachite
 
 Malachite runs several coding agents on your Mac at the same time. Each agent works in its own copy of your project and
-talks to you in its own room. You see what it does, and you decide what reaches your project folder.
+talks to you in its own room. You see what it does, and you decide what is merged. Your git branch gets it by itself.
 
 It has a desktop app, `malachite`, and a terminal command, `mlc`. Agents can use a Claude plan (through Anthropic's own
 `claude` program), a ChatGPT plan, API keys of many providers, or your own server.

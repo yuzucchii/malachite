@@ -23,6 +23,7 @@ This is built (section 6 says how). Until 2026-12-27 the code did not keep it: w
 | ADK agents | In the sandbox, or refused | `mlc-daemon/src/jail.rs`, `adk` |
 | `delegate` to `codex` and `gemini` | In the sandbox, or refused. The working copy is read-only for them. (On macOS `gemini` still has none, and `codex` its own.) | `mlc-daemon/src/jail.rs`, `delegate` |
 | The readers of files (`perceive`) | In a narrow sandbox, or "not available" | `mlc-daemon/src/jail.rs`, `narrow` |
+| Language servers, and the owner's MCP servers on this computer | In the sandbox of the commands, or refused. An MCP server the owner added with `--no-sandbox` runs open, as on macOS | `mlc-policy/src/enclosed.rs`, `program` |
 
 * Without a sandbox `mlcd` itself runs, so that the owner can read why. Making an agent is refused with the reason, and agents
   that were on read as failed with it. `Jail::command` in `mlc-jail` asks again before every start, so no caller can forget.

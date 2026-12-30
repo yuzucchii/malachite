@@ -887,3 +887,61 @@ async fn the_agent_goes_on_while_the_owner_resolves() {
     assert_eq!(read(&f.main().await, "src/code.txt"), poem_both());
     f.d.shutdown().await;
 }
+
+/// What lands on main is in the owner's git branch when `mlc` says so, and `mlc vcs sync` says where the two stand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn main_goes_into_git() {
+    let f = Fixture::new(&[("a.txt", b"a\n"), ("b.txt", b"b\n")]).await;
+    let proj = f.dir.path().join("proj");
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t"]).args(args).current_dir(&proj).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim_end().to_string()
+    };
+    let o = f.mlc(&["vcs", "sync", "my game"]).await;
+    assert!(o.code == 1 && o.stderr.contains("not a git repository"), "{}", o.stderr);
+    git(&["init", "-q", "-b", "trunk"]);
+    // Before the settings of whoever runs the tests: their key signs nothing.
+    for (name, value) in [("user.name", "T"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+        git(&["config", name, value]);
+    }
+    git(&["add", "."]);
+    git(&["commit", "-qm", "start"]);
+    let same = "main and your git branch trunk have the same files. That stays so by itself.\n";
+    assert_eq!(f.ok(&["vcs", "sync", "my game"]).await, same);
+
+    let ann = f.agent("Ann").await;
+    f.work(&ann, &[("a.txt", b"of Ann\n")], &[], "Ann's round").await;
+    let out = f.ok(&["merge", "@ann"]).await;
+    assert!(out.ends_with("\nIt is in your git branch trunk, too.\n"), "{out}");
+    assert_eq!((read(&proj, "a.txt"), git(&["log", "--format=%s"]), git(&["status", "--porcelain"])), ("of Ann\n".into(), "Ann's round\nstart".into(), String::new()));
+    write_all(&proj, &[("b.txt", b"mine\n")]);
+    let out = f.ok(&["vcs", "commit", "-m", "Mine", "my game"]).await;
+    assert!(out.ends_with("\nIt is in your git branch trunk, too.\n"), "{out}");
+    assert_eq!((git(&["log", "-1", "--format=%s"]), git(&["status", "--porcelain"])), ("Mine".into(), String::new()));
+
+    // Something is in the way: said right there, and the merge itself is done.
+    write_all(&proj, &[("a.txt", b"not committed\n")]);
+    f.work(&ann, &[("a.txt", b"of Ann again\n")], &[], "Ann's next").await;
+    let out = f.ok(&["merge", "@ann"]).await;
+    let why = "What is new on `main` can't go into your git branch `trunk` yet, because of files you have not committed: `a.txt`.";
+    assert!(out.starts_with("Merged ") && out.contains(why), "{out}");
+    assert!(f.ok_code(2, &["vcs", "sync", "my game"]).await.starts_with(why));
+    let (code, v) = f.json(&["vcs", "sync", "my game"]).await;
+    assert_eq!((code, v["branch"].as_str(), v["merge"].is_null()), (2, Some("trunk"), true), "{v}");
+    git(&["checkout", "-q", "a.txt"]);
+    assert_eq!(f.ok(&["vcs", "sync", "my game"]).await, same);
+
+    let out = f.ok(&["vcs", "sync", "my game", "--off"]).await;
+    assert_eq!(out, "main and your git repository go their own ways from now on. `mlc vcs sync 'my game'` brings them together again.\n");
+    f.work(&ann, &[("a.txt", b"the third\n")], &[], "Ann's third").await;
+    let out = f.ok(&["merge", "@ann"]).await;
+    assert!(out.contains("Your project folder is as it was."), "{out}");
+    git(&["branch", "other"]);
+    assert_eq!(f.ok(&["vcs", "sync", "my game", "--branch", "other"]).await, same.replace("trunk", "other"));
+    assert_eq!((read(&proj, "a.txt"), git(&["show", "other:a.txt"])), ("of Ann again\n".into(), "the third".into()));
+    git(&["branch", "-D", "other"]);
+    let o = f.mlc(&["vcs", "sync", "my game"]).await;
+    assert!(o.code == 1 && o.stderr.contains("`mlc vcs sync 'my game' --branch NAME`"), "{} {}", o.code, o.stderr);
+    f.d.shutdown().await;
+}

@@ -97,5 +97,16 @@ pub(crate) fn command(req: &ExecRequest, read_only: &[PathBuf], cwd: &Path) -> R
     Ok(c.into())
 }
 
+/// `program` itself, without a shell, in the sandbox of the commands of `req`: a language server, an MCP server of the owner.
+/// Its folder is `req.cwd`. No Docker: it has not been asked about.
+pub fn program(req: &ExecRequest, program: &Path) -> Result<tokio::process::Command, ExecError> {
+    if !is_safe_writable_root(&req.workdir) {
+        return Err(ExecError::BadWorkdir(req.workdir.clone()));
+    }
+    crate::sandbox::prepare_state(req);
+    let jail = Jail { docker: None, ..jail(req, &[], &req.cwd) };
+    Ok(jail.command(program)?.into())
+}
+
 /// Is this Linux inside Windows (WSL)?
 pub fn in_windows() -> bool { mlc_jail::is_wsl() }

@@ -17,6 +17,7 @@ Contents:
 [Seeing changes](#seeing-changes) ·
 [Merging](#merging) ·
 [Your project folder](#your-project-folder) ·
+[Working with others](#working-with-others) ·
 [Undo](#undo) ·
 [Storage](#storage) ·
 [Updates](#updates) ·
@@ -30,7 +31,7 @@ Contents:
 * You start **agents** in the project. Each agent has its own branch and its own copy of the files. Agents cannot
   disturb each other, and they never change your folder.
 * You talk to an agent in its **room** (a channel or a forum post).
-* Finished work is **merged** into `main`. You bring `main` into your folder when you want to.
+* Finished work is **merged** into `main`. Your git branch gets it by itself.
 
 Three programs work together. `sub-zero` keeps the others running. `mlcd` runs the agents and stores everything.
 `malachite` (the app) and `mlc` (the terminal) only show it, so agents go on when you close the window.
@@ -431,8 +432,7 @@ mlc search myproj total                      # find a function or type
 mlc grep myproj 'TAX'
 ```
 
-`mlc search` and `mlc grep` look in your project folder. They find merged work only after you have
-[brought it there](#your-project-folder).
+`mlc search` and `mlc grep` look in [your project folder](#your-project-folder).
 
 Agents commit by themselves at the end of a turn. Text in the app can be selected with the mouse and copied with cmd-c.
 
@@ -462,7 +462,7 @@ $ mlc merge @ben
 Merged agent/ben-wgt9 into main: 1 file changed.
   src/price.py
 Undo: mlc vcs undo myproj --change db6175b08f28
-Your project folder is as it was. To get main into its git repository: mlc vcs export myproj
+It is in your git branch main, too.
 ```
 
 A *conflict* means that two sides changed the same lines. You choose who settles it:
@@ -516,30 +516,68 @@ so merge that one.
 
 ## Your project folder
 
-Malachite changes nothing in your folder: `main` is in Malachite's own history. You move work in both directions
-yourself.
+**If it is a git repository, there is nothing to do.** Malachite keeps `main` and your git branch the same:
 
-**From Malachite to your folder.** The folder must be a git repository.
+* What lands on `main` is committed to your git branch a moment later, and your files follow. The commit has your name, and your
+  signature if you sign yours.
+* What you commit with git comes to `main`, so that new agents start from it.
+
+It is the branch that was checked out when you made the project. While you work on another one, only the branch moves and
+your files stay. Malachite never pushes.
+
+Nothing of yours is overwritten. If a file that you have not committed is in the way, nothing moves, and #general says which
+one it is. Commit it or put it aside (`git stash -u`); the rest happens by itself. If you and an agent changed the same lines,
+`mlc merge git` settles it.
 
 ```sh
-mlc vcs export myproj                 # writes main as the git branch malachite/main
-git diff HEAD malachite/main          # look at it
-git restore --source malachite/main --staged --worktree -- .
-git commit -m "What the agents did"
+mlc vcs sync                          # do it now, and say where the two stand
+mlc vcs sync --branch develop         # this git branch goes with main from now on
+mlc vcs sync --off                    # keep them apart; `mlc vcs sync` turns it on again
 ```
 
-Commit or stash your own changes first: `git restore` replaces the files. It also removes files that git knows and
-`main` does not have. `git merge malachite/main` does not work, because the exported branch has a history of its own.
-
-**From your folder to Malachite.** Agents do not see what you change in your folder until you commit it to Malachite:
+**What you have not committed with git** agents do not see. To give it to them:
 
 ```sh
 mlc vcs status                        # what you changed
 mlc vcs commit -m "a line in the readme"
 ```
 
-After `git restore`, `mlc vcs status` also lists the files that came from `main`. Commit them in the same way. It is safe,
-nothing is there twice.
+That is a commit in your git branch, too. In a folder without git it is the only way, and Malachite changes nothing there.
+`git init` and a first commit are enough to have the rest.
+
+**The work of one agent as a git branch**, before it is on `main`:
+
+```sh
+mlc vcs export myproj -b agent/ann-dfvm        # the git branch malachite/agent/ann-dfvm
+git diff main...malachite/agent/ann-dfvm
+```
+
+## Working with others
+
+A hub is a website where a team keeps its projects and looks at each other's work. Make an access token there, then:
+
+```sh
+mlc login https://hub.example.com                          # asks for the token, once per hub
+mlc vcs remote myproj https://hub.example.com/me/myproj    # put a project of yours there ...
+mlc vcs push myproj
+mlc cat clone https://hub.example.com/ann/theirs           # ... or get one from there, into ./theirs
+```
+
+From then on `mlc vcs pull` brings in what others have pushed, and `mlc vcs push` sends what is on `main`. In the folder of
+the project they need no name.
+
+* **Both changed the same lines?** `pull` asks you about them like `mlc merge`. If somebody pushed before you, `push` says to
+  pull first.
+* **For a pull request** push the branch of the agent, then open the request on the website:
+  `mlc vcs push myproj --branch agent/ann-dfvm`.
+* **`--force` drops changes**: `push --force` those that only the hub has, `pull --force` those that only you have. When
+  somebody else did that, the next `push` or `pull` stops and names both ways out.
+* **To sign what you push**: `mlc setting vcs.signing_key ~/.ssh/id_ed25519`, or the id of a gpg key. Add the public key to your
+  account on the website.
+* `mlc logout https://hub.example.com` forgets the token.
+
+The folder of a cloned project is a git repository like your own: what you commit there goes to `main`. How to run a hub
+yourself is in [specs/remotes.md](specs/remotes.md).
 
 ## Undo
 
@@ -554,7 +592,8 @@ Bring it back: mlc vcs undo myproj --change 590b7cb26f6e
 * Use the id from the message or from `mlc vcs log myproj`. Without `--change` the last change of `main` is removed, and
   each further call goes one step back, as far as an empty project.
 * The agent whose work you took back is told.
-* Undo works on Malachite's history. What you have already taken into your folder, you undo with git.
+* Your git branch gets the undo as a commit that reverses the other one. What came from your own commits you take back
+  there (`git revert`), and `main` follows.
 
 ## Storage
 

@@ -406,7 +406,7 @@ pub fn tool_env(req: &ExecRequest) -> Vec<(String, String)> {
 /// Create the private dirs, carry over the user's cargo configuration
 /// (registries, linkers: the copy is private, so editing it changes nothing
 /// outside the sandbox) and prepare the headless Chromium ([`crate::browsers::prepare`]).
-fn prepare_state(req: &ExecRequest) {
+pub(crate) fn prepare_state(req: &ExecRequest) {
     let cache = state_dir(req).join("cache");
     let cargo = cache.join("cargo");
     let _ = std::fs::create_dir_all(&cargo);

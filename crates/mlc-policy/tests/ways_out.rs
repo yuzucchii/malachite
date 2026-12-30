@@ -236,3 +236,24 @@ fn programs_that_act_outside_are_blocked() {
         assert!(matches!(d, PolicyDecision::Deny { .. }), "{cmd}: {d:?}");
     }
 }
+
+/// A language server or an MCP server: started without a shell, by a caller that may ask for a process group of its own.
+#[tokio::test]
+async fn a_program_without_a_shell_has_the_same_walls() {
+    let p = place();
+    let secret = p.root.join("not-yours");
+    std::fs::write(&secret, "before").unwrap();
+    let req = ExecRequest::new("", &p.work);
+    let code = format!(
+        "import socket\nopen('mine','w').write('x')\n\
+         try:\n  open('{}','w').write('after'); print('WROTE')\nexcept OSError: print('no write')\n\
+         try:\n  socket.create_connection(('1.1.1.1', 53), 2); print('CONNECTED')\nexcept OSError: print('no net')",
+        secret.display()
+    );
+    let mut cmd = mlc_policy::enclosed::program(&req, Path::new("python3")).unwrap();
+    let out = cmd.args(["-c", &code]).kill_on_drop(true).output().await.unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("no write") && said.contains("no net") && !said.contains("WROTE") && !said.contains("CONNECTED"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(p.work.join("mine")).unwrap(), "x");
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "before");
+}

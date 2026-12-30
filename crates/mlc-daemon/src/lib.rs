@@ -21,6 +21,8 @@
 //! * `auth.api_key.<provider>` (write-only) = API key string for a provider
 //!   without subscription OAuth (e.g. `auth.api_key.xai`); `""` removes it.
 //!   Same effect as `Request::SetApiKey { provider, key }`, which is preferred.
+//! * `vcs.remote.<category>` = the project on a hub that a category belongs to
+//!   (set it with `Request::Remote`, which checks the address).
 
 mod adk; // gemini.md Part 2: hosted:google-adk, agents run by Google's ADK
 mod agents;
@@ -44,6 +46,7 @@ mod google; // gemini.md §5: hosted:google-cloud, the Google sign-in
 mod storage; // disk space: how much of what, and cleaning
 mod resume; // turns a daemon restart cut short continue by themselves
 mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
+mod git_sync; // `main` and a branch of the project's git repository stay the same
 mod guardrails; // providers §7: which preset an agent runs with
 #[cfg(target_os = "linux")]
 pub mod jail; // the sandboxes of the daemon's own programs, and the proof at the start
@@ -64,6 +67,8 @@ pub mod mac; // pragma-engine §10: what this Mac has left for a swarm
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents
 mod send_files; // agentic-ui spec: files between agents
 mod media; // skills spec §11: send_media, convert_media, media tools, generated media
+mod lsp;
+mod mcp_servers;
 mod memory;
 mod merges;
 mod ops;
@@ -72,6 +77,7 @@ mod processes; // `stop_process`: what an agent left running
 mod plans; // skills spec §8: plans, questions and their cards
 mod providers; // providers §3-§6: provider keys
 mod quiesce; // updates §7.3
+mod remote; // a project on a hub: clone, push and pull
 mod routing;
 mod spawn; // providers §8: agents that spawn agents
 mod schedules;
@@ -208,6 +214,8 @@ impl Daemon {
         updates::start(&core);
         defaults::start(&core);
         catalog::start(&core); // providers §4: the OpenRouter catalog refresh
+        lsp::start(&core); // docs/specs/lsp.md
+        mcp_servers::start(&core); // the owner's MCP servers (docs/specs/mcp.md)
         skills::start(&core); // skills: staging cleanup, held-card recovery, owed deliveries
         let workflows = workflow::find(&core); // before anybody works again: a worker's finish belongs to its workflow
         resume::continue_cut_short(&core, &interrupted);
@@ -216,6 +224,7 @@ impl Daemon {
         approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
         storage::start(&core); // disk space: what a crash left half removed, cleaning by itself
         let gc_sched = gc::start(&core);
+        git_sync::start(&core);
 
         // ── background tasks ──
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
@@ -287,6 +296,8 @@ async fn teardown(core: &Arc<Core>) {
     workflow::stopped(core).await;
     let working = resume::note(core);
     core.stop_agents_where(|_| true).await;
+    core.mcp.stop();
+    core.lsp.stop();
     resume::note_cut(core, &working);
     subzero::stop(core);
     let c = core.clone();

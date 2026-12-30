@@ -70,9 +70,9 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::adk::AdkCmd,
     },
-    /// Sign in to a provider (opens the browser for OAuth).
+    /// Sign in to a provider (opens the browser for OAuth) or to a hub (asks for an access token).
     Login {
-        /// openai | xai | claude-code | custom:<name>
+        /// openai | xai | claude-code | custom:<name> | https://<hub>
         provider: String,
         /// Print the URL instead of opening a browser.
         #[arg(long)]
@@ -82,11 +82,12 @@ pub enum Cmd {
         #[arg(long)]
         no_wait: bool,
         /// Store an API key instead of signing in with OAuth (for providers without
-        /// subscription sign-in, e.g. xai or custom:<name>). "-" reads it from stdin; "" removes it.
+        /// subscription sign-in, e.g. xai or custom:<name>), or the access token for a hub.
+        /// "-" reads it from stdin; "" removes it.
         #[arg(long, value_name = "KEY")]
         api_key: Option<String>,
     },
-    /// Sign out of a provider.
+    /// Sign out of a provider or a hub.
     Logout { provider: String },
     /// Sign-in state of every provider.
     Auth,
@@ -258,6 +259,11 @@ pub enum Cmd {
         /// Rank files relevant to this query first.
         #[arg(short, long)]
         focus: Option<String>,
+    },
+    /// The MCP servers agents get tools from.
+    McpServers {
+        #[command(subcommand)]
+        cmd: crate::mcp_servers::McpServersCmd,
     },
     /// Bring in history from another harness: `mlc import t3 <statev2.sqlite>`.
     Import {
@@ -669,6 +675,13 @@ pub enum CatCmd {
     Ls,
     /// Create a project from a directory (imported into the VCS and indexed).
     New { name: String, path: PathBuf },
+    /// Get a project from a hub into a new directory, which is a git repository, too.
+    Clone {
+        /// https://<hub>/<owner>/<project>, or a page of it.
+        url: String,
+        /// A new or empty directory (default: one here with the project's name).
+        directory: Option<PathBuf>,
+    },
     /// Delete a project (Malachite's data only; your directory is untouched).
     Rm {
         project: String,
@@ -1014,6 +1027,48 @@ pub enum VcsCmd {
         #[arg(long)]
         into: Option<String>,
     },
+    /// Bring main and your git branch to the same state now, and say where they stand.
+    ///
+    /// It happens by itself, a moment after one of them moved: what lands on main goes into your git branch, and what
+    /// you commit with git comes to main.
+    Sync {
+        /// The project (default: the one the current directory belongs to).
+        project: Option<String>,
+        /// This git branch goes with main from now on (default: the one the project began with).
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        /// Keep them apart from now on. `mlc vcs sync` turns it on again.
+        #[arg(long, conflicts_with = "branch")]
+        off: bool,
+    },
+
+    // ── a project on a hub (crate::hub) ──
+    /// The project on a hub that this one belongs to: `push` and `pull` talk to it.
+    Remote {
+        project: String,
+        /// From now on this one: https://<hub>/<owner>/<project>. "" is none.
+        url: Option<String>,
+    },
+    /// Bring a branch to the hub, signed if the setting vcs.signing_key is set.
+    Push {
+        /// The project (default: the one the current directory belongs to).
+        project: Option<String>,
+        #[arg(short, long, default_value = "main")]
+        branch: String,
+        /// Drop what only the hub has.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Get a branch from the hub and merge it into yours. Conflicts wait for you, see `mlc merge`.
+    Pull {
+        /// The project (default: the one the current directory belongs to).
+        project: Option<String>,
+        #[arg(short, long, default_value = "main")]
+        branch: String,
+        /// Drop what only yours has, instead of merging.
+        #[arg(long)]
+        force: bool,
+    },
     /// Export a branch as a git commit on malachite/<branch> in the project's git repo.
     Export {
         project: String,
@@ -1149,6 +1204,14 @@ mod tests {
         let c = Cli::parse_from(["mlc", "helpers", "pdf-text", "off"]);
         assert!(matches!(c.cmd, Cmd::Helpers { cmd: Some(HelpersCmd::PdfText { ref state }) } if state == "off"));
         assert!(Cli::try_parse_from(["mlc", "helpers", "audio"]).is_err(), "a choice is needed");
+    }
+
+    #[test]
+    fn hub_commands() {
+        let c = Cli::parse_from(["mlc", "vcs", "push"]);
+        assert!(matches!(c.cmd, Cmd::Vcs { cmd: VcsCmd::Push { project: None, ref branch, force: false } } if branch == "main"));
+        let c = Cli::parse_from(["mlc", "vcs", "remote", "demo", ""]);
+        assert!(matches!(c.cmd, Cmd::Vcs { cmd: VcsCmd::Remote { url: Some(ref url), .. } } if url.is_empty()), "that takes it off its hub");
     }
 
     #[test]

@@ -119,6 +119,7 @@ fn keys(bytes: &[u8]) -> Vec<Key> {
         rest = &rest[c.len_utf8()..];
         let key = match c {
             '\r' | '\n' => Key::Enter,
+            '\x7f' | '\x08' => Key::Backspace,
             '\x03' | '\x04' => Key::Quit,
             '\x1b' => match rest.strip_prefix(['[', 'O']) {
                 None => Key::Esc,
@@ -273,6 +274,7 @@ mod tests {
         assert_eq!(keys(b"\x1b[A\x1b[B\x1bOC\x1b[D\x1b[5~\x1b[6~"), [Key::Up, Key::Down, Key::Right, Key::Left, Key::PageUp, Key::PageDown]);
         assert_eq!(keys(b"\x1b"), [Key::Esc]);
         assert_eq!(keys(b"\x03"), [Key::Quit]);
+        assert_eq!(keys(b"a\x7f"), [Key::Char('a'), Key::Backspace]);
         // A key nobody knows here is no letter: Delete and F5 choose nothing.
         assert_eq!(keys(b"\x1b[3~\x1b[15~\x1b[1;5Cn"), [Key::Char('n')]);
         assert_eq!(keys("ü".as_bytes()), [Key::Char('ü')]);

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 // A person's own commit (status and commit); a path attribute because `lib.rs` is not this package's to edit.
 #[path = "vcs_human.rs"]
-mod vcs_human;
+pub(crate) mod vcs_human;
 
 fn auth_err(e: AuthError) -> RpcError {
     let code = match &e {
@@ -131,11 +131,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             Response::Category(detached(async move {
                 let cat = ops::create_category(&c, &name, root).await?;
                 // C2: every project has its @chordinator.
-                if c.cfg.chordinator
-                    && let Err(e) = crate::chordinator::ensure(&c, cat.id).await
-                {
-                    tracing::warn!("@chordinator of {}: {}", cat.name, e.message);
-                }
+                crate::chordinator::welcome(&c, &cat).await;
                 Ok(cat)
             })
             .await?)
@@ -304,6 +300,13 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         }
         Request::AuthorizeTool { agent, name, input } => authorize_tool(core, agent, &name, input).await?,
 
+        // ── MCP servers ──
+        Request::McpServers => Response::McpServers(core.mcp.status()),
+        Request::McpAdd { server } => Response::McpServers(crate::mcp_servers::add(core, server).await?),
+        Request::McpRemove { name } => Response::McpServers(crate::mcp_servers::remove(core, &name)?),
+        Request::McpSet { name, enabled, trust } => Response::McpServers(crate::mcp_servers::set(core, &name, enabled, trust).await?),
+        Request::McpRestart { name } => Response::McpServers(crate::mcp_servers::restart(core, &name).await?),
+
         // ── code index ──
         Request::SearchSymbols { category, query, limit } => {
             let rt = core.cat_rt(category)?;
@@ -356,6 +359,21 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             tracing::info!("exported category {category} to git commit {sha}");
             Response::Exported { sha, git_ref }
         }
+
+        Request::SyncGit { category, follow } => {
+            let c = core.clone();
+            return detached(async move { crate::git_sync::handle(&c, category, follow).await }).await;
+        }
+
+        // A hub (crate::remote, docs/specs/remotes.md).
+        Request::HubLogin { url, token } => {
+            crate::remote::login(core, &url, &token)?;
+            Response::Ok
+        }
+        Request::CloneCategory { url, root } => Response::Category(crate::remote::clone(core, &url, root).await?),
+        Request::Remote { category, url } => Response::Remote(crate::remote::remote(core, category, url).await?),
+        Request::Push { category, branch, changeset, force, signature } => return crate::remote::push(core, category, branch, changeset, force, signature).await,
+        Request::Pull { category, branch, force } => return crate::remote::pull(core, category, branch, force).await,
 
         // Recovery, expressed as intent (docs/VCS_GC_PLAN.md §3.1). Storage
         // upkeep itself is automatic and has no request (`crate::gc`).

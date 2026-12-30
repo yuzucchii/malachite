@@ -12,6 +12,8 @@
 
 use crate::error::{Result, VcsError};
 use crate::id::{ObjectId, ObjectKind};
+use crate::refs::validate_branch_name;
+use crate::repo::MAX_DIFF_FILES;
 use mlc_protocol::{AgentId, Author, ChangesetId, ChangesetInfo};
 use serde::{Deserialize, Serialize};
 
@@ -175,6 +177,61 @@ impl Changeset {
             files_changed: self.files_changed,
         }
     }
+}
+
+impl Changeset {
+    /// Memory it takes, roughly.
+    pub(crate) fn memory(&self) -> usize {
+        let conflicts: usize = self.conflicts.iter().map(|path| path.len() + 40).sum();
+        300 + self.author.len() + self.branch.len() + self.message.len() + conflicts
+    }
+}
+
+/// Check an object that came from outside. It must be encoded exactly as we would
+/// encode it, and a tree may only hold names that are safe to write to disk.
+pub(crate) fn validate(kind: ObjectKind, body: &[u8]) -> Result<()> {
+    /// The last millisecond JavaScript has a date for.
+    const MAX_TIME: u64 = 8_640_000_000_000_000;
+    let ok = match kind {
+        ObjectKind::Blob => true,
+        ObjectKind::Tree => Tree::decode(body).is_ok_and(|t| {
+            !t.entries.is_empty()
+                && t.entries.is_sorted_by(|a, b| a.name < b.name)
+                && t.entries.iter().all(|e| is_safe_name(&e.name) && !e.hash.is_null())
+                && t.entries.iter().all(|e| e.kind != EntryKind::Dir || (!e.exec && e.version.is_none()))
+                && t.encode() == body
+        }),
+        ObjectKind::FileVersion => FileVersion::decode(body).is_ok_and(|v| {
+            v.parents.len() <= 2
+                && (v.parents.len() < 2 || v.parents[0] != v.parents[1])
+                && (!v.change.is_null() || v.parents.is_empty())
+                && v.encode() == body
+        }),
+        ObjectKind::Changeset => Changeset::decode(body).is_ok_and(|c| {
+            c.parents.len() <= 2
+                && !c.parents.contains(&ChangesetId::NULL)
+                && author_to_string(&c.author()) == c.author
+                && validate_branch_name(&c.branch).is_ok()
+                && c.time_ms <= MAX_TIME
+                && c.conflicts.len() <= MAX_DIFF_FILES
+                && c.conflicts.is_sorted_by(|a, b| a < b)
+                && c.encode() == body
+        }),
+    };
+    if ok { Ok(()) } else { Err(VcsError::Invalid(format!("malformed or unsafe {kind:?}").to_lowercase())) }
+}
+
+/// Does `name` stay in its directory when it is written to disk? Git's own folder
+/// is refused in every spelling that some disk takes for it, as git does: a
+/// config or hook planted there would run code.
+fn is_safe_name(name: &str) -> bool {
+    let ignored = |c: &char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    let seen_by_disk: String = name.chars().filter(|c| !ignored(c)).take_while(|c| *c != ':').collect();
+    let seen_by_disk = seen_by_disk.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    !matches!(name, "" | "." | "..")
+        && name.len() <= 255
+        && !name.contains(['/', '\\', '\0'])
+        && !matches!(&*seen_by_disk, ".git" | "git~1")
 }
 
 pub(crate) fn author_to_string(a: &Author) -> String {

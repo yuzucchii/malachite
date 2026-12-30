@@ -20,11 +20,13 @@ pub mod commands;
 pub mod daemon;
 pub mod format;
 pub mod goal;
+pub mod hub;
 pub mod import; // T3 Code history (mlc_protocol::history)
 pub mod keys;
 pub mod lifetime;
 pub mod live;
 pub mod mcp;
+pub mod mcp_servers;
 pub mod nudge;
 pub mod storage;
 pub mod storage_builds;

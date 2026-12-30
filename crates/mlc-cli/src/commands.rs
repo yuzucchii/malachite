@@ -5,7 +5,7 @@ use crate::format::*;
 use crate::lifetime::{self, Clock};
 use crate::room::*;
 use crate::style::*;
-use crate::{chat, daemon, mcp, out, out_json, outln, subzero, update, version};
+use crate::{chat, daemon, hub, mcp, out, out_json, outln, subzero, update, version};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::subzero::SzClient;
 use mlc_client::{Client, ClientError};
@@ -179,6 +179,8 @@ async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
 
 async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
     match cmd {
+        Cmd::Login { provider, api_key, .. } if hub::is_address(&provider) => hub::login(ctx, c, &provider, api_key).await,
+        Cmd::Logout { provider } if hub::is_address(&provider) => hub::login(ctx, c, &provider, Some(String::new())).await,
         Cmd::Login {
             provider,
             api_key: Some(key),
@@ -209,7 +211,8 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
                     }
                 }
                 Some(raw) => {
-                    let value = parse_setting_value(&raw);
+                    // The id of a gpg key can look like a number (`12345E67`).
+                    let value = if key == hub::SIGNING_KEY { json!(raw) } else { parse_setting_value(&raw) };
                     c.call(Request::SetSetting {
                         key: key.clone(),
                         value,
@@ -249,6 +252,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         }
         Cmd::Keys { cmd } => crate::keys::run(ctx, c, cmd).await,
         Cmd::Import { cmd } => crate::import::run(ctx, c, cmd).await,
+        Cmd::McpServers { cmd } => crate::mcp_servers::run(ctx, c, cmd).await,
         Cmd::Providers { cmd } => crate::providers::run(ctx, c, cmd).await,
         Cmd::Workflow { cmd } => crate::workflow::run(ctx, c, cmd).await,
         Cmd::Models { provider, search, detail } => {
@@ -1077,6 +1081,7 @@ async fn cmd_cat(ctx: &Ctx, c: &Client, cmd: CatCmd) -> Result<i32> {
                 )));
             }
         }
+        CatCmd::Clone { url, directory } => return hub::clone(ctx, c, &url, directory).await,
         CatCmd::Rm { project, yes } => {
             let cat = resolve_category(c, &project).await?;
             if !confirm(
@@ -1794,7 +1799,7 @@ async fn lookup_permission(c: &Client, q: &str) -> Result<PermissionRequest> {
 
 // ───────────────────────────── VCS ─────────────────────────────
 
-async fn branches(c: &Client, category: CategoryId) -> Result<Vec<BranchInfo>> {
+pub(crate) async fn branches(c: &Client, category: CategoryId) -> Result<Vec<BranchInfo>> {
     match c.call(Request::Branches { category }).await? {
         Response::Branches(v) => Ok(v),
         other => Err(unexpected(&other)),
@@ -1933,7 +1938,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             }
             let mut s = String::new();
             for f in &changes {
-                s.push_str(&format!("{} {}\n", change_letter(f.kind), bold(&f.path)));
+                s.push_str(&format!("{} {}\n", change_letter(f.kind), bold(&printable(&f.path))));
                 if !stat && let Some(d) = &f.diff {
                     s.push_str(&diff_colored(d));
                 }
@@ -1984,7 +1989,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                     bold(&target)
                 )));
                 for f in &conflicts {
-                    outln(&format!("  {} {f}", paint("1;31", "C")));
+                    outln(&format!("  {} {}", paint("1;31", "C"), printable(f)));
                 }
                 outln(&dim(&format!(
                     "settle it with: mlc merge {}{} --project {}",
@@ -2088,6 +2093,9 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 ));
             }
         }
+        VcsCmd::Remote { project, url } => return hub::remote(ctx, c, &project, url).await,
+        VcsCmd::Push { project, branch, force } => return hub::push(ctx, c, project, branch, force).await,
+        VcsCmd::Pull { project, branch, force } => return hub::pull(ctx, c, project, branch, force).await,
         VcsCmd::Export { project, branch } => {
             let cat = resolve_category(c, &project).await?;
             let b = branch.clone().unwrap_or_else(|| "main".into());
@@ -2114,7 +2122,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             }
         }
         // ── your own changes in the project folder (vcs.rs) ──
-        cmd @ (VcsCmd::Status { .. } | VcsCmd::Commit { .. }) => return vcs::cmd(ctx, c, cmd).await,
+        cmd @ (VcsCmd::Status { .. } | VcsCmd::Commit { .. } | VcsCmd::Sync { .. }) => return vcs::cmd(ctx, c, cmd).await,
         // ── merges waiting for decisions (crate::merges) ──
         cmd @ (VcsCmd::Conflicts { .. }
         | VcsCmd::Pick { .. }

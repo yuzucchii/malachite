@@ -227,9 +227,9 @@ dir="/opt/malachite/v-$1"; tar="$(mktemp /opt/malachite-engine.XXXXXX)"; trap 'r
 cat > "$tar"
 echo "$1  $tar" | sha256sum -c --status || { echo "the engine beside the app is damaged; install Malachite again" >&2; exit 1; }
 rm -rf "$dir"; mkdir -p "$dir"; tar -xf "$tar" -C "$dir" --no-same-owner
-"$dir/install.sh" "$2" >&2"#;
+shift; "$dir/install.sh" "$@" >&2"#;
         let mut c = self.command_as(Some("root"), "sh");
-        c.args(["-c", script, "sh", version, &login]).stdin(tar).stdout(Stdio::null()).stderr(Stdio::piped());
+        c.args(["-c", script, "sh", version, &login]).args(git_settings().await).stdin(tar).stdout(Stdio::null()).stderr(Stdio::piped());
         let out = c.spawn()?.wait_with_output().await?;
         if out.status.success() {
             return Ok(());
@@ -395,6 +395,23 @@ fn text(bytes: &[u8]) -> String {
 /// What a program said about its failure.
 fn message(stderr: &[u8]) -> String {
     text(stderr).lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it failed without saying why").to_owned()
+}
+
+/// What the git in Linux has to know of the git here, as `key=value`: it commits for the same person, into the same folders.
+async fn git_settings() -> Vec<String> {
+    let mut settings = Vec::new();
+    for key in ["core.autocrlf", "user.name", "user.email", "commit.gpgsign"] {
+        let mut git = Command::new("git");
+        quiet(&mut git);
+        // Not in the folder of the app, which may be in a repository with settings of its own.
+        git.args(["config", "--get", key]).current_dir(std::env::temp_dir()).stdin(Stdio::null());
+        if let Ok(out) = git.output().await
+            && out.status.success()
+        {
+            settings.push(format!("{key}={}", String::from_utf8_lossy(&out.stdout).trim()));
+        }
+    }
+    settings
 }
 
 /// No console window for a program the app starts.

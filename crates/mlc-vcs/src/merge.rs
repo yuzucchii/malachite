@@ -43,13 +43,13 @@
 //! vs deleted). A file/folder clash is unresolved too; the merged folder
 //! stays in the tree until someone decides.
 
-use crate::error::Result;
-use crate::filelog::{VersionCtx, common_ancestor_heads, is_ancestor_in, node, read_version, version_ref};
+use crate::error::{Result, VcsError};
+use crate::filelog::{VersionCtx, common_ancestor_heads, is_ancestor_with, node, read_version, version_ref};
 use crate::id::{ObjectId, ObjectKind};
-use crate::lines::merge_clean;
+use crate::lines::{merge_clean, merge_work};
 use crate::object::{EntryKind, Tree, TreeEntry};
 use crate::store::{ObjectStore, WriteSession};
-use crate::tree_ops::{self, FileMeta, read_tree, write_tree};
+use crate::tree_ops::{self, FileMeta, Trees, write_tree};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -95,6 +95,7 @@ pub(crate) struct MergeResult {
     pub premerged: Vec<String>,
 }
 
+/// `work`: how much the merge may take ([`crate::RepoOptions::max_work`]).
 pub(crate) fn merge_trees(
     store: &ObjectStore,
     w: &mut WriteSession<'_>,
@@ -102,8 +103,10 @@ pub(crate) fn merge_trees(
     ours: &ObjectId,
     theirs: &ObjectId,
     versions: &mut VersionCtx,
+    work: u64,
 ) -> Result<MergeResult> {
-    let mut cx = Cx { store, versions, unresolved: Vec::new(), deferred: Vec::new(), premerged: Vec::new() };
+    let (trees, work) = (Trees::new(store), Work(work));
+    let mut cx = Cx { store, trees, versions, work, unresolved: Vec::new(), deferred: Vec::new(), premerged: Vec::new() };
     let tree = merge_rec(&mut cx, w, "", *base, *ours, *theirs)?;
     let overrides = follow_moves(&mut cx, w, base, ours, theirs)?;
     let tree = if overrides.is_empty() { tree } else { tree_ops::apply_changes(store, w, &tree, &overrides, None)? };
@@ -147,9 +150,49 @@ struct Deferred {
     ours_survives: bool,
 }
 
+/// What is left of the work a merge may take, in bytes read and pairs of lines compared.
+struct Work(u64);
+
+impl Work {
+    fn is_limited(&self) -> bool {
+        self.0 < u64::MAX
+    }
+
+    /// Use up some, if there is that much left.
+    fn take(&mut self, work: u64) -> bool {
+        let left = if self.is_limited() { self.0.checked_sub(work) } else { Some(self.0) };
+        self.0 = left.unwrap_or(self.0);
+        left.is_some()
+    }
+
+    /// [`node`]. Reading a version takes its time, however small it is, and it is read
+    /// again to find the parents of the merged one.
+    fn node(&mut self, store: &ObjectStore, id: &ObjectId) -> Result<(u64, Vec<ObjectId>)> {
+        if !self.take(4096) {
+            return Err(VcsError::TooLarge("the files have too much history for one merge".into()));
+        }
+        node(store, id)
+    }
+
+    /// The contents of a file, if they can be merged by lines.
+    fn text(&mut self, store: &ObjectStore, id: &ObjectId) -> Result<Option<Vec<u8>>> {
+        let size = store.body_len(id)?;
+        let is_fine = size <= crate::MAX_DIFF_INPUT as u64 && self.take(size);
+        is_fine.then(|| store.get_kind(id, ObjectKind::Blob)).transpose()
+    }
+
+    /// The clean line merge of three texts, if there is one and enough work left for it.
+    fn merge_clean(&mut self, base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<String> {
+        let is_fine = !self.is_limited() || self.take(merge_work(base, ours) + merge_work(base, theirs));
+        if is_fine { merge_clean(base, ours, theirs) } else { None }
+    }
+}
+
 struct Cx<'a> {
     store: &'a ObjectStore,
+    trees: Trees<'a>,
     versions: &'a mut VersionCtx,
+    work: Work,
     unresolved: Vec<Conflict>,
     deferred: Vec<Deferred>,
     premerged: Vec<String>,
@@ -170,16 +213,15 @@ fn merge_rec(
     ours: ObjectId,
     theirs: ObjectId,
 ) -> Result<ObjectId> {
-    let store = cx.store;
     if ours == theirs || base == theirs {
         return Ok(ours);
     }
     if base == ours {
         return Ok(theirs);
     }
-    let tb = read_tree(store, &base)?;
-    let to = read_tree(store, &ours)?;
-    let tt = read_tree(store, &theirs)?;
+    let tb = cx.trees.read(&base)?;
+    let to = cx.trees.read(&ours)?;
+    let tt = cx.trees.read(&theirs)?;
     let mut names: Vec<&str> =
         tb.entries.iter().chain(to.entries.iter()).chain(tt.entries.iter()).map(|e| e.name.as_str()).collect();
     names.sort_unstable();
@@ -295,7 +337,7 @@ fn merge_pair(
         return Ok(FileMerge::Take(Some(FileMeta { exec, version, ..o })));
     }
     let (vo, vt) = (version_ref(&o), version_ref(&t));
-    let heads = common_ancestor_heads(&mut |id: &ObjectId| node(store, id), vo, vt)?;
+    let heads = common_ancestor_heads(&mut |id: &ObjectId| cx.work.node(store, id), vo, vt)?;
     // 3. One side's version descends from the other's (the common ancestor
     // of a version and its descendant is that version, and only it).
     if heads == [vo] {
@@ -309,7 +351,7 @@ fn merge_pair(
     let legacy_base = b.filter(|_| heads.is_empty() && (o.version.is_none() || t.version.is_none()));
     let anc = match legacy_base {
         Some(b) => Ancestor::Known(b.hash),
-        None => ancestor_of(store, &heads, 0)?,
+        None => ancestor_of(store, &mut cx.work, &heads, 0)?,
     };
     // 2. Only one side changed it since the file's own ancestor.
     if let Some(a) = anc.fingerprint()
@@ -325,8 +367,9 @@ fn merge_pair(
     // 4. Premerge: text files with a known ancestor (or none at all).
     if o.kind == EntryKind::File
         && t.kind == EntryKind::File
-        && let Some(base_bytes) = anc.bytes(store)?
-        && let Some(merged) = merge_clean(&base_bytes, &store.get_kind(&o.hash, ObjectKind::Blob)?, &store.get_kind(&t.hash, ObjectKind::Blob)?)
+        && let Some(base_bytes) = anc.bytes(store, &mut cx.work)?
+        && let (Some(ours), Some(theirs)) = (cx.work.text(store, &o.hash)?, cx.work.text(store, &t.hash)?)
+        && let Some(merged) = cx.work.merge_clean(&base_bytes, &ours, &theirs)
     {
         let hash = w.put(ObjectKind::Blob, merged.as_bytes())?;
         let version = cx.versions.merge_version(store, w, path, &o, &t, hash)?;
@@ -379,10 +422,10 @@ impl Ancestor {
         }
     }
 
-    fn bytes(&self, store: &ObjectStore) -> Result<Option<Vec<u8>>> {
+    fn bytes(&self, store: &ObjectStore, work: &mut Work) -> Result<Option<Vec<u8>>> {
         Ok(match self {
             Ancestor::Unrelated => Some(Vec::new()),
-            Ancestor::Known(fp) => Some(store.get_kind(fp, ObjectKind::Blob)?),
+            Ancestor::Known(fp) => work.text(store, fp)?,
             Ancestor::Virtual(_, text) => Some(text.clone().into_bytes()),
             Ancestor::Unknown => None,
         })
@@ -391,7 +434,7 @@ impl Ancestor {
 
 /// The ancestor contents of a file whose common ancestor heads are `heads`
 /// (stored versions: a head that is one of the sides is rule 3).
-fn ancestor_of(store: &ObjectStore, heads: &[ObjectId], depth: usize) -> Result<Ancestor> {
+fn ancestor_of(store: &ObjectStore, work: &mut Work, heads: &[ObjectId], depth: usize) -> Result<Ancestor> {
     let mut fps = Vec::with_capacity(heads.len());
     for h in heads {
         fps.push(read_version(store, h)?.fingerprint);
@@ -403,10 +446,10 @@ fn ancestor_of(store: &ObjectStore, heads: &[ObjectId], depth: usize) -> Result<
         _ => return Ok(Ancestor::Unknown),
     }
     // Two heads with different contents: merge them over their own ancestor.
-    let sub = common_ancestor_heads(&mut |id: &ObjectId| node(store, id), heads[0], heads[1])?;
-    let Some(base) = ancestor_of(store, &sub, depth + 1)?.bytes(store)? else { return Ok(Ancestor::Unknown) };
-    let (a, b) = (store.get_kind(&fps[0], ObjectKind::Blob)?, store.get_kind(&fps[1], ObjectKind::Blob)?);
-    Ok(match merge_clean(&base, &a, &b) {
+    let sub = common_ancestor_heads(&mut |id: &ObjectId| work.node(store, id), heads[0], heads[1])?;
+    let Some(base) = ancestor_of(store, work, &sub, depth + 1)?.bytes(store, work)? else { return Ok(Ancestor::Unknown) };
+    let (Some(a), Some(b)) = (work.text(store, &fps[0])?, work.text(store, &fps[1])?) else { return Ok(Ancestor::Unknown) };
+    Ok(match work.merge_clean(&base, &a, &b) {
         Some(text) => Ancestor::Virtual(ObjectId::compute(ObjectKind::Blob, text.as_bytes()), text),
         None => Ancestor::Unknown,
     })
@@ -461,7 +504,8 @@ fn follow_moves(
             if *q == d.path || claimed.contains(q) || m.version.is_none() {
                 continue;
             }
-            if is_ancestor_in(store, &vb, &version_ref(m))? && tree_ops::lookup(store, surviving, q)?.is_none() {
+            let is_moved = is_ancestor_with(&mut |id: &ObjectId| cx.work.node(store, id), vb, version_ref(m))?;
+            if is_moved && tree_ops::lookup(store, surviving, q)?.is_none() {
                 target = Some((q.clone(), *m));
                 break;
             }

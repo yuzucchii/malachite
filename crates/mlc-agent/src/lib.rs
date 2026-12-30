@@ -96,7 +96,8 @@ pub use env::{
 /// Names of the tools of docs/specs/skills.md (wired into `ALL_TOOLS` / `EXTERNAL_TOOLS` and the defs; each group is
 /// offered only where `AgentEnv::{skills,decisions,media}_enabled()` says so).
 pub use skill_names::{DECISION_TOOLS, MEDIA_TOOLS, SKILL_TOOLS};
+pub use env::CodeQuery;
 pub use tools::{
     agent_tool_defs, agent_tool_defs_for, invoke_tool, invoke_tool_full, untrusted_skill_content, ToolInvocation, COORDINATOR_TOOLS, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
-    ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT, MEMORY_TOOLS, SCRATCH_CODE_DIR, SCRATCH_DIR,
+    ALL_TOOLS, EXTERNAL_TOOLS, LSP_TOOLS, MAX_TOOL_OUTPUT, MEMORY_TOOLS, SCRATCH_CODE_DIR, SCRATCH_DIR,
 };

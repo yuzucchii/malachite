@@ -150,6 +150,8 @@ struct Db {
     builds: builds::MockBuilds,
     /// Workflows of agents on Pragma (`mock/workflows.rs`).
     workflows: workflows::MockWorkflows,
+    /// MCP servers (`mock/mcp.rs`).
+    mcp: Vec<mlc_protocol::McpServerStatus>,
 }
 
 /// Fake sub-zero state.
@@ -660,11 +662,19 @@ impl MockInner {
             }
             Request::VcsStatus { branch, .. } => Response::FolderChanges(FolderChanges { branch: branch.unwrap_or_else(|| "main".into()), ..Default::default() }),
             Request::VcsCommit { branch, .. } => Response::PersonCommitted(PersonCommit { branch: branch.unwrap_or_else(|| "main".into()), ..Default::default() }),
+            Request::SyncGit { .. } => Response::GitSynced(GitSync::default()),
             // The mock has no T3 database to read: it imports nothing.
             Request::ImportT3 { dry_run, .. } => Response::T3Imported(mlc_protocol::history::T3ImportReport { dry_run, projects: Vec::new() }),
+            req @ (Request::McpServers | Request::McpAdd { .. } | Request::McpRemove { .. } | Request::McpSet { .. } | Request::McpRestart { .. }) => {
+                return mcp::handle(db, req);
+            }
             Request::ExportGit { branch, .. } => {
                 let branch = branch.unwrap_or_else(|| "main".into());
                 Response::Exported { sha: "0".repeat(40), git_ref: format!("refs/heads/malachite/{branch}") }
+            }
+            Request::Remote { .. } => Response::Remote(None),
+            Request::HubLogin { .. } | Request::CloneCategory { .. } | Request::Push { .. } | Request::Pull { .. } => {
+                return Err(rpc_err(ErrorCode::Unavailable, "the mock has no hub"));
             }
 
             // ── memory (docs/specs/memory-retrieval.md): the mock has no records ──
@@ -1925,6 +1935,7 @@ mod manage;
 mod providers;
 mod schedules;
 mod seed;
+mod mcp;
 mod policy;
 mod skills;
 mod storage;

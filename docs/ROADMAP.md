@@ -9,6 +9,8 @@ One line per piece of work, checked against the code on 2026-12-23. How a piece 
 | Version control: file history, merge engine, pending merges, shared file cache, cleaning by itself | `mlc-vcs`, `mlc-daemon/src/gc.rs` | `VCS_FINGERPRINT_PLAN.md` (F0 to F3), `VCS_GC_PLAN.md` |
 | Commands a person uses on it: status, commit, log, diff, undo, recover, export, `mlc merge` | `mlc-cli`, `mlc-daemon/src/vcs_human.rs` | `VCS_EXPERIENCE_SPEC.md` |
 | Agents merge and land their own work, and settle its conflicts | `mlc-daemon/src/{merges,landing}.rs` | `VCS_FINGERPRINT_PLAN.md` §6 |
+| `main` and the project's git branch stay the same | `git_sync.rs` of `mlc-vcs` and `mlc-daemon` | `specs/git-sync.md` |
+| A project on a hub: clone, push, pull, signing, and the server behind the website | `remote.rs` of `mlc-vcs` and `mlc-daemon`, `mlc-cli/src/hub.rs`, `mlc-engine` | `specs/remotes.md` |
 | Project memory: records, search, links between records | `mlc-memory`, `mlc memory` | `specs/memory-retrieval.md` |
 | Agents that stay, mentions, one Chordinator per project, schedules | `mlc-daemon`, `mlc-subzero` | `specs/agentic-ui.md` |
 | Goals, nudges, watches, replaced commands, time limits of approvals | `mlc-daemon`, `mlc-policy` | `specs/autonomy.md` |

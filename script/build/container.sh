@@ -51,7 +51,7 @@ case "${1:?sync | linux | engine | windows | pack-windows | check | test}" in
   check)
     cd "$SRC"
     export CARGO_TARGET_DIR=/work/target RUSTFLAGS="$RUSTFLAGS_LINUX"
-    cargo check --locked -p mlc-daemon -p mlc-cli -p mlc-subzero -p mlc-ui-app --all-targets
+    cargo check --locked -p mlc-engine -p mlc-daemon -p mlc-cli -p mlc-subzero -p mlc-ui-app --all-targets
     ;;
   test)
     # test <crate…>: all the test programs are built once, then they run side by side. (One `cargo test -p` per crate
@@ -74,7 +74,7 @@ case "${1:?sync | linux | engine | windows | pack-windows | check | test}" in
     for c in "${in_order[@]}"; do
       [ "$c" != mlc-subzero ] || wait
       (dir="$SRC/crates/$c"
-       # This user is in no passwd file, and a shell on a terminal wants to know who it is for.
+       # A shell on a terminal wants to know who it is for.
        export USER=builder SHELL=/bin/sh HOME="$homes/$c" MLC_HOME="$logs/home-$c" CARGO_MANIFEST_DIR="$dir" CARGO_PKG_NAME="$c"
        cd "$dir"
        # Eight programs of a crate at a time: the daemon has more than a hundred, and most of them wait.
