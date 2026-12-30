@@ -10,7 +10,6 @@ use mlc_llm::{Backend, ChatEvent, StopReason};
 use mlc_protocol::media::{MAX_ITEMS_PER_REPLY, pcm16_to_wav};
 use mlc_protocol::*;
 use serde_json::json;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -139,7 +138,7 @@ async fn an_agent_sends_converts_and_receives_files_in_its_own_turn() {
     cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
     cfg.index_watch = false;
     cfg.allow_network = false;
-    cfg.sandbox = Path::new("/usr/bin/sandbox-exec").exists();
+    cfg.sandbox = mlc_policy::sandbox::there_for_a_test();
     cfg.claude_binary = Some(home.path().join("no-claude-here"));
     cfg.chordinator = false;
     let d = Daemon::start(cfg).await.expect("daemon starts");

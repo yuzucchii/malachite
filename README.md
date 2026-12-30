@@ -6,7 +6,7 @@ talks to you in its own room. You see what it does, and you decide what reaches 
 It has a desktop app, `malachite`, and a terminal command, `mlc`. Agents can use a Claude plan (through Anthropic's own
 `claude` program), a ChatGPT plan, API keys of many providers, or your own server.
 
-It runs on macOS on Apple Silicon. On Windows the app works with a daemon in Docker ([docs/BUILDING.md](docs/BUILDING.md)).
+It runs on macOS on Apple Silicon. On Windows the app brings a Linux of its own for the daemon (WSL 2) ([docs/BUILDING.md](docs/BUILDING.md)).
 [docs/LINUX.md](docs/LINUX.md) has the plan for Linux.
 
 ## Start

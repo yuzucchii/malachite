@@ -46,7 +46,7 @@ pub struct Cli {
 pub enum Cmd {
     /// Make sure mlcd is running under sub-zero (or --stop, --restart).
     Daemon(DaemonArgs),
-    /// Install, remove or inspect sub-zero, Malachite's init system (a launchd LaunchAgent).
+    /// Install, remove or inspect sub-zero, Malachite's init system (a launchd LaunchAgent, a systemd service on Linux).
     Subzero {
         #[command(subcommand)]
         cmd: SubzeroCmd,
@@ -330,19 +330,19 @@ pub struct DaemonArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum SubzeroCmd {
-    /// Install the LaunchAgent (~/Library/LaunchAgents/dev.malachite.subzero.plist) and start sub-zero.
+    /// Install the LaunchAgent (~/Library/LaunchAgents/dev.malachite.subzero.plist), on Linux the systemd service, and start sub-zero.
     Install {
         /// Don't ask for confirmation.
         #[arg(short, long)]
         yes: bool,
     },
-    /// Stop sub-zero (and everything it supervises) and remove the LaunchAgent.
+    /// Stop sub-zero (and everything it supervises) and remove the LaunchAgent or systemd service.
     Uninstall {
         /// Don't ask for confirmation.
         #[arg(short, long)]
         yes: bool,
     },
-    /// Is the LaunchAgent installed and sub-zero answering?
+    /// Is the LaunchAgent or systemd service installed and sub-zero answering?
     Status,
 }
 

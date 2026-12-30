@@ -1,9 +1,10 @@
 # Linux: what to know before the work starts
 
-Malachite runs on macOS only. This file is for the person, or the coding agent, who brings the daemon side to a
+Malachite was made for macOS. This file is for the person, or the coding agent, who brings the daemon side to a
 powerful Linux machine. It says what is there, what is missing, in which order to work, and what the owner wants.
 
-Nothing described as Linux work here is built. The statements come from the code and from runs in a Linux container
+Of the steps in section 7, 1 to 5 are built (compiling, processes, the sandbox, the service); the tables of section 5 say "Done" there.
+The statements come from the code and from runs in Linux containers
 (section 10 lists what was run and what was not). Line numbers are from 2026-12-23. Read `CLAUDE.md`
 too: its rules hold on Linux as well.
 
@@ -12,41 +13,26 @@ too: its rules hold on Linux as well.
 **An agent never runs on Linux without a sandbox as strict as the one on macOS. If the machine cannot give that sandbox,
 no agent starts there, and Malachite says why.**
 
-The code does not keep this rule today. It was written for a system where `/usr/bin/sandbox-exec` always exists. Where
-that file is missing:
+This is built (section 6 says how). Until 2026-12-27 the code did not keep it: where `/usr/bin/sandbox-exec` was missing,
+`claude`, ADK agents and `delegate` started open. Now:
 
-| Way to run something | What happens without `sandbox-exec` | Where |
+| Way to run something | On Linux | Where |
 |---|---|---|
-| `bash`, `run_code`, skill scripts and media tools of a chat agent | Refused (`SandboxUnavailable`). Good. | `mlc-policy/src/sandbox.rs`, `exec_guarded` |
-| Claude Code (`claude`) | **Starts with no sandbox**, and gets the daemon's own socket | `mlc-claude-code/src/sandbox.rs` `sandbox_default`; `mlc-daemon/src/backends.rs:41` |
-| ADK agents | **Start with no sandbox** | `mlc-daemon/src/adk.rs:212` |
-| `delegate` to `claude` | **Starts with no sandbox** (same backend) | `mlc-daemon/src/delegate.rs` |
-| `delegate` to `codex` | Only the sandbox of `codex` itself (`--sandbox read-only`), on macOS too | `mlc-daemon/src/delegate.rs`, `cli_args` |
-| `delegate` to `gemini` | **No sandbox at all, on macOS too** | same place |
+| `bash`, `run_code`, skill scripts and media tools of a chat agent | In the sandbox, or refused | `mlc-policy/src/enclosed.rs` |
+| Claude Code (`claude`), also for one question and for `delegate` | In the sandbox, or refused | `mlc-claude-code/src/jail.rs` |
+| ADK agents | In the sandbox, or refused | `mlc-daemon/src/jail.rs`, `adk` |
+| `delegate` to `codex` and `gemini` | In the sandbox, or refused. The working copy is read-only for them. (On macOS `gemini` still has none, and `codex` its own.) | `mlc-daemon/src/jail.rs`, `delegate` |
+| The readers of files (`perceive`) | In a narrow sandbox, or "not available" | `mlc-daemon/src/jail.rs`, `narrow` |
 
-The open cases come from `DaemonConfig::enclosed()` (`mlc-daemon/src/config.rs:212`). It answers "no" when the sandbox is
-missing, and the callers then start the agent open.
+* Without a sandbox `mlcd` itself runs, so that the owner can read why. Making an agent is refused with the reason, and agents
+  that were on read as failed with it. `Jail::command` in `mlc-jail` asks again before every start, so no caller can forget.
+* `mlcd --no-sandbox` and `MLC_CLAUDE_SANDBOX=0` have no effect, and the log says so.
+* At its start the daemon tries the sandbox for real (`mlc_jail::prove`): it runs itself inside as a small program that tries what
+  is forbidden, once with network and once without. The answer counts until the next start.
 
-This was tried: `mlcd` on Linux (with one function replaced so that it compiles) started a test program in the place of
-`claude`. That program could read a key file in `~/.ssh`, write outside its folder, and connect to the daemon's socket.
-Through that socket an agent can approve its own requests.
-
-So the first change is not a sandbox. It is a refusal:
-
-* On Linux, no sandbox means no agent: not Claude Code, not ADK, not a chat agent, not a `delegate` program.
-* `mlcd --no-sandbox` and `MLC_CLAUDE_SANDBOX=0` must not open a way around it there.
-* At its start the daemon tries the sandbox for real: it runs a small program inside, which tries what is forbidden. A
-  check like "the file exists" or "the kernel is new enough" is not enough.
-
-**Green tests prove nothing about this.** Tests for the sandbox print "skipping" and pass when `sandbox-exec` is missing.
-In the container 16 of the 17 tests in `mlc-policy/tests/sandbox.rs` passed that way, and `claude_runs_confined` in
-`mlc-claude-code` too. Other tests switch the sandbox off where it is missing (`cfg.sandbox = sandbox_available()` in the
-`mlc-daemon` tests `builds.rs`, `run_code.rs`, `media_out.rs`, `media_e2e.rs`, `cutout.rs`, `perceive.rs`). On Linux both
-must fail instead. Find them with:
-
-```sh
-grep -rn "sandbox_available()\|sandbox-exec" crates --include='*.rs'
-```
+**Tests of the sandbox fail on Linux where there is none.** `there_for_a_test()` of `mlc-policy` skips only on macOS. In a
+container they need the options that `script/build.sh test` passes. `mlc-daemon/tests/linux_no_sandbox.rs` checks the refusals and
+`linux_sandbox.rs` a real `mlcd`.
 
 ## 2. What the harness is made of
 
@@ -94,13 +80,13 @@ Check the daemon side only. The app crates do not belong to this work.
 cargo check --locked --keep-going -p mlc-daemon -p mlc-cli -p mlc-subzero
 ```
 
-Test the crates that compile today:
+Test:
 
 ```sh
 cargo test --locked --no-fail-fast -j 2 \
   -p mlc-protocol -p mlc-when -p mlc-llm -p mlc-client -p mlc-store -p mlc-auth -p mlc-providers \
   -p mlc-claude-code -p mlc-adk -p mlc-policy -p mlc-vcs -p mlc-buildstore -p mlc-index -p mlc-memory \
-  -p mlc-agent -p mlc-release -p mlc-search -p mlc-skills
+  -p mlc-agent -p mlc-release -p mlc-search -p mlc-skills -p mlc-subzero -p mlc-cli -p mlc-daemon
 ```
 
 `-j 2` is for a machine with 4 GB: with more, the linker ran out of memory. Leave it away on a large machine.
@@ -117,34 +103,20 @@ docker run --rm --init --memory 4g \
 
 * `--init` matters. Without it nobody collects ended processes, and three tests fail ("grandchild survived").
 * Do not test as root: root may write everywhere. The home folder must not lie in `/tmp`, or tests of the policy fail.
-* A container is good for compiling. It is a bad place for the sandbox: with Docker's default settings,
-  `unshare -Ur true` answers "Operation not permitted".
+* The sandbox needs `bwrap` and, in a container, the `--security-opt` options of section 6. `script/build.sh test <crate>` has both.
 
 Rules for tests: set `MLC_HOME` to an empty folder, never use the real data folder, never print a key.
 
 ## 4. Where it stands
 
-**Compile.** All library crates and `mlc-cli` check without an error. Two crates do not (48 errors):
+**Compile.** Everything on the daemon side checks without an error.
 
-* `mlc-daemon`, 1 error: `cannot find function sysctlbyname in crate libc`, `src/mac.rs:54`.
-* `mlc-subzero`, 47 errors: 37 in `src/proc/darwin.rs`, 7 in `src/daemons.rs`, 3 in `src/schedules.rs`. They are Apple's
-  process functions (`proc_pidinfo`, `proc_listallpids`, `proc_pid_rusage`), `kqueue`, `sysctlbyname`, and
-  `info.si_pid` / `info.si_status`, which are functions on Linux (`si_pid()`).
+**Run.** `subzero`, `mlcd` and `mlc` work together: sub-zero starts `mlcd`, watches what it starts and ends what is left over.
+systemd starts sub-zero (`mlc subzero install`, or `subzero install --system` for a machine set up by an installer). Without
+systemd, start `subzero run` and leave it running; `mlc` accepts that on Linux.
 
-The tests of `mlc-daemon` use `mlc-subzero`, and the tests of `mlc-cli` use `mlc-daemon`. So they compile only when both
-crates do.
-
-**Run.** With `sysctl` in `mac.rs` replaced by a reader of `/proc/meminfo`, `mlcd` and `mlc` build. `mlcd` starts, creates
-its data folder, answers requests, creates a project and agents, and stops cleanly. `mlc` refuses every command:
-
-```
-error: Malachite refuses to run without sub-zero.
-```
-
-It looks for a LaunchAgent file of macOS.
-
-**Tests.** The test command of section 3: 2,014 passed, 14 failed. (The sandbox tests are among the passed ones, see
-section 1.)
+**Tests.** On 2026-12-23, without a sandbox and before `mlc-daemon` and `mlc-subzero` compiled, the other crates of section 3 gave
+2,014 passed, 14 failed.
 
 | Failed | Why |
 |---|---|
@@ -163,30 +135,49 @@ section 1.)
 
 | File | What it does on macOS | On Linux | Fallback |
 |---|---|---|---|
-| `src/proc/darwin.rs` | List of processes, parents, start time, arguments and environment, memory, CPU, disk use | `/proc/<pid>/` `stat`, `cmdline`, `environ`, `io`, `smaps_rollup`; start time is field 22 of `stat` | None, does not compile |
-| same, `ProcWatcher` | `kqueue` reports exit and fork at once | `pidfd` for exits; the scan every 500 ms finds new ones; a cgroup per agent finds all | None |
-| same, `set_background` | `PRIO_DARWIN_BG` | `nice` and `ionice`, or the weight of a cgroup | None |
-| same, `hardware` | `sysctl` for cores, memory, name | `/proc/cpuinfo`, `/proc/meminfo`, limits of the cgroup | None |
-| `src/enforce.rs`, `src/supervisor.rs` | Call the module by its name `darwin` | One module per system behind the same functions | None |
-| `src/daemons.rs`, `src/schedules.rs` | `waitid` fields, start time of a process | The functions `si_pid()`, `si_status()`; start time as above | None |
-| `src/daemons.rs` `group_alive`, `src/schedules.rs:1068` | Asks "does this group still live?" with `killpg(group, 0)` | See the trap below | **Compiles, but answers wrong** |
-| `src/launchd.rs`, `src/main.rs` | Installs a LaunchAgent, asks `launchctl` | A systemd user service with `Restart=always`; `loginctl enable-linger` so that it runs without a login | None; there is a trait, `Launchctl` |
-| `src/ui.rs` | Starts and watches the app | Off when there is no app (`run_ui`) | Setting exists, is on by default |
+| `src/proc/` | `darwin.rs`: list of processes, parents, start time, arguments and environment, memory, CPU, disk use | `linux.rs`: the same functions from `/proc/<pid>/` | Done |
+| same, `ProcWatcher` | `kqueue` reports exit and fork at once | `pidfd` for exits; new processes are looked for every 25 ms, and by the scan every 500 ms | Done. No cgroup per agent |
+| same, `set_background` | `PRIO_DARWIN_BG` | `nice` 10 and idle disk priority, for every thread | Done |
+| same, `hardware` | `sysctl` for cores, memory, name | `/proc/cpuinfo`, `/proc/meminfo`, limits of the cgroup | Done |
+| `src/daemons.rs`, `src/schedules.rs` | An ended process and its group | Shared code in `src/proc/common.rs`; the trap below | Done |
+| `src/launchd.rs`, `src/systemd.rs` | Installs a LaunchAgent, asks `launchctl` | A systemd service, of the user or of the system | Done |
+| `src/ui.rs` | Starts and watches the app | `run_ui` is off unless the app is there and there is a display | Done |
 
 **Trap: `killpg(group, 0)`.** If the only process left in a group has ended but nobody has collected it yet, macOS answers
 "not permitted" and Linux answers "success" (tried on both). The code reads success as "still alive". On Linux an ended
-daemon would look alive until it is collected. The same test is in `mlc-claude-code/src/backend.rs:776` and
-`mlc-adk/src/backend.rs:405`. Read the state of the members from `/proc` instead (`Z` is ended).
+daemon would look alive until it is collected. So never ask with `killpg` yourself: `mlc_protocol::process::group_alive`
+reads the state of the members from `/proc` (`Z` is ended), and all callers use it.
 
-**`mlc` and the LaunchAgent file.** `require()` in `mlc-client/src/subzero.rs` refuses if the plist file is missing
-(`launch_agent_plist()` in `mlc-protocol/src/paths.rs`). `mlc-cli/src/subzero.rs` has the texts.
+**A process that leaves its group.** When only the leader of a daemon is killed, sub-zero ends the daemon's process group. A
+child with a session of its own (`setsid`) stays, in sub-zero's list, until sub-zero itself ends. macOS does the same.
+
+**The service.** There are two, and only one at a time (`mlc-protocol/src/service.rs` finds out which):
+
+| | Of the user | Of the system |
+|---|---|---|
+| Set up with | `mlc subzero install`, as that user | `subzero install --system --user <name> [--env-file <file>]`, as root |
+| File | `~/.config/systemd/user/malachite.service` | `/etc/systemd/system/malachite.service` |
+| Runs | while the user is logged in, or always after `loginctl enable-linger` | from boot, as that user, never as root |
+| Settings | `MLC_HOME` is in the unit | `<file>`, and `<file>.local` if it is there; everything the daemon starts inherits them |
+| Set up again | leaves a running service with the same unit alone | always starts it again, so new programs take over |
+
+* Both restart sub-zero whenever it ends. Stopping the service ends everything in its cgroup, also what left its process group,
+  after at most 30 seconds. Containers that agents started belong to Docker's service, not to this one.
+* If `subzero` lies in a versioned folder and `current` beside it is a link to that folder, the unit names the path through
+  `current`.
+* On Linux a sub-zero that somebody started by hand counts too: `mlc` asks the socket, not only for the file of the service.
+
+**Open: two sub-zeros of one user.** The runner of an ADK agent carries sub-zero's tag but not `MLC_HOME`
+(`mlc-adk/src/backend.rs` empties its environment). Another sub-zero of the same user, with another data folder, takes it into
+its list and ends it when it shuts down itself (`terminate_all` in `mlc-subzero/src/supervisor.rs`). The code is the same on
+macOS. So do not run the tests of `mlc-adk` next to those of `mlc-subzero`.
 
 ### mlc-daemon
 
 | File | What it does on macOS | On Linux | Fallback |
 |---|---|---|---|
-| `src/mac.rs` | Free memory, memory pressure, RAM, cores, free disk. Trait `Mac`; tests use another implementation. | `MemAvailable`, `/proc/pressure/*`, `cpu.max` and `memory.max` of the cgroup | None, does not compile |
-| `src/adk.rs` | Sandbox profile for ADK agents | The Linux sandbox | **Runs open** |
+| `src/mac.rs` | Free memory, memory pressure, RAM, cores, free disk. Trait `Mac`; tests use another implementation. | `MemAvailable`, `/proc/pressure/memory` and the limits of the cgroup (`mlc-protocol/src/machine.rs`) | Done |
+| `src/adk.rs` | Sandbox profile for ADK agents | `src/jail.rs` | Done |
 | `src/storage/changes.rs` | FSEvents: which folders changed | `fanotify` or `inotify` | Reads every folder at each look |
 | `src/storage/disk.rs` | Sizes with `getattrlistbulk`, shared copies, locked files | `statx`, `FIEMAP` for shared parts, `FS_IOC_GETFLAGS` | Reads folder by folder. Shared files count twice, locked files are not seen |
 | `src/send_files.rs` | Copies with `fclonefileat` | `FICLONE` | Normal copy |
@@ -199,21 +190,21 @@ daemon would look alive until it is collected. The same test is in `mlc-claude-c
 | `src/perceive/cutout.rs`, `src/cutout_tool.rs` | Cuts out figures with Apple Vision | A model of your choice, or say "not available" | Not available |
 
 These tools read files that agents or strangers made. Each runs in a very narrow sandbox on macOS (`own_profile` in
-`src/perceive.rs`: no network, no other program). Their Linux versions need the same.
+`src/perceive.rs`: no network, no other program). `narrow` in `src/jail.rs` is the same for Linux, and `exec_narrow` starts a program in it;
+the Linux versions of the tools have to use that.
 
 ### mlc-policy
 
 | File | What it does on macOS | On Linux | Fallback |
 |---|---|---|---|
-| `src/sandbox.rs` | The sandbox for commands: a Seatbelt profile for `sandbox-exec` | Section 6 | Refuses. Good. |
-| `src/browsers.rs` | Headless Chromium with `--use-angle=metal`, the owner's browsers in `~/Library/Caches/ms-playwright` | Other flag, `~/.cache/ms-playwright` | None |
+| `src/sandbox.rs` | The sandbox for commands: a Seatbelt profile for `sandbox-exec` | `src/enclosed.rs`, section 6 | Done |
+| `src/browsers.rs` | Headless Chromium with `--use-angle=metal`, the owner's browsers in `~/Library/Caches/ms-playwright` | `--use-angle=swiftshader`, `~/.cache/ms-playwright` | Done, not tried with a real browser |
 | `src/media.rs` | Finds `magick`, `sips`, `ffmpeg` | `magick` and `ffmpeg` | Done; no `sips` |
-| `src/pathutil.rs`, `HOME_SECRETS` | Secret places in the home folder | Add the Linux ones, see below | Only the shared ones (`.ssh`, `.aws`, …) |
-| `src/pathutil.rs`, `is_protected_path` | System folders | Add `/boot /lib /lib64 /root /run /srv /sys /proc /dev` | Outside the workspace is still asked |
-| `mlc-protocol/src/locks.rs` | Programs that are always blocked | Add the Linux ones, see below | Unknown programs are asked |
+| `src/pathutil.rs`, `HOME_SECRETS` | Secret places in the home folder | `LINUX_HOME_SECRETS`, `linux_secrets` | Done |
+| `src/pathutil.rs`, `is_protected_path` | System folders | Those of Linux too | Done |
+| `mlc-protocol/src/locks.rs` | Programs that are always blocked | Those of Linux too, see below | Done |
 
-**Secrets of Linux are not known yet.** The policy allows these today without a question (asked of
-`mlcd` with its request `check_command`, with and without `--no-sandbox`). Only the sandbox could stop them:
+**The secrets of Linux** are closed in the sandbox, and the policy refuses a command that names one. Among them:
 
 ```
 cat /proc/1/environ
@@ -224,20 +215,20 @@ cat ~/.config/google-chrome/Default/Cookies
 cat ~/.local/share/keyrings/login.keyring
 ```
 
-(File rights protect some of them.) Add also: `.config/chromium`, `.config/BraveSoftware`, `.thunderbird`,
-`.config/Slack`, `.config/discord`, `.config/Signal`, `/run/user/<uid>`, and `/proc/<pid>` of all other processes.
+Also the other Chromium browsers, Thunderbird, Slack, Discord, Signal, `/run/user/<uid>`, the data of Flatpak and Snap programs, and the
+keys in `/etc/ssh`. Of `/proc` a program sees only its own processes.
 
-**Programs that lead out of a sandbox** are asked today, because they are unknown, and not blocked: `systemd-run`,
-`systemctl`, `loginctl`, `at`, `docker`, `podman`, `nsenter`, `unshare`, `bwrap`, `pkexec`, `setcap`, `chattr`, `dbus-send`,
-`busctl`. A person can approve them by mistake. Block those that act outside the sandbox. `docker` means root.
+**Programs that lead out of a sandbox** are blocked: `systemd-run`, `systemctl`, `loginctl`, `machinectl`, `at`, `batch`, `nsenter`,
+`unshare`, `bwrap`, `chroot`, `pkexec`, `run0`, `setcap`, `chattr`, `dbus-send`, `gdbus`, `busctl`, and `cmd.exe`, `powershell.exe`,
+`pwsh.exe`, `wsl.exe`. `docker` and `podman` are asked: they find no socket unless the owner gives one (section 6, Settings).
 
 ### mlc-claude-code
 
 | File | What it does on macOS | On Linux | Fallback |
 |---|---|---|---|
-| `src/sandbox.rs` | The sandbox for `claude` and all it starts | Section 6 | **Runs open** |
-| `src/bridge.rs` | A socket per agent that passes only that agent's requests | Works; its folder must be visible inside the sandbox | Folder in the temp folder. Used only with a sandbox |
-| `src/backend.rs:776` | Is the process group alive? | The trap above | Compiles, answers wrong |
+| `src/sandbox.rs` | The sandbox for `claude` and all it starts | `src/jail.rs`, section 6 | Done |
+| `src/bridge.rs` | A socket per agent that passes only that agent's requests | Its folder is shown below `/run/malachite` | Done |
+| `src/backend.rs`, `src/oneshot.rs` | Is the process group alive? | The trap above | Done |
 
 Never read the login data of Claude yourself, and never pass `--dangerously-skip-permissions`.
 
@@ -266,65 +257,102 @@ cannot be set on Linux. The tests compare it and fail; decide what they should c
 
 | File | What it does on macOS | On Linux | Fallback |
 |---|---|---|---|
-| `src/manifest.rs:175` | Name of the platform: `macos-aarch64`, `macos-x86_64` | Add `linux-x86_64`, `linux-aarch64` | `unsupported-…`: no release fits |
-| `src/bin/mlc-release.rs`, `script/release.sh` | Build and sign a release | Same for Linux files | Refuses |
+| `src/manifest.rs` | Name of the platform: `macos-aarch64`, `macos-x86_64` | `linux-x86_64`, `linux-aarch64` | Done |
+| `src/bin/mlc-release.rs` | Signs a release and makes its manifest | Knows both platforms | Done |
+| `script/release.sh` | Builds a release | Same for Linux files | Refuses |
 | `src/layout.rs`, `src/updater.rs` | Remove the quarantine mark | Not needed | Harmless |
 
 Until this is done: build from the repository, no `mlc update`.
 
 ## 6. The sandbox
 
-What the macOS sandbox guarantees, and what Linux needs for the same. The right column is a proposal to prove, not a
-decision. The profiles are `profile_guarded` in `mlc-policy/src/sandbox.rs`, `claude_profile` in
+The guarantees are those of the macOS profiles: `profile_guarded` in `mlc-policy/src/sandbox.rs`, `claude_profile` in
 `mlc-claude-code/src/sandbox.rs`, `sandbox_profile` in `mlc-daemon/src/adk.rs` and `own_profile` in
-`mlc-daemon/src/perceive.rs`.
+`mlc-daemon/src/perceive.rs`. On Linux the crate `mlc-jail` gives them. Its users fill in a `Jail`; it alone knows how.
 
 | Guarantee on macOS | On Linux |
 |---|---|
-| Writes only in the working copy, the temp folders, the sandbox caches, and folders the owner approved | A mount namespace: everything read-only, these folders writable |
+| Writes only in the working copy, the temp folders, the sandbox caches, and folders the owner approved | A mount namespace: everything read-only, these folders writable. `/tmp` is a folder of the working copy's own. |
 | `.git/hooks` in the working copy is never writable; skill folders are read-only | Read-only mounts on top |
-| Everything may be read, except secrets: keys, browsers, the daemon's logins and database. Secrets win over every other rule. | Empty mounts over these places |
-| Unix sockets only in the working copy, the private temp folder and approved folders. Never the daemon's socket. | Hide `/run`, `/run/user/<uid>`, `/tmp/.X11-unix`, the Docker socket. Abstract sockets need a network namespace or Landlock. |
-| Signals only to processes in the same sandbox | A process namespace |
-| Terminals of other programs cannot be read or written | A new `/dev/pts`, a new session |
-| No way to ask another program to act outside (`open`, AppleScript) | No D-Bus, no systemd, no `at`, no Docker |
-| Without network permission: only `localhost` | A network namespace. Its `localhost` is its own, not the machine's: a difference to decide on. |
-| Secret variables are removed; tools get their own caches | `tool_env` and `is_secret_env` work as they are |
-| On a time limit the whole process group ends | A cgroup, or the process namespace |
-| The home folder and `/` are never a working folder | Checked in code already |
-| For `claude`: it may write its own state in `~/.claude`, but not its settings, hooks, agents, skills or `CLAUDE.md` | Mount the state folders one by one. Claude replaces some files by renaming; a mount on a single file breaks that. |
+| Everything may be read, except secrets. Secrets win over every other rule. | Empty mounts with no rights over these places. The folder around a single secret file is built anew from its other entries, because a mount on a file falls off when somebody replaces the file. |
+| Unix sockets only in the working copy, the private temp folder and approved folders. Never the daemon's socket. | `/run` is empty but for what programs need, `/tmp` is private, and every other socket that exists is covered. Landlock keeps out abstract sockets. |
+| Signals only to processes in the same sandbox | A process namespace with its own `/proc` |
+| Terminals of other programs cannot be read or written | A new `/dev/pts`, a new session, `TIOCSTI` refused |
+| No way to ask another program to act outside (`open`, AppleScript) | No D-Bus, no systemd, no Docker, no `at`; under Windows no `/init`, no `/run/WSL`, no `AF_VSOCK` |
+| Without network permission: only `localhost` | A network namespace. Its `localhost` is its own. |
+| Secret variables are removed; tools get their own caches | The same code, and the names of ways out (`DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `WSL_INTEROP`, …) are removed |
+| On a time limit the whole process group ends | SIGKILL to the group ends bubblewrap, and with it the whole process namespace |
+| The home folder and `/` are never a working folder | Checked in code, as before |
+| For `claude`: it may write its own state in `~/.claude`, but not its settings, hooks, agents, skills or `CLAUDE.md` | The state folders are writable mounts. The login is in a folder shown a second time (`CLAUDE_SECURESTORAGE_CONFIG_DIR`), where everything else is covered. |
 
-What to know about the parts:
+Also: `no_new_privs`, no capabilities, and a seccomp filter that refuses `ptrace`, `mount` and its relatives, new user namespaces,
+`bpf`, keyrings, `io_uring`, `TIOCSTI` and unusual kinds of sockets.
 
-* **Landlock alone is not enough.** It can only allow. "Read all, but not `~/.ssh`" and "write here, but not in
-  `.git/hooks`" cannot be said in it. Its network rules know ports, not addresses, and not UDP.
-* **A mount namespace does most of it.** Bubblewrap (`bwrap`) builds one without root. It needs user namespaces, which
-  some distributions switch off for normal users. Then: say so and start no agent.
-* **A read-only mount does not stop a socket.** A program can still connect to a socket it can see. Hide it.
-* **`/proc` shows secrets.** `/proc/<pid>/environ` of a process of the same user holds its keys. Use a process namespace
-  with its own `/proc`.
-* Set `no_new_privs`, so that `sudo` and other setuid programs gain nothing. Use seccomp for `ptrace`, `mount`, new
-  namespaces, `bpf`, keyrings, `io_uring`, and `TIOCSTI` on terminals.
-* GPUs: give `/dev/nvidia*` only to a command that got a GPU, and only its own devices.
+**What the machine needs.** `bwrap` (the package `bubblewrap`), user namespaces for it, seccomp, and Linux 6.12 or newer (Landlock ABI
+6). Ubuntu keeps user namespaces from programs without an AppArmor profile: give `/usr/bin/bwrap` one. In Docker the container needs
+`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`; with Docker's defaults
+no agent starts, and `mlcd.log` says why.
 
-**How to prove it.** Port the tests of `mlc-policy/tests/sandbox.rs`, `mlc-policy/tests/places.rs` and
-`mlc-claude-code/tests/sandbox.rs`. Add the ways out that exist only on Linux: `systemd-run --user`, D-Bus, the Docker
-socket, `/proc/<pid>/environ` and `mem`, `ptrace`, abstract sockets, `TIOCSTI`, a symlink or a hard link to a secret, a new
-user namespace inside. Each test must fail when you take its rule away. Run them on the real machine, as a normal user.
+### Inside WSL
+
+The daemon knows WSL by `/proc/sys/fs/binfmt_misc/WSLInterop*` or by "microsoft" in the name of the kernel. Then:
+
+* Every drive of Windows is hidden, wherever it is mounted: all mounts of the types 9p, drvfs and virtiofs, and bind mounts of
+  them. Shown, read-only, are the root folder of the agent's project and folders the owner granted, with the right that was granted.
+  The daemon's file tools keep to the same rule.
+* Windows programs cannot be started, and the `PATH` of `mlcd` loses the folders of Windows.
+
+### Settings
+
+| Setting | What it does |
+|---|---|
+| `[defaults] never_read = ["/projects/general"]` in `policy.toml` | Folders no agent ever reads, whatever else is granted. Counts from the next start of `mlcd`. An entry that is no full path stops the start. |
+| `MLC_CLAUDE_ACCOUNT_DIR=/mnt/c/Users/me/.claude` | Claude Code uses the login of this folder and nothing else in it. Its own state, settings and history are in `$MLC_HOME/claude`. Malachite never opens the login; `mlc_claude_code::login_there()` says whether the file exists. |
+| `CLAUDE_CONFIG_DIR` | Where it is set, it takes the place of `~/.claude`, also outside the home folder |
+| `MLC_AGENT_DOCKER=/path/docker.sock` | The socket of a Docker for agents: separate, rootless, seeing only the agents' folders. It is shown inside, `DOCKER_HOST` points to it, and `docker` runs without a question. The machine's own Docker is refused. |
+
+All are read when `mlcd` starts.
+
+### Where it differs from macOS
+
+Weaker:
+
+* **A guarded file of `claude` that is replaced from outside** (the owner's own Claude Code writes `settings.json` anew) loses its cover. The
+  daemon looks once a second and stops the agent. In that second the agent could write the new file. An entry that is new in the
+  folder of the login (not one of the guarded ones) can be read until the agent's next turn.
+* **A socket that a program of the machine makes later**, in a place that is shown, is not covered for a sandbox that already runs. Nor is
+  one that was bound with a relative path. `/run`, `/tmp` and the daemon's own are not affected.
+* **With `MLC_AGENT_DOCKER`** a container has the network and the folders of that Docker, whatever the command may do.
+* **`codex` and `gemini`** have the network, and `codex` runs its commands without its own sandbox inside ours. They can write into the
+  owner's login file, because they renew it.
+* **A project whose root is itself a home folder of Windows** shows the secrets in it. Close them with `never_read`.
+* Missing guarded files are made, empty, in the owner's `~/.claude`.
+
+Stricter or only different:
+
+* `/tmp` is private to a working copy. The daemon's file tools see the machine's, and `claude` has another than the commands.
+* A command without network has a `localhost` of its own: a server and its client have to run in one command.
+* Process numbers begin at 1 inside. No GPU devices: give `/dev/nvidia*` only to a command that got a GPU (step 10).
+* Files that somebody makes later at the top of the home folder do not appear in a sandbox that already runs. In a folder with more
+  than 1,500 entries a secret file gets a plain mount instead.
+* A granted path that does not exist is made: a file if its name has an extension, else a folder.
+* `.git/hooks` is made in every working copy, to be covered.
+
+**How it is proved.** `mlc-policy/tests/sandbox.rs`, `places.rs` and `mlc-claude-code/tests/sandbox.rs` run on both systems.
+`mlc-policy/tests/ways_out.rs`, `agent_docker.rs`, `mlc-claude-code/tests/enclosed.rs` and `mlc-jail` have the ways out that only
+Linux has. `it_does_not_hold_without_any_of_its_rules` in `mlc-jail` takes the rules away one by one, and each time the proof must fail.
 
 ## 7. The order of the work
 
 Each step can be tested alone. Do not start the next one before the tests of this one are green.
 
-1. **Refuse without a sandbox** (section 1). Test: with no sandbox, Claude Code, ADK, chat agents and all `delegate`
-   programs refuse with a clear sentence, also with `--no-sandbox`. Tests that skipped now fail.
-2. **Compile.** `mac.rs` and the process module of sub-zero get one version per system; `si_pid()`, `si_status()`; the
+1. **Refuse without a sandbox** (section 1). Built.
+2. **Compile** (built). `mac.rs` and the process module of sub-zero get one version per system; `si_pid()`, `si_status()`; the
    `killpg` trap. Test: the check command of section 3 has no error, and the macOS build has the same behaviour as before.
-3. **Processes.** Tests: `mlc-subzero` `proc`, `daemons`, `schedules`, `e2e`. Kill a parent and see that nothing is left
+3. **Processes** (built). Tests: `mlc-subzero` `proc`, `daemons`, `schedules`, `e2e`. Kill a parent and see that nothing is left
    over. Look at an ended process that nobody collected.
-4. **The sandbox**, behind one interface with one version per system; all four profiles; the lists of secrets and blocked
-   programs. Tests: section 6. Only now may a real agent start.
-5. **The service.** A systemd user service, `subzero install`, `require()`, the texts. Test: `mlc status` works after a
+4. **The sandbox** (section 6). Built; section 10 says what was not tried.
+5. **The service** (built). A systemd service, `subzero install`, `require()`, the texts. Test: `mlc status` works after a
    reboot without a login. Then run all tests of `mlc-daemon` and `mlc-cli`.
 6. **Disk.** `FICLONE`, sizes of shared files, changed folders. Test: 100 working copies of a large project on btrfs or XFS
    take little more space than one. On ext4 it works, but takes full size, and Malachite says so.
@@ -426,11 +454,29 @@ say so and ask.
 
 ## 10. What was run, and what was not
 
-Run, in the official Rust container (Debian 12, aarch64, 4 GB of memory, on a Mac): the commands of section 3; `mlcd` with
+**The sandbox (2026-12-27)**, in a Debian container on x86_64, with the kernel 6.18 of WSL2 and bubblewrap 0.12.0, as an ordinary user:
+
+* The tests of `mlc-jail`, `mlc-policy`, `mlc-claude-code`, `mlc-adk`, `mlc-daemon`, `mlc-protocol`, `mlc-agent` and `mlc-llm`; all passed.
+  17 rules of `mlc-jail` and 6 of Claude Code were taken away one at a time, and each time a test failed.
+* `mlcd` in a container with Docker's default settings: it starts, says in the log why no agent can run, and starts none.
+* The real `claude` 2.1.358 in the sandbox, without network and with a made-up login: it starts a session, finds the login in its second
+  folder with `MLC_CLAUDE_ACCOUNT_DIR`, and writes its state where it should.
+
+Not run: a WSL distribution of its own (the drives of Windows were real 9p mounts in a container), any other Linux or a machine without
+WSL, aarch64, Ubuntu's AppArmor rule. No answer of a real model through the sandbox, no renewal of a real login, on a drive of Windows or
+elsewhere. `codex`, `gemini`, Google's ADK, a browser and a real rootless Docker were not tried; stand-ins were used. The macOS profiles
+were not changed, and the crates of the sandbox and the daemon pass a type check for macOS (`cargo check` with a stand-in for the C compiler),
+but nothing was built or run on a Mac.
+
+**Before that (2026-12-23).** Run, in the official Rust container (Debian 12, aarch64, 4 GB of memory, on a Mac): the commands of section 3; `mlcd` with
 the one replaced function and a test program instead of `claude`; the tests of the sandbox with their "skipping" taken
 out, which then fail with `SandboxUnavailable`; the `killpg` trap, on both systems. The policy answers in section 5 come
 from `mlcd` on macOS.
 
-Not run: anything on a real Linux machine, on x86_64, or on a machine with a GPU. No sandbox of any kind. No systemd, no
-btrfs or XFS, no `mlc-subzero` and no test of `mlc-daemon` or `mlc-cli`, because they do not compile. The right column of
-the table in section 6 is from the documentation of these systems, not from a test.
+Run for steps 2, 3 and 5, on x86_64, in containers on Docker Desktop (kernel of WSL2, Debian 13): the tests of `mlc-subzero`,
+`mlc-client`, `mlc-release`, `mlc-cli` and `mlc-daemon`; and with systemd 257 as the first process of the container both
+services: set up, killed, stopped, removed, and after a restart of the container with nobody logged in. New programs were put
+in place only under the service of the system.
+
+Not run: anything on a real Linux machine, in a WSL distribution, on aarch64 (for steps 2, 3 and 5), or on a machine with a
+GPU, and no btrfs or XFS.

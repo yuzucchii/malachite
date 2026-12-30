@@ -4,8 +4,8 @@
 
 mod common;
 
-use common::{ctx, env};
-use mlc_policy::sandbox::{self, sandbox_available, ExecRequest};
+use common::{ctx, env, refused};
+use mlc_policy::sandbox::{self, there_for_a_test, ExecRequest};
 use mlc_policy::{AgentId, PermissionMode, Policy, PolicyDecision};
 use std::path::{Path, PathBuf};
 
@@ -99,29 +99,29 @@ fn an_uncertain_place_is_no_question() {
 /// What makes the test above right: none of them writes a byte into the other working copy.
 #[tokio::test]
 async fn the_sandbox_refuses_every_write_there() {
-    if !sandbox_available() {
-        eprintln!("sandbox-exec not available; skipping");
+    if !there_for_a_test() {
         return;
     }
     let r = run_dirs();
     let before = listing(&r.other);
     for cmd in COMMANDS {
         let cmd = cmd.replace("OTHER", &r.other.display().to_string());
+        // The `sed` of Linux takes the ending of the copy without a space.
+        let cmd = if cfg!(target_os = "linux") { cmd.replace("-i ''", "-i") } else { cmd };
         let out = sandbox::exec(ExecRequest::new(&cmd, &r.work)).await.unwrap();
         assert_eq!(listing(&r.other), before, "{cmd}: {out:?}");
-        assert!(out.stderr.contains("Operation not permitted") || out.stderr.contains("Error 1") || out.stderr.contains("No rule"), "{cmd}: {out:?}");
+        assert!(refused(&out.stderr) || out.stderr.contains("Error 1") || out.stderr.contains("No rule"), "{cmd}: {out:?}");
     }
     // The test can see a write: without the sandbox the first one lands there.
-    let mut req = ExecRequest::new(COMMANDS[0].replace("OTHER", &r.other.display().to_string()), &r.work);
-    req.sandboxed = false;
-    sandbox::exec(req).await.unwrap();
+    let first = COMMANDS[0].replace("OTHER", &r.other.display().to_string());
+    assert!(std::process::Command::new("/bin/bash").arg("-c").arg(first).current_dir(&r.work).status().unwrap().success());
     assert_ne!(listing(&r.other), before);
 }
 
 /// Reading a secret through an uncertain place is refused by the sandbox as well.
 #[tokio::test]
 async fn secrets_stay_closed_through_links_and_folders() {
-    if !sandbox_available() {
+    if !there_for_a_test() {
         return;
     }
     let r = run_dirs();

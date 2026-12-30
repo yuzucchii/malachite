@@ -83,10 +83,6 @@ const LINK_TMP_PREFIX: &str = ".link-";
 /// Stale staging dirs / temp links older than this are removed by `prune`.
 const STALE_TMP: Duration = Duration::from_secs(600);
 
-const MH_MAGIC_64: u32 = 0xfeed_facf;
-const FAT_MAGIC: u32 = 0xcafe_babe;
-const FAT_MAGIC_64: u32 = 0xcafe_babf;
-
 static ULID_GEN: parking_lot::Mutex<ulid::Generator> = parking_lot::const_mutex(ulid::Generator::new());
 
 fn new_id() -> String {
@@ -202,8 +198,23 @@ fn same_content(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Is `path` an executable Mach-O file (thin 64-bit or fat)?
-pub fn verify_macho(path: &Path) -> anyhow::Result<()> {
+/// What this system calls a program.
+const PROGRAM_FORMAT: &str = if cfg!(target_os = "macos") { "a Mach-O executable" } else { "an ELF executable" };
+
+/// Do these first bytes start a program of this system? On macOS Mach-O, thin 64-bit or fat; elsewhere ELF.
+fn is_program(magic: [u8; 4]) -> bool {
+    if cfg!(target_os = "macos") {
+        const MH_MAGIC_64: u32 = 0xfeed_facf;
+        const FAT_MAGIC: u32 = 0xcafe_babe;
+        const FAT_MAGIC_64: u32 = 0xcafe_babf;
+        u32::from_le_bytes(magic) == MH_MAGIC_64 || matches!(u32::from_be_bytes(magic), FAT_MAGIC | FAT_MAGIC_64)
+    } else {
+        magic == *b"\x7fELF"
+    }
+}
+
+/// Is `path` an executable program of this system?
+pub fn verify_program(path: &Path) -> anyhow::Result<()> {
     let md = fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
     if !md.is_file() {
         bail!("{} is not a regular file", path.display());
@@ -215,13 +226,10 @@ pub fn verify_macho(path: &Path) -> anyhow::Result<()> {
     fs::File::open(path)
         .and_then(|mut f| f.read_exact(&mut magic))
         .with_context(|| format!("cannot read the header of {}", path.display()))?;
-    let le = u32::from_le_bytes(magic);
-    let be = u32::from_be_bytes(magic);
-    if le == MH_MAGIC_64 || be == FAT_MAGIC || be == FAT_MAGIC_64 {
-        Ok(())
-    } else {
-        bail!("{} is not a Mach-O executable (magic {be:#010x})", path.display())
+    if !is_program(magic) {
+        bail!("{} is not {PROGRAM_FORMAT} (magic {:#010x})", path.display(), u32::from_be_bytes(magic));
     }
+    Ok(())
 }
 
 fn mtime_ms(path: &Path) -> Option<Millis> {
@@ -369,7 +377,7 @@ impl UiBuilds {
         origin: UiOrigin,
         release: Option<String>,
     ) -> anyhow::Result<UiBuild> {
-        verify_macho(binary)?;
+        verify_program(binary)?;
         fs::create_dir_all(&self.dir).with_context(|| format!("cannot create {}", self.dir.display()))?;
         let id = new_id();
         let staging = self.dir.join(format!("{STAGING_PREFIX}{id}"));
@@ -407,7 +415,7 @@ impl UiBuilds {
     }
 
     /// Copy `binary` into a new build dir (status Candidate). Verifies it is an
-    /// executable Mach-O file.
+    /// executable program of this system.
     pub fn stage(&self, binary: &Path, note: Option<String>) -> anyhow::Result<UiBuild> {
         self.import(binary, note, UiBuildStatus::Candidate, None, UiOrigin::Staged, None)
     }
@@ -543,7 +551,7 @@ impl UiBuilds {
     /// Judge the staged build `m` against the release (spec §10.2, rules 2 to 4).
     fn judge(&self, m: &mut Meta, facts: &ReleaseFacts) -> Verdict {
         let bin = self.binary_path(&m.id);
-        if let Err(e) = verify_macho(&bin) {
+        if let Err(e) = verify_program(&bin) {
             return Verdict::Fallback { reason: format!("custom UI build {} cannot be used: {e:#}", m.id) };
         }
         // Builds staged before identities were read: look once, from the file.
@@ -592,7 +600,7 @@ impl UiBuilds {
             b.origin == UiOrigin::Shipped
                 && b.release.as_deref() == Some(facts.id.as_str())
                 && b.status != UiBuildStatus::Bad
-                && verify_macho(&b.path).is_ok()
+                && verify_program(&b.path).is_ok()
         });
         if let Some(b) = reusable {
             return Ok(b);

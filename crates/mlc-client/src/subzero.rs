@@ -24,11 +24,23 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<SzResp
 #[derive(Debug, thiserror::Error)]
 pub enum SubzeroMissing {
     #[error(
-        "sub-zero (Malachite's init system) is not installed.\n  Install it once with:  mlc subzero install\n  (writes {plist})"
+        "sub-zero (Malachite's init system) is not installed.\n  Install it once with:  mlc subzero install\n  (writes {plist}){BY_HAND}"
     )]
     NotInstalled { plist: PathBuf },
-    #[error("sub-zero is installed but not answering on {socket}: {reason}\n  Check `launchctl print gui/$(id -u)/{label}` and {log}")]
+    #[error("sub-zero is installed but not answering on {socket}: {reason}\n  Check `{hint}` and {log}", hint = service_hint(label))]
     NotRunning { socket: PathBuf, reason: String, label: &'static str, log: PathBuf },
+}
+
+/// Not every Linux has systemd.
+const BY_HAND: &str = if cfg!(target_os = "linux") { "\n  Without systemd: start `subzero run` and leave it running." } else { "" };
+
+/// The command that says how the system sees sub-zero.
+fn service_hint(label: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(kind) = mlc_protocol::service::installed() {
+        return kind.status_command().into();
+    }
+    if cfg!(target_os = "linux") { "mlc subzero status".into() } else { format!("launchctl print gui/$(id -u)/{label}") }
 }
 
 /// True when tests asked for an in-process sub-zero (`MLC_SUBZERO=inproc` with `MLC_HOME` set).
@@ -42,19 +54,35 @@ pub fn launch_agent_installed() -> bool {
 }
 
 /// Connect to sub-zero or explain why Malachite refuses to run. Waits up to
-/// `wait` for the socket (launchd may still be starting it).
+/// `wait` for the socket (launchd or systemd may still be starting it).
 pub async fn require(client_name: &str, wait: std::time::Duration) -> std::result::Result<SzClient, SubzeroMissing> {
-    let socket = mlc_protocol::paths::subzero_socket();
-    if !inproc_mode() && !launch_agent_installed() {
-        return Err(SubzeroMissing::NotInstalled { plist: mlc_protocol::paths::launch_agent_plist() });
+    require_at(client_name, wait, &mlc_protocol::paths::subzero_socket(), &mlc_protocol::paths::service_file(), inproc_mode()).await
+}
+
+/// [`require`] with the places given: `service_file` is there when sub-zero is installed; an `inproc` one needs none.
+///
+/// On Linux a sub-zero that nothing installed counts too if it answers: without systemd a person starts `subzero run`.
+pub async fn require_at(
+    client_name: &str,
+    wait: std::time::Duration,
+    socket: &Path,
+    service_file: &Path,
+    inproc: bool,
+) -> std::result::Result<SzClient, SubzeroMissing> {
+    let installed = inproc || service_file.is_file();
+    let missing = || SubzeroMissing::NotInstalled { plist: service_file.to_path_buf() };
+    if !installed && !cfg!(target_os = "linux") {
+        return Err(missing());
     }
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        match SzClient::connect(&socket, client_name).await {
+        match SzClient::connect(socket, client_name).await {
             Ok(c) => return Ok(c),
+            // Nothing is going to start it: waiting would not help.
+            Err(ClientError::ConnectSubzero { .. }) if !installed => return Err(missing()),
             Err(e) if tokio::time::Instant::now() >= deadline => {
                 return Err(SubzeroMissing::NotRunning {
-                    socket,
+                    socket: socket.to_path_buf(),
                     reason: e.to_string(),
                     label: LAUNCHD_LABEL,
                     log: mlc_protocol::paths::subzero_dir().join("subzero.log"),

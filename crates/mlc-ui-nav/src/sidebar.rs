@@ -1002,7 +1002,7 @@ impl SidebarWidget {
                                     self.store
                                         .read(cx)
                                         .category(id)
-                                        .map(|p| p.root.display().to_string())
+                                        .map(|p| mlc_ui_state::local_path(&p.root).display().to_string())
                                         .unwrap_or_default(),
                                 ))
                             })

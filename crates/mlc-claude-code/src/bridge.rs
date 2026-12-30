@@ -16,6 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
+/// Where the folder with the socket is found in the sandbox of Linux, which does not show the `/tmp` it lies in.
+#[cfg(target_os = "linux")]
+pub const BRIDGE_INSIDE: &str = "/run/malachite/bridge";
+
 /// Is `request` something the MCP bridge of `agent_id` may send to the daemon?
 pub fn bridge_request_allowed(request: &Request, agent_id: &str) -> bool {
     let Ok(me) = agent_id.parse::<mlc_protocol::AgentId>() else { return matches!(request, Request::Hello { .. }) };
@@ -92,6 +96,14 @@ impl BridgeProxy {
 
     /// The socket the MCP bridge should connect to.
     pub fn socket_path(&self) -> &Path { &self.socket }
+
+    /// The same socket as a sandboxed `claude` sees it.
+    pub fn socket_path_inside(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        return Path::new(BRIDGE_INSIDE).join("b.sock");
+        #[cfg(not(target_os = "linux"))]
+        self.socket.clone()
+    }
 
     /// The private directory holding the socket.
     pub fn dir(&self) -> &Path { &self.dir }

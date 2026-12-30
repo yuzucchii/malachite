@@ -1,6 +1,6 @@
 //! The UI build policy against an active release (docs/specs/updates.md §10.2).
 //!
-//! Every test works in its own temp dir. The "binaries" are tiny fake Mach-O files (the 64-bit magic, padding,
+//! Every test works in its own temp dir. The "binaries" are tiny fake programs (the first four bytes, padding,
 //! and optionally an embedded identity blob in the exact format of `mlc_protocol::build::BLOB_START` /
 //! `BLOB_END`). Nothing here executes them: `set_release` never spawns, which is the point (a staged build is
 //! judged from its bytes).
@@ -11,8 +11,8 @@ use mlc_subzero::ui::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-/// Little-endian `MH_MAGIC_64`, as the first four bytes of a file.
-const MACHO: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+/// The first four bytes of a program of this system: `MH_MAGIC_64`, little-endian, or ELF.
+const PROGRAM_MAGIC: [u8; 4] = if cfg!(target_os = "macos") { [0xcf, 0xfa, 0xed, 0xfe] } else { *b"\x7fELF" };
 
 fn identity(version: &str, api: u32, min_peer_api: u32) -> BuildInfo {
     BuildInfo {
@@ -30,7 +30,7 @@ fn identity(version: &str, api: u32, min_peer_api: u32) -> BuildInfo {
 /// A fake UI binary. `tag` makes two binaries differ; `info` embeds an identity (JSON between the markers,
 /// like `embed_build_info!` does: product, component, version, commit, channel, api, min_peer_api).
 fn fake_binary(path: &Path, tag: &str, info: Option<&BuildInfo>) {
-    let mut bytes = MACHO.to_vec();
+    let mut bytes = PROGRAM_MAGIC.to_vec();
     bytes.extend_from_slice(format!("\0fake ui {tag}\0").as_bytes());
     if let Some(i) = info {
         let json = serde_json::json!({

@@ -19,5 +19,8 @@ libc.workspace = true
 sha2.workspace = true
 which.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+mlc-jail.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

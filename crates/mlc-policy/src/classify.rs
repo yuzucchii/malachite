@@ -338,6 +338,11 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
     if is_dev_tool(name) || is_python(name) {
         return Class::Dev;
     }
+    // The owner gave agents a Docker of their own; the sandbox shows them no other.
+    #[cfg(target_os = "linux")]
+    if matches!(name, "docker" | "docker-compose") && mlc_jail::agent_docker().is_some() {
+        return Class::Dev;
+    }
     if is_network_tool(name) {
         return Class::Ask(format!("network access (`{name}`)"));
     }

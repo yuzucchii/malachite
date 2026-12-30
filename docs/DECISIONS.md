@@ -2146,3 +2146,81 @@ Taken while the parts were put together:
 481. **gix 0.90, with only what the export to git uses.** All 11 open Dependabot alerts were in gix 0.73. mlc-vcs writes objects and one ref into a
      repository the owner chose, so checkout, the index and revisions are off; submodules and network transports were never used.
 482. **rusqlite 0.41** (SQLite 3.54.1), for RUSTSEC-2026-0459. mlcd opens databases that others wrote: `mlc import t3` does.
+
+### Attachments on Windows (2026-12-27)
+
+502. **The Windows app copies attachments between Windows and the Linux mlcd runs in.** mlcd answers with a path of its own system, which Windows
+     cannot open, so Save, Reveal, Open, Copy and the previews failed. `mlc-client` now fetches the file into the temporary folder and answers with
+     that copy. A file picked on Windows goes the other way, into a folder that lasts until mlcd has read it. The rules about keys and sizes are
+     checked on Windows first, because mlcd sees only the copy.
+503. **On Windows Malachite brings its own Linux instead of a Docker container.** The container had no login, no Docker and no sandbox, and its owner had
+     to install and start it. A native Windows daemon would need a second sandbox and a second supervisor. A WSL 2 distribution of our own runs the
+     same daemon as Linux does: the app creates it, updates it and keeps it running. Programs of Windows cannot be started from it, because they would
+     be outside every sandbox. Claude Code uses the login of the Windows user, so there is one login on the computer (docs/BUILDING.md).
+504. **Agents on Windows get a Docker of their own.** It runs without root as a service that sees only the agents' working copies: no drive, no other
+     project, no data of Malachite, no way to the Docker of the owner. Its containers are for what projects need to build and run.
+505. **One process module per system, behind the same functions** (`proc::system`). Linux reads `/proc`. A trait would add nothing:
+     a build has only one of them.
+506. **`mlc_protocol::process::group_alive` is the only answer to "does this group still live?"** On Linux `killpg(group, 0)` also
+     succeeds for a group of ended processes that nobody collected. The function reads their state from `/proc`.
+507. **New processes are looked for every 25 ms on Linux.** `pidfd` reports exits only, and the kernel's reports of a fork need
+     root.
+508. **Lower priority is `nice` 10 and idle disk priority, for every thread.** Taking it back needs a right that our service of the
+     system has (`LimitNICE=`) and a service of the user usually has not. There the process keeps the lower share of the processor
+     to its end, which it notices only while others want the processor too. The disk is always given back.
+509. **Two services on Linux, one at a time.** One of the user for a person who sets it up alone, one of the system for an
+     installer. The second runs as an ordinary user; root is refused. Each refuses to be set up beside the other.
+510. **`subzero install --system` always starts the service again**, so an installer may call it after every update. That of the user
+     is left alone when its unit is the same, as on macOS.
+511. **The unit names the program through `current`** when the folder beside it has that link, so old versions can be deleted.
+512. **Stopping the service ends its whole cgroup within 30 seconds** (`KillMode=mixed`). Sub-zero stops the others in order first;
+     systemd ends what left its process group. Containers of agents belong to Docker's service and stay.
+513. **systemd never gives up starting sub-zero** (`StartLimitIntervalSec=0`), as launchd does not. When memory runs out and the kernel
+     ends one process, the others go on (`OOMPolicy=continue`).
+514. **The service does not wait for the network to be up** (`After=network.target`), so that a computer without one starts too.
+515. **On Linux a sub-zero started by hand counts.** Not every Linux has systemd. On macOS the LaunchAgent stays required.
+516. **The app is off on Linux** unless `malachite-ui` lies beside sub-zero (or is an own build) and there is a display.
+517. **A daemon's child with a session of its own stays when only the daemon's first process is killed**, and ends with sub-zero.
+     Kept as on macOS.
+518. **Open: a second sub-zero of the same user ends the ADK agents of the first** when it shuts down, because their runner does not
+     carry `MLC_HOME`. A test in mlc-adk wants it so, and the other cure changes what sub-zero ends on macOS. Left for the owner to
+     decide.
+519. **On Linux agents run in bubblewrap (`bwrap`), and without it not at all.** Landlock alone can only allow, so "read everything but
+     `~/.ssh`" cannot be said in it. Bubblewrap gives the namespaces, one seccomp filter the system calls, and Landlock (ABI 6, Linux 6.12)
+     the abstract Unix sockets of a program that keeps the network. A machine that lacks one of them starts no agent.
+520. **`mlc-jail` is a leaf crate that knows nothing of Malachite.** `mlc-policy`, `mlc-claude-code`, `mlc-adk` and `mlc-daemon` say what may be
+     done in a `Jail`; it alone knows how. On macOS it is not built, and the Seatbelt profiles are what they were, to the letter.
+521. **The daemon starts without a sandbox, the agents do not.** The owner has to be able to read why. Making an agent, a command, `delegate`
+     and a turn are refused with the same sentence; agents that were on read as failed with it.
+522. **The proof at the start is a program, not a look.** `mlcd` runs itself inside (`--try-the-sandbox`) and tries what is forbidden, with and
+     without network. A failure stays until the next start of `mlcd`.
+523. **`--no-sandbox`, `MLC_CLAUDE_SANDBOX=0` and `cfg.sandbox = false` have no effect on Linux.** On macOS they keep their meaning.
+524. **Each working copy has a `/tmp` of its own.** The shared one holds the sockets and files of every other program. So two agents, or an agent and
+     the owner, do not meet in `/tmp`, and the daemon's file tools see the real one, not the agent's.
+525. **`localhost` of a command without network is its own.** A server and the program that asks it have to run in one command, as the
+     prompts say already. A command with network sees the machine's.
+526. **Under Windows every drive of the PC is hidden from every sandbox**, by the type of the mount (9p, drvfs, virtiofs) and not by its name, so
+     one that is mounted elsewhere is hidden too. Shown again, read-only, are the project's root and what the owner granted (with the right he
+     granted). The daemon's own file tools follow the same rule. This replaces a list of secret places below `/mnt/<letter>/Users`.
+527. **`[defaults] never_read` in `policy.toml` names folders that no agent ever reads**, above every grant and also for the file tools. It counts from
+     the next start of `mlcd`. An entry that is no full path, or a `policy.toml` that cannot be read and names it, stops the start: a folder that was
+     to be closed must not be open without a word.
+528. **`MLC_CLAUDE_ACCOUNT_DIR` is the folder whose Claude login is used.** Claude Code reads and renews `.credentials.json` there
+     (`CLAUDE_SECURESTORAGE_CONFIG_DIR`), and everything else of it is in `$MLC_HOME/claude`. The login folder is shown at
+     `/run/malachite/claude-login`, where everything but the login and the names Claude uses to replace it is covered. Malachite only asks
+     whether the file exists (`mlc_claude_code::login_there`).
+529. **Where one of the guarded files of Claude Code is missing, an empty one is made**, in the owner's `~/.claude` or the account folder: `settings.json`,
+     `settings.local.json`, `.claude.json`, `.mcp.json`, `keybindings.json`, `CLAUDE.md`, `CLAUDE.local.md` and the folders of commands, agents,
+     skills, plugins, hooks, rules, output styles and `ide`. Only something that exists can be covered, and the folder itself must be writable,
+     because Claude replaces the login by renaming.
+530. **A cover over a single file is watched.** When the owner's own Claude replaces `settings.json`, the kernel drops the cover. The agent is stopped
+     within about a second and starts again with the next message.
+531. **`codex` and `gemini` get a folder of Malachite, not the owner's.** `~/.codex` and `~/.gemini` hold sessions and settings that name programs. Of
+     the owner only the login is lent, writable, because it is renewed, and the settings, read-only. `codex` runs with
+     `--sandbox danger-full-access` there: it cannot build its own sandbox inside ours, which keeps the working copy read-only.
+532. **`docker` stays a question, and by itself leads nowhere**: no Docker socket is shown. With `MLC_AGENT_DOCKER` (the socket of a separate, rootless
+     Docker) that one socket is shown, `DOCKER_HOST` points to it, and `docker` runs without a question. The Docker of the machine is refused
+     there. What runs in its containers has that Docker's network and folders, also when the command has no network permission.
+533. **`PATH` of `mlcd` loses the folders of Windows**: their programs do not run in the sandbox, and a `codex` of Windows found first would
+     stand before the right one.
+534. **Tests of the sandbox fail on Linux where there is none.** `script/build.sh test` starts its container with the options that bubblewrap needs.

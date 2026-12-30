@@ -7,12 +7,12 @@ A new clone needs `git submodule update --init` first: `gpui/` is a submodule.
 
 | Command | Makes | Where it runs |
 |---|---|---|
-| `script/build.sh linux` | `mlcd`, `mlc`, `malachite` | anywhere with Docker |
-| `script/build.sh windows` | `malachite.exe` | anywhere with Docker |
+| `script/build.sh linux` | `mlcd`, `mlc`, `subzero`, `malachite` | anywhere with Docker |
+| `script/build.sh windows` | `malachite.exe`, and beside it the Linux it brings: `malachite-linux.tar`, `malachite-engine.tar` and its checksum | anywhere with Docker |
 | `script/build.sh linux windows` | both, at the same time | anywhere with Docker |
 | `script/build.sh mac` | `mlcd`, `mlc`, `subzero`, `malachite`, `malachite-ui`, signed by `script/sign-dev.sh` | only on a Mac |
 | `script/build.sh check` | nothing: `cargo check` of everything, tests included | anywhere with Docker |
-| `script/build.sh test [crate…]` | nothing: the tests that run on Linux, the app's crates by default | anywhere with Docker |
+| `script/build.sh test [crate…]` | nothing: the tests that run on Linux, the app's crates by default. The container may make namespaces, for the tests of the sandbox | anywhere with Docker |
 
 On Windows, run it from Git Bash, or `script\build.ps1 windows` from PowerShell. `CARGO_BUILD_JOBS=8` limits the compiler's jobs. The mac step has not
 been run yet since this script exists.
@@ -29,14 +29,26 @@ been run yet since this script exists.
 
 ## The Windows app and its daemon
 
-`malachite.exe` is the window and its terminal. `mlcd` and the agents run in the container `malachite`; the app talks to it with
-`docker exec -i malachite socat …`. The terminal runs on the computer itself, in the Bash of Git for Windows when `git` is on the search path. When nothing answers,
-the app starts that container once; it never creates one.
+`mlcd` needs Unix, and an agent never runs without a sandbox. So the Windows app brings a Linux: a WSL 2 distribution of its own, called
+`Malachite`. Nothing has to be installed or started by hand except WSL itself (`wsl --install --no-distribution`); Docker is only needed to build.
 
-```sh
-script/build.sh linux
-MLC_PROJECTS=/path/to/projects docker compose -f script/build/compose.yaml up -d
-```
+`dist/windows/` is the whole app. Put its files in one folder and open `malachite.exe` (`crates/mlc-client/src/linux.rs`):
 
-The conversations are in the volume `malachite_data`: never delete it. The container is the only wall around the agents (LINUX.md §1), so do not
-start the Linux `mlcd` directly on a machine whose files matter.
+1. The first time it creates the distribution from `malachite-linux.tar`. Its disk is `linux/ext4.vhdx` beside the app.
+2. When the checksum in `malachite-engine.sha256` is not the installed one, it unpacks `malachite-engine.tar` (`mlcd`, `mlc`, `subzero`) to
+   `/opt/malachite/v-<checksum>` and runs `script/build/wsl/install.sh` as root. Agents that are working are stopped by this.
+3. It reaches the daemon with `wsl.exe -d Malachite --exec socat …`. A hidden `wsl.exe` keeps the distribution running after the window is closed.
+
+| In the distribution | |
+|---|---|
+| `/data` | `MLC_HOME`: the conversations and the agents' copies. **`wsl --unregister Malachite` deletes them.** |
+| `/mnt/<drive>` | The drives of Windows, for `mlcd` only. A sandbox shows an agent the folder of its project and no other. |
+| `/etc/malachite/env` | Written at each installation. `env.local` beside it is for this computer, and stays. |
+| `agents-docker.service` | A Docker without root for the agents. It sees `/data/categories` and nothing else of the computer. |
+
+* Programs of Windows cannot be started from in there (`interop` is off): they would be outside every sandbox.
+* Claude Code is not part of the package. Its Linux version goes in once: `wsl -d Malachite -u malachite --cd ~ -- bash -lc "curl -fsSL
+  https://claude.ai/install.sh | bash"`. It uses the login of the Windows user (`%USERPROFILE%\.claude`). Malachite never reads that login.
+* Folders that no agent may ever read go into `/data/policy.toml` (`[defaults] never_read`, docs/LINUX.md §6).
+* The terminal of the app runs on Windows itself, in the Bash of Git for Windows when `git` is on the search path.
+* `MLC_WSL_DISTRO` names another distribution, for tests.

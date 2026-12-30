@@ -6,7 +6,7 @@
 //! their children, identity-checked by start time) are ever signalled.
 
 use mlc_protocol::subzero::*;
-use mlc_subzero::proc::darwin::{self, ProcNotice, ProcWatcher};
+use mlc_subzero::proc::system::{self, ProcNotice, ProcWatcher};
 use mlc_subzero::proc::{ProcTable, ScanDelta};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -44,8 +44,8 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         for &(pid, start) in &self.extra {
-            if darwin::bsd_info(pid).is_some_and(|b| b.start_us == start) {
-                let _ = darwin::signal(pid, libc::SIGKILL);
+            if system::bsd_info(pid).is_some_and(|b| b.start_us == start) {
+                let _ = system::signal(pid, libc::SIGKILL);
             }
         }
         for c in &mut self.kids {
@@ -104,14 +104,19 @@ fn scan_until(t: &mut ProcTable, mut f: impl FnMut(&ProcTable, &ScanDelta) -> bo
     false
 }
 
-fn poll_until(w: &mut ProcWatcher, mut f: impl FnMut(&ProcNotice) -> bool) -> Option<ProcNotice> {
+/// The first notice that `f` wants. The others that came with it stay in `seen` for the next question: two processes
+/// that end together are reported together.
+fn poll_until(w: &mut ProcWatcher, seen: &mut Vec<ProcNotice>, mut f: impl FnMut(&ProcNotice) -> bool) -> Option<ProcNotice> {
     let end = Instant::now() + WAIT;
-    while Instant::now() < end {
-        if let Some(n) = w.poll(Duration::from_millis(200)).into_iter().find(|n| f(n)) {
-            return Some(n);
+    loop {
+        if let Some(i) = seen.iter().position(&mut f) {
+            return Some(seen.remove(i));
         }
+        if Instant::now() >= end {
+            return None;
+        }
+        seen.extend(w.poll(Duration::from_millis(200)));
     }
-    None
 }
 
 #[test]
@@ -215,8 +220,8 @@ fn ancestry_survives_reparenting_to_launchd() {
     assert_eq!(x.info.tracked_via, TrackedVia::Ancestry);
 
     // Clean up the grandchild (ours, identity-checked) and see it exit.
-    assert!(darwin::bsd_info(gc.pid).is_some_and(|b| b.start_us == gc.start_us));
-    assert!(darwin::signal(gc.pid, libc::SIGKILL).unwrap());
+    assert!(system::bsd_info(gc.pid).is_some_and(|b| b.start_us == gc.start_us));
+    assert!(system::signal(gc.pid, libc::SIGKILL).unwrap());
     assert!(scan_until(&mut t, |_, d| d.exited.iter().any(|(k, _)| *k == gc)));
 }
 
@@ -242,9 +247,10 @@ fn kqueue_fork_and_exit_notices() {
     assert!(d.started.contains(&sh_key), "launched processes are reported in the next delta");
 
     let mut w = ProcWatcher::new().expect("kqueue");
+    let mut seen = Vec::new();
     w.watch(sh).unwrap();
     g.kid(sh).stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
-    assert!(poll_until(&mut w, |n| *n == ProcNotice::Forked { pid: sh }).is_some(), "fork notice");
+    assert!(poll_until(&mut w, &mut seen, |n| *n == ProcNotice::Forked { pid: sh }).is_some(), "fork notice");
 
     // Adopt the new child right away (before any scan).
     let end = Instant::now() + WAIT;
@@ -266,11 +272,11 @@ fn kqueue_fork_and_exit_notices() {
     w.watch(gc.pid).unwrap();
     // The forked sh child may still be exec'ing /bin/sleep; wait until it has.
     let end = Instant::now() + WAIT;
-    while Instant::now() < end && darwin::proc_args(gc.pid).is_none_or(|a| a.argv.first().map(String::as_str) != Some("/bin/sleep")) {
+    while Instant::now() < end && system::proc_args(gc.pid).is_none_or(|a| a.argv.first().map(String::as_str) != Some("/bin/sleep")) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(darwin::signal(gc.pid, libc::SIGKILL).unwrap());
-    let n = poll_until(&mut w, |n| matches!(n, ProcNotice::Exited { pid, .. } if *pid == gc.pid)).expect("exit notice");
+    assert!(system::signal(gc.pid, libc::SIGKILL).unwrap());
+    let n = poll_until(&mut w, &mut seen, |n| matches!(n, ProcNotice::Exited { pid, .. } if *pid == gc.pid)).expect("exit notice");
     let ProcNotice::Exited { status, .. } = n else { unreachable!() };
     // NOTE_EXITSTATUS may or may not be granted for a non-child: -1 = unknown.
     let expect = if status < 0 {
@@ -281,7 +287,7 @@ fn kqueue_fork_and_exit_notices() {
     assert_eq!(t.mark_exited(gc.pid, status), Some((gc, expect)));
 
     // Our child: real wait status. `wait` returns once the sleep died, then sh exits.
-    let n = poll_until(&mut w, |n| matches!(n, ProcNotice::Exited { pid, .. } if *pid == sh)).expect("sh exit notice");
+    let n = poll_until(&mut w, &mut seen, |n| matches!(n, ProcNotice::Exited { pid, .. } if *pid == sh)).expect("sh exit notice");
     let ProcNotice::Exited { status, .. } = n else { unreachable!() };
     assert!(status >= 0, "exit status known for our own child");
     let (k, st) = t.mark_exited(sh, status).unwrap();
@@ -293,14 +299,15 @@ fn kqueue_fork_and_exit_notices() {
 }
 
 #[test]
-fn kqueue_reports_kill_signal_of_own_child() {
+fn the_watcher_reports_kill_signal_of_own_child() {
     let (_d, home) = tmp_home();
     let mut g = Guard::default();
     let pid = g.spawn(&mut sleeper(&home, &[]));
     let mut w = ProcWatcher::new().unwrap();
+    let mut seen = Vec::new();
     w.watch(pid).unwrap();
     let _ = g.kid(pid).kill();
-    let n = poll_until(&mut w, |n| matches!(n, ProcNotice::Exited { pid: p, .. } if *p == pid)).expect("exit notice");
+    let n = poll_until(&mut w, &mut seen, |n| matches!(n, ProcNotice::Exited { pid: p, .. } if *p == pid)).expect("exit notice");
     let ProcNotice::Exited { status, .. } = n else { unreachable!() };
     assert_eq!(mlc_subzero::proc::exit_state(status), ProcState::Exited { code: None, signal: Some(libc::SIGKILL) });
     g.kill(pid);
@@ -314,22 +321,23 @@ fn usage_priority_and_signals_on_own_child() {
     let mut g = Guard::default();
     let pid = g.spawn(&mut sleeper(&home, &[]));
     std::thread::sleep(Duration::from_millis(100));
-    let r = darwin::rusage(pid).expect("rusage");
+    let r = system::rusage(pid).expect("rusage");
     assert!(r.phys_footprint > 0, "non-zero footprint");
-    assert!(r.cpu_ns > 0, "some cpu time (dyld + runtime init)");
-    let b = darwin::bsd_info(pid).unwrap();
+    // Linux counts in hundredths of a second, and starting takes less.
+    assert!(r.cpu_ns > 0 || cfg!(target_os = "linux"), "some cpu time (dyld + runtime init)");
+    let b = system::bsd_info(pid).unwrap();
     assert_eq!(b.ppid, std::process::id());
     assert_eq!(b.pgid, pid);
-    assert!(darwin::child_pids(std::process::id()).contains(&pid));
-    darwin::set_background(pid, true).unwrap();
-    darwin::set_background(pid, false).unwrap();
-    assert!(darwin::signal(pid, 0).unwrap());
-    assert!(darwin::signal_group(pid, 0).unwrap());
+    assert!(system::child_pids(std::process::id()).contains(&pid));
+    system::set_background(pid, true).unwrap();
+    system::set_background(pid, false).unwrap();
+    assert!(system::signal(pid, 0).unwrap());
+    assert!(system::signal_group(pid, 0).unwrap());
     g.kill(pid);
-    assert!(!darwin::signal(pid, 0).unwrap(), "ESRCH is Ok(false)");
-    assert!(!darwin::signal_group(pid, 0).unwrap());
-    assert!(darwin::rusage(pid).is_none());
-    assert!(darwin::bsd_info(pid).is_none());
+    assert!(!system::signal(pid, 0).unwrap(), "ESRCH is Ok(false)");
+    assert!(!system::signal_group(pid, 0).unwrap());
+    assert!(system::rusage(pid).is_none());
+    assert!(system::bsd_info(pid).is_none());
 }
 
 #[test]
@@ -367,7 +375,7 @@ fn registration_rules() {
 
 #[test]
 fn own_argv_and_env() {
-    let a = darwin::proc_args(std::process::id()).expect("own procargs");
+    let a = system::proc_args(std::process::id()).expect("own procargs");
     let argv: Vec<String> = std::env::args().collect();
     assert_eq!(a.argv, argv);
     for k in ["HOME", "PATH"] {
@@ -375,9 +383,9 @@ fn own_argv_and_env() {
             assert_eq!(a.env_get(k), Some(v.as_str()), "{k}");
         }
     }
-    let b = darwin::bsd_info(std::process::id()).unwrap();
+    let b = system::bsd_info(std::process::id()).unwrap();
     assert!(!b.comm.is_empty());
-    let hw = darwin::hardware();
+    let hw = system::hardware();
     assert!(hw.cores >= hw.perf_cores && hw.perf_cores >= 1, "{hw:?}");
     assert!(hw.mem_bytes >= 1 << 30);
     assert!(!hw.cpu_model.is_empty());

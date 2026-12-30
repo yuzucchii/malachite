@@ -95,6 +95,7 @@ fn cfg(work: &Path, resume: &str) -> AgentSessionConfig {
         disallowed_tools: vec![],
         tuning: Default::default(),
         extra_read_dirs: vec![],
+        project_dirs: vec![],
     }
 }
 

@@ -219,6 +219,7 @@ async fn ask(core: &Arc<Core>, key: &Key) -> Result<Answer, String> {
                 disallowed_tools: mlc_agent::prompt::COORDINATOR_DISALLOWED_CLAUDE_TOOLS.iter().map(|t| t.to_string()).collect(),
                 tuning: Default::default(),
                 extra_read_dirs: Vec::new(),
+                project_dirs: vec![],
             };
             let session = b.start(cfg).await.map_err(|e| e.to_string())?;
             let turn = async {

@@ -1476,8 +1476,13 @@ async fn chat_answers_permissions_inline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refuses_to_run_without_subzero() {
     let dir = tempfile::tempdir().unwrap();
-    let (sock, _w) = start_fake(dir.path()).await;
-    // Real mode (no MLC_SUBZERO), HOME = temp dir: the LaunchAgent plist is absent.
+    let sock = dir.path().join("mlcd.sock");
+    let _w = start_fake_mlcd(&sock);
+    // Real mode (no MLC_SUBZERO), HOME = temp dir: neither LaunchAgent nor systemd service is there. On a Mac that is
+    // enough; on Linux a sub-zero that a person started counts if it answers (below), so here none does.
+    if !cfg!(target_os = "linux") {
+        start_fake_sz(dir.path(), true);
+    }
     for args in [
         &["cat", "ls"][..],
         &["status"],
@@ -1499,7 +1504,7 @@ async fn refuses_to_run_without_subzero() {
         );
         assert!(o.stderr.contains("mlc subzero install"), "{}", o.stderr);
         assert!(
-            o.stderr.contains("dev.malachite.subzero.plist"),
+            o.stderr.contains(if cfg!(target_os = "linux") { "malachite.service" } else { "dev.malachite.subzero.plist" }),
             "{}",
             o.stderr
         );
@@ -1518,6 +1523,14 @@ async fn refuses_to_run_without_subzero() {
     let o = run(c).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("--unsupervised"), "{}", o.stderr);
+
+    if cfg!(target_os = "linux") {
+        start_fake_sz(dir.path(), true);
+        let mut c = mlc_cmd(dir.path());
+        c.env_remove("MLC_SUBZERO").arg("--socket").arg(&sock).args(["cat", "ls"]);
+        let o = run(c).await;
+        assert_eq!(o.code, 0, "a sub-zero nothing installed: {}", o.stderr);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1752,8 +1765,11 @@ async fn subzero_install_confirms_and_runs_the_binary() {
     let o = run(c).await;
     assert_eq!(o.code, 1);
     assert!(
-        o.stderr
-            .contains("Library/LaunchAgents/dev.malachite.subzero.plist"),
+        o.stderr.contains(if cfg!(target_os = "linux") {
+            "systemd/user/malachite.service"
+        } else {
+            "Library/LaunchAgents/dev.malachite.subzero.plist"
+        }),
         "{}",
         o.stderr
     );

@@ -56,6 +56,12 @@ const OSASCRIPT: &str = "Controlling other apps is off. Ask the owner, or use a 
 const DEFAULTS: &str = "Don't change Mac settings. Put settings in the project's own config files, or ask the owner.";
 const OWNERSHIP: &str = "Not needed: every file in your working copy is already yours.";
 const SYSTEM: &str = "System and network settings are off limits; ask the owner.";
+#[cfg(target_os = "linux")]
+const ENCLOSED: &str = "Your commands already run in a sandbox of their own, and it holds no second one. Run the program directly.";
+#[cfg(target_os = "linux")]
+const BUS: &str = "Talking to other programs over the message bus is off. Ask the owner, or use a tool Malachite gives you.";
+#[cfg(target_os = "linux")]
+const WINDOWS: &str = "Windows programs can't be started from here. Use the Linux version of the tool, or ask the owner.";
 
 /// The default blocked commands (autonomy.md §4.2). The same set as the old `is_hard_locked` lists.
 pub const DEFAULT_LOCKS: &[Lock] = &[
@@ -71,6 +77,19 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock { names: &["defaults"], critical: false, instead: DEFAULTS },
     Lock { names: &["chflags", "chown"], critical: false, instead: OWNERSHIP },
     Lock { names: &["systemsetup", "networksetup", "scutil"], critical: false, instead: SYSTEM },
+    // What hands work to another process, or makes a sandbox of its own, on Linux.
+    #[cfg(target_os = "linux")]
+    Lock { names: &["systemctl", "systemd-run", "loginctl", "machinectl", "at", "batch"], critical: true, instead: PERSIST },
+    #[cfg(target_os = "linux")]
+    Lock { names: &["nsenter", "unshare", "bwrap", "chroot"], critical: true, instead: ENCLOSED },
+    #[cfg(target_os = "linux")]
+    Lock { names: &["pkexec", "run0", "setcap"], critical: true, instead: ADMIN },
+    #[cfg(target_os = "linux")]
+    Lock { names: &["busctl", "dbus-send", "gdbus"], critical: false, instead: BUS },
+    #[cfg(target_os = "linux")]
+    Lock { names: &["chattr"], critical: false, instead: OWNERSHIP },
+    #[cfg(target_os = "linux")]
+    Lock { names: &["wsl.exe", "cmd.exe", "powershell.exe", "pwsh.exe"], critical: true, instead: WINDOWS },
 ];
 
 /// The default group that covers `program`, if any.
@@ -191,7 +210,8 @@ pub fn cant_unblock(program: &str) -> String {
         Some(DELETE) => "deleting must stay undoable",
         Some(KILL) => "stopping processes must go through the harness",
         Some(ADMIN) => "nothing runs as admin",
-        Some(POWER) => "only the owner restarts the Mac",
+        Some(POWER) if cfg!(target_os = "macos") => "only the owner restarts the Mac",
+        Some(POWER) => "only the owner restarts the computer",
         Some(DISK) => "disk tools can't be undone",
         Some(PERSIST) => "nothing may outlive Malachite",
         Some(SECURITY) => "security settings must stay as they are",
@@ -220,7 +240,26 @@ mod tests {
         assert!(is_default_locked("/bin/RM") && is_default_locked("Kill") && is_default_locked("MKFS.ext4") && is_critical("SUDO"));
         assert!(!is_default_locked("ls") && !is_default_locked("rmate") && !is_default_locked("git"));
         let count: usize = DEFAULT_LOCKS.iter().map(|l| l.names.len()).sum();
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(count, OLD.len() + 2, "the old list plus mkfs* and newfs*");
+        #[cfg(target_os = "linux")]
+        assert_eq!(count, OLD.len() + 2 + LINUX.len(), "the old list plus mkfs* and newfs*, and those of Linux");
+    }
+
+    #[cfg(target_os = "linux")]
+    const LINUX: &[&str] = &[
+        "systemctl", "systemd-run", "loginctl", "machinectl", "at", "batch", "nsenter", "unshare", "bwrap", "chroot", "pkexec", "run0", "setcap",
+        "busctl", "dbus-send", "gdbus", "chattr", "wsl.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+    ];
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ways_out_of_a_linux_sandbox_are_blocked() {
+        for n in LINUX {
+            assert!(is_default_locked(n), "{n}");
+        }
+        assert!(is_critical("systemd-run") && is_critical("/usr/bin/nsenter") && is_critical("pkexec") && is_critical("CMD.EXE"));
+        assert!(!is_default_locked("docker"), "it reaches nothing in the sandbox but the Docker of the agents");
     }
 
     #[test]

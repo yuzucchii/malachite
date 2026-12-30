@@ -23,7 +23,7 @@ pub const SUBZERO_BIN_ENV: &str = "SUBZERO_BIN";
 pub const MLCD_DAEMON: &str = "mlcd";
 /// How long we wait for mlcd's socket after asking sub-zero to start it.
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long `require` waits for sub-zero's socket (launchd may still be starting it).
+/// How long `require` waits for sub-zero's socket (launchd or systemd may still be starting it).
 pub const SUBZERO_WAIT: Duration = Duration::from_secs(5);
 /// Deadline of one-shot requests.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);

@@ -1,7 +1,7 @@
 //! Versioned UI builds + the UI supervisor (hot swap, rollback, restart policy).
 //!
 //! Every test works in its own temp dir. The "UI" processes are copies of this
-//! very test binary (a real, runnable Mach-O): when started with the UI tag of a
+//! very test binary (a real, runnable program): when started with the UI tag of a
 //! `uitest-` run, [`fake_ui_main`] behaves as a fake UI whose mode comes from
 //! the `fakeui=<mode>` marker in its build's `meta.json` note. Copies of system
 //! binaries such as `/bin/sleep` are fine for staging checks, but macOS kills
@@ -99,7 +99,7 @@ fn stage_apply_rollback_mark() {
     assert_eq!(meta["note"], "agent X");
     assert!(meta["created_ms"].as_u64().unwrap() > 0);
 
-    // Rejected: not Mach-O, not executable, missing.
+    // Rejected: not a program, not executable, missing.
     let script = tmp.path().join("script.sh");
     std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();

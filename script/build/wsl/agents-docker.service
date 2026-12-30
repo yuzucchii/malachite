@@ -1,0 +1,37 @@
+# A second Docker, without root, where the agents build and test. It sees the agents' own work folders and nothing else of
+# this Linux or of Windows: no key, no other project, not the data of Malachite. An agent is root inside its containers.
+[Unit]
+Description=Docker for Malachite's agents
+After=network.target
+
+[Service]
+User=malachite
+Environment=HOME=/var/lib/agents-docker XDG_RUNTIME_DIR=/run/agents-docker PATH=/usr/local/bin:/usr/sbin:/usr/bin
+RuntimeDirectory=agents-docker
+RuntimeDirectoryMode=0700
+StateDirectory=agents-docker
+StateDirectoryMode=0700
+# WSL gives the device of virtual networks to root alone.
+ExecStartPre=+/bin/chmod 666 /dev/net/tun
+ExecStart=/usr/local/bin/rootlesskit --state-dir=/run/agents-docker/rootlesskit --net=slirp4netns --mtu=1500 \
+  --disable-host-loopback --port-driver=builtin --copy-up=/etc --copy-up=/run --propagation=rslave \
+  /usr/local/bin/dockerd --host=unix:///run/agents-docker/docker.sock --data-root=/var/lib/agents-docker/data \
+  --exec-root=/run/agents-docker/exec --pidfile=/run/agents-docker/docker.pid --exec-opt=native.cgroupdriver=cgroupfs
+# An empty system, and in it only what the line below names.
+TemporaryFileSystem=/:ro /run /tmp:mode=1777 /var/tmp:mode=1777
+BindReadOnlyPaths=/usr /bin /sbin /lib /lib64 /etc -/mnt/wsl/resolv.conf
+BindPaths=/data/categories /dev/net/tun
+MountAPIVFS=yes
+PrivatePIDs=yes
+PrivateIPC=yes
+# The way to Windows and to the other Linuxes of this computer; network namespaces do not close it.
+RestrictAddressFamilies=~AF_VSOCK
+Restart=always
+RestartSec=2
+# Agents may use much, but not starve the window and the daemon.
+CPUWeight=30
+MemoryMax=50%
+TasksMax=8192
+
+[Install]
+WantedBy=multi-user.target

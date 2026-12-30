@@ -139,9 +139,11 @@ impl Core {
         rs == dbs || rs.starts_with(&format!("{dbs}-"))
     }
 
-    pub fn new(cfg: DaemonConfig, store: Store, policy: Policy, auth: AuthManager, backends: HashMap<ProviderId, Backend>) -> Self {
+    pub fn new(mut cfg: DaemonConfig, store: Store, policy: Policy, auth: AuthManager, backends: HashMap<ProviderId, Backend>) -> Self {
         let (bus, _) = broadcast::channel(cfg.bus_capacity.max(16));
         let (shutdown_tx, _) = watch::channel(false);
+        // Everything that asks for it further down then knows that there is no other way on Linux.
+        cfg.sandbox |= cfg!(target_os = "linux");
         policy.set_enclosed(cfg.enclosed());
         Self {
             me: Default::default(),
@@ -856,7 +858,7 @@ mod tests {
             let store = mlc_store::Store::open(cfg.db_path()).unwrap();
             let auth = mlc_auth::AuthManager::new(vec![], std::sync::Arc::new(mlc_auth::MemoryTokenStore::new()));
             let enclosed = cfg.enclosed();
-            assert!(sandbox || !enclosed);
+            assert!(sandbox || !enclosed || cfg!(target_os = "linux"));
             let core = super::Core::new(cfg, store, mlc_policy::Policy::new(), auth, Default::default());
             let ctx = mlc_policy::CommandCtx::new(AgentId::new(), CategoryId::new(), dir.path().join("w"), PermissionMode::FullAuto);
             let decision = core.policy.check_command(&ctx, "cd \"$D\" && echo x > y");
@@ -865,11 +867,12 @@ mod tests {
     }
 
     /// Claude Code's own shell runs in a wider profile than the daemon's commands. It keeps writes out of another agent's
-    /// working copy just the same, through a link, a hard link or a folder nobody could tell before.
+    /// working copy just the same, through a link, a hard link or a folder nobody could tell before. (On Linux:
+    /// `mlc-claude-code/tests/enclosed.rs`.)
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn claude_codes_profile_encloses_uncertain_places() {
-        if !crate::config::DaemonConfig::default().enclosed() {
-            eprintln!("sandbox-exec not available; skipping");
+        if !mlc_policy::sandbox::there_for_a_test() {
             return;
         }
         // In the build directory: under `$TMPDIR` and `/tmp` every profile allows writes.

@@ -2,6 +2,8 @@
 //! Every function is best-effort: a process that vanished or is not ours
 //! yields `None` / `Err`, never a panic.
 
+pub use super::common::{BsdInfo, ProcArgs, ProcNotice, Rusage, group_alive, peek_exit, signal, signal_group};
+use super::common::{c_pid, refuse};
 use mlc_protocol::subzero::Hardware;
 use std::collections::HashSet;
 use std::ffi::{c_void, CStr, CString};
@@ -9,54 +11,8 @@ use std::io;
 use std::mem;
 use std::sync::OnceLock;
 
-/// `PROC_PIDTBSDINFO` subset.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BsdInfo {
-    pub pid: u32,
-    pub ppid: u32,
-    pub pgid: u32,
-    pub uid: u32,
-    /// Start time, microseconds since the epoch (with `pid`, the process identity).
-    pub start_us: u64,
-    pub comm: String,
-}
-
-/// `KERN_PROCARGS2`: argv and environment of a same-uid process.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProcArgs {
-    pub argv: Vec<String>,
-    pub env: Vec<(String, String)>,
-}
-
-impl ProcArgs {
-    pub fn env_get(&self, key: &str) -> Option<&str> {
-        self.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
-    }
-}
-
-/// `proc_pid_rusage(RUSAGE_INFO_V4)` subset.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Rusage {
-    /// Physical footprint (includes GPU/IOSurface memory on Apple silicon).
-    pub phys_footprint: u64,
-    /// User + system CPU time, nanoseconds.
-    pub cpu_ns: u64,
-    pub disk_read: u64,
-    pub disk_write: u64,
-}
-
 /// `p_stat` value of a zombie (exited, not yet reaped) process.
 const SZOMB: u32 = 5;
-
-/// A pid as the C APIs want it, refusing values that would change meaning
-/// (`0` = self / own group, negative = group / everyone).
-fn c_pid(pid: u32) -> Option<libc::pid_t> {
-    if pid == 0 || pid > i32::MAX as u32 {
-        None
-    } else {
-        Some(pid as libc::pid_t)
-    }
-}
 
 fn pid_buffer_call(f: impl Fn(*mut c_void, libc::c_int) -> libc::c_int) -> Vec<u32> {
     // libproc's `proc_listallpids` / `proc_listchildpids` return a pid *count*
@@ -155,6 +111,7 @@ fn argmax() -> usize {
     })
 }
 
+/// `KERN_PROCARGS2`: argv and environment of a same-uid process.
 pub fn proc_args(pid: u32) -> Option<ProcArgs> {
     let p = c_pid(pid)?;
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, p];
@@ -247,6 +204,7 @@ fn mach_to_ns(t: u64) -> u64 {
     ns.min(u64::MAX as u128) as u64
 }
 
+/// `proc_pid_rusage(RUSAGE_INFO_V4)`.
 pub fn rusage(pid: u32) -> Option<Rusage> {
     let p = c_pid(pid)?;
     // SAFETY: plain old data.
@@ -267,10 +225,6 @@ pub fn rusage(pid: u32) -> Option<Rusage> {
     })
 }
 
-fn refuse(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, what.to_string())
-}
-
 /// Background QoS on/off (`setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG | 0)`):
 /// efficiency cores + throttled I/O.
 pub fn set_background(pid: u32, on: bool) -> io::Result<()> {
@@ -283,37 +237,6 @@ pub fn set_background(pid: u32, on: bool) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
-}
-
-fn kill_result(ret: libc::c_int) -> io::Result<bool> {
-    if ret == 0 {
-        return Ok(true);
-    }
-    let e = io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::ESRCH) {
-        Ok(false)
-    } else {
-        Err(e)
-    }
-}
-
-/// `kill(pid, sig)`. ESRCH is `Ok(false)`. Refuses pid ≤ 1.
-pub fn signal(pid: u32, sig: i32) -> io::Result<bool> {
-    let p = c_pid(pid).filter(|&p| p > 1).ok_or_else(|| refuse("refusing to signal pid <= 1"))?;
-    // SAFETY: plain syscall with a positive pid.
-    kill_result(unsafe { libc::kill(p, sig) })
-}
-
-/// `killpg(pgid, sig)`. ESRCH is `Ok(false)`. Refuses pgid ≤ 1 and the
-/// caller's own process group (a supervisor must never signal itself).
-pub fn signal_group(pgid: u32, sig: i32) -> io::Result<bool> {
-    let g = c_pid(pgid).filter(|&g| g > 1).ok_or_else(|| refuse("refusing to signal pgid <= 1"))?;
-    // SAFETY: plain syscall.
-    if g == unsafe { libc::getpgrp() } {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to signal own process group"));
-    }
-    // SAFETY: plain syscall with a positive pgid.
-    kill_result(unsafe { libc::killpg(g, sig) })
 }
 
 fn sysctl_raw(name: &str) -> Option<Vec<u8>> {
@@ -379,17 +302,6 @@ pub struct ProcWatcher {
     with_status: HashSet<u32>,
     /// `!Sync` marker.
     _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
-}
-
-/// One kqueue notice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcNotice {
-    /// `status` is the wait(2) status when known (the process was a child of
-    /// the watcher's process), `-1` otherwise.
-    Exited { pid: u32, status: i32 },
-    /// `pid` forked a child (the child's pid is not reported by kqueue: rescan
-    /// `child_pids(pid)`).
-    Forked { pid: u32 },
 }
 
 impl ProcWatcher {

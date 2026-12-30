@@ -29,7 +29,7 @@ What is built and what is not: `docs/ROADMAP.md`. Why something is as it is: `do
  store   auth    providers   claude-  policy   vcs      buildstore index    memory   skills   agent
  SQLite  OAuth,  OpenAI,xAI, code,    parser,  files,   packed     tree-    search   shelves, actors,
          keys    OpenRouter, adk      locks,   changes, builds     sitter,  over     scan     loops,
-                 direct APIs          Seatbelt merges              fuzzy    records           tools
+                 direct APIs          sandbox  merges              fuzzy    records           tools
                                                                  search: Brave, Firecrawl, guarded page fetch
 ```
 
@@ -37,6 +37,7 @@ What is built and what is not: `docs/ROADMAP.md`. Why something is as it is: `do
 |---|---|---|
 | `mlc-when` | – | Times in English. Only `mlc-protocol` uses it and gives it on as `mlc_protocol::when` |
 | `mlc-protocol` | when | The contract: domain model, requests, events, paths, and pure rules that several programs share |
+| `mlc-jail` | – | The sandbox on Linux (bubblewrap, seccomp, Landlock). Empty on other systems |
 | `mlc-llm` | protocol | Traits of the model backends, and `mock::ScriptedChat` |
 | `mlc-client` | protocol | Socket client for mlcd and sub-zero |
 | `mlc-store`, `mlc-policy`, `mlc-vcs`, `mlc-buildstore`, `mlc-index`, `mlc-search`, `mlc-skills`, `mlc-auth` | protocol | One library per part of the core |
@@ -56,7 +57,7 @@ Rules:
 * **`mlc-protocol`, `mlc-llm` and `mlc-client` are contracts.** They change only by adding. A new feature adds a string to
   `build::caps`; `API_LEVEL` goes up only when older programs could not understand the wire any more.
 * Core library crates do not depend on each other. The exceptions are in the table: `providers → auth`,
-  `claude-code → client`, `memory → index`.
+  `claude-code → client`, `memory → index`, and on Linux `policy, claude-code, adk → jail`.
 * `mlc-agent` reaches the outside world only through its `AgentEnv` trait. The daemon implements it (`env.rs`).
 * The core runs on Tokio. GPUI code never blocks its foreground thread: the app has one Tokio thread for `mlc-client` and
   passes messages over channels.
@@ -71,9 +72,9 @@ sub-zero switches `releases/current` and restarts things:
 
 ### Process supervision (sub-zero)
 ```
-launchd ── subzero (LaunchAgent dev.malachite.subzero, KeepAlive)
+launchd ── subzero (LaunchAgent dev.malachite.subzero, KeepAlive; on Linux: systemd, malachite.service)
             ├── daemons/mlcd.bash ─ mlcd ─┬─ claude -p … (agent, lease) ─ mlc mcp, Bash tools, LSPs…
-            │                             └─ sandbox-exec bash -lc … (bounded, per tool call)
+            │                             └─ sandbox-exec bash -lc … (bounded, per tool call; on Linux bwrap)
             ├── other enabled daemons/*.bash
             └── malachite-ui (ui/builds/current; hot swap + rollback)
 ```
@@ -99,6 +100,7 @@ categories/<project>/
 builds/                       packed builds of all agents            languages/   presets of the owner, and learned ones
 cache/fp/                     file contents that working copies share   cache/storage/   the last look at the disk space
 sandbox/                      private caches and temp dirs of sandboxed commands
+claude/                       Linux, with MLC_CLAUDE_ACCOUNT_DIR: Claude Code's own state and settings, without the login
 skills/<agent>/<name>/        the agent's shelf, read-only
 attachments/, perceive/cache/ files of the chat, and what helpers read in them
 memory/                       weights.toml, aliases.toml
@@ -318,6 +320,12 @@ key-carrying request follows a redirect.
   --permission-prompt-tool mcp__malachite__authorize [--resume <session>]` with `cwd = workdir`.
   **Never** use `--dangerously-skip-permissions`. Malachite never reads Claude credentials; the user's own
   `claude` login is used as-is.
+* **The sandbox** (`sandbox.rs`; on Linux `jail.rs`): `claude` and all it starts write in the working copy and in the state folders of
+  `~/.claude`, never in its settings, hooks, agents, skills or `CLAUDE.md`. It reaches the daemon through a socket of its own
+  (`bridge.rs`) that passes only this agent's requests. On Linux the login is shown in a second folder
+  (`CLAUDE_SECURESTORAGE_CONFIG_DIR`), so that Claude can replace it by a rename while everything else is covered, and
+  `MLC_CLAUDE_ACCOUNT_DIR` can name the folder whose login is used. `login_there()` says whether there is one, without reading it.
+  docs/LINUX.md §6.
 * stdin takes one JSON line per user turn:
   `{"type":"user","message":{"role":"user","content":[{"type":"text","text":…}]}}`.
 * stdout is JSON lines. `system/init` gives the session_id. `stream_event` gives partial deltas. `assistant`
@@ -353,7 +361,7 @@ key-carrying request follows a redirect.
 
 ### mlc-adk — agents run by Google's ADK (docs/specs/gemini.md Part 2)
 * `AdkBackend: AgentBackend` for `hosted:google-adk` (catalog row with `agent_backend: adk`). One long-lived process per
-  agent: `[sandbox prefix] <data>/adk/venv/bin/python -I <data>/adk/runner/malachite_adk_runner.py`, cwd = the working
+  agent: `[sandbox] <data>/adk/venv/bin/python -I <data>/adk/runner/malachite_adk_runner.py`, cwd = the working
   copy, own process group, sub-zero lease tag (signature `adk`), `report_spawn`. The runner is embedded
   (`include_str!`) and written atomically when its hash changes.
 * Wire: one JSON line per message over stdin/stdout. In: `{"type":"user","text","media"}`, `{"type":"interrupt"}`. Out:
@@ -378,7 +386,21 @@ key-carrying request follows a redirect.
 * The daemon (`mlc-daemon/src/adk.rs`) supplies the Google env (ADC path, project, location; no network), the Seatbelt
   wrapper (the `claude` profile with the ADK state dir writable and only the ADC file readable among the secrets, and a
   `BridgeProxy` socket), and the model list (google-cloud's chat models, image models dropped). Row state: SignedIn when
-  signed in and installed, else External with the install or sign-in line; reach `Cli`.
+  signed in and installed, else External with the install or sign-in line; reach `Cli`. On Linux `mlc-daemon/src/jail.rs` (`adk`)
+  says the same to `mlc-jail`.
+
+### mlc-jail — the sandbox on Linux (docs/LINUX.md §6)
+A leaf crate, empty on other systems. It knows nothing of agents: `mlc-policy` (`enclosed.rs`), `mlc-claude-code` (`jail.rs`),
+`mlc-adk` and the daemon (`jail.rs`: ADK, the programs of `delegate`, the readers of `perceive`) fill in a `Jail` (what may be written,
+hidden, lent, reached) and get a `Command` back.
+* `plan` turns it into the mounts of `bwrap`: the machine read-only, the writable folders, secrets covered on top. It looks at the
+  machine each time (`host`: mounts, sockets that exist, drives of Windows). A socket or file that vanishes in between makes `bwrap`
+  fail before the program starts; `spawn` and `never_started` recognise that, and a new plan is made.
+* `seccomp` builds the filter by hand, for x86_64 and aarch64. Landlock (ABI 6) shuts abstract Unix sockets.
+* The child leads a new session and so a new process group: callers must not set `process_group(0)`. The process they see is `bwrap`.
+  SIGKILL to the group ends everything inside; another signal is passed on by `signal_inside`.
+* `prove(exe)` runs `exe --try-the-sandbox` inside, which tries what is forbidden. `ready()` gives the remembered answer, and
+  `Jail::command` asks it first: without a sandbox there is no command, only `Refused` with one sentence for the owner.
 
 ### mlc-policy — permissions without the nagging
 * `parse(command) -> Vec<SimpleCommand { argv, redirects, env }>` uses **tree-sitter-bash**.
@@ -420,7 +442,7 @@ key-carrying request follows a redirect.
   * **An uncertain place is no question, an uncertain program is** (DECISIONS 402). While the sandbox encloses the
     commands (`Policy::set_enclosed`, set by the daemon from `DaemonConfig::enclosed`), a `cd` or path that cannot be
     resolved, a link to another working copy of the project and a dev tool run in one pass in `WorkspaceWrite` and
-    `FullAuto`: Seatbelt bounds writes by the real path (`tests/places.rs` runs them). Still asked: a certain place
+    `FullAuto`: the sandbox bounds writes by the real path (`tests/places.rs` runs them). Still asked: a certain place
     outside the workspace, `.git/hooks`, `.mcp.json` and `.claude/` after an unknown `cd` (also when the unknown folder is
     itself `.git` or `.claude`) or through a link, and a link or copy whose file name is unknown (it could be a blocked
     program). Without a sandbox, and in `ReadOnly`, nothing of this passes; `ReadOnly` also asks for every program in an
@@ -446,7 +468,11 @@ key-carrying request follows a redirect.
   whose output goes to a file outlives the command until the task ends). Output keeps the tail up to `max_output`.
   LaunchServices (`launchservicesd`, `lsd`) is denied, so nothing can launch an app outside the sandbox. The control
   socket of mlcd is denied too, so an agent cannot approve itself. Variables that look like credentials (`*_API_KEY`,
-  `*_TOKEN`, …) are not passed on.
+  `*_TOKEN`, …) are not passed on. On Linux `enclosed.rs` says the same to `mlc-jail`; differences: `/tmp` is the working copy's
+  own, `localhost` without the network permission is the command's own, and there is no way to switch it off (docs/LINUX.md §6).
+* **`[defaults] never_read`** in `policy.toml`: folders no agent reads, above every grant (`DefaultsTable::closed_folders`, handed to
+  `pathutil::never_read` once at the start of the daemon). Under WSL `mlc-jail` also hides the drives of Windows, and `on_windows_drive`
+  tells the daemon's file tools (`env.rs`).
 * **Browsers** (`browsers.rs`, DECISIONS 226-229): only Playwright's `chrome-headless-shell` starts inside the
   profile, and only with `--no-sandbox` (Chromium's own Seatbelt cannot nest). Browser apps (Chrome, Chrome for
   Testing, Brave, Edge, Playwright's WebKit) abort at start because LaunchServices is denied. Before every sandboxed
@@ -727,7 +753,7 @@ The modules, by what they are about. Each begins with a description of itself.
 | Start and wiring | `main`, `lib` (`Daemon::start`), `config`, `core` (shared state), `server`, `handlers` (one request → one answer), `hello`, `subzero`, `open_files` (raises the limit of open files), `resume` (turns that a restart cut short go on) |
 | Projects | `ops` (projects, channels, threads, index), `files`, `system` and `defaults` (the "Malachite" project and its widgets), `gc` |
 | Agents | `agents`, `lifecycle`, `env` (`AgentEnv`), `spawn`, `fire`, `fork`, `manage`, `routing`, `chordinator`, `watch`, `schedules`, `delegate`, `send_files`, `processes` |
-| Permissions | `authorize` (Claude Code's tools), `gate` (every request passes here), `approvals` (timeouts), `policy_edit`, `plans` (plans, questions, skill cards) |
+| Permissions | `authorize` (Claude Code's tools), `gate` (every request passes here), `approvals` (timeouts), `policy_edit`, `plans` (plans, questions, skill cards), `jail` (Linux: the sandbox of ADK, `delegate` and the readers, and the proof at the start) |
 | Versions | `vcs_human` (a person's commits), `merges`, `landing` |
 | Models | `providers`, `backends`, `catalog`, `google`, `adk`, `tuning`, `guardrails`, `compaction`, `capabilities`, `pragma`, `usage` |
 | Media, web, skills, memory | `attachments`, `media`, `perceive`, `cutout_tool`, `search`, `skills`, `memory` |
@@ -890,7 +916,7 @@ The modules, by what they are about. Each begins with a description of itself.
   `merge_models`.
 * Perception (`perceive.rs` + `perceive/`, docs/specs/capabilities.md §5): the `AgentEnv` media methods.
   `image` (`sips`: resize to the input limits, convert), `pdf` (PDFKit through `osascript -l JavaScript` under its
-  own narrow Seatbelt profile: page count, text per page, page images for scanned pages), `office` (`textutil`),
+  own narrow Seatbelt profile (on Linux `exec_narrow`): page count, text per page, page images for scanned pages), `office` (`textutil`),
   `audio` (`afconvert`; `ffmpeg` only when installed and afconvert cannot read it), `cutout` (Apple Vision subject
   masks through JXA under the narrow profile, one at a time, 180 s, 100 MP; capabilities.md §12). Image-making models
   get 2048 px / 4 MP input images (`image_limits`), others 1568 px / 1.15 MP. Every tool goes through
@@ -1079,7 +1105,7 @@ sub-zero; the exceptions are named. Rooms are written `project/#channel` or `pro
 
 | Commands | What they do |
 |---|---|
-| `subzero install\|uninstall\|status` | The LaunchAgent. Only a person runs it |
+| `subzero install\|uninstall\|status` | The LaunchAgent, on Linux the systemd service of the user. Only a person runs it |
 | `sz …`, `daemon [--stop\|--restart\|--foreground]` | Processes, budget, daemons and UI builds; start, stop or restart mlcd. `--foreground` runs it without supervision, for debugging |
 | `status`, `version` | Everything at a glance; the versions of `mlc`, mlcd and sub-zero and whether they fit. `version` needs neither up |
 | `login\|logout <provider>`, `auth`, `keys ls\|set\|rm\|use\|test\|import` | Sign-in and API keys. `keys set <provider> -` reads the key from stdin; a key is never printed |
@@ -1111,6 +1137,8 @@ The contract is `mlc_protocol::subzero`, the client `mlc_client::subzero::SzClie
 * **Boot:** LaunchAgent `dev.malachite.subzero` (RunAtLoad, KeepAlive) runs `subzero run`.
   * `mlc subzero install` is an explicit user action; agents can't run `launchctl`.
   * **Without the LaunchAgent, Malachite refuses to run** (CLI and UI).
+  * On Linux systemd runs it: `malachite.service` of the user, or of the system (`subzero install --system --user <name>
+    --env-file <file>`, for installers). There a sub-zero started by hand counts as well. LINUX.md §5 has the details.
   * Tests set `MLC_SUBZERO=inproc` together with `MLC_HOME` and run `SubZero::start` in-process.
 * **Daemons:** `$MLC_HOME/daemons/<name>.bash`.
   * Settings go in a header: `# mlc: description=… mem=2G cpu=2 restart=always|on-failure|never`.
@@ -1120,6 +1148,7 @@ The contract is `mlc_protocol::subzero`, the client `mlc_client::subzero::SzClie
 * **Tracking:** a 500 ms scan of `proc_listallpids` → `PROC_PIDTBSDINFO` → `KERN_PROCARGS2` env, which finds
   `MLC_SZ`. On top of that:
   * kqueue `EVFILT_PROC` reports exits and forks right away.
+  * On Linux: `/proc` for the scan, a `pidfd` per process for exits, and a look for new processes every 25 ms.
   * Ancestry memory: a child seen under a tracked parent stays tracked after it is reparented.
   * Identity is (pid, start time).
   * Processes tagged by a previous run are reaped at start.
@@ -1128,8 +1157,8 @@ The contract is `mlc_protocol::subzero`, the client `mlc_client::subzero::SzClie
   * mlcd and the UI get a reserve; every live agent gets an equal share of the rest, covering its whole subtree.
   * Overrides go in `subzero/config.toml`.
 * **Enforcement (graduated):**
-  * `PRIO_DARWIN_BG` (efficiency cores, throttled I/O), then SIGTERM to the group after a grace period, then
-    SIGKILL.
+  * `PRIO_DARWIN_BG` (efficiency cores, throttled I/O; on Linux `nice` 10 and idle disk priority), then SIGTERM to the
+    group after a grace period, then SIGKILL.
   * Every step is an `SzEvent::Enforced`, which mlcd posts as a system message into the agent's room.
   * CPU must stay over budget for 10 consecutive samples before enforcement starts.
 * **Lifetimes:** every process has an effective timeout.
@@ -1187,8 +1216,9 @@ The contract is `mlc_protocol::subzero`, the client `mlc_client::subzero::SzClie
   * Catch-up: a schedule more than a minute late runs once, marked `catch_up`. A failing command keeps its schedule.
   * Requests are served off the supervisor lock. Shutdown waits up to 3 s for running commands, which are then
     stopped.
-* **Modules:** `proc::{darwin, table}`, `budget`, `estimate`, `enforce`, `daemons`, `launchd`, `ui`, `supervisor`,
-  `server`, `schedules`, `releases`. The library depends on `mlc-protocol` and `mlc-release` (without `fetch`).
+* **Modules:** `proc::{darwin, linux, common, table}`, `budget`, `estimate`, `enforce`, `daemons`, `launchd`, `systemd`,
+  `tools`, `ui`, `supervisor`, `server`, `schedules`, `releases`. The library depends on `mlc-protocol` and `mlc-release`
+  (without `fetch`).
 
 ### mlc-protocol / mlc-llm — provider, effort and tuning contracts (docs/specs/providers.md)
 Additive modules of `mlc-protocol`: `providers` (the catalog: `ProviderEntry`, `DirectApi`, `ApiStyle`, `AuthStyle`,

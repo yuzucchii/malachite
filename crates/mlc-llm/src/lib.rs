@@ -297,6 +297,10 @@ pub struct AgentSessionConfig {
     /// Extra directories a sandboxed backend may read (the agent's attachment inbox, docs/specs/capabilities.md §5).
     #[serde(default)]
     pub extra_read_dirs: Vec<PathBuf>,
+    /// The root folders of the agent's project. They stay readable in a sandbox that shows no drive of Windows; unlike
+    /// `extra_read_dirs` the backend is not told about them.
+    #[serde(default)]
+    pub project_dirs: Vec<PathBuf>,
 }
 
 /// Streamed output of an [`AgentSession`] turn.

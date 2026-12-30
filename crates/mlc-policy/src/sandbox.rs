@@ -1,4 +1,5 @@
-//! Running commands under macOS Seatbelt (`sandbox-exec`).
+//! Running commands in a sandbox: under macOS Seatbelt (`sandbox-exec`), described here, and on Linux in the namespaces
+//! of bubblewrap (`mlc_policy::enclosed`), with the same rules.
 //!
 //! The generated SBPL profile allows reads everywhere except credential
 //! locations, and writes only to the workdir, temp dirs, a few devices and a
@@ -45,7 +46,8 @@ pub fn login_path() -> Option<String> {
         if std::env::var_os("MLC_HOME").is_some() && std::env::var_os("MLC_SHELL_HOME").is_none() {
             return None;
         }
-        let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
+        let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/'));
+        let shell = shell.unwrap_or_else(|| if cfg!(target_os = "linux") { "/bin/bash" } else { "/bin/zsh" }.into());
         let mine = path_of_shell(&shell, Duration::from_secs(6))?;
         Some(merge_paths(&mine, &std::env::var("PATH").unwrap_or_default()))
     })
@@ -114,8 +116,13 @@ pub struct ExecRequest {
     /// Extra environment variables for the child.
     pub env: Vec<(String, String)>,
     /// Run under `sandbox-exec` (default true). When false the command runs
-    /// unconfined (still in its own process group with the timeout).
+    /// unconfined (still in its own process group with the timeout). On Linux
+    /// this is not looked at: there every command is enclosed.
     pub sandboxed: bool,
+    /// Folders the command needs to read that the sandbox would not show by
+    /// itself: the project's root and other working copies when they are on a
+    /// drive of Windows. macOS shows everything but secrets anyway.
+    pub read_paths: Vec<PathBuf>,
     /// Unix-domain sockets that must never be reachable (the daemon's control
     /// socket when it is not at the default path). `paths::socket_path()` and
     /// `$MLC_SOCKET` are always denied.
@@ -142,6 +149,7 @@ impl Default for ExecRequest {
             extra_write_paths: Vec::new(),
             env: Vec::new(),
             sandboxed: true,
+            read_paths: Vec::new(),
             deny_unix_sockets: Vec::new(),
             secret_paths: Vec::new(),
             state_dir: None,
@@ -242,6 +250,9 @@ pub struct ExecOutput {
 pub enum ExecError {
     #[error("sandbox-exec is not available at {SANDBOX_EXEC}")]
     SandboxUnavailable,
+    /// Linux: why this machine cannot enclose the command, for the owner.
+    #[error("{0}")]
+    Refused(String),
     #[error("working directory {0} does not exist")]
     NoCwd(PathBuf),
     #[error("refusing to sandbox with workdir {0:?}: it must be an absolute path below $HOME or a data dir, not / or $HOME")]
@@ -250,9 +261,27 @@ pub enum ExecError {
     Spawn(#[from] std::io::Error),
 }
 
-/// Is Seatbelt available on this machine?
+/// Can commands be enclosed on this machine: is Seatbelt there, or on Linux, does a program really stay inside?
 pub fn sandbox_available() -> bool {
+    #[cfg(target_os = "linux")]
+    return mlc_jail::ready().is_ok();
+    #[cfg(not(target_os = "linux"))]
     Path::new(SANDBOX_EXEC).exists()
+}
+
+/// For the tests of every crate: is there a sandbox to try? Where Seatbelt is missing on another system they skip. On
+/// Linux a missing sandbox is a failure, because agents would not run there either.
+#[doc(hidden)]
+pub fn there_for_a_test() -> bool {
+    #[cfg(target_os = "linux")]
+    if let Err(why) = mlc_jail::ready() {
+        panic!("{why}");
+    }
+    let there = sandbox_available();
+    if !there {
+        eprintln!("sandbox-exec not available; skipping");
+    }
+    there
 }
 
 fn sbpl_str(p: &Path) -> String {
@@ -395,7 +424,7 @@ fn prepare_state(req: &ExecRequest) {
 }
 
 /// A directory that may be made writable: absolute, not `/`, not `$HOME` itself.
-fn is_safe_writable_root(p: &Path) -> bool {
+pub(crate) fn is_safe_writable_root(p: &Path) -> bool {
     if !p.is_absolute() {
         return false;
     }
@@ -649,22 +678,54 @@ pub async fn exec(req: ExecRequest) -> Result<ExecOutput, ExecError> {
 
 /// [`exec`] with `read_only` directories the command can read but not write (see [`profile_guarded`]).
 pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<ExecOutput, ExecError> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut last = String::new();
+        for _ in 0..mlc_jail::TRIES {
+            let out = run(&req, read_only).await?;
+            if out.exit_code != 1 || out.timed_out || !out.stdout.is_empty() || !mlc_jail::never_started(&out.stderr) {
+                return Ok(out);
+            }
+            last = out.stderr;
+        }
+        Err(ExecError::Refused(format!("The sandbox of the command did not start ({}).", last.trim())))
+    }
+    #[cfg(not(target_os = "linux"))]
+    run(&req, read_only).await
+}
+
+/// The login shell under `sandbox-exec`.
+#[cfg(not(target_os = "linux"))]
+fn enclosed_shell(req: &ExecRequest, read_only: &[PathBuf], _cwd: &Path) -> Result<Command, ExecError> {
+    if !sandbox_available() {
+        return Err(ExecError::SandboxUnavailable);
+    }
+    prepare_state(req);
+    let mut c = Command::new(SANDBOX_EXEC);
+    c.arg("-p").arg(profile_guarded(req, read_only)).arg("/bin/bash").arg("-lc").arg(&req.command);
+    Ok(c)
+}
+
+#[cfg(target_os = "linux")]
+fn enclosed_shell(req: &ExecRequest, read_only: &[PathBuf], cwd: &Path) -> Result<Command, ExecError> {
+    mlc_jail::ready()?;
+    prepare_state(req);
+    crate::enclosed::command(req, read_only, cwd)
+}
+
+async fn run(req: &ExecRequest, read_only: &[PathBuf]) -> Result<ExecOutput, ExecError> {
     let started = Instant::now();
+    let sandboxed = req.sandboxed || cfg!(target_os = "linux");
     let cwd = if req.cwd.as_os_str().is_empty() { req.workdir.clone() } else { req.cwd.clone() };
     if !cwd.is_dir() {
         return Err(ExecError::NoCwd(cwd));
     }
-    if req.sandboxed && !is_safe_writable_root(&req.workdir) {
+    if sandboxed && !is_safe_writable_root(&req.workdir) {
         return Err(ExecError::BadWorkdir(req.workdir.clone()));
     }
-    let mut cmd = if req.sandboxed {
-        if !sandbox_available() {
-            return Err(ExecError::SandboxUnavailable);
-        }
-        prepare_state(&req);
-        let mut c = Command::new(SANDBOX_EXEC);
-        c.arg("-p").arg(profile_guarded(&req, read_only)).arg("/bin/bash").arg("-lc").arg(&req.command);
-        for (k, v) in tool_env(&req) {
+    let mut cmd = if sandboxed {
+        let mut c = enclosed_shell(req, read_only, &cwd)?;
+        for (k, v) in tool_env(req) {
             c.env(k, v);
         }
         c
@@ -682,8 +743,8 @@ pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<Exe
     if !req.env.iter().any(|(k, _)| k == "PATH") {
         let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
         // The headless Chromium launcher (`chrome-headless-shell`) is a plain command.
-        let launcher = crate::browsers::launcher(&state_dir(&req));
-        match (req.sandboxed && launcher.is_file(), path) {
+        let launcher = crate::browsers::launcher(&state_dir(req));
+        match (sandboxed && launcher.is_file(), path) {
             (true, path) => {
                 let rest = path.or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
                 let dir = launcher.parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned();
@@ -700,17 +761,15 @@ pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<Exe
     }
     // sub-zero attribution (after req.env: the computed tag is authoritative).
     let started_ms = mlc_protocol::now_ms();
-    for (k, v) in subzero_env(&req, started_ms) {
+    for (k, v) in subzero_env(req, started_ms) {
         cmd.env(k, v);
     }
-    cmd.current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // On Linux the sandbox has said both: the command leads a new session, and so a group with its own number.
+    #[cfg(not(target_os = "linux"))]
+    cmd.current_dir(&cwd).process_group(0);
 
-    tracing::debug!(command = %req.command, cwd = %cwd.display(), sandboxed = req.sandboxed, network = req.allow_network, "exec");
+    tracing::debug!(command = %req.command, cwd = %cwd.display(), sandboxed, network = req.allow_network, "exec");
     let mut child = cmd.spawn()?;
     let pgid = child.id().map(|p| p as i32).unwrap_or(0);
     let guard = GroupGuard(pgid);
@@ -719,7 +778,7 @@ pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<Exe
     if pgid > 0 {
         mlc_protocol::subzero::report_spawn(mlc_protocol::subzero::Spawned {
             pid: pgid as u32,
-            owner: subzero_owner(&req),
+            owner: subzero_owner(req),
             lifetime: LifetimeKind::Bounded,
             deadline_ms: Some(started_ms.saturating_add(req.timeout.as_millis().min(u64::MAX as u128) as u64)),
             signature: command_signature(&req.command),
@@ -850,15 +909,25 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dropped_command_takes_its_whole_group_with_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mut req = ExecRequest::new("echo $$ > pid; sleep 300 & sleep 300; true", dir.path());
+        // Inside a sandbox of Linux `$$` is a number of its own. The group is the session, which the outside sees.
+        let command = if cfg!(target_os = "linux") { "touch pid; sleep 297.5 & sleep 297.5; true" } else { "echo $$ > pid; sleep 300 & sleep 300; true" };
+        let mut req = ExecRequest::new(command, dir.path());
         req.sandboxed = false;
         req.env.push(("PATH".into(), std::env::var("PATH").unwrap()));
         let run = tokio::spawn(exec(req));
         let file = dir.path().join("pid");
+        #[cfg(target_os = "linux")]
+        let group_of_sleep = || {
+            let out = std::process::Command::new("ps").args(["-eo", "pgid=,args="]).output().unwrap();
+            let s = String::from_utf8_lossy(&out.stdout).into_owned();
+            s.lines().find(|l| l.ends_with("sleep 297.5") && !l.contains("bash")).and_then(|l| l.split_whitespace().next()?.parse().ok())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let group_of_sleep = || std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse().ok());
         let mut pgid = 0;
         wait_until("the command started", || {
-            pgid = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-            pgid > 0
+            pgid = group_of_sleep().unwrap_or(0);
+            pgid > 0 && file.exists()
         });
         assert!(group_lives(pgid));
         run.abort();

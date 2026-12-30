@@ -281,6 +281,82 @@ pub const HOME_SECRETS: &[&str] = &[
     ".local/share/kwalletd",
 ];
 
+/// More places of the same kind that only Linux has, relative to `$HOME`. Apart from [`HOME_SECRETS`], because that list is
+/// part of the macOS profiles.
+#[cfg(target_os = "linux")]
+const LINUX_HOME_SECRETS: &[&str] = &[
+    ".pki",
+    ".config/opera",
+    ".config/Bitwarden",
+    ".config/keepassxc",
+    ".config/Element",
+    ".config/evolution",
+    ".config/kwalletrc",
+    ".config/containers/auth.json",
+    ".config/user-tmpfiles.d",
+    ".local/share/evolution",
+    ".local/share/gnome-keyring",
+    ".local/share/containers",
+    ".local/share/docker",
+    ".local/share/python_keyring",
+    ".gemini/oauth_creds.json",
+    ".gemini/google_accounts.json",
+    // the browsers and messengers of Flatpak and Snap keep the same files here
+    ".var/app",
+    "snap/firefox",
+    "snap/chromium",
+    "snap/thunderbird",
+];
+
+/// The machine's own.
+#[cfg(target_os = "linux")]
+fn linux_secrets() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = ["/etc/shadow", "/etc/shadow-", "/etc/gshadow", "/etc/gshadow-", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssl/private"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let keys = std::fs::read_dir("/etc/ssh").into_iter().flatten().flatten().map(|e| e.path());
+    v.extend(keys.filter(|p| p.to_string_lossy().ends_with("_key")));
+    if let Some(h) = home() {
+        v.extend(LINUX_HOME_SECRETS.iter().map(|d| h.join(d)));
+    }
+    // Where Claude Code keeps its login when the owner moved it.
+    for (dir, all) in [("CLAUDE_CONFIG_DIR", false), ("MLC_CLAUDE_ACCOUNT_DIR", true)] {
+        if let Some(d) = std::env::var_os(dir).map(PathBuf::from).filter(|d| d.is_absolute()) {
+            v.extend([d.join(".credentials.json"), d.join(".claude.json")]);
+            if all {
+                v.push(d);
+            }
+        }
+    }
+    v
+}
+
+/// Folders the owner closed to every agent (`[defaults] never_read` of `policy.toml`).
+static NEVER_READ: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// Close `dirs` to every agent of this process, as if they held credentials. Nothing is taken back while it runs: agents
+/// that are at work were given what was open at their start, and the owner would not know which.
+pub fn never_read(dirs: &[PathBuf]) {
+    let mut v = NEVER_READ.write().unwrap_or_else(|e| e.into_inner());
+    for d in dirs.iter().map(|d| lexical(d)).filter(|d| d.is_absolute() && d != Path::new("/")) {
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+}
+
+/// Is `path` in a folder that the owner closed ([`never_read`])?
+pub fn is_never_read(path: &Path) -> bool {
+    let v = NEVER_READ.read().unwrap_or_else(|e| e.into_inner());
+    if v.is_empty() {
+        return false;
+    }
+    let p = lexical(path);
+    let real = real_path(&p);
+    v.iter().any(|d| p.starts_with(d) || real.starts_with(d) || real.starts_with(real_path(d)))
+}
+
 /// The [`HOME_SECRETS`] that the sandbox of a `claude` process leaves readable, because Claude Code reads them itself
 /// (mlc-claude-code `needed_by_claude`; a test of mlc-daemon compares the two). For those the policy is the only guard.
 pub const OPEN_TO_CLAUDE: &[&str] =
@@ -316,6 +392,9 @@ pub fn secret_dirs() -> Vec<PathBuf> {
         }
     }
     v.push(mlc_protocol::paths::auth_dir());
+    #[cfg(target_os = "linux")]
+    v.extend(linux_secrets());
+    v.extend(NEVER_READ.read().unwrap_or_else(|e| e.into_inner()).iter().cloned());
     v
 }
 
@@ -344,6 +423,10 @@ pub(crate) fn is_secret_path_lexical(p: &Path) -> bool {
 /// environment and memory of processes (the daemon's, or an agent's own, hold tokens). `p` in small letters.
 fn is_system_secret(p: &Path) -> bool {
     if ["/etc/shadow", "/etc/gshadow", "/run/secrets", "/var/run/secrets"].iter().any(|s| p.starts_with(s)) {
+        return true;
+    }
+    // The folder of all services of the owner's session, and the place where `claude` finds its login in the sandbox.
+    if cfg!(target_os = "linux") && ["/run/user", "/run/malachite"].iter().any(|s| p.starts_with(s)) {
         return true;
     }
     p.starts_with("/proc") && p.components().count() > 3 && p.file_name().is_some_and(|n| n == "environ" || n == "mem")
@@ -393,6 +476,10 @@ pub(crate) fn is_protected_path(p: &Path) -> bool {
         }
     }
     if (s.starts_with("/var/") || s.starts_with("/private/var/")) && !is_temp_path(p) && !s.contains("/var/folders/") {
+        return true;
+    }
+    // Not when it is the owner's own home: then every file of it would be one.
+    if cfg!(target_os = "linux") && ["/root", "/srv", "/dev"].iter().any(|pre| p.starts_with(pre) && home().is_none_or(|h| !h.starts_with(pre))) {
         return true;
     }
     if let Some(h) = home() {
@@ -470,7 +557,12 @@ mod tests {
         for p in ["/lib/x86_64-linux-gnu/libc.so.6", "/boot/vmlinuz", "/run/x", "/sys/kernel", "/proc/sys/kernel/core_pattern"] {
             assert!(is_protected_path(Path::new(p)), "{p}");
         }
-        assert!(!is_protected_path(Path::new("/library/x")) && !is_protected_path(Path::new("/srv/x")));
+        assert!(!is_protected_path(Path::new("/library/x")) && !is_protected_path(Path::new("/projects/x")));
+        assert_eq!(is_protected_path(Path::new("/srv/x")), cfg!(target_os = "linux"));
+        #[cfg(target_os = "linux")]
+        for p in ["/run/user/1000/bus", "/run/malachite/claude-login/.credentials.json", "/etc/sudoers.d/x", "/etc/shadow-"] {
+            assert!(is_secret_path_lexical(Path::new(p)), "{p}");
+        }
         if let Some(h) = home() {
             assert!(is_secret_path_lexical(&h.join(".mozilla/firefox/x/logins.json")));
             assert!(is_secret_path_lexical(&h.join(".local/share/keyrings/login.keyring")));

@@ -590,8 +590,7 @@ async fn restart_recovers_state() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sandboxed_bash_writes_inside_workdir() {
-    if !mlc_policy::sandbox::sandbox_available() {
-        eprintln!("sandbox-exec unavailable; skipping");
+    if !mlc_policy::sandbox::there_for_a_test() {
         return;
     }
     let env = TestEnv::new();

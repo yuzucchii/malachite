@@ -29,6 +29,9 @@ mod capabilities;
 // Typed helpers for usage: limits, spend, holds and caps (additive).
 mod usage;
 pub use usage::USAGE_TOO_OLD;
+// The Linux mlcd runs in on Windows.
+#[cfg(any(windows, all(test, unix)))]
+pub mod linux;
 
 use mlc_protocol::wire::{self, WireError};
 use mlc_protocol::*;
@@ -79,6 +82,9 @@ struct Inner {
     /// The daemon's identity from the `Hello` answer; `None` for a daemon that predates the handshake
     /// (docs/specs/updates.md §3.4).
     daemon_build: Mutex<Option<BuildInfo>>,
+    /// The Linux mlcd runs in: paths of attachments are in there, not here.
+    #[cfg(windows)]
+    linux: std::sync::OnceLock<linux::Linux>,
 }
 
 impl Client {
@@ -102,51 +108,21 @@ impl Client {
         Self::from_stream_as(stream, client_name, build).await
     }
 
-    /// On Windows mlcd runs in a container, and this reaches its socket there: `docker exec -i <container> socat`. The
-    /// path is not used; `MLC_DOCKER_CONTAINER` and `MLC_DOCKER_SOCKET` name others than `malachite` and
-    /// `/data/mlcd.sock`. The container does not start with the computer: the first time nothing answers, it is started,
-    /// and never again, so one that is stopped later stays stopped.
+    /// On Windows mlcd runs in a WSL distribution of its own ([`linux`]), and this reaches its socket there. The path is
+    /// not used; `MLC_WSL_DISTRO` and `MLC_WSL_SOCKET` name others than `Malachite` and `/data/mlcd.sock`. Windows
+    /// starts the distribution, and that starts mlcd.
     #[cfg(windows)]
     pub async fn connect_as(_path: &Path, client_name: &str, build: Option<BuildInfo>) -> Result<Client> {
-        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let container = std::env::var("MLC_DOCKER_CONTAINER").unwrap_or_else(|_| "malachite".into());
-        let first = Self::connect_container(&container, client_name, build.clone()).await;
-        if first.is_ok() {
-            STARTED.store(true, Ordering::Relaxed);
-            return first;
-        }
-        if STARTED.load(Ordering::Relaxed) {
-            return first;
-        }
-        let started = tokio::process::Command::new("docker.exe")
-            .args(["start", &container])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
-        // Docker itself may still be starting: then the next attempt asks again.
-        if !started.is_ok_and(|s| s.success()) {
-            return first;
-        }
-        STARTED.store(true, Ordering::Relaxed);
-        Self::connect_container(&container, client_name, build).await
-    }
-
-    #[cfg(windows)]
-    async fn connect_container(container: &str, client_name: &str, build: Option<BuildInfo>) -> Result<Client> {
         use std::process::Stdio;
-        let socket = std::env::var("MLC_DOCKER_SOCKET").unwrap_or_else(|_| "/data/mlcd.sock".into());
-        let path = PathBuf::from(format!("docker://{container}{socket}"));
-        let mut child = tokio::process::Command::new("docker.exe")
-            .args(["exec", "-i", container, "socat", "STDIO"])
-            .arg(format!("UNIX-CONNECT:{socket}"))
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        let linux = linux::Linux::default();
+        let socket = std::env::var("MLC_WSL_SOCKET").unwrap_or_else(|_| format!("{}/mlcd.sock", linux::HOME));
+        let path = PathBuf::from(format!("{}:{socket}", linux.distro));
+        let mut child = linux
+            .command("socat")
+            .args(["STDIO", &format!("UNIX-CONNECT:{socket}")])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
             .spawn()
             .map_err(|source| ClientError::Connect { path: path.clone(), source })?;
         let rd = child.stdout.take().expect("piped");
@@ -154,7 +130,9 @@ impl Client {
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
-        Self::from_io_as(rd, wr, client_name, build).await
+        let client = Self::from_io_as(rd, wr, client_name, build).await?;
+        let _ = client.inner.linux.set(linux);
+        Ok(client)
     }
 
     #[cfg(unix)]
@@ -231,6 +209,8 @@ impl Client {
                 events: ev_tx,
                 closed: closed_tx,
                 daemon_build: Mutex::new(None),
+                #[cfg(windows)]
+                linux: Default::default(),
             }),
         };
         match client.call(Request::Hello { protocol_version: PROTOCOL_VERSION, client: client_name.to_string(), build }).await? {
@@ -243,8 +223,42 @@ impl Client {
         }
     }
 
-    /// Send a request and await its response.
+    /// Send a request and await its response. The path of an attachment is one of this computer, also when mlcd runs in
+    /// a Linux of its own (Windows), and so is the folder of a new project.
+    #[cfg(windows)]
     pub async fn call(&self, request: Request) -> Result<Response> {
+        let Some(linux) = self.inner.linux.get() else { return self.send(request).await };
+        match request {
+            Request::AddAttachment { category, source: AttachmentSource::Path { path } } => {
+                let max = match self.send(Request::GetSetting { key: attachment::MAX_BYTES_SETTING.into() }).await {
+                    Ok(Response::Setting(Some(v))) => v.as_u64().filter(|n| *n > 0),
+                    _ => None,
+                };
+                linux::may_attach(&path, std::env::home_dir().as_deref(), max.unwrap_or(attachment::DEFAULT_MAX_BYTES))?;
+                let placed = linux.put(&path).await.map_err(|e| RpcError::internal(format!("can't attach {}: {e}", path.display())))?;
+                self.send(Request::AddAttachment { category, source: AttachmentSource::Path { path: placed.path.clone().into() } }).await
+            }
+            Request::CreateCategory { name, root } => {
+                let root = linux::in_linux(&root).unwrap_or(root);
+                self.send(Request::CreateCategory { name, root }).await
+            }
+            Request::ReadAttachment { .. } => match self.send(request).await? {
+                Response::AttachmentFile { path, size } => {
+                    let dir = std::env::temp_dir().join("malachite").join("attachments");
+                    let path = linux.fetch(&path, size, &dir).await.map_err(|e| RpcError::internal(format!("can't get the file: {e}")))?;
+                    Ok(Response::AttachmentFile { path, size })
+                }
+                other => Ok(other),
+            },
+            other => self.send(other).await,
+        }
+    }
+
+    /// Send a request and await its response.
+    #[cfg(not(windows))]
+    pub async fn call(&self, request: Request) -> Result<Response> { self.send(request).await }
+
+    async fn send(&self, request: Request) -> Result<Response> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {

@@ -3,8 +3,8 @@
 //! The "venv interpreter" `<data>/adk/venv/bin/python` is a Python script standing in for Malachite's ADK runner: it
 //! speaks the runner's line protocol (ready, ADK events, turn_done) and calls tools the way the real runner does, by
 //! starting `$MLC_BIN mcp --agent … --socket …` and talking MCP to it. `$MLC_BIN` is a shell script that records its
-//! arguments and hands stdin/stdout to this test, which serves them with the real bridge
-//! (`mlc_claude_code::mcp::serve` over `DaemonTools`). No ADK, no Google: the sign-in is a fake ADC file
+//! arguments and hands stdin/stdout to this test (over TCP: the sandbox shows no socket but the bridge's), which serves
+//! them with the real bridge (`mlc_claude_code::mcp::serve` over `DaemonTools`). No ADK, no Google: the sign-in is a fake ADC file
 //! (`MLC_GOOGLE_ADC`) and the token endpoint is a closed local port.
 
 use mlc_client::Client;
@@ -196,8 +196,14 @@ for line in sys.stdin:
     out({"type": "turn_done", "error": None})
 "#;
 
+async fn bridge_port() -> (tokio::net::TcpListener, u16) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    (l, port)
+}
+
 /// Serves the MCP side of `$MLC_BIN mcp` with the real bridge code, for the agent named in `agent`.
-fn serve_bridge(listener: tokio::net::UnixListener, daemon_socket: PathBuf, agent: Arc<Mutex<Option<AgentId>>>) {
+fn serve_bridge(listener: tokio::net::TcpListener, daemon_socket: PathBuf, agent: Arc<Mutex<Option<AgentId>>>) {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let Some(agent) = *agent.lock().unwrap() else { continue };
@@ -276,10 +282,9 @@ async fn an_adk_agent_answers_works_through_the_bridge_under_policy_and_resumes_
     std::fs::write(project.join("y.txt"), "delete me\n").unwrap();
 
     // `$MLC_BIN`: records how the runner started it, then hands its stdio to this test's bridge.
-    let bridge_sock = dir.join("bridge.sock");
+    let (bridge, port) = bridge_port().await;
     let mlc = dir.join("bin/mlc");
-    let mlc_args = dir.join("mlc-args.txt");
-    write_exec(&mlc, &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec /usr/bin/nc -U '{}'\n", mlc_args.display(), bridge_sock.display()));
+    write_exec(&mlc, &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$MLC_ADK_DB\")/mlc-args.txt\"\nexec /usr/bin/nc 127.0.0.1 {port}\n"));
 
     let data = dir.join("h");
     let mut cfg = DaemonConfig::with_data_dir(&data);
@@ -332,7 +337,7 @@ async fn an_adk_agent_answers_works_through_the_bridge_under_policy_and_resumes_
         panic!()
     };
     let bridge_agent = Arc::new(Mutex::new(Some(agent.id)));
-    serve_bridge(tokio::net::UnixListener::bind(&bridge_sock).unwrap(), daemon.socket_path().to_path_buf(), bridge_agent);
+    serve_bridge(bridge, daemon.socket_path().to_path_buf(), bridge_agent);
     let state = data.join("adk/agents").join(agent.id.to_string());
     let starts = state.join("starts.jsonl");
 
@@ -369,10 +374,12 @@ async fn an_adk_agent_answers_works_through_the_bridge_under_policy_and_resumes_
     // 2. Tools go through `mlc mcp`: `rm` is refused by policy, `delete_file` goes through the VCS.
     let m = send_and_finish(&c, &mut events, agent.room, "@gem ZQTOOLSZQ").await;
     assert_eq!(text_of(&m), "bash refused, delete_file done.", "{:?}", m.parts);
-    let args = std::fs::read_to_string(&mlc_args).unwrap();
+    let args = std::fs::read_to_string(state.join("mlc-args.txt")).unwrap();
+    // On Linux every runner is in the sandbox, and the daemon's own socket is not.
+    let socket = if cfg!(target_os = "linux") { "/run/malachite/bridge/b.sock".to_string() } else { daemon.socket_path().display().to_string() };
     assert_eq!(
         args.lines().collect::<Vec<_>>(),
-        ["mcp", "--agent", &agent.id.to_string(), "--socket", &daemon.socket_path().display().to_string()],
+        ["mcp", "--agent", &agent.id.to_string(), "--socket", &socket],
         "the runner starts the bridge as `mlc mcp`"
     );
     let tools = lines(&state.join("tools.jsonl"));
@@ -395,15 +402,17 @@ async fn an_adk_agent_answers_works_through_the_bridge_under_policy_and_resumes_
 
     // 3. Idle stop after the (shortened) timeout, then resume with the same ADK session.
     let pid = first["pid"].as_i64().unwrap() as i32;
-    // SAFETY: signal 0 only checks whether the process exists.
-    until("the idle stop", || unsafe { libc::kill(pid, 0) } != 0).await;
+    until("the idle stop", || !runner_is_there(pid, &agent.workdir)).await;
     let m = send_and_finish(&c, &mut events, agent.room, "@gem again").await;
     assert_eq!(text_of(&m), "Hello from ADK.");
     let s = lines(&starts);
     assert_eq!(s.len(), 2, "a new process after the idle stop: {s:?}");
     let sid = s[1]["resume"].as_str().expect("resumed with MLC_ADK_SESSION");
     assert!(sid.starts_with("adk-"), "{sid}");
-    assert_ne!(s[1]["pid"], s[0]["pid"]);
+    // Each sandbox of Linux counts its processes from one.
+    if !cfg!(target_os = "linux") {
+        assert_ne!(s[1]["pid"], s[0]["pid"]);
+    }
 
     // 4. Signing out turns the row External with the way to sign in; the next start says it too.
     std::fs::rename(adc_file(), adc_file().with_extension("off")).unwrap();
@@ -417,12 +426,24 @@ async fn an_adk_agent_answers_works_through_the_bridge_under_policy_and_resumes_
     daemon.shutdown().await;
 }
 
-/// Under Seatbelt (G14): the runner reads its ADC file although it sits in a denied credential dir, and nothing else
+/// Is the runner `pid` of the agent that works in `workdir` still there? The sandbox of Linux has numbers of its own, so
+/// there it is looked for by what it does.
+fn runner_is_there(pid: i32, workdir: &Path) -> bool {
+    if cfg!(target_os = "linux") {
+        return std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+            let words = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            words.windows(20).any(|w| w == b"malachite_adk_runner") && std::fs::read_link(e.path().join("cwd")).is_ok_and(|d| d == workdir)
+        });
+    }
+    // SAFETY: signal 0 only checks whether the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Under Seatbelt (G14) and in the sandbox of Linux: the runner reads its ADC file although it sits in a denied credential dir, and nothing else
 /// there, and not the daemon's database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sandboxed_runner_reads_its_sign_in_file_and_no_other_secret() {
-    if !Path::new("/usr/bin/sandbox-exec").exists() {
-        eprintln!("no sandbox-exec: skipped");
+    if !mlc_policy::sandbox::there_for_a_test() {
         return;
     }
     let _turn = SERIAL.lock().await;
@@ -471,7 +492,7 @@ async fn a_sandboxed_runner_reads_its_sign_in_file_and_no_other_secret() {
 }
 
 /// Like [`serve_bridge`], for many agents: the first line is the id of the agent that `$MLC_BIN` was started for.
-fn serve_bridges(listener: tokio::net::UnixListener, daemon_socket: PathBuf) {
+fn serve_bridges(listener: tokio::net::TcpListener, daemon_socket: PathBuf) {
     use tokio::io::AsyncBufReadExt;
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -499,9 +520,9 @@ async fn adk_agents_orchestrate_and_work_in_a_workflow() {
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("README.md"), "# demo\n").unwrap();
-    let bridge_sock = dir.join("bridge.sock");
+    let (bridge, port) = bridge_port().await;
     let mlc = dir.join("bin/mlc");
-    write_exec(&mlc, &format!("#!/bin/sh\n{{ echo \"$3\"; exec cat; }} | /usr/bin/nc -U '{}'\n", bridge_sock.display()));
+    write_exec(&mlc, &format!("#!/bin/sh\n{{ echo \"$3\"; exec cat; }} | /usr/bin/nc 127.0.0.1 {port}\n"));
     let data = dir.join("h");
     write_exec(&data.join("adk/venv/bin/python"), &format!("#!{}\n{RUNNER}", python3().display()));
     let mut cfg = DaemonConfig::with_data_dir(&data);
@@ -516,7 +537,7 @@ async fn adk_agents_orchestrate_and_work_in_a_workflow() {
     cfg.swarm.gather = Duration::from_millis(300);
     cfg.swarm.apart = Duration::from_millis(50);
     let daemon = Daemon::start(cfg).await.expect("daemon starts");
-    serve_bridges(tokio::net::UnixListener::bind(&bridge_sock).unwrap(), daemon.socket_path().to_path_buf());
+    serve_bridges(bridge, daemon.socket_path().to_path_buf());
     let build = BuildInfo { wants: vec![build::caps::PRAGMA_V1.into()], ..build::current("test") };
     let c = Client::connect_as(daemon.socket_path(), "adk-workflow", Some(build)).await.unwrap();
     c.call(Request::Subscribe { category: None }).await.unwrap();

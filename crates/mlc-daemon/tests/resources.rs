@@ -126,7 +126,7 @@ async fn scenario(dir: &Path) {
     std::fs::create_dir_all(project.join("src")).unwrap();
     std::fs::write(project.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
     std::fs::write(project.join("README.md"), "# demo\n").unwrap();
-    let sandbox = mlc_policy::sandbox::sandbox_available();
+    let sandbox = mlc_policy::sandbox::there_for_a_test();
 
     let (daemon, c) = start(config(&dir, sandbox)).await;
     let mut events = c.events();

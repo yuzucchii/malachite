@@ -3,7 +3,7 @@
 mod common;
 
 use futures::StreamExt;
-use mlc_claude_code::{claude_args, ClaudeCodeBackend};
+use mlc_claude_code::{claude_args, ClaudeCodeBackend, ClaudeSession};
 use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, LlmResult, MediaData, MediaInput, Usage};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ while IFS= read -r line; do
     *SPAWNBG*)
       printf '%s\n' "$MLC_SZ" "$MLC_SZ_LIFETIME" > sz.txt
       sh -c 'sleep 60' >/dev/null 2>&1 </dev/null &
-      echo $! > bg.pid
+      echo $! > bg.pid.tmp; mv bg.pid.tmp bg.pid
       echo '{"type":"result","subtype":"success","is_error":false,"result":"spawned"}'
       ;;
     *)
@@ -113,6 +113,7 @@ fn cfg(work: &Path, resume: Option<&str>) -> AgentSessionConfig {
         disallowed_tools: vec![],
         tuning: Default::default(),
         extra_read_dirs: vec![],
+        project_dirs: vec![],
     }
 }
 
@@ -133,7 +134,7 @@ fn arg_after(args: &[String], flag: &str) -> Option<String> {
 #[tokio::test]
 async fn full_turns_and_flags() {
     let env = setup();
-    // Unconfined, so the MCP config points straight at the daemon socket.
+    // Unconfined (but for Linux, where nothing is), so the MCP config points straight at the daemon socket.
     let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false);
     assert!(!backend.models().await.unwrap().is_empty());
     let session = backend.start(cfg(&env.work, None)).await.unwrap();
@@ -177,10 +178,8 @@ async fn full_turns_and_flags() {
     assert!(!a.contains(&"--disallowedTools".to_string()), "no tool is taken away by default");
     let mcp: serde_json::Value = serde_json::from_str(&arg_after(&a, "--mcp-config").unwrap()).unwrap();
     assert_eq!(mcp["mcpServers"]["malachite"]["command"], "/usr/local/bin/mlc");
-    assert_eq!(
-        mcp["mcpServers"]["malachite"]["args"],
-        json!(["mcp", "--agent", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--socket", "/tmp/mlcd-test.sock"])
-    );
+    let socket = if cfg!(target_os = "linux") { "/run/malachite/bridge/b.sock" } else { "/tmp/mlcd-test.sock" };
+    assert_eq!(mcp["mcpServers"]["malachite"]["args"], json!(["mcp", "--agent", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--socket", socket]));
 
     let stdin = std::fs::read_to_string(env.work.join("stdin.txt")).unwrap();
     let first: serde_json::Value = serde_json::from_str(stdin.lines().next().unwrap()).unwrap();
@@ -296,10 +295,29 @@ async fn wait_dead(pid: i32, within: Duration) -> bool {
     !pid_alive(pid)
 }
 
-async fn spawn_bg(session: &dyn AgentSession, work: &Path) -> KillOnDrop {
+/// The sandbox of Linux has its own numbers for its processes: the one here that has the number `inside` there.
+#[cfg(target_os = "linux")]
+fn seen_from_here(session: &ClaudeSession, inside: i32) -> i32 {
+    // The first number is of this namespace, the last of the innermost one.
+    let numbers = |pid: i32| -> Vec<i32> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        status.lines().find_map(|l| l.strip_prefix("NSpid:")).unwrap_or("").split_whitespace().filter_map(|n| n.parse().ok()).collect()
+    };
+    // The group of the session is that of its first process.
+    let group = futures::executor::block_on(session.pid()).unwrap() as i32;
+    let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+    // SAFETY: only asks.
+    all.filter(|p| unsafe { libc::getpgid(*p) } == group).find(|p| numbers(*p).len() > 1 && numbers(*p).last() == Some(&inside)).expect("the grandchild")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn seen_from_here(_: &ClaudeSession, pid: i32) -> i32 { pid }
+
+async fn spawn_bg(session: &ClaudeSession, work: &Path) -> KillOnDrop {
     let ev = collect(session.send("SPAWNBG".into()).await.unwrap()).await;
     assert_eq!(ev.last(), Some(&AgentEvent::TurnDone { error: None }), "{ev:?}");
     let pid: i32 = std::fs::read_to_string(work.join("bg.pid")).unwrap().trim().parse().unwrap();
+    let pid = seen_from_here(session, pid);
     let guard = KillOnDrop(pid);
     assert!(pid_alive(pid), "background grandchild runs");
     guard
@@ -311,8 +329,8 @@ async fn spawn_bg(session: &dyn AgentSession, work: &Path) -> KillOnDrop {
 async fn shutdown_kills_background_grandchildren() {
     let env = setup();
     let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false).interrupt_grace(Duration::from_millis(500));
-    let session = backend.start(cfg(&env.work, None)).await.unwrap();
-    let bg = spawn_bg(&*session, &env.work).await;
+    let session = backend.start_session(cfg(&env.work, None)).await.unwrap();
+    let bg = spawn_bg(&session, &env.work).await;
     let sz = std::fs::read_to_string(env.work.join("sz.txt")).unwrap();
     let mut lines = sz.lines();
     let (_, owner) = mlc_protocol::subzero::parse_tag_value(lines.next().unwrap()).expect("MLC_SZ set");
@@ -328,8 +346,8 @@ async fn shutdown_kills_background_grandchildren() {
 async fn drop_kills_background_grandchildren() {
     let env = setup();
     let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false).interrupt_grace(Duration::from_millis(500));
-    let session = backend.start(cfg(&env.work, None)).await.unwrap();
-    let bg = spawn_bg(&*session, &env.work).await;
+    let session = backend.start_session(cfg(&env.work, None)).await.unwrap();
+    let bg = spawn_bg(&session, &env.work).await;
     drop(session);
     assert!(wait_dead(bg.0, Duration::from_secs(5)).await, "grandchild {} survived drop", bg.0);
 }

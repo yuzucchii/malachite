@@ -13,7 +13,7 @@ const AGENT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 fn mlc_home() {
     static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     HOME.get_or_init(|| {
-        let h = tempfile::tempdir().unwrap();
+        let h = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         // SAFETY: set once, before anything reads MLC_HOME.
         unsafe { std::env::set_var("MLC_HOME", h.path()) };
         h
@@ -113,12 +113,14 @@ done
 
 #[tokio::test]
 async fn claude_runs_confined() {
-    if !Path::new("/usr/bin/sandbox-exec").exists() || !Path::new("/usr/bin/python3").exists() {
+    // On Linux nothing is skipped: the start below fails when there is no sandbox.
+    if cfg!(not(target_os = "linux")) && (!Path::new("/usr/bin/sandbox-exec").exists() || !Path::new("/usr/bin/python3").exists()) {
         eprintln!("sandbox-exec or python3 not available; skipping");
         return;
     }
     mlc_home();
-    let dir = tempfile::tempdir().unwrap();
+    // Not in /tmp: what is there may be out of reach for another reason.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let bin = dir.path().join("claude");
     std::fs::write(&bin, PROBE).unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -154,6 +156,7 @@ async fn claude_runs_confined() {
         disallowed_tools: vec![],
         tuning: Default::default(),
         extra_read_dirs: vec![],
+        project_dirs: vec![],
     };
     // The proxy path is only known from the MCP config: read it from args.txt
     // after start, and re-run the socket probe for it.
@@ -191,8 +194,13 @@ async fn claude_runs_confined() {
     assert!(probe.contains("env=withheld"), "{probe}");
     assert!(!outside.path().join("escape").exists());
     drop(session);
+    #[cfg(not(target_os = "linux"))]
+    proxy_is_reachable(work, bridge_sock, daemon).await;
+}
 
-    // The proxy socket is reachable from inside the same kind of sandbox.
+/// The proxy socket is reachable from inside the same kind of sandbox. (For Linux: `tests/enclosed.rs`.)
+#[cfg(not(target_os = "linux"))]
+async fn proxy_is_reachable(work: PathBuf, bridge_sock: String, daemon: PathBuf) {
     let sb = mlc_claude_code::ClaudeSandbox {
         workdir: work.clone(),
         home: std::env::var_os("HOME").map(PathBuf::from),
@@ -200,6 +208,7 @@ async fn claude_runs_confined() {
         deny_paths: vec![],
         deny_sockets: vec![daemon.clone()],
         extra_write: vec![],
+        read: vec![],
     };
     let proxy = BridgeProxy::start(daemon.clone(), AGENT.into()).unwrap();
     let sb = mlc_claude_code::ClaudeSandbox { bridge_dir: Some(proxy.dir().to_path_buf()), ..sb };

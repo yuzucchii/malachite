@@ -13,6 +13,9 @@
 //! * The delegate answers; it does not edit: `claude` gets no permission
 //!   prompt tool (anything not pre-allowed by the user is denied), `codex exec`
 //!   runs with `--sandbox read-only`, `gemini -p` without auto-approval.
+//! * On Linux all three run in Malachite's own sandbox. `codex` cannot build
+//!   its own inside that one, so there it gets `danger-full-access`: full access
+//!   to what the outer sandbox shows, with a read-only working copy.
 //! * Only the final answer comes back (its last 64 KiB); reasoning and tool
 //!   chatter are dropped as they stream (artifacts are never kept).
 //!
@@ -84,6 +87,9 @@ fn default_search_path() -> OsString {
     }
     std::env::join_paths(dirs).unwrap_or_default()
 }
+
+/// The sandbox of `codex exec` for its own commands.
+const CODEX_SANDBOX: &str = if cfg!(target_os = "linux") { "danger-full-access" } else { "read-only" };
 
 /// Installed CLIs for `key`, in preference order.
 fn detect(key: &DetectKey) -> Vec<(String, PathBuf)> {
@@ -204,7 +210,7 @@ fn cli_args(cli: &str, prompt: &str) -> Vec<OsString> {
             "exec".into(),
             "--skip-git-repo-check".into(),
             "--sandbox".into(),
-            "read-only".into(),
+            CODEX_SANDBOX.into(),
             "--color".into(),
             "never".into(),
             prompt_arg(prompt),
@@ -265,6 +271,13 @@ pub(crate) async fn run(core: &Arc<Core>, ctx: &AgentCtx, req: DelegateRequest) 
         if let Some(dir) = binary.parent() {
             env.push(("PATH".to_string(), path_with(dir)));
         }
+        #[cfg(target_os = "linux")]
+        let jail = {
+            let root = core.category(ctx.category).ok().map(|c| c.root);
+            let (jail, own) = crate::jail::delegate(&core.cfg, &cli, &binary, &workdir, root, &cwd)?;
+            env.extend(own);
+            jail
+        };
         run_supervised(Supervised {
             program: binary.clone(),
             args: cli_args(&cli, &req.prompt),
@@ -277,6 +290,8 @@ pub(crate) async fn run(core: &Arc<Core>, ctx: &AgentCtx, req: DelegateRequest) 
             format: AnswerFormat::Text,
             max_output: DEFAULT_MAX_OUTPUT,
             kill_grace: KILL_GRACE,
+            #[cfg(target_os = "linux")]
+            jail,
         })
         .await
         .with_context(|| format!("failed to start {}", binary.display()))?
@@ -366,7 +381,7 @@ mod tests {
         let a: Vec<String> = cli_args("codex", "-x").into_iter().map(|s| s.into_string().unwrap()).collect();
         assert_eq!(a.first().map(String::as_str), Some("exec"));
         assert_eq!(a.last().map(String::as_str), Some(" -x"));
-        assert!(a.windows(2).any(|w| w[0] == "--sandbox" && w[1] == "read-only"));
+        assert!(a.windows(2).any(|w| w[0] == "--sandbox" && w[1] == CODEX_SANDBOX));
         let g: Vec<String> = cli_args("gemini", "hi").into_iter().map(|s| s.into_string().unwrap()).collect();
         assert_eq!(g, ["-p", "hi"]);
         assert_eq!(clamp_timeout(Duration::ZERO), DEFAULT_TIMEOUT);

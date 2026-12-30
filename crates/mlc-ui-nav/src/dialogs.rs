@@ -1497,7 +1497,7 @@ fn category_options(cx: &App) -> Vec<SelectOption> {
     let s = store.read(cx);
     s.categories
         .iter()
-        .map(|c| SelectOption::new(c.id.to_string(), c.name.clone()).detail(c.root.display().to_string()))
+        .map(|c| SelectOption::new(c.id.to_string(), c.name.clone()).detail(mlc_ui_state::local_path(&c.root).display().to_string()))
         .collect()
 }
 

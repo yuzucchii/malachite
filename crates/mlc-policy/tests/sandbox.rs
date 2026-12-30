@@ -1,9 +1,11 @@
-//! These tests really run `/usr/bin/sandbox-exec` (macOS). They are skipped
-//! (pass trivially) where Seatbelt is unavailable.
+//! These tests really run `/usr/bin/sandbox-exec` (macOS), or on Linux the
+//! sandbox of `mlc-jail`. They are skipped (pass trivially) where Seatbelt is
+//! unavailable, and fail on a Linux that cannot enclose a command. The ways
+//! out that only Linux has are in `ways_out.rs`.
 
 mod common;
 
-use mlc_policy::sandbox::{self, profile, sandbox_available, ExecRequest};
+use mlc_policy::sandbox::{self, profile, there_for_a_test, ExecRequest};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,11 +22,16 @@ fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
 
 macro_rules! require_sandbox {
     () => {
-        if !sandbox_available() {
-            eprintln!("sandbox-exec not available; skipping");
+        if !there_for_a_test() {
             return;
         }
     };
+}
+
+/// What `command` says outside of every sandbox, to see that a test would notice.
+fn outside_says(command: &str) -> String {
+    let out = std::process::Command::new("/bin/bash").arg("-c").arg(command).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 #[tokio::test]
@@ -48,7 +55,7 @@ async fn write_outside_workdir_denied() {
     let cmd = format!("echo pwned > '{}'", target.display());
     let out = sandbox::exec(ExecRequest::new(cmd, &work)).await.unwrap();
     assert_ne!(out.exit_code, 0, "{out:?}");
-    assert!(out.stderr.contains("Operation not permitted"), "{out:?}");
+    assert!(common::refused(&out.stderr), "{out:?}");
     assert!(!target.exists());
 
     // Relative escape and a sibling directory too.
@@ -87,10 +94,12 @@ async fn credentials_are_unreadable() {
     assert_ne!(out.exit_code, 0, "{out:?}");
     assert!(!out.stdout.contains("sekrit"));
     // Unsandboxed it is readable (sanity check of the test itself).
+    assert!(outside_says(&format!("cat '{}'", token.display())).contains("sekrit"));
     let mut req = ExecRequest::new(format!("cat '{}'", token.display()), &work);
     req.sandboxed = false;
     let out = sandbox::exec(req).await.unwrap();
-    assert!(out.stdout.contains("sekrit"));
+    // On Linux there is no way around the sandbox.
+    assert_eq!(out.stdout.contains("sekrit"), !cfg!(target_os = "linux"));
 }
 
 #[tokio::test]
@@ -110,10 +119,8 @@ async fn daemon_socket_is_unreachable() {
     );
     let out = sandbox::exec(ExecRequest::new(script.clone(), &work)).await.unwrap();
     assert!(!out.stdout.contains("connected"), "{out:?}");
-    let mut req = ExecRequest::new(script, &work);
-    req.sandboxed = false;
-    let out = sandbox::exec(req).await.unwrap();
-    assert!(out.stdout.contains("connected"), "{out:?}");
+    let out = outside_says(&script);
+    assert!(out.contains("connected"), "{out}");
     let _ = std::fs::remove_file(&sock);
 }
 
@@ -133,8 +140,9 @@ async fn timeout_kills_process_group() {
     let pid: i32 = std::fs::read_to_string(work.join("bg.pid")).unwrap().trim().parse().unwrap();
     let mut alive = true;
     for _ in 0..40 {
-        // SAFETY: signal 0 only checks for existence.
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        // On Linux that is a number of the sandbox. Its working folder tells the process from all others here.
+        let gone = if cfg!(target_os = "linux") { !works_in(&work) } else { unsafe { libc::kill(pid, 0) != 0 } };
+        if gone {
             alive = false;
             break;
         }
@@ -142,6 +150,12 @@ async fn timeout_kills_process_group() {
     }
     assert!(!alive, "background process {pid} survived the timeout");
     assert!(!work.join("late.txt").exists());
+}
+
+/// Linux: is there a process whose working folder is `dir`?
+fn works_in(dir: &Path) -> bool {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|e| std::fs::read_link(e.path().join("cwd")).ok()).any(|c| c == dir)
 }
 
 #[tokio::test]

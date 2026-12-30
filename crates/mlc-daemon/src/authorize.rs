@@ -300,6 +300,9 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
         Some(abs) if core.is_secret(&abs) => {
             Verdict::Deny(format!("Blocked by Malachite policy: {} is a credential location", abs.display()))
         }
+        Some(abs) if crate::env::on_closed_drive(core, &ctx, &abs) => {
+            Verdict::Deny(format!("Blocked by Malachite policy: {} is on {}", abs.display(), crate::env::CLOSED_DRIVE))
+        }
         _ => classify(&core.policy, &ctx, &session_ctx(core, &ctx), name, &input),
     };
     // A page WebFetch may read on its text alone still has to resolve to public addresses (not when the owner

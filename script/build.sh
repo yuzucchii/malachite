@@ -2,7 +2,7 @@
 # Build Malachite for Linux, Windows and macOS (docs/BUILDING.md). Results go to dist/<platform>/ with their SHA256SUMS.
 #
 #   script/build.sh linux            # mlcd, mlc and the app, in Docker
-#   script/build.sh windows          # malachite.exe, in Docker
+#   script/build.sh windows          # malachite.exe and the Linux it brings, in Docker
 #   script/build.sh linux windows    # both at the same time
 #   script/build.sh mac              # mlcd, mlc, subzero and the app; only on a Mac
 #   script/build.sh check            # cargo check of everything, tests included
@@ -17,7 +17,8 @@ die() { echo "build.sh: $*" >&2; exit 1; }
 [ -f gpui/Cargo.toml ] || die "gpui/ is empty: run \"git submodule update --init\" first"
 
 IMAGE=malachite-build
-VOLUMES=(-v malachite_work:/work -v malachite_cargo_registry:/usr/local/cargo/registry -v malachite_cargo_git:/usr/local/cargo/git)
+# MLC_BUILD_VOLUME: a second copy of the sources builds beside the first one.
+VOLUMES=(-v "${MLC_BUILD_VOLUME:-malachite_work}:/work" -v malachite_cargo_registry:/usr/local/cargo/registry -v malachite_cargo_git:/usr/local/cargo/git)
 # Git Bash turns /work into a Windows path unless told not to; Docker Desktop wants D:/…, not /d/….
 export MSYS_NO_PATHCONV=1
 HOST_ROOT="$ROOT"
@@ -25,9 +26,15 @@ if command -v cygpath >/dev/null 2>&1; then HOST_ROOT="$(cygpath -m "$ROOT")"; f
 
 image() { docker build -q --target "$1" -t "$IMAGE:$1" "$HOST_ROOT/script/build" >/dev/null; }
 
+# Agents run in bubblewrap (docs/LINUX.md §6). Docker's own seccomp and AppArmor filters and its hidden parts of /proc refuse the
+# namespaces it needs, so the tests run without them.
+SANDBOX=(--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined)
+
 in_container() { # in_container <image> <step…>
   local target="$1"; shift
-  docker run --rm -i "${VOLUMES[@]}" -v "$HOST_ROOT/dist:/dist" ${CARGO_BUILD_JOBS:+-e "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"} \
+  local extra=(); [ "$1" != test ] || extra=("${SANDBOX[@]}")
+  # --init collects the processes that a test leaves behind.
+  docker run --rm -i --init ${extra[@]+"${extra[@]}"} "${VOLUMES[@]}" -v "$HOST_ROOT/dist:/dist" ${CARGO_BUILD_JOBS:+-e "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"} \
     "$IMAGE:$target" bash /work/src/script/build/container.sh "$@"
 }
 
@@ -62,6 +69,7 @@ esac
 for p in "$@"; do case "$p" in linux|windows|mac) ;; *) die "unknown platform $p" ;; esac; done
 [[ " $* " != *" windows "* ]] || shaders
 if [[ " $* " == *" linux "* || " $* " == *" windows "* ]]; then sync; fi
+mkdir -p dist/windows
 jobs=()
 for p in "$@"; do
   case "$p" in
@@ -69,4 +77,10 @@ for p in "$@"; do
     *) image "$p"; in_container "$p" "$p" & jobs+=($!) ;;
   esac
 done
+# What the Windows app brings: its Linux, and the engine to put in there (docs/BUILDING.md).
+if [[ " $* " == *" windows "* ]]; then
+  [[ " $* " == *" linux "* ]] || { image linux; in_container linux engine & jobs+=($!); }
+  docker build -q --target wsl -o "type=tar,dest=$HOST_ROOT/dist/windows/malachite-linux.tar" "$HOST_ROOT/script/build" & jobs+=($!)
+fi
 for j in "${jobs[@]:-}"; do [ -z "$j" ] || wait "$j"; done
+if [[ " $* " == *" windows "* ]]; then in_container linux pack-windows; fi

@@ -48,6 +48,7 @@
 //! * Nothing here reads or indexes files beyond the two files above.
 
 use crate::config::Config;
+use crate::proc::system::{group_alive, peek_exit, signal_group};
 use crate::supervisor::Shared;
 use mlc_protocol::cron::CronExpr;
 #[cfg(test)]
@@ -1049,39 +1050,6 @@ fn read_tail(mut r: impl Read, limit: usize) -> (String, bool) {
     (text, cut || dropped)
 }
 
-/// Did our child `pid` exit? Doesn't reap it, so its process group stays reserved.
-fn peek_exit(pid: u32) -> Option<ProcState> {
-    // SAFETY: plain syscall with a zeroed out-parameter.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let r = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT);
-        if r != 0 || info.si_pid != pid as libc::pid_t {
-            return None;
-        }
-        Some(match info.si_code {
-            libc::CLD_EXITED => ProcState::Exited { code: Some(info.si_status), signal: None },
-            _ => ProcState::Exited { code: None, signal: Some(info.si_status) },
-        })
-    }
-}
-
-/// Any live member besides our (zombie) leader? macOS answers EPERM for a
-/// group holding only a zombie, so any error means no.
-fn group_alive(pgid: u32) -> bool {
-    // SAFETY: signal 0 only probes.
-    unsafe { libc::killpg(pgid as libc::pid_t, 0) == 0 }
-}
-
-/// Signal the group led by our unreaped child.
-fn signal_group(pgid: u32, sig: i32) {
-    if pgid > 1 {
-        // SAFETY: only called while the leader is our unreaped child.
-        unsafe {
-            libc::killpg(pgid as libc::pid_t, sig);
-        }
-    }
-}
-
 fn human(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 && s.is_multiple_of(3600) {
@@ -1154,11 +1122,11 @@ fn execute(shared: &Arc<Shared>, job: &Job) -> RunOutput {
             } else {
                 "sub-zero stopped while it ran".to_string()
             });
-            signal_group(pid, libc::SIGTERM);
+            let _ = signal_group(pid, libc::SIGTERM);
             term_at = Some(now);
         }
         if !killed && term_at.is_some_and(|t| now >= t + KILL_GRACE) {
-            signal_group(pid, libc::SIGKILL);
+            let _ = signal_group(pid, libc::SIGKILL);
             killed = true;
         }
         std::thread::sleep(POLL);
@@ -1167,13 +1135,13 @@ fn execute(shared: &Arc<Shared>, job: &Job) -> RunOutput {
     // bash is gone; anything it left in its group ends too (the leader is
     // unreaped, so the group id is still ours).
     if group_alive(pid) {
-        signal_group(pid, libc::SIGTERM);
+        let _ = signal_group(pid, libc::SIGTERM);
         let end = Instant::now() + LEFTOVER_GRACE;
         while group_alive(pid) && Instant::now() < end {
             std::thread::sleep(POLL);
         }
         if group_alive(pid) {
-            signal_group(pid, libc::SIGKILL);
+            let _ = signal_group(pid, libc::SIGKILL);
         }
     }
     let _ = child.wait();

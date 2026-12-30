@@ -7,7 +7,7 @@
 //! (the `mlc mcp` bridge, Bash tool commands, language servers) never orphan.
 
 use crate::bridge::BridgeProxy;
-use crate::sandbox::{claude_profile, default_deny_paths, is_withheld_env, sandbox_default, ClaudeSandbox, SANDBOX_EXEC};
+use crate::sandbox::{default_deny_paths, is_withheld_env, sandbox_default, ClaudeSandbox};
 use crate::stream::{keep_meter, StreamMapper};
 use futures::channel::mpsc::{self, UnboundedSender};
 use futures::stream::BoxStream;
@@ -18,6 +18,7 @@ use mlc_protocol::capability::{Capability, FactSource, NativeFact, NativeFacts};
 use mlc_protocol::media::{
     image_dims, input_kind, InputKind, MAX_INPUT_IMAGE_BYTES, MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST,
 };
+use mlc_protocol::process::group_alive;
 use mlc_protocol::subzero::{tag_env_here, LifetimeKind, ProcOwner};
 use mlc_protocol::reasoning::{FastCaps, FastKind, ModelCaps, ReasoningCaps};
 use mlc_protocol::tuning::Speed;
@@ -527,7 +528,8 @@ impl ClaudeCodeBackend {
 
     /// Run `claude` under Seatbelt (see [`crate::sandbox`]) with the MCP bridge
     /// talking to a filtering [`BridgeProxy`] instead of the daemon socket.
-    /// Default: on when `sandbox-exec` exists and `MLC_CLAUDE_SANDBOX` is not `0`.
+    /// Default: on when `sandbox-exec` exists and `MLC_CLAUDE_SANDBOX` is not `0`. On Linux it is always on, whatever is
+    /// said here, and `claude` does not start where there is no sandbox.
     pub fn sandbox(mut self, on: bool) -> Self {
         self.sandbox = Some(on);
         self
@@ -548,7 +550,7 @@ impl ClaudeCodeBackend {
     }
 
     /// Whether sessions run sandboxed.
-    pub fn is_sandboxed(&self) -> bool { self.sandbox.unwrap_or_else(sandbox_default) }
+    pub fn is_sandboxed(&self) -> bool { cfg!(target_os = "linux") || self.sandbox.unwrap_or_else(sandbox_default) }
 
     /// Use an explicit `claude` binary (tests point this at a fake script).
     pub fn with_binary(path: impl Into<PathBuf>) -> Self {
@@ -610,9 +612,6 @@ impl ClaudeCodeBackend {
             return Err(LlmError::Transport(format!("failed to spawn {}: no such file", binary.display())));
         }
         let (proxy, sandbox) = if self.is_sandboxed() {
-            if !std::path::Path::new(SANDBOX_EXEC).exists() {
-                return Err(LlmError::Other(format!("{SANDBOX_EXEC} is not available (set MLC_CLAUDE_SANDBOX=0 to run claude unconfined)")));
-            }
             let proxy = BridgeProxy::start(cfg.daemon_socket.clone(), cfg.agent_id.clone())
                 .map_err(|e| LlmError::Other(format!("starting the MCP bridge proxy: {e}")))?;
             let mut deny_sockets = vec![cfg.daemon_socket.clone(), mlc_protocol::paths::socket_path()];
@@ -625,8 +624,9 @@ impl ClaudeCodeBackend {
                 deny_paths,
                 deny_sockets,
                 extra_write: cfg.extra_write_paths.clone(),
+                read: [binary.clone(), cfg.mlc_binary.clone()].into_iter().chain(cfg.extra_read_dirs.iter().cloned()).chain(cfg.project_dirs.iter().cloned()).collect(),
             };
-            cfg.daemon_socket = proxy.socket_path().to_path_buf();
+            cfg.daemon_socket = proxy.socket_path_inside();
             (Some(proxy), Some(sb))
         } else {
             (None, None)
@@ -724,11 +724,49 @@ struct Proc {
     generation: u64,
     alive: Arc<AtomicBool>,
     exited: Arc<Notify>,
+    /// Over what the sandbox covers in the folder of the login.
+    #[cfg(target_os = "linux")]
+    watch: Option<crate::jail::Watch>,
+}
+
+impl Proc {
+    /// Must another process take the next turn, although this one lives? It could read what it was not meant to.
+    fn stale(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.watch.as_ref().is_some_and(|w| w.open() || w.more_to_see());
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+}
+
+/// Why `claude` did not start: there is no sandbox for it, or the system says no.
+#[cfg(target_os = "linux")]
+enum SpawnError {
+    Refused(String),
+    Io(std::io::Error),
+}
+
+#[cfg(target_os = "linux")]
+impl From<std::io::Error> for SpawnError {
+    fn from(e: std::io::Error) -> Self { SpawnError::Io(e) }
+}
+
+#[cfg(target_os = "linux")]
+fn no_sandbox(r: mlc_jail::Refused) -> SpawnError { SpawnError::Refused(r.0) }
+
+#[cfg(target_os = "linux")]
+impl SpawnError {
+    fn told(self, binary: &std::path::Path) -> LlmError {
+        match self {
+            SpawnError::Refused(why) => LlmError::Other(why),
+            SpawnError::Io(e) => LlmError::Transport(format!("failed to spawn {}: {e}", binary.display())),
+        }
+    }
 }
 
 struct Shared {
     cfg: AgentSessionConfig,
-    /// Seatbelt confinement of the process (None = unconfined).
+    /// Confinement of the process (None = unconfined).
     sandbox: Option<ClaudeSandbox>,
     /// Kept alive for the session: the MCP bridge connects to it.
     _proxy: Option<BridgeProxy>,
@@ -753,7 +791,11 @@ struct Shared {
 
 fn signal(pid: u32, sig: libc::c_int) {
     if pid > 0 {
+        // The process we spawned is bubblewrap there, and `claude` is inside.
+        #[cfg(target_os = "linux")]
+        mlc_jail::signal_inside(pid, sig, false);
         // SAFETY: plain kill(2) on a pid we spawned and believe alive.
+        #[cfg(not(target_os = "linux"))]
         unsafe {
             libc::kill(pid as libc::pid_t, sig);
         }
@@ -769,12 +811,6 @@ pub(crate) fn signal_group(pgid: u32, sig: libc::c_int) {
             libc::killpg(pgid as libc::pid_t, sig);
         }
     }
-}
-
-/// Does the process group still have members?
-pub(crate) fn group_alive(pgid: u32) -> bool {
-    // SAFETY: signal 0 only checks for existence/permission.
-    pgid > 1 && unsafe { libc::killpg(pgid as libc::pid_t, 0) } == 0
 }
 
 /// End every process left in the group: SIGTERM, then SIGKILL once `grace`
@@ -825,41 +861,27 @@ fn agent_owner(agent_id: &str) -> ProcOwner {
 }
 
 impl Shared {
-    async fn spawn(this: &Arc<Shared>) -> LlmResult<Proc> {
-        let resume = this.session_id.lock().unwrap().clone();
-        let args = claude_args(&this.cfg, resume.as_deref(), &this.extra_args);
-        // Whether it resumes, never which session (docs/specs/usage.md §2).
-        tracing::info!(target: "mlc_claude_code", agent = %this.cfg.agent_id, binary = %this.binary.display(), resumed = resume.is_some(), "starting claude");
-        let mut cmd = match &this.sandbox {
-            Some(sb) => {
-                let mut c = Command::new(SANDBOX_EXEC);
-                c.arg("-p").arg(claude_profile(sb)).arg(&this.binary);
-                c
-            }
-            None => Command::new(&this.binary),
-        };
+    /// Arguments, pipes and variables of `claude`, the same with and without a sandbox.
+    fn dress(&self, cmd: &mut Command, args: &[String]) {
         for (k, _) in std::env::vars_os() {
             let k = k.to_string_lossy();
             if is_withheld_env(&k) {
                 cmd.env_remove(k.as_ref());
             }
         }
-        cmd.args(&args)
+        cmd.args(args)
             // The binary must not replace itself (or be replaced) from inside the session.
             .env("DISABLE_AUTOUPDATER", "1")
-            .current_dir(&this.cfg.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // Nested launches from inside a Claude Code terminal are refused otherwise.
             .env_remove("CLAUDECODE")
-            .envs(this.cfg.env.iter().map(|(k, v)| (k, v)))
-            .env("MLC_AGENT_ID", &this.cfg.agent_id)
-            // Own process group: stop/drop/exit end claude's descendants too.
-            .process_group(0)
+            .envs(self.cfg.env.iter().map(|(k, v)| (k, v)))
+            .env("MLC_AGENT_ID", &self.cfg.agent_id)
             .kill_on_drop(true);
         // After `cfg.env`: what the agent's tuning resolved to wins over a per-task variable of the same name.
-        let knobs_env = claude_env(&this.cfg);
+        let knobs_env = claude_env(&self.cfg);
         for k in &knobs_env.unset {
             cmd.env_remove(k);
         }
@@ -867,12 +889,46 @@ impl Shared {
             cmd.env(k, v);
         }
         // sub-zero attribution; inherited by the MCP bridge, Bash tools, LSPs…
-        for (k, v) in tag_env_here(&agent_owner(&this.cfg.agent_id), LifetimeKind::Lease, None, Some("claude")) {
+        for (k, v) in tag_env_here(&agent_owner(&self.cfg.agent_id), LifetimeKind::Lease, None, Some("claude")) {
             cmd.env(k, v);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| LlmError::Transport(format!("failed to spawn {}: {e}", this.binary.display())))?;
+    }
+
+    async fn spawn(this: &Arc<Shared>) -> LlmResult<Proc> {
+        let resume = this.session_id.lock().unwrap().clone();
+        let args = claude_args(&this.cfg, resume.as_deref(), &this.extra_args);
+        // Whether it resumes, never which session (docs/specs/usage.md §2).
+        tracing::info!(target: "mlc_claude_code", agent = %this.cfg.agent_id, binary = %this.binary.display(), resumed = resume.is_some(), "starting claude");
+        #[cfg(target_os = "linux")]
+        let (mut child, said, watch) = {
+            let sb = this.sandbox.as_ref().ok_or_else(|| LlmError::Other("claude does not start without its sandbox".into()))?;
+            let mut watch = None;
+            let (child, said) = mlc_jail::spawn(|| {
+                let (jail, env, w) = crate::jail::jail(sb, &this.cfg.cwd).map_err(no_sandbox)?;
+                watch = Some(w);
+                let mut cmd = Command::from(jail.command(&this.binary).map_err(no_sandbox)?);
+                cmd.envs(env);
+                this.dress(&mut cmd, &args);
+                Ok::<_, SpawnError>(cmd)
+            })
+            .await
+            .map_err(|e| e.told(&this.binary))?;
+            (child, said, watch)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut child = {
+            let mut cmd = match &this.sandbox {
+                Some(sb) => crate::sandbox::command(sb, &this.binary, &this.cfg.cwd).map_err(LlmError::Other)?,
+                None => {
+                    let mut c = Command::new(&this.binary);
+                    // Own process group: stop/drop/exit end claude's descendants too.
+                    c.current_dir(&this.cfg.cwd).process_group(0);
+                    c
+                }
+            };
+            this.dress(&mut cmd, &args);
+            cmd.spawn().map_err(|e| LlmError::Transport(format!("failed to spawn {}: {e}", this.binary.display())))?
+        };
         let pid = child.id().unwrap_or(0);
         if pid > 0 {
             // Hardened-runtime / platform binaries hide their env tag: report explicitly.
@@ -887,10 +943,28 @@ impl Shared {
         let stdin = child.stdin.take().ok_or_else(|| LlmError::Transport("no stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| LlmError::Transport("no stdout".into()))?;
         let stderr = child.stderr.take();
+        #[cfg(target_os = "linux")]
+        let stderr = stderr.map(|rest| tokio::io::AsyncReadExt::chain(std::io::Cursor::new(said), rest));
         let generation = this.proc_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let alive = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(Notify::new());
         this.stderr_tail.lock().unwrap().clear();
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = watch.clone() {
+            let (sh, alive) = (Arc::downgrade(this), alive.clone());
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = watch.until_open() => {}
+                    () = async { while alive.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_secs(1)).await } } => return,
+                }
+                if alive.load(Ordering::SeqCst) {
+                    if let Some(sh) = sh.upgrade() {
+                        sh.stderr_tail.lock().unwrap().push_back(crate::jail::COVERS_GONE.into());
+                    }
+                    signal_group(pid, libc::SIGKILL);
+                }
+            });
+        }
 
         let stderr_task = stderr.map(|stderr| {
             let sh = Arc::downgrade(this);
@@ -987,7 +1061,15 @@ impl Shared {
             terminate_group(pid, grace).await;
         });
 
-        Ok(Proc { stdin, pid, generation, alive, exited })
+        Ok(Proc {
+            stdin,
+            pid,
+            generation,
+            alive,
+            exited,
+            #[cfg(target_os = "linux")]
+            watch,
+        })
     }
 
     /// Route one mapped event to the active turn.
@@ -1126,7 +1208,12 @@ impl Shared {
         let generation = {
             let mut p = self.proc.lock().await;
             let dead = p.as_ref().is_none_or(|p| !p.alive.load(Ordering::SeqCst));
-            if dead {
+            let stale = !dead && p.as_ref().is_some_and(Proc::stale);
+            if stale && let Some(old) = p.take() {
+                tracing::info!(target: "mlc_claude_code", agent = %self.cfg.agent_id, "the folder with the login of Claude Code has new entries: claude starts again");
+                terminate_group(old.pid, self.interrupt_grace).await;
+            }
+            if dead || stale {
                 *p = Some(Shared::spawn(self).await?);
             }
             p.as_ref().map(|p| p.generation).unwrap_or(0)
@@ -1238,6 +1325,7 @@ mod tests {
             disallowed_tools: vec![],
             tuning: Default::default(),
             extra_read_dirs: vec![],
+            project_dirs: vec![],
         }
     }
 

@@ -271,7 +271,7 @@ An existing release.json.sig in <out> is removed (it would no longer match).
     -o, --out DIR           output directory (required)
     --version V             default: the binaries' version (a mismatch is refused)
     --commit HASH           default: the binaries' commit (a mismatch is refused)
-    --platform P            default: this machine (macos-aarch64 | macos-x86_64)
+    --platform P            default: this machine (macos-aarch64 | macos-x86_64 | linux-x86_64 | linux-aarch64)
     --expires-days N        how long the manifest stays valid (default 45)
     --published-ms N        publication time, ms since the epoch (default: now)
     --notes TEXT | --notes-file FILE   changelog (markdown)
@@ -514,7 +514,7 @@ fn cmd_manifest(argv: &[String]) -> Result<Done, CliError> {
     }
     let platform = usage(a.one("--platform"))?.map(str::to_owned).unwrap_or_else(current_platform);
     if platform.starts_with("unsupported-") {
-        return failed(format!("this machine is {platform}: pass --platform macos-aarch64 or macos-x86_64"));
+        return failed(format!("this machine is {platform}: pass --platform (macos-aarch64, macos-x86_64, linux-x86_64 or linux-aarch64)"));
     }
     let days = usage(a.number("--expires-days"))?.unwrap_or(DEFAULT_EXPIRES_DAYS);
     if days == 0 || days > MAX_EXPIRES_DAYS {

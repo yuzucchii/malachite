@@ -43,7 +43,7 @@ struct Args {
     /// Log filter (overrides RUST_LOG), e.g. `info,mlc_daemon=debug`.
     #[arg(long)]
     log: Option<String>,
-    /// Run agent commands without sandbox-exec (not recommended).
+    /// Run agent commands without sandbox-exec (not recommended). Has no effect on Linux.
     #[arg(long)]
     no_sandbox: bool,
     /// Do not let sandboxed agent commands reach the network.
@@ -52,6 +52,11 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // This program is also the one that tries to get out of the sandbox at the start (`jail::prove`).
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some(mlc_jail::PROBE_FLAG) {
+        mlc_jail::probe_main();
+    }
     if let Some(code) = identity_flags(|| {
         let mut b = mlc_protocol::build::current("mlcd");
         b.store_schema = mlc_store::SCHEMA_VERSION;
@@ -64,6 +69,11 @@ fn main() -> anyhow::Result<()> {
         // SAFETY: single-threaded here (before the runtime starts). Library
         // crates read MLC_HOME through mlc_protocol::paths.
         unsafe { std::env::set_var("MLC_HOME", home) };
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("PATH").and_then(|p| mlc_daemon::jail::without_windows(&p)) {
+        // SAFETY: single-threaded here.
+        unsafe { std::env::set_var("PATH", path) };
     }
     let mut cfg = DaemonConfig::default();
     if let Some(s) = args.socket {
@@ -88,6 +98,9 @@ fn main() -> anyhow::Result<()> {
         .init();
     mlc_daemon::logfile::log_panics();
     mlc_daemon::open_files::raise();
+    if cfg!(target_os = "linux") && (args.no_sandbox || std::env::var_os(mlc_claude_code::sandbox::CLAUDE_SANDBOX_ENV).is_some_and(|v| v == "0")) {
+        tracing::warn!("--no-sandbox and {}=0 have no effect on Linux: agents run in the sandbox or not at all", mlc_claude_code::sandbox::CLAUDE_SANDBOX_ENV);
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {

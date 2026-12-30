@@ -12,13 +12,13 @@ pub struct Config {
     pub socket: PathBuf,
     /// Directory holding `mlcd`, `mlc`, `malachite-ui` (default: next to the current exe).
     pub bin_dir: Option<PathBuf>,
-    /// Full process-table scan interval (kqueue covers exits in between).
+    /// Full process-table scan interval (the watcher covers exits in between).
     pub scan_interval: Duration,
     /// Overdue after `estimate × grace_factor`.
     pub grace_factor: f32,
     /// Run enabled daemons (false in unit tests that only exercise supervision).
     pub run_daemons: bool,
-    /// Own the UI process (false in tests).
+    /// Own the UI process (false in tests, and on Linux where there is no app or no display).
     pub run_ui: bool,
     /// Reap tagged processes from previous runs at start.
     pub reap_orphans: bool,
@@ -27,7 +27,7 @@ pub struct Config {
     /// Run id (`MLC_SZ_RUN`). `None` = a fresh ULID at start. The binary picks
     /// it before the runtime starts so it can export it in its own environment.
     pub run: Option<String>,
-    /// Started by launchd (reported in `SzStatus`).
+    /// Started by launchd, on Linux by systemd (reported in `SzStatus`).
     pub launchd: bool,
     /// Graduated enforcement timings (deprioritize → TERM → KILL, release grace).
     pub enforce: EnforceConfig,
@@ -61,7 +61,7 @@ impl Config {
             scan_interval: Duration::from_millis(500),
             grace_factor: 2.0,
             run_daemons: true,
-            run_ui: true,
+            run_ui: may_run_ui(),
             reap_orphans: true,
             cpu_sustain_samples: 10,
             run: None,
@@ -110,5 +110,35 @@ impl Config {
             .clone()
             .or_else(crate::daemons::bin_dir_of_current_exe)
             .unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+/// A Mac has a screen, and sub-zero owns the app there. A Linux machine may be a server or a WSL distribution: there the
+/// app runs if it lies beside sub-zero (or was installed as a build of its own) and sub-zero was started where a display
+/// is.
+fn may_run_ui() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    let beside = crate::daemons::bin_dir_of_current_exe().map(|d| d.join(crate::ui::UI_BINARY));
+    let own = mlc_protocol::paths::ui_builds_dir().join("current").join(crate::ui::UI_BINARY);
+    let display = ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
+    ui_can_run(beside.into_iter().chain([own]), display)
+}
+
+fn ui_can_run(programs: impl IntoIterator<Item = PathBuf>, display: bool) -> bool { display && programs.into_iter().any(|p| p.is_file()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_app_needs_its_program_and_a_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("malachite-ui");
+        assert!(!ui_can_run([app.clone()], true), "a server has no app");
+        std::fs::write(&app, "").unwrap();
+        assert!(!ui_can_run([app.clone()], false), "a service has no display");
+        assert!(ui_can_run([tmp.path().join("other"), app], true));
     }
 }

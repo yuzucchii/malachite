@@ -4,7 +4,7 @@
 //! Dev mode = no `releases/current` (the `target/release` workflow). A first activation that fails rolls
 //! `current` away again (`remove_current_link`) and tells the UI supervisor `set_release(None)`. From then on
 //! the UI supervisor must behave exactly as it does in dev mode: the binary next to `subzero` (here `shipped`)
-//! is the UI, and a rebuilt one is picked up. These tests build a fake Mach-O "UI" per release.
+//! is the UI, and a rebuilt one is picked up. These tests build a fake "UI" program per release.
 //!
 //! `UiBuilds::current_binary` is what `UiSupervisor::spawn` calls (with `self.shipped` when no release is
 //! active), so this is the binary the user would be running after the rollback.
@@ -17,10 +17,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MACHO: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+const PROGRAM_MAGIC: [u8; 4] = if cfg!(target_os = "macos") { [0xcf, 0xfa, 0xed, 0xfe] } else { *b"\x7fELF" };
 
 fn fake_ui(path: &Path, tag: &str, version: &str) {
-    let mut bytes = MACHO.to_vec();
+    let mut bytes = PROGRAM_MAGIC.to_vec();
     bytes.extend_from_slice(format!("\0fake ui {tag}\0").as_bytes());
     let json = serde_json::json!({
         "product": "malachite", "component": "malachite-ui", "version": version, "commit": "0123456789ab",

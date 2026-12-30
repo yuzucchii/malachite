@@ -15,6 +15,8 @@
 
 pub mod backend;
 pub mod bridge;
+#[cfg(target_os = "linux")]
+mod jail;
 mod lines;
 pub mod mcp;
 pub mod oneshot;
@@ -27,5 +29,5 @@ pub use backend::{
 };
 pub use oneshot::{run_supervised, AnswerFormat, ClaudeOneShot, OneShotOutput, Supervised};
 pub use bridge::{bridge_request_allowed, BridgeProxy};
-pub use sandbox::{claude_profile, ClaudeSandbox, CLAUDE_SANDBOX_ENV};
+pub use sandbox::{claude_profile, login_there, ClaudeSandbox, CLAUDE_SANDBOX_ENV};
 pub use stream::{Mapped, StreamMapper};

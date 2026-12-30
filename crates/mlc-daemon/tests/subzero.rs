@@ -387,16 +387,15 @@ async fn agent_commands_are_tagged() {
 
 // ─────────────── Claude Code agents: leases and idle reaping ───────────────
 
-/// Fake `claude`: records its pid and argv per start, emits a session id,
-/// answers turns; `HANG` keeps a turn open until interrupted.
+/// Fake `claude`: records its pid and argv per start (in the working copy, the one place it can write everywhere), emits a
+/// session id, answers turns; `HANG` keeps a turn open until interrupted.
 fn fake_claude(dir: &Path) -> PathBuf {
-    let log = dir.join("claude-log");
-    std::fs::create_dir_all(&log).unwrap();
     let script = format!(
         r#"#!/bin/sh
-LOG='{log}'
+LOG="$PWD/.claude-log"
+mkdir -p "$LOG"
 echo $$ >> "$LOG/pids"
-printf '%s\n' "$@" > "$LOG/args.$$"
+printf '%s\n' "$@" > "$LOG/args.$(grep -c . "$LOG/pids")"
 SID=sess-777
 prev=""
 for a in "$@"; do
@@ -420,8 +419,7 @@ while IFS= read -r line; do
       ;;
   esac
 done
-"#,
-        log = log.display()
+"#
     );
     let bin = dir.join("claude");
     std::fs::write(&bin, script).unwrap();
@@ -430,24 +428,30 @@ done
     bin
 }
 
-fn claude_pids(dir: &Path) -> Vec<u32> {
-    std::fs::read_to_string(dir.join("claude-log/pids")).unwrap_or_default().lines().filter_map(|l| l.trim().parse().ok()).collect()
+fn claude_pids(work: &Path) -> Vec<u32> {
+    std::fs::read_to_string(work.join(".claude-log/pids")).unwrap_or_default().lines().filter_map(|l| l.trim().parse().ok()).collect()
 }
 
-fn claude_args(dir: &Path, pid: u32) -> Vec<String> {
-    std::fs::read_to_string(dir.join(format!("claude-log/args.{pid}"))).unwrap_or_default().lines().map(str::to_string).collect()
+/// The arguments of its start number `nth`, from one on.
+fn claude_args(work: &Path, nth: usize) -> Vec<String> {
+    std::fs::read_to_string(work.join(format!(".claude-log/args.{nth}"))).unwrap_or_default().lines().map(str::to_string).collect()
 }
 
-fn alive(pid: u32) -> bool {
+/// Does the `claude` that has the pid `pid` for itself still run in `work`? The sandbox of Linux has numbers of its own:
+/// there any program that works in that folder counts.
+fn alive(pid: u32, work: &Path) -> bool {
+    if cfg!(target_os = "linux") {
+        return std::fs::read_dir("/proc").unwrap().flatten().any(|e| std::fs::read_link(e.path().join("cwd")).is_ok_and(|d| d == work));
+    }
     std::process::Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().is_ok_and(|o| {
         let stat = String::from_utf8_lossy(&o.stdout);
         o.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
     })
 }
 
-async fn wait_dead(pid: u32) -> bool {
+async fn wait_dead(pid: u32, work: &Path) -> bool {
     let deadline = tokio::time::Instant::now() + WAIT;
-    while alive(pid) {
+    while alive(pid, work) {
         if tokio::time::Instant::now() > deadline {
             return false;
         }
@@ -507,11 +511,11 @@ async fn active_agents_renew_their_lease() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
+    let pids = claude_pids(&agent.workdir);
+    assert!(pids.len() == 1 && alive(pids[0], &agent.workdir), "{pids:?}");
     c.call(Request::StopAgent { id: agent.id }).await.unwrap();
     sz.wait_request("ReleaseOwner", |r| matches!(r, SzRequest::ReleaseOwner { owner: ProcOwner::Agent(a) } if *a == agent.id)).await;
-    for pid in claude_pids(&env.dir) {
-        assert!(wait_dead(pid).await, "claude {pid} outlived its agent");
-    }
+    assert!(wait_dead(pids[0], &agent.workdir).await, "claude {pids:?} outlived its agent");
     d.shutdown().await;
 }
 
@@ -532,10 +536,10 @@ async fn idle_claude_is_stopped_and_resumed() {
     let mut events = c.events();
 
     assert_eq!(turn(&c, &mut events, agent.room, "hello").await, MessageStatus::Complete);
-    let pids = claude_pids(&env.dir);
+    let pids = claude_pids(&agent.workdir);
     assert_eq!(pids.len(), 1, "{pids:?}");
-    assert!(!claude_args(&env.dir, pids[0]).contains(&"--resume".to_string()));
-    assert!(wait_dead(pids[0]).await, "idle claude {} was not stopped", pids[0]);
+    assert!(!claude_args(&agent.workdir, 1).contains(&"--resume".to_string()));
+    assert!(wait_dead(pids[0], &agent.workdir).await, "idle claude {} was not stopped", pids[0]);
     sz.wait_request("ReleaseOwner after the idle stop", |r| matches!(r, SzRequest::ReleaseOwner { owner: ProcOwner::Agent(a) } if *a == agent.id))
         .await;
     // The agent itself stays (idle, online, not stopped), without a process.
@@ -546,15 +550,15 @@ async fn idle_claude_is_stopped_and_resumed() {
     assert!(row.lifecycle == mlc_protocol::lifecycle::Lifecycle::OnlineIdle && !row.resident, "{row:?}");
 
     assert_eq!(turn(&c, &mut events, agent.room, "again").await, MessageStatus::Complete);
-    let pids = claude_pids(&env.dir);
+    let pids = claude_pids(&agent.workdir);
     assert_eq!(pids.len(), 2, "a new process for the next message: {pids:?}");
-    let args = claude_args(&env.dir, pids[1]);
+    let args = claude_args(&agent.workdir, 2);
     let resume = args.iter().position(|a| a == "--resume").and_then(|i| args.get(i + 1)).cloned();
     assert_eq!(resume.as_deref(), Some("sess-777"), "{args:?}");
 
     c.call(Request::StopAgent { id: agent.id }).await.unwrap();
     for pid in pids {
-        assert!(wait_dead(pid).await, "claude {pid} outlived its agent");
+        assert!(wait_dead(pid, &agent.workdir).await, "claude {pid} outlived its agent");
     }
     d.shutdown().await;
 }

@@ -125,22 +125,27 @@ cat <<'EOF'
 EOF
 "#;
 
+// The working copy is read-only for `codex` and `gemini` on Linux: there they log into the folder that is their own.
 const FAKE_CODEX: &str = r#"#!/bin/sh
+log="$PWD/.fake-codex.log"
+(: > "$log") 2>/dev/null || log="$CODEX_HOME/fake.log"
 {
   for a in "$@"; do echo "ARG[$a]"; done
   echo "SIG=$MLC_SZ_SIG"
   echo "SECRET=${MLC_TEST_SECRET_TOKEN:-unset}"
   echo "OWN=${CODEX_FAKE_TOKEN:-unset}"
-} > "$PWD/.fake-codex.log"
+} > "$log"
 echo "thinking: SECRET-REASONING" >&2
 echo "ANSWER from codex"
 "#;
 
 const FAKE_GEMINI: &str = r#"#!/bin/sh
+log="$PWD/.fake-gemini.log"
+(: > "$log") 2>/dev/null || log="$HOME/.gemini/fake.log"
 {
   for a in "$@"; do echo "ARG[$a]"; done
   echo "OWN=${CODEX_FAKE_TOKEN:-unset}"
-} > "$PWD/.fake-gemini.log"
+} > "$log"
 case "$*" in
   *FAIL*) echo "boom: quota exceeded" >&2; exit 3 ;;
   *BIG*)
@@ -234,8 +239,35 @@ async fn delegate(env: &Env, input: serde_json::Value) -> ToolOutput {
 }
 
 fn log(env: &Env, cli: &str) -> String {
-    std::fs::read_to_string(env.agent.workdir.join(format!(".fake-{cli}.log"))).unwrap_or_default()
+    let at = match cli {
+        "codex" | "gemini" if cfg!(target_os = "linux") => env._dir.path().join("h/sandbox/delegate").join(cli).join("fake.log"),
+        _ => env.agent.workdir.join(format!(".fake-{cli}.log")),
+    };
+    std::fs::read_to_string(at).unwrap_or_default()
 }
+
+/// What a child wrote into the working copy `dir` as its pid, in the numbers of this side: the sandbox of Linux has its own.
+fn pid_in(dir: &Path, file: &str) -> u32 {
+    let pid = read_pid(&dir.join(file));
+    #[cfg(target_os = "linux")]
+    {
+        let of = |p: u32, what: &str| std::fs::read_link(format!("/proc/{p}/{what}")).ok();
+        let numbers = |p: u32| -> Vec<u32> {
+            let status = std::fs::read_to_string(format!("/proc/{p}/status")).unwrap_or_default();
+            status.lines().find_map(|l| l.strip_prefix("NSpid:")).unwrap_or("").split_whitespace().filter_map(|n| n.parse().ok()).collect()
+        };
+        let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+        let mut here = all.filter(|p| numbers(*p).len() > 1 && numbers(*p).last() == Some(&pid) && of(*p, "cwd").as_deref() == Some(dir));
+        // Nobody: it is over already.
+        return here.next().unwrap_or(u32::MAX >> 1);
+    }
+    #[cfg(not(target_os = "linux"))]
+    pid
+}
+
+/// A sandbox in which a fake CLI can work in `dir`.
+#[cfg(target_os = "linux")]
+fn jail(dir: &Path) -> mlc_jail::Jail { mlc_jail::Jail { cwd: dir.into(), write: vec![dir.into()], read: vec![root().join("bin")], ..Default::default() } }
 
 // ───────────────────────────── tests ─────────────────────────────
 
@@ -270,7 +302,9 @@ async fn claude_answer_only_tagged_and_scrubbed() {
     // Own process group.
     let pg = log.lines().find(|l| l.starts_with("PGID=")).unwrap();
     let (pgid, pid) = pg.split_once(' ').unwrap();
-    assert_eq!(pgid.trim_start_matches("PGID="), pid.trim_start_matches("PID="), "{pg}");
+    // On Linux the group is one of this side, and from inside such a one has the number 0.
+    let own = if cfg!(target_os = "linux") { "0" } else { pid.trim_start_matches("PID=") };
+    assert_eq!(pgid.trim_start_matches("PGID="), own, "{pg}");
 
     let reported = SPAWNED.lock().clone();
     let s = reported
@@ -285,6 +319,9 @@ async fn claude_answer_only_tagged_and_scrubbed() {
 
 /// Can Seatbelt profiles be applied here (not when the tests run sandboxed)?
 fn seatbelt_usable() -> bool {
+    if cfg!(target_os = "linux") {
+        return mlc_policy::sandbox::there_for_a_test();
+    }
     std::process::Command::new("/usr/bin/sandbox-exec")
         .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
         .stdout(std::process::Stdio::null())
@@ -296,7 +333,6 @@ fn seatbelt_usable() -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sandboxed_claude_still_answers() {
     if !seatbelt_usable() {
-        eprintln!("skipped: sandbox-exec is not usable here");
         return;
     }
     let fx = Fixture::acquire();
@@ -306,7 +342,7 @@ async fn sandboxed_claude_still_answers() {
     assert!(out.output.starts_with("ANSWER from claude"), "{}", out.output);
     // The fake ran confined (it could still write its log into the working copy).
     assert!(log(&env, "claude").contains("SIG=delegate claude"));
-    assert_dead(read_pid(&env.agent.workdir.join(".gc.pid")), "grandchild").await;
+    assert_dead(pid_in(&env.agent.workdir, ".gc.pid"), "grandchild").await;
     env.daemon.shutdown().await;
 }
 
@@ -322,7 +358,12 @@ async fn codex_and_gemini_are_detected_and_run() {
     assert!(!out.output.contains("SECRET-REASONING"), "{}", out.output);
     let log = log(&env, "codex");
     assert!(log.contains("ARG[exec]") && log.contains("ARG[say hi]"), "{log}");
-    assert!(log.contains("ARG[read-only]"), "{log}");
+    // On Linux the outer sandbox is the one that keeps the working copy read-only.
+    let sandbox = if cfg!(target_os = "linux") { "ARG[danger-full-access]" } else { "ARG[read-only]" };
+    assert!(log.contains(sandbox), "{log}");
+    if cfg!(target_os = "linux") {
+        assert!(!env.agent.workdir.join(".fake-codex.log").exists());
+    }
     assert!(log.contains("SIG=delegate codex"), "{log}");
     assert!(log.contains("SECRET=unset") && log.contains("OWN=codex-own"), "{log}");
 
@@ -356,8 +397,8 @@ async fn timeout_kills_the_whole_group() {
     // 1 s timeout + SIGTERM grace (ignored) → SIGKILL.
     assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
     let wd = &env.agent.workdir;
-    assert_dead(read_pid(&wd.join(".hang.pid")), "hung CLI").await;
-    assert_dead(read_pid(&wd.join(".hang-child.pid")), "its child").await;
+    assert_dead(pid_in(wd, ".hang.pid"), "hung CLI").await;
+    assert_dead(pid_in(wd, ".hang-child.pid"), "its child").await;
     env.daemon.shutdown().await;
 }
 
@@ -371,7 +412,7 @@ async fn grandchildren_die_with_the_cli() {
     assert!(!out.is_error, "{}", out.output);
     assert!(out.output.starts_with("ANSWER from claude"), "{}", out.output);
     assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
-    assert_dead(read_pid(&env.agent.workdir.join(".gc.pid")), "grandchild").await;
+    assert_dead(pid_in(&env.agent.workdir, ".gc.pid"), "grandchild").await;
     env.daemon.shutdown().await;
 }
 
@@ -391,6 +432,8 @@ async fn dropping_the_call_kills_the_group() {
         format: AnswerFormat::ClaudeStreamJson,
         max_output: 0,
         kill_grace: Duration::from_secs(3),
+        #[cfg(target_os = "linux")]
+        jail: jail(dir.path()),
     });
     let child_pid = dir.path().join(".hang-child.pid");
     let abandoned = tokio::time::timeout(Duration::from_secs(1), async {
@@ -399,14 +442,14 @@ async fn dropping_the_call_kills_the_group() {
         loop {
             tokio::select! {
                 r = &mut run => panic!("hung CLI returned: {r:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(50)) => if child_pid.exists() { std::future::pending::<()>().await },
+                _ = tokio::time::sleep(Duration::from_millis(50)) => if child_pid.exists() && alive(pid_in(dir.path(), ".hang-child.pid")) { std::future::pending::<()>().await },
             }
         }
     })
     .await;
     assert!(abandoned.is_err());
-    assert_dead(read_pid(&dir.path().join(".hang.pid")), "abandoned CLI").await;
-    assert_dead(read_pid(&child_pid), "its child").await;
+    assert_dead(pid_in(dir.path(), ".hang.pid"), "abandoned CLI").await;
+    assert_dead(pid_in(dir.path(), ".hang-child.pid"), "its child").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -425,6 +468,8 @@ async fn answers_are_capped_to_their_tail() {
         format: AnswerFormat::Text,
         max_output: 0,
         kill_grace: Duration::from_secs(1),
+        #[cfg(target_os = "linux")]
+        jail: jail(dir.path()),
     })
     .await
     .unwrap();

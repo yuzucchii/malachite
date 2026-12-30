@@ -28,7 +28,7 @@
 //! [`ScanDelta::started`], including ones added through `adopt_launched` /
 //! `register` (they show up in the next scan's delta).
 
-use super::darwin::{self, BsdInfo, ProcArgs};
+use super::system::{self, BsdInfo, ProcArgs};
 use mlc_protocol::subzero::*;
 use mlc_protocol::Millis;
 use std::collections::{HashMap, HashSet};
@@ -132,7 +132,7 @@ fn tag_of(args: &ProcArgs) -> Option<TagInfo> {
 
 /// Usage sample: (mem, cpu_ns, cpu_cores) given the previous sample.
 fn sample(pid: u32, now: Millis, last_cpu_ns: u64, last_ms: Millis, started_ms: Millis, prev: f32) -> Option<(u64, u64, f32)> {
-    let r = darwin::rusage(pid)?;
+    let r = system::rusage(pid)?;
     let cores = if last_ms == 0 {
         // First sample: average since the process started.
         let wall = now.saturating_sub(started_ms);
@@ -267,7 +267,7 @@ impl ProcTable {
             p.info.estimate.clone(),
             p.lease_until_ms,
         );
-        let args = args.or_else(|| darwin::proc_args(b.pid));
+        let args = args.or_else(|| system::proc_args(b.pid));
         let sig = args.as_ref().and_then(|a| a.env_get(ENV_SIG)).map(str::to_string).filter(|s| !s.is_empty());
         let mut t = self.make(b, args.as_ref(), owner, lifetime, hinted, sig, TrackedVia::Ancestry, now);
         t.info.deadline_ms = deadline;
@@ -278,8 +278,8 @@ impl ProcTable {
     }
 
     /// Track the not-yet-tracked descendants of the live tracked process `pid`
-    /// right now (walking `proc_listchildpids`). Call it on a kqueue
-    /// [`ProcNotice::Forked`](super::darwin::ProcNotice) so short-lived
+    /// right now (walking `child_pids`). Call it on a
+    /// [`ProcNotice::Forked`](super::ProcNotice) so short-lived
     /// intermediates (`sh -c 'daemon &'`) cannot hide a grandchild by exiting
     /// before the next scan. New keys are returned and also reported in the next
     /// scan's [`ScanDelta::started`]; watch them too.
@@ -301,11 +301,11 @@ impl ProcTable {
             if !seen.insert(parent) {
                 continue;
             }
-            for c in darwin::child_pids(parent.pid) {
+            for c in system::child_pids(parent.pid) {
                 if c <= 1 || c == self.self_pid {
                     continue;
                 }
-                let Some((b, zombie)) = darwin::bsd_info_ext(c) else { continue };
+                let Some((b, zombie)) = system::bsd_info_ext(c) else { continue };
                 if zombie.is_some() || b.uid != self.uid || b.ppid != parent.pid || b.start_us < parent.start_us {
                     continue;
                 }
@@ -316,7 +316,7 @@ impl ProcTable {
                     }
                     continue;
                 }
-                let args = darwin::proc_args(c);
+                let args = system::proc_args(c);
                 if args.as_ref().is_some_and(|a| self.foreign_home(a) && a.env_get(ENV_TAG).is_some()) {
                     continue;
                 }
@@ -341,11 +341,11 @@ impl ProcTable {
 
         // Same-uid processes alive right now: pid → (info, zombie status).
         let mut live: HashMap<u32, (BsdInfo, Option<i32>)> = HashMap::new();
-        for pid in darwin::list_pids() {
+        for pid in system::list_pids() {
             if pid <= 1 || pid == self.self_pid {
                 continue;
             }
-            if let Some((b, z)) = darwin::bsd_info_ext(pid)
+            if let Some((b, z)) = system::bsd_info_ext(pid)
                 && b.uid == self.uid
             {
                 live.insert(pid, (b, z));
@@ -392,7 +392,7 @@ impl ProcTable {
                 candidates.push((b.clone(), None));
                 continue;
             }
-            let args = darwin::proc_args(*pid);
+            let args = system::proc_args(*pid);
             let tag = args.as_ref().filter(|a| !self.foreign_home(a)).and_then(tag_of);
             match tag {
                 Some(tag) => {
@@ -401,7 +401,10 @@ impl ProcTable {
                     delta.started.push(key);
                 }
                 None => {
-                    self.ignored.insert(key, b.comm.clone());
+                    // Unreadable (it is just starting its program): look again next time.
+                    if args.is_some() {
+                        self.ignored.insert(key, b.comm.clone());
+                    }
                     // A process of another instance is never adopted by ancestry either.
                     if !args.as_ref().is_some_and(|a| self.foreign_home(a) && a.env_get(ENV_TAG).is_some()) {
                         candidates.push((b.clone(), args));
@@ -450,7 +453,7 @@ impl ProcTable {
                     execd = !m.comm.is_empty();
                     m.comm = b.comm.clone();
                     if execd
-                        && let Some(a) = darwin::proc_args(key.pid)
+                        && let Some(a) = system::proc_args(key.pid)
                         && !a.argv.is_empty()
                     {
                         t.info.argv = a.argv;
@@ -507,7 +510,7 @@ impl ProcTable {
         if pid <= 1 || pid == self.self_pid {
             return None;
         }
-        let (b, zombie) = darwin::bsd_info_ext(pid)?;
+        let (b, zombie) = system::bsd_info_ext(pid)?;
         if zombie.is_some() || b.uid != self.uid {
             return None;
         }
@@ -532,7 +535,7 @@ impl ProcTable {
             }
             return Some(key);
         }
-        let args = darwin::proc_args(pid);
+        let args = system::proc_args(pid);
         let tag = args.as_ref().and_then(tag_of);
         let signature = signature.filter(|s| !s.is_empty()).or_else(|| tag.as_ref().and_then(|t| t.signature.clone()));
         let run = run.or_else(|| tag.map(|t| t.run));
@@ -564,7 +567,7 @@ impl ProcTable {
         self.track_now(pid, owner, lifetime, deadline_ms, signature, TrackedVia::Registered, None)
     }
 
-    /// Mark a pid as exited right away (kqueue notice) with its wait status
+    /// Mark a pid as exited right away (a notice of the watcher) with its wait status
     /// (negative = unknown). The next scan does not report it again.
     pub fn mark_exited(&mut self, pid: u32, status: i32) -> Option<(ProcKey, ProcState)> {
         let key = self
@@ -707,7 +710,7 @@ mod tests {
         t.set_home(Some(h));
         // A stale entry for the same pid with an older start time: a previous
         // process that held this pid.
-        let b = darwin::bsd_info(pid).unwrap();
+        let b = system::bsd_info(pid).unwrap();
         let mut stale = t.make(&b, None, ProcOwner::Cli, LifetimeKind::Bounded, None, None, TrackedVia::Registered, 1);
         let stale_key = ProcKey { pid, start_us: b.start_us - 1 };
         stale.info.key = stale_key;
@@ -724,7 +727,8 @@ mod tests {
         assert_eq!(t.mark_exited(pid, 0).map(|(k, _)| k), Some(real_key));
         drop(kid);
         t.prune(mlc_protocol::now_ms() + 10, 0);
-        assert!(t.is_empty());
+        // Not `is_empty`: a tagged process of another test that names no `MLC_HOME` is in the table too.
+        assert!(t.get(&real_key).is_none() && t.get(&stale_key).is_none());
     }
 
     #[test]

@@ -172,7 +172,7 @@ pub(super) struct Terminal {
     wheeled: f32,
     /// Another project was shown before this one.
     switched: bool,
-    /// Where the projects are on this computer is known (on Windows, Docker says it).
+    /// Where the projects are on this computer is known (on Windows, once mlcd's Linux is connected).
     settled: bool,
     list: UniformListScrollHandle,
     /// Widest transcript row of the shown session, for horizontal scrolling:
@@ -181,7 +181,7 @@ pub(super) struct Terminal {
     copied: bool,
     /// Process mode: the sessions of dead app processes were released.
     swept: bool,
-    /// Docker was asked where the projects are ([`host`]).
+    /// The folders were given the names they have on this computer ([`host`]).
     #[cfg(windows)]
     located: bool,
     _subscriptions: Vec<Subscription>,
@@ -304,7 +304,7 @@ impl Terminal {
         #[cfg(windows)]
         if connected && !self.located && matches!(self.mode, Mode::Process { .. }) {
             self.located = true;
-            self.locate(cx);
+            self.locate();
         }
         if TRACKED && connected && !self.swept && matches!(self.mode, Mode::Process { .. }) {
             self.swept = true;
@@ -357,23 +357,15 @@ impl Terminal {
         cx.notify();
     }
 
-    /// Learn where the projects are on this computer, and say so in the sessions there are.
+    /// Give the folders of the sessions the names they have on this computer. The connection learned them.
     #[cfg(windows)]
-    fn locate(&mut self, cx: &mut Context<Self>) {
-        let learned = cx.background_spawn(async { host::learn() });
-        cx.spawn(async move |this, cx| {
-            learned.await;
-            let _ = this.update(cx, |this, cx| {
-                this.settled = true;
-                this.root = host::local(&this.root);
-                let folders = this.shells.values_mut().map(|s| &mut s.session.cwd).chain(this.saved.iter_mut().map(|s| &mut s.cwd));
-                for cwd in folders {
-                    *cwd = host::local(Path::new(cwd)).display().to_string();
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    fn locate(&mut self) {
+        self.settled = true;
+        self.root = host::local(&self.root);
+        let folders = self.shells.values_mut().map(|s| &mut s.session.cwd).chain(self.saved.iter_mut().map(|s| &mut s.cwd));
+        for cwd in folders {
+            *cwd = host::local(Path::new(cwd)).display().to_string();
+        }
     }
 
     /// The session of `id`, created in the project root. No file-system access: the shell that starts there looks.

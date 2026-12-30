@@ -312,6 +312,7 @@ impl Core {
             return Err(RpcError::bad_request("@chordinator is built in: every project has one already. Pick another name."));
         }
         self.category(category)?;
+        crate::config::may_start().map_err(|e| RpcError::new(ErrorCode::Unavailable, e))?;
         // An initial prompt starts a turn: refuse before anything (branch, room, record) is created.
         if initial_prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) {
             crate::quiesce::refuse_if_quiesced(self)?;
@@ -722,6 +723,7 @@ impl Core {
     /// Start the actor of a stored agent (restore, `/agent on`). Its working
     /// copy is opened, or materialized again from its branch if it is gone.
     pub(crate) async fn restore_one(self: &Arc<Self>, mut info: AgentInfo) -> Result<(), String> {
+        crate::config::may_start()?;
         let backend = self.backend(&info.spec.provider).ok_or_else(|| format!("provider {} is not available", info.spec.provider))?;
         self.resolve_stored_model(&mut info, &backend).await?;
         let cat = self.cat_rt(info.category).map_err(|e| e.message)?;

@@ -82,6 +82,7 @@ async fn an_image_block_reaches_the_model() {
         disallowed_tools: vec![],
         tuning: Default::default(),
         extra_read_dirs: vec![inbox],
+        project_dirs: vec![],
     };
     let session = ClaudeCodeBackend::with_binary(claude).start(cfg).await.expect("claude starts");
     let png = common::solid_png(16, 16, [255, 0, 0]);

@@ -45,6 +45,8 @@ mod storage; // disk space: how much of what, and cleaning
 mod resume; // turns a daemon restart cut short continue by themselves
 mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
 mod guardrails; // providers §7: which preset an agent runs with
+#[cfg(target_os = "linux")]
+pub mod jail; // the sandboxes of the daemon's own programs, and the proof at the start
 mod import_t3; // T3 Code history into a #t3 forum per project (mlc_protocol::history)
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
 #[doc(hidden)]
@@ -138,7 +140,13 @@ impl Daemon {
         let policy = Policy::new();
         if let Err(e) = policy.reload_rules(&cfg.policy_path()) {
             tracing::warn!("policy rules {}: {e}", cfg.policy_path().display());
+            // Everything else in it only says what agents are asked about. A folder that was to stay closed would be open.
+            if std::fs::read_to_string(cfg.policy_path()).is_ok_and(|t| t.contains("never_read")) {
+                anyhow::bail!("Malachite does not start: {} cannot be read ({e}), and it names folders that agents may never read. Repair it first.", cfg.policy_path().display());
+            }
         }
+        let closed = policy.rules().defaults.closed_folders().map_err(|e| anyhow::anyhow!("Malachite does not start: {e}"))?;
+        mlc_policy::never_read(&closed);
         policy.load_approvals(store.list_approvals()?.into_iter().map(|a| mlc_policy::Approval {
             scope: a.scope,
             agent: a.agent,
@@ -179,6 +187,12 @@ impl Daemon {
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+        }
+        // Before the first agent, and with the socket there: it is one of the things that must be out of reach.
+        #[cfg(target_os = "linux")]
+        {
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || jail::prove(&core.cfg)).await?;
         }
 
         storage::put_back(&core.cfg.data_dir);

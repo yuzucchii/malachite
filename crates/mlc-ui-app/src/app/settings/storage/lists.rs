@@ -291,7 +291,7 @@ fn waiting(text: &'static str) -> Div { line().min_h(px(64.)).px(px(ROW_INSET)).
 fn held(i: usize, j: usize, item: &StorageItem, scroll: &ScrollHandle, cx: &App) -> Div {
     let t = cx.theme();
     let c = &t.colors;
-    let path = item.path.clone();
+    let path = mlc_ui_state::local_path(&item.path);
     let reveal = IconButton::new(SharedString::from(format!("storage-reveal-{i}-{j}")), ic::FOLDER_OPEN)
         .size(ButtonSize::Xs)
         .tooltip("Show in Finder")

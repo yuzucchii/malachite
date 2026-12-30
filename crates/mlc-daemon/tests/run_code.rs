@@ -47,7 +47,7 @@ async fn scenario(dir: &Path) {
     let mut cfg = DaemonConfig::with_data_dir(dir.join("a home"));
     cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
     cfg.index_watch = false;
-    cfg.sandbox = mlc_policy::sandbox::sandbox_available();
+    cfg.sandbox = mlc_policy::sandbox::there_for_a_test();
     cfg.allow_network = false;
     cfg.subzero = false;
     cfg.claude_binary = Some(dir.join("no-claude-here"));

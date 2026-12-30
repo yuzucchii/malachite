@@ -42,7 +42,7 @@ More to look at: `mlc tail demo/#ann`, `mlc merge -p demo`, `mlc vcs log demo`, 
 `mlc workflow ls`, `mlc policy blocks`, `mlc keys ls`, `mlc providers ls`, `mlc models --detail`, `mlc adk status`.
 End with `kill %2 %1`.
 
-Only the owner starts these, never an agent: `subzero install` (installs the LaunchAgent), `mlc adk install`, and the
+Only the owner starts these, never an agent: `subzero install` (installs the LaunchAgent, on Linux the systemd service), `mlc adk install`, and the
 desktop app (`malachite` asks sub-zero to run it, `malachite-ui` runs it unsupervised, `--mock` uses data in memory).
 
 * Tests must set `MLC_HOME` to a temp dir; never touch the real data dir (`~/Library/Application Support/malachite`).
@@ -63,7 +63,7 @@ desktop app (`malachite` asks sub-zero to run it, `malachite-ui` runs it unsuper
 * The shared contracts are `mlc-protocol` (domain model, RPC, framing, paths), `mlc-llm` (backend traits and
   `mock::ScriptedChat`) and `mlc-client` (socket client). Change them only by adding; every other crate builds on them.
 * Core library crates depend only on `mlc-protocol` (and `mlc-llm` for `mlc-agent`, `mlc-adk`, `mlc-providers`,
-  `mlc-claude-code`). Exceptions: `providers → auth`, `claude-code → client`, `memory → index`. Only `mlc-daemon`
+  `mlc-claude-code`). Exceptions: `providers → auth`, `claude-code → client`, `memory → index`, and on Linux `policy, claude-code, adk → jail`. Only `mlc-daemon`
   wires them together. `mlc-agent` reaches the outside world only through its `AgentEnv` trait.
 * `mlc-release` (signed releases, `docs/specs/updates.md`) depends only on `mlc-protocol`. `mlc-daemon` and `mlc-cli`
   use it with the feature `fetch`, `mlc-subzero` without: the supervisor has no network code. Only sub-zero switches

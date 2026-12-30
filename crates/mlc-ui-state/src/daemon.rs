@@ -9,8 +9,8 @@
 //! be awaited from any executor (GPUI's included).
 //!
 //! **sub-zero first.** Malachite refuses to run without its init system: every
-//! connection attempt first checks that sub-zero is installed (LaunchAgent
-//! plist) and answering. If not, the [`SubzeroMissing`] explanation becomes
+//! connection attempt first checks that sub-zero is installed (LaunchAgent,
+//! systemd service) and answering. If not, the [`SubzeroMissing`] explanation becomes
 //! the `Disconnected` error the UI shows. The UI never spawns `mlcd` itself:
 //! when mlcd does not answer (and `autostart` is on) it asks sub-zero to enable
 //! or restart the `mlcd` daemon, then keeps the usual reconnect loop.
@@ -18,9 +18,9 @@
 use crate::source::{BoxFuture, ConnectionState, DataSource, SourceEvent, Subscribers};
 use futures::FutureExt;
 use futures::channel::{mpsc, oneshot};
-use mlc_client::subzero::{SubzeroMissing, SzClient, inproc_mode};
+use mlc_client::subzero::{SubzeroMissing, SzClient, inproc_mode, require_at};
 use mlc_client::{Client, ClientError};
-use mlc_protocol::subzero::{LAUNCHD_LABEL, SzRequest, SzResponse};
+use mlc_protocol::subzero::{SzRequest, SzResponse};
 use mlc_protocol::{BuildInfo, Event, Request, Response};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
@@ -39,8 +39,8 @@ pub struct DaemonOptions {
     pub autostart: bool,
     /// sub-zero socket. Default: `mlc_protocol::paths::subzero_socket()`.
     pub subzero_socket: PathBuf,
-    /// The LaunchAgent plist whose presence means "sub-zero is installed".
-    /// Default: `mlc_protocol::paths::launch_agent_plist()`. Not required in
+    /// The LaunchAgent plist (on Linux the systemd unit) whose presence means "sub-zero is installed".
+    /// Default: `mlc_protocol::paths::service_file()`. Not required in
     /// `MLC_SUBZERO=inproc` test mode (only honoured with `MLC_HOME` set).
     pub launch_agent_plist: PathBuf,
     /// Use an in-process sub-zero: the plist is not required. Default: [`inproc_mode`] (`MLC_SUBZERO=inproc` with
@@ -65,7 +65,7 @@ impl Default for DaemonOptions {
             client_name: "malachite-ui".into(),
             autostart: true,
             subzero_socket: mlc_protocol::paths::subzero_socket(),
-            launch_agent_plist: mlc_protocol::paths::launch_agent_plist(),
+            launch_agent_plist: mlc_protocol::paths::service_file(),
             inproc_subzero: inproc_mode(),
             subzero_wait: Duration::from_secs(5),
             connect_wait: Duration::from_secs(15),
@@ -233,24 +233,8 @@ fn refusal(e: &SubzeroMissing) -> String { format!("Malachite refuses to run wit
 
 /// Connect to sub-zero or explain why Malachite refuses to run.
 async fn require_subzero(opts: &DaemonOptions) -> Result<SzClient, SubzeroMissing> {
-    if !opts.inproc_subzero && !opts.launch_agent_plist.is_file() {
-        return Err(SubzeroMissing::NotInstalled { plist: opts.launch_agent_plist.clone() });
-    }
-    let deadline = tokio::time::Instant::now() + opts.subzero_wait;
-    loop {
-        match SzClient::connect(&opts.subzero_socket, &opts.client_name).await {
-            Ok(c) => return Ok(c),
-            Err(e) if tokio::time::Instant::now() >= deadline => {
-                return Err(SubzeroMissing::NotRunning {
-                    socket: opts.subzero_socket.clone(),
-                    reason: e.to_string(),
-                    label: LAUNCHD_LABEL,
-                    log: mlc_protocol::paths::subzero_dir().join("subzero.log"),
-                });
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    }
+    let (socket, service) = (&opts.subzero_socket, &opts.launch_agent_plist);
+    require_at(&opts.client_name, opts.subzero_wait, socket, service, opts.inproc_subzero).await
 }
 
 /// One sub-zero request with a deadline.
@@ -285,16 +269,39 @@ async fn start_mlcd(sz: &SzClient) -> Result<(), String> {
     }
 }
 
-async fn connect(shared: &Shared, last_start: &mut Option<Instant>) -> Result<Client, String> {
+/// On Windows mlcd is in a Linux of its own. Before the first connection that Linux is made ready, and after that it is
+/// kept running, so the agents go on when the window is closed. `last_start` is set once that was done.
+#[cfg(windows)]
+async fn connect_linux(shared: &Shared, last_start: &mut Option<Instant>) -> Result<Client, String> {
     let opts = &shared.opts;
-    #[cfg(windows)]
-    {
-        let _ = last_start;
-        return Client::connect_as(&opts.socket, &opts.client_name, Some(mlc_protocol::build::current("malachite-ui")))
-            .await
-            .map_err(|e| format!("{e} (is mlcd's container running? `docker compose up -d` in script/build)"));
+    let linux = mlc_client::linux::Linux::default();
+    if last_start.is_none() {
+        let app = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+        let step = |text: &str| shared.set_state(ConnectionState::Disconnected { error: text.to_owned() });
+        linux.prepare(&app, step).await.map_err(|e| e.to_string())?;
+        linux.keep_running().map_err(|e| format!("cannot start Malachite's Linux: {e}"))?;
+        linux.learn_folders().await;
+        *last_start = Some(Instant::now());
     }
-    #[allow(unreachable_code)]
+    Client::connect_as(&opts.socket, &opts.client_name, Some(mlc_protocol::build::current("malachite-ui"))).await.map_err(|e| {
+        // The next attempt looks at everything again: the Linux may have been stopped.
+        if last_start.is_some_and(|t| t.elapsed() > START_INTERVAL) {
+            *last_start = None;
+        }
+        format!("mlcd does not answer in Malachite's Linux yet: {e}")
+    })
+}
+
+async fn connect(shared: &Shared, last_start: &mut Option<Instant>) -> Result<Client, String> {
+    #[cfg(windows)]
+    return connect_linux(shared, last_start).await;
+    #[cfg(not(windows))]
+    connect_here(shared, last_start).await
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+async fn connect_here(shared: &Shared, last_start: &mut Option<Instant>) -> Result<Client, String> {
+    let opts = &shared.opts;
     // Checked on every attempt; the sub-zero connection is released right after.
     let sz = require_subzero(opts).await.map_err(|e| refusal(&e))?;
     match Client::connect_as(&opts.socket, &opts.client_name, Some(mlc_protocol::build::current("malachite-ui"))).await {

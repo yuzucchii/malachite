@@ -6,6 +6,7 @@ members = [
     # ── shared contract ──────────────────────────────────────────────
     "crates/mlc-protocol",
     "crates/mlc-when",
+    "crates/mlc-jail",
     "crates/mlc-llm",
     # ── headless core ────────────────────────────────────────────────
     "crates/mlc-store",
@@ -52,6 +53,7 @@ publish = false
 # internal
 mlc-protocol = { path = "crates/mlc-protocol" }
 mlc-when = { path = "crates/mlc-when" }
+mlc-jail = { path = "crates/mlc-jail" }
 mlc-llm = { path = "crates/mlc-llm" }
 mlc-store = { path = "crates/mlc-store" }
 mlc-auth = { path = "crates/mlc-auth" }

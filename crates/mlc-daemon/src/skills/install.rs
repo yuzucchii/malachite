@@ -304,6 +304,7 @@ async fn clone(core: &Arc<Core>, stage: &Path, url: &str, rev: Option<&str>, sub
         req.state_dir = Some(core.cfg.sandbox_state_dir());
         req.secret_paths = vec![core.cfg.auth_dir(), core.cfg.db_path()];
         req.deny_unix_sockets = vec![core.cfg.socket.clone()];
+        req.read_paths = local.iter().cloned().collect();
         let out = {
             let watch = overgrown(stage.to_path_buf(), cap);
             tokio::select! {

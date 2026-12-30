@@ -135,6 +135,7 @@ fn forms(p: &Path) -> Vec<PathBuf> {
 /// writable; credentials, the auth dir, the database and the daemon socket denied; the MCP bridge goes through a
 /// filtering proxy. Appended last (so it wins): read access to the ADC file itself, which google-auth in the child
 /// reads to refresh its tokens.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // its text is still tested there
 pub(crate) fn sandbox_profile(cfg: &DaemonConfig, session: &AgentSessionConfig, state_dir: &Path, bridge_dir: &Path, adc: Option<&Path>) -> String {
     let mut deny_paths = mlc_policy::secret_dirs();
     deny_paths.push(cfg.auth_dir());
@@ -150,6 +151,7 @@ pub(crate) fn sandbox_profile(cfg: &DaemonConfig, session: &AgentSessionConfig, 
         deny_paths,
         deny_sockets,
         extra_write,
+        read: vec![],
     };
     let mut profile = mlc_claude_code::claude_profile(&sb);
     if let Some(adc) = adc.filter(|p| p.is_absolute()) {
@@ -162,14 +164,24 @@ pub(crate) fn sandbox_profile(cfg: &DaemonConfig, session: &AgentSessionConfig, 
     profile
 }
 
-/// The daemon's wrapper for every ADK session: `sandbox-exec -p <profile>` before the interpreter, the bridge proxy's
-/// socket as the daemon socket of the `mlc mcp` child, and the proxy kept alive by the session.
+/// The daemon's wrapper for every ADK session: `sandbox-exec -p <profile>` before the interpreter (on Linux
+/// `crate::jail::adk`), the bridge proxy's socket as the daemon socket of the `mlc mcp` child, and the proxy kept alive by
+/// the session.
 fn sandbox_wrapper(cfg: &DaemonConfig, adc: GoogleAdc) -> SandboxWrapper {
     let cfg = cfg.clone();
     Arc::new(move |session: &AgentSessionConfig, state_dir: &Path| {
         let proxy = mlc_claude_code::BridgeProxy::start(session.daemon_socket.clone(), session.agent_id.clone())
             .map_err(|e| LlmError::Other(format!("starting the MCP bridge proxy: {e}")))?;
+        #[cfg(target_os = "linux")]
+        return Ok(SandboxPlan {
+            jail: Some(crate::jail::adk(&cfg, session, state_dir, proxy.dir(), adc.source_path().as_deref())),
+            daemon_socket: Some(proxy.socket_path_inside()),
+            guard: Some(Box::new(proxy)),
+            ..SandboxPlan::default()
+        });
+        #[cfg(not(target_os = "linux"))]
         let profile = sandbox_profile(&cfg, session, state_dir, proxy.dir(), adc.source_path().as_deref());
+        #[cfg(not(target_os = "linux"))]
         Ok(SandboxPlan {
             prefix: vec![mlc_claude_code::sandbox::SANDBOX_EXEC.to_string(), "-p".into(), profile],
             daemon_socket: Some(proxy.socket_path().to_path_buf()),
@@ -249,6 +261,7 @@ mod tests {
             disallowed_tools: vec![],
             tuning: Default::default(),
             extra_read_dirs: vec![],
+            project_dirs: vec![],
         };
         let state = dir.path().join("h/adk/agents/x");
         let adc = dir.path().join("adc.json");

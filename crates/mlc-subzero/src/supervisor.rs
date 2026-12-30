@@ -1,4 +1,4 @@
-//! The supervisor: one scan thread (proc table + kqueue + enforcement) and the
+//! The supervisor: one scan thread (proc table + watcher + enforcement) and the
 //! socket server, sharing state behind a mutex. Emits [`SzEvent`]s on a broadcast bus.
 //!
 //! Each tick: daemons/UI ticks (new children are adopted) → `ProcTable::scan` →
@@ -10,8 +10,8 @@
 //! Shutdown: stop the UI, stop daemons, then TERM/KILL everything still tracked.
 //!
 //! ## Threads and locking
-//! * The scan thread (a plain `std::thread`) owns the kqueue [`ProcWatcher`]
-//!   and wakes on kqueue notices or every `scan_interval`. It takes the state
+//! * The scan thread (a plain `std::thread`) owns the [`ProcWatcher`]
+//!   and wakes on its notices or every `scan_interval`. It takes the state
 //!   mutex only for the duration of one tick / one batch of notices.
 //! * Requests run on Tokio's blocking pool ([`SubZeroHandle::request`]) and
 //!   take the same mutex. Some of them block briefly (UI restart).
@@ -39,9 +39,9 @@
 use crate::budget::{self, Resource};
 use crate::config::Config;
 use crate::daemons::{DaemonRunner, DaemonSet, RunnerDelta};
-use crate::enforce::{DarwinEffects, Effects, Enforcer};
+use crate::enforce::{SystemEffects, Effects, Enforcer};
 use crate::estimate::{signature_of, Estimator};
-use crate::proc::{darwin, ProcNotice, ProcTable, ProcWatcher};
+use crate::proc::{system, ProcNotice, ProcTable, ProcWatcher};
 use crate::releases::{ReleaseRuntime, ReleaseTuning};
 use crate::ui::{ReleaseFacts, UiBuilds, UiDelta, UiSupervisor, UI_BINARY};
 use mlc_protocol::subzero::*;
@@ -538,7 +538,7 @@ struct State {
     cfg: Config,
     table: ProcTable,
     sup: HashMap<ProcKey, Sup>,
-    enforcer: Enforcer<DarwinEffects>,
+    enforcer: Enforcer<SystemEffects>,
     estimator: Estimator,
     daemon_set: DaemonSet,
     daemons: Option<DaemonRunner>,
@@ -557,7 +557,7 @@ struct State {
     last_budget: Option<BudgetUsage>,
     last_budget_emit: Millis,
     last_history_save: Millis,
-    /// Pids the scan thread must add to the kqueue.
+    /// Pids the scan thread must watch.
     to_watch: Vec<u32>,
     events: Option<broadcast::Sender<SzEvent>>,
     first_scan_done: bool,
@@ -582,7 +582,7 @@ impl State {
         let mut table = ProcTable::new(run);
         table.set_home(Some(cfg.data_dir.to_string_lossy().into_owned()));
         let estimator = Estimator::open(&cfg.subzero_dir())?;
-        let hw = darwin::hardware();
+        let hw = system::hardware();
         let overrides = match budget::load_overrides(&cfg.config_toml()) {
             Ok(o) => o,
             Err(e) => {
@@ -613,7 +613,7 @@ impl State {
             cfg: cfg.clone(),
             table,
             sup: HashMap::new(),
-            enforcer: Enforcer::new(cfg.enforce.clone(), DarwinEffects),
+            enforcer: Enforcer::new(cfg.enforce.clone(), SystemEffects),
             estimator,
             daemon_set,
             daemons,
@@ -1147,7 +1147,7 @@ impl State {
     /// Does this process belong to this instance's data dir? Used before
     /// reaping, where a mistake would hit another Malachite instance.
     fn home_verified(&self, pid: u32) -> Option<bool> {
-        let args = darwin::proc_args(pid)?;
+        let args = system::proc_args(pid)?;
         if args.env.is_empty() {
             return None; // environment not visible (platform binary)
         }
@@ -1218,12 +1218,12 @@ impl State {
         let Some(pid) = std::fs::read_to_string(&lock).ok().and_then(|s| s.trim().parse::<u32>().ok()) else {
             return false;
         };
-        let Some(info) = darwin::bsd_info(pid) else { return false };
+        let Some(info) = system::bsd_info(pid) else { return false };
         // Same user, really an mlcd, and serving this data dir.
         if info.uid != unsafe { libc::getuid() } || !(info.comm == "mlcd" || info.comm.ends_with("/mlcd")) {
             return false;
         }
-        let Some(args) = darwin::proc_args(pid) else { return false };
+        let Some(args) = system::proc_args(pid) else { return false };
         let exe_is_mlcd = args.argv.first().is_some_and(|a| a == "mlcd" || a.ends_with("/mlcd"));
         let serves_home = match args.env_get("MLC_HOME") {
             Some(h) => same_path(h, &self.cfg.data_dir),
@@ -1382,7 +1382,7 @@ impl State {
 fn drain_watches(st: &mut State, watcher: &mut ProcWatcher) {
     for pid in st.to_watch.drain(..) {
         if let Err(e) = watcher.watch(pid) {
-            tracing::debug!(pid, "kqueue watch failed: {e}");
+            tracing::debug!(pid, "watching failed: {e}");
         }
     }
 }

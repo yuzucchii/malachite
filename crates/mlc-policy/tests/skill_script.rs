@@ -1,10 +1,11 @@
 //! Skill scripts under the real Seatbelt sandbox, with fixtures outside `$TMPDIR` (which every sandbox may write)
-//! so that "writes only in the working copy" can be shown. Skipped where `sandbox-exec` is missing.
+//! so that "writes only in the working copy" can be shown. Skipped where `sandbox-exec` is missing; on Linux they run in
+//! its sandbox, and fail without one.
 
 mod common;
 
 use mlc_policy::skill_run::{check_skill_script, SkillScriptSpec};
-use mlc_policy::sandbox::sandbox_available;
+use mlc_policy::sandbox::there_for_a_test;
 use mlc_protocol::SkillGrants;
 use std::path::PathBuf;
 
@@ -39,8 +40,7 @@ fn run_spec<'a>(f: &'a Fx, script: &'a str, args: &'a [String], grants: &'a Skil
 
 #[tokio::test]
 async fn writes_go_to_the_working_copy_and_granted_dirs_only() {
-    if !sandbox_available() {
-        eprintln!("sandbox-exec not available; skipping");
+    if !there_for_a_test() {
         return;
     }
     let f = fx();
@@ -79,7 +79,7 @@ async fn writes_go_to_the_working_copy_and_granted_dirs_only() {
 
 #[tokio::test]
 async fn network_is_off_without_the_grant_and_the_plan_says_so() {
-    if !sandbox_available() {
+    if !there_for_a_test() {
         return;
     }
     let f = fx();
@@ -90,5 +90,7 @@ async fn network_is_off_without_the_grant_and_the_plan_says_so() {
     let denied = check_skill_script(&run_spec(&f, "scripts/net.sh", &args, &SkillGrants::default())).unwrap();
     assert!(!denied.network);
     let out = denied.run().await.unwrap();
-    assert!(out.stdout.contains("Operation not permitted") || out.stdout.contains("denied") || out.stdout.contains("not permitted"), "{out:?}");
+    // Linux: a network namespace with nothing but its own localhost has no way there at all.
+    let unreachable = cfg!(target_os = "linux") && out.stdout.contains("Network is unreachable");
+    assert!(unreachable || out.stdout.contains("Operation not permitted") || out.stdout.contains("denied") || out.stdout.contains("not permitted"), "{out:?}");
 }

@@ -475,7 +475,7 @@ async fn daemon() -> Env {
     cfg.allow_network = false;
     // No link to sub-zero: its spawn reporter would replace this binary's (it_also_runs_with_the_sandbox_off...).
     cfg.subzero = false;
-    cfg.sandbox = Path::new("/usr/bin/sandbox-exec").exists();
+    cfg.sandbox = mlc_policy::sandbox::there_for_a_test();
     cfg.claude_binary = Some(dir.path().join("no-claude-here"));
     let daemon = Daemon::start(cfg).await.expect("daemon starts");
     let c = Client::connect(daemon.socket_path(), "cutout").await.unwrap();

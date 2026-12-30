@@ -84,6 +84,14 @@ pub fn launch_agent_plist() -> PathBuf {
         .join("Library/LaunchAgents")
         .join(format!("{}.plist", crate::subzero::LAUNCHD_LABEL))
 }
+/// The file that makes the system start sub-zero: the LaunchAgent, or on Linux the systemd unit (`crate::service`): the one
+/// that is there, else the one `mlc subzero install` writes.
+pub fn service_file() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    return crate::service::unit_file(crate::service::installed().unwrap_or(crate::service::Kind::User));
+    #[cfg(not(target_os = "linux"))]
+    launch_agent_plist()
+}
 
 // ── memory (additive) ──
 

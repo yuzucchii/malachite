@@ -13,10 +13,13 @@
 //!   hardening flags and Seatbelt confinement as the long-lived sessions, no
 //!   MCP servers, no permission bypass, `--output-format stream-json`.
 
-use crate::backend::{group_alive, session_settings_json, signal_group, terminate_group, ClaudeCodeBackend, PERMISSION_MODE};
-use crate::sandbox::{claude_profile, is_withheld_env, ClaudeSandbox, SANDBOX_EXEC};
+use crate::backend::{session_settings_json, signal_group, terminate_group, ClaudeCodeBackend, PERMISSION_MODE};
+use crate::sandbox::{is_withheld_env, ClaudeSandbox};
+#[cfg(not(target_os = "linux"))]
+use crate::sandbox::{claude_profile, SANDBOX_EXEC};
 use crate::stream::StreamMapper;
 use mlc_llm::{AgentEvent, LlmError, LlmResult};
+use mlc_protocol::process::group_alive;
 use mlc_protocol::subzero::{report_spawn, tag_env_here, LifetimeKind, ProcOwner, Spawned};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -65,6 +68,9 @@ pub struct Supervised {
     pub max_output: usize,
     /// SIGTERM → SIGKILL grace when the group is ended.
     pub kill_grace: Duration,
+    /// What the program may do. On macOS the caller puts `sandbox-exec` into `program`; here nothing runs without.
+    #[cfg(target_os = "linux")]
+    pub jail: mlc_jail::Jail,
 }
 
 /// Outcome of a supervised run.
@@ -286,28 +292,38 @@ pub async fn run_supervised(s: Supervised) -> std::io::Result<OneShotOutput> {
     let max = if s.max_output == 0 { DEFAULT_MAX_OUTPUT } else { s.max_output };
     let deadline_ms = mlc_protocol::now_ms() + timeout.as_millis() as u64;
 
-    let mut cmd = Command::new(&s.program);
-    cmd.args(&s.args);
-    for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy();
-        if (s.withhold_env)(&k) {
-            cmd.env_remove(k.as_ref());
+    let dress = |cmd: &mut Command| {
+        cmd.args(&s.args);
+        for (k, _) in std::env::vars_os() {
+            let k = k.to_string_lossy();
+            if (s.withhold_env)(&k) {
+                cmd.env_remove(k.as_ref());
+            }
         }
-    }
-    for (k, v) in &s.env {
-        cmd.env(k, v);
-    }
-    for (k, v) in tag_env_here(&s.owner, LifetimeKind::Bounded, Some(deadline_ms), Some(&s.signature)) {
-        cmd.env(k, v);
-    }
-    cmd.current_dir(&s.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
-
-    let mut child = cmd.spawn()?;
+        for (k, v) in &s.env {
+            cmd.env(k, v);
+        }
+        for (k, v) in tag_env_here(&s.owner, LifetimeKind::Bounded, Some(deadline_ms), Some(&s.signature)) {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    };
+    #[cfg(target_os = "linux")]
+    let (mut child, said) = {
+        let jail = mlc_jail::Jail { cwd: s.cwd.clone(), ..s.jail.clone() };
+        mlc_jail::spawn(|| {
+            let mut cmd = Command::from(jail.command(&s.program)?);
+            dress(&mut cmd);
+            Ok::<_, std::io::Error>(cmd)
+        })
+        .await?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut child = {
+        let mut cmd = Command::new(&s.program);
+        dress(&mut cmd);
+        cmd.current_dir(&s.cwd).process_group(0).spawn()?
+    };
     let pid = child.id().unwrap_or(0);
     let mut guard = GroupGuard { pgid: pid, armed: pid > 1 };
     if pid > 0 {
@@ -330,6 +346,8 @@ pub async fn run_supervised(s: Supervised) -> std::io::Result<OneShotOutput> {
         AnswerFormat::Text => Sink::Text(ByteTail::new(max)),
     };
     let mut err_tail = ByteTail::new(STDERR_KEEP);
+    #[cfg(target_os = "linux")]
+    err_tail.push(&said);
     let (mut obuf, mut ebuf) = (vec![0u8; 16 * 1024], vec![0u8; 4 * 1024]);
     let (mut out_open, mut err_open) = (true, true);
     let mut status: Option<i32> = None;
@@ -452,20 +470,27 @@ impl ClaudeCodeBackend {
             return Err(LlmError::Other(format!("{} is not a directory", req.cwd.display())));
         }
         let args = one_shot_args(&req.prompt, req.model.as_deref());
+        let mut deny_sockets = vec![mlc_protocol::paths::socket_path()];
+        deny_sockets.extend(self.deny_sockets.iter().cloned());
+        let sb = ClaudeSandbox {
+            workdir: req.workdir.clone(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            bridge_dir: None,
+            deny_paths: if self.deny_paths.is_empty() { crate::sandbox::default_deny_paths() } else { self.deny_paths.clone() },
+            deny_sockets,
+            extra_write: vec![],
+            read: vec![binary.clone()],
+        };
+        #[cfg(target_os = "linux")]
+        let (program, args, jail, jail_env, watch) = {
+            let (jail, env, watch) = crate::jail::jail(&sb, &req.cwd).map_err(|r| LlmError::Other(r.0))?;
+            (binary.clone(), args.into_iter().map(OsString::from).collect(), jail, env, watch)
+        };
+        #[cfg(not(target_os = "linux"))]
         let (program, args): (PathBuf, Vec<OsString>) = if self.is_sandboxed() {
             if !Path::new(SANDBOX_EXEC).exists() {
                 return Err(LlmError::Other(format!("{SANDBOX_EXEC} is not available (set MLC_CLAUDE_SANDBOX=0 to run claude unconfined)")));
             }
-            let mut deny_sockets = vec![mlc_protocol::paths::socket_path()];
-            deny_sockets.extend(self.deny_sockets.iter().cloned());
-            let sb = ClaudeSandbox {
-                workdir: req.workdir.clone(),
-                home: std::env::var_os("HOME").map(PathBuf::from),
-                bridge_dir: None,
-                deny_paths: if self.deny_paths.is_empty() { crate::sandbox::default_deny_paths() } else { self.deny_paths.clone() },
-                deny_sockets,
-                extra_write: vec![],
-            };
             let mut v: Vec<OsString> = vec!["-p".into(), claude_profile(&sb).into(), binary.clone().into()];
             v.extend(args.into_iter().map(OsString::from));
             (PathBuf::from(SANDBOX_EXEC), v)
@@ -480,7 +505,9 @@ impl ClaudeCodeBackend {
         if let Some(dir) = binary.parent().filter(|d| d.is_absolute()) {
             env.push(("PATH".into(), path_with(dir)));
         }
-        let out = run_supervised(Supervised {
+        #[cfg(target_os = "linux")]
+        env.extend(jail_env.into_iter().map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned())));
+        let run = run_supervised(Supervised {
             program,
             args,
             cwd: req.cwd,
@@ -492,10 +519,18 @@ impl ClaudeCodeBackend {
             format: AnswerFormat::ClaudeStreamJson,
             max_output: req.max_output,
             kill_grace: req.kill_grace,
-        })
-        .await
-        .map_err(|e| LlmError::Transport(format!("failed to spawn {}: {e}", binary.display())))?;
-        Ok(out)
+            #[cfg(target_os = "linux")]
+            jail,
+        });
+        #[cfg(target_os = "linux")]
+        let out = tokio::select! {
+            out = run => out,
+            // Leaving `run` ends the group.
+            () = watch.until_open() => return Err(LlmError::Other(crate::jail::COVERS_GONE.into())),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let out = run.await;
+        out.map_err(|e| LlmError::Transport(format!("failed to spawn {}: {e}", binary.display())))
     }
 }
 

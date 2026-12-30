@@ -524,7 +524,7 @@ mod tests {
 
     // ── the real sandbox ────────────────────────────────────────────────────
 
-    fn sandbox_ok() -> bool { crate::sandbox::sandbox_available() }
+    fn sandbox_ok() -> bool { crate::sandbox::there_for_a_test() }
 
     #[tokio::test]
     async fn script_runs_reads_its_skill_writes_only_the_working_copy() {
@@ -558,7 +558,8 @@ mod tests {
         for n in ["pwned", "pwned2", "pwned3"] {
             assert!(!f.work.join(n).exists() && !f.skill.join(n).exists(), "{n} was created");
         }
-        assert!(out.stderr.contains("Operation not permitted"), "{out:?}");
+        let refusal = if cfg!(target_os = "linux") { "Read-only file system" } else { "Operation not permitted" };
+        assert!(out.stderr.contains(refusal), "{out:?}");
     }
 
     /// A writable root that contains the shelf (the TMPDIR rule of the sandbox does here: the fixture lives in the
@@ -571,13 +572,22 @@ mod tests {
         let f = fx();
         put(&f, "scripts/w.sh", "#!/bin/bash\necho x > \"$SKILL_DIR/scripts/planted.sh\"\necho \"exit=$?\"\n");
         // Prove the premise: without the guard the same write succeeds (the temp dir is a writable root).
-        let p = plan(&f, "scripts/w.sh", &[], &none(), false).unwrap();
+        // On Linux it is not one: there a grant says so.
+        let plan_in_a_writable_root = || {
+            let mut p = plan(&f, "scripts/w.sh", &[], &none(), false).unwrap();
+            if cfg!(target_os = "linux") {
+                p.request.extra_write_paths.push(f.shelf.parent().unwrap().to_path_buf());
+            }
+            p
+        };
+        let p = plan_in_a_writable_root();
         let unguarded = crate::sandbox::exec(p.request.clone()).await.unwrap();
+        assert!(!cfg!(target_os = "linux") || unguarded.stdout.contains("exit=0"), "{unguarded:?}");
         let guarded = p.run().await.unwrap();
         assert!(guarded.stdout.contains("exit=1"), "{guarded:?}");
         assert!(!f.skill.join("scripts/planted.sh").exists() || unguarded.stdout.contains("exit=0"));
         let _ = std::fs::remove_file(f.skill.join("scripts/planted.sh"));
-        let again = plan(&f, "scripts/w.sh", &[], &none(), false).unwrap().run().await.unwrap();
+        let again = plan_in_a_writable_root().run().await.unwrap();
         assert!(again.stdout.contains("exit=1"), "{again:?}");
         assert!(!f.skill.join("scripts/planted.sh").exists());
     }

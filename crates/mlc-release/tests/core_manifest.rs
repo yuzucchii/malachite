@@ -659,4 +659,10 @@ fn current_platform_names_this_machine() {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         assert_eq!(p, "macos-aarch64");
     }
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(p, "linux-x86_64");
+    }
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        assert_eq!(p, "linux-aarch64");
+    }
 }

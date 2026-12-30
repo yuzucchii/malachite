@@ -1,7 +1,7 @@
 //! Graduated enforcement: Deprioritize → (grace) → Term → (grace) → Kill.
 //!
 //! The enforcer is a pure state machine over [`ProcKey`]s plus a side-effect
-//! hook (signals / background QoS through [`crate::proc::darwin`]), so the
+//! hook (signals / background QoS through [`crate::proc::system`]), so the
 //! policy is unit-testable without real processes.
 //!
 //! Budget path: [`Enforcer::escalate`] is called on every sample the process is
@@ -32,7 +32,7 @@ impl Default for EnforceConfig {
     }
 }
 
-/// Side effects (real impl: darwin signals; tests: a recorder).
+/// Side effects (real impl: signals; tests: a recorder).
 pub trait Effects: Send {
     fn deprioritize(&mut self, key: ProcKey);
     fn restore_priority(&mut self, key: ProcKey);
@@ -41,7 +41,7 @@ pub trait Effects: Send {
     fn kill(&mut self, key: ProcKey, pgid: u32);
 }
 
-/// Real effects through `proc::darwin`.
+/// Real effects through `proc::system`.
 ///
 /// Safety rails (sub-zero must never hit a process it does not own):
 /// * the pid must still be the same process (`start_us` matches), otherwise
@@ -50,13 +50,13 @@ pub trait Effects: Send {
 ///   and it is not sub-zero's own group; otherwise only the pid is signalled
 ///   (a child left in its parent's group must not take the parent down);
 /// * when the group signal reaches nobody, the pid is signalled directly.
-pub struct DarwinEffects;
+pub struct SystemEffects;
 
-impl DarwinEffects {
+impl SystemEffects {
     fn same_process(key: ProcKey) -> bool {
         key.pid > 1
             && key.pid != std::process::id()
-            && crate::proc::darwin::bsd_info(key.pid).is_some_and(|b| b.start_us == key.start_us)
+            && crate::proc::system::bsd_info(key.pid).is_some_and(|b| b.start_us == key.start_us)
     }
 
     fn send(key: ProcKey, pgid: u32, sig: i32) {
@@ -67,13 +67,13 @@ impl DarwinEffects {
         // SAFETY: getpgrp has no preconditions.
         let own_group = unsafe { libc::getpgrp() } as u32;
         if pgid > 1 && pgid == key.pid && pgid != own_group {
-            match crate::proc::darwin::signal_group(pgid, sig) {
+            match crate::proc::system::signal_group(pgid, sig) {
                 Ok(true) => return,
                 Ok(false) => {}
                 Err(e) => tracing::debug!(pgid, sig, "killpg failed: {e}"),
             }
         }
-        if let Err(e) = crate::proc::darwin::signal(key.pid, sig) {
+        if let Err(e) = crate::proc::system::signal(key.pid, sig) {
             tracing::debug!(pid = key.pid, sig, "kill failed: {e}");
         }
     }
@@ -82,13 +82,13 @@ impl DarwinEffects {
         if !Self::same_process(key) {
             return;
         }
-        if let Err(e) = crate::proc::darwin::set_background(key.pid, on) {
+        if let Err(e) = crate::proc::system::set_background(key.pid, on) {
             tracing::debug!(pid = key.pid, on, "set_background failed: {e}");
         }
     }
 }
 
-impl Effects for DarwinEffects {
+impl Effects for SystemEffects {
     fn deprioritize(&mut self, key: ProcKey) { Self::background(key, true) }
     fn restore_priority(&mut self, key: ProcKey) { Self::background(key, false) }
     fn term(&mut self, key: ProcKey, pgid: u32) { Self::send(key, pgid, libc::SIGTERM) }

@@ -1,8 +1,8 @@
-//! `mlc subzero …` (install / uninstall / status of the LaunchAgent) and
+//! `mlc subzero …` (install / uninstall / status of the LaunchAgent or systemd service) and
 //! `mlc sz …` (talk to a running sub-zero directly over its socket).
 //!
 //! `mlc` does not link against sub-zero: installing and removing the
-//! LaunchAgent is done by the `subzero` binary, which we run as a supervised
+//! service is done by the `subzero` binary, which we run as a supervised
 //! child (inherited stdio, hard timeout, killed if we go away).
 
 use crate::cli::{SubzeroCmd, SzCmd, SzUiCmd};
@@ -19,7 +19,7 @@ use serde_json::json;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-/// `subzero install|uninstall` may load/unload a LaunchAgent and stop
+/// `subzero install|uninstall` may load/unload a service and stop
 /// supervised processes; give it time, but never hang forever.
 pub const SUBZERO_CMD_TIMEOUT: Duration = Duration::from_secs(120);
 /// `subzero status` is a quick query.
@@ -46,16 +46,27 @@ pub fn refusal(e: &SubzeroMissing) -> String {
 
 /// What `mlc subzero install` does, shown before asking.
 pub fn install_explanation() -> String {
+    let file = tilde(&paths::service_file());
+    let service = if cfg!(target_os = "linux") {
+        format!(
+            "\x20 • writes the systemd service {file}\n\
+             \x20 • enables it, so systemd starts `subzero run` now and at every login\n\
+             \x20   (after a logout too with `loginctl enable-linger`)\n"
+        )
+    } else {
+        format!(
+            "\x20 • writes the LaunchAgent {file}\n\
+             \x20   (label {LAUNCHD_LABEL}, RunAtLoad + KeepAlive)\n\
+             \x20 • loads it with launchctl, so launchd starts `subzero run` now and at every login\n"
+        )
+    };
     format!(
         "`mlc subzero install` sets up sub-zero, Malachite's init system:\n\
-         \x20 • writes the LaunchAgent {plist}\n\
-         \x20   (label {LAUNCHD_LABEL}, RunAtLoad + KeepAlive)\n\
-         \x20 • loads it with launchctl, so launchd starts `subzero run` now and at every login\n\
+         {service}\
          \x20 • enables the mlcd daemon ({daemons}/mlcd.bash)\n\
          sub-zero supervises only the processes Malachite starts (resource budget, timeouts,\n\
          no orphans). It never watches or touches your other processes.\n\
          Undo it at any time with `mlc subzero uninstall`.",
-        plist = tilde(&paths::launch_agent_plist()),
         daemons = tilde(&paths::daemons_dir()),
     )
 }
@@ -63,10 +74,11 @@ pub fn install_explanation() -> String {
 pub fn uninstall_explanation() -> String {
     format!(
         "`mlc subzero uninstall` stops sub-zero and everything it supervises (mlcd, agents, the UI),\n\
-         unloads the LaunchAgent and removes {plist}.\n\
+         {ends} and removes {file}.\n\
          Your projects and Malachite's data in {data} are kept.\n\
          Malachite will refuse to run until you install sub-zero again.",
-        plist = tilde(&paths::launch_agent_plist()),
+        ends = if cfg!(target_os = "linux") { "disables its systemd service" } else { "unloads the LaunchAgent" },
+        file = tilde(&paths::service_file()),
         data = tilde(&paths::data_dir()),
     )
 }
@@ -195,10 +207,14 @@ async fn run_subzero_bin(ctx: &Ctx, sub: &str, timeout: Duration) -> Result<i32>
     Ok(code)
 }
 
+/// What starts sub-zero here, and its name in `--json`.
+const SERVICE: &str = if cfg!(target_os = "linux") { "systemd service" } else { "LaunchAgent" };
+const SERVICE_KEY: &str = if cfg!(target_os = "linux") { "unit" } else { "plist" };
+
 /// Status from what `mlc` can see itself (no `subzero` binary needed).
 async fn builtin_status(ctx: &Ctx) -> Result<i32> {
-    let plist = paths::launch_agent_plist();
-    let installed = mlc_client::subzero::launch_agent_installed();
+    let service = paths::service_file();
+    let installed = service.is_file();
     let inproc = mlc_client::subzero::inproc_mode();
     let socket = paths::subzero_socket();
     let status = match SzClient::connect(&socket, daemon::CLIENT_NAME).await {
@@ -208,12 +224,13 @@ async fn builtin_status(ctx: &Ctx) -> Result<i32> {
         },
         Err(_) => None,
     };
-    let ok = (installed || inproc) && status.is_some();
+    // On Linux one that a person started counts (`mlc_client::subzero::require`).
+    let ok = (installed || inproc || cfg!(target_os = "linux")) && status.is_some();
     if ctx.json {
         out_json(&json!({
             "installed": installed,
             "inproc": inproc,
-            "plist": plist,
+            SERVICE_KEY: service,
             "socket": socket,
             "running": status.is_some(),
             "status": status,
@@ -223,9 +240,9 @@ async fn builtin_status(ctx: &Ctx) -> Result<i32> {
     let mut s = String::new();
     if installed {
         s.push_str(&format!(
-            "{} LaunchAgent installed ({})\n",
+            "{} {SERVICE} installed ({})\n",
             green("●"),
-            tilde(&plist)
+            tilde(&service)
         ));
     } else if inproc {
         s.push_str(&format!(
@@ -234,7 +251,7 @@ async fn builtin_status(ctx: &Ctx) -> Result<i32> {
         ));
     } else {
         s.push_str(&format!(
-            "{} LaunchAgent not installed — run `mlc subzero install`\n",
+            "{} {SERVICE} not installed — run `mlc subzero install`\n",
             red("●")
         ));
     }
@@ -690,7 +707,7 @@ pub fn status_text(st: &SzStatus, now: Millis) -> String {
         if st.launchd {
             String::new()
         } else {
-            format!(" · {}", yellow("not started by launchd"))
+            format!(" · {}", yellow(if cfg!(target_os = "linux") { "not started by systemd" } else { "not started by launchd" }))
         }
     );
     s.push_str(&format!(
@@ -982,9 +999,10 @@ mod tests {
     }
 
     #[test]
-    fn explanations_mention_the_plist() {
-        assert!(install_explanation().contains(LAUNCHD_LABEL));
+    fn explanations_mention_the_service() {
+        let file = if cfg!(target_os = "linux") { "malachite.service" } else { "dev.malachite.subzero.plist" };
+        assert!(install_explanation().contains(file));
         assert!(install_explanation().contains("mlc subzero uninstall"));
-        assert!(uninstall_explanation().contains(".plist"));
+        assert!(uninstall_explanation().contains(file));
     }
 }

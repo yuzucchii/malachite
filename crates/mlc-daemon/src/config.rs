@@ -87,7 +87,8 @@ pub struct DaemonConfig {
     /// `mlc` binary handed to Claude Code for the MCP bridge
     /// (`None` = sibling of the current executable named `mlc`).
     pub mlc_binary: Option<PathBuf>,
-    /// Run agent shell commands inside `sandbox-exec` (default true).
+    /// Run agent shell commands inside `sandbox-exec` (default true). Has no effect on Linux, where they always run in the
+    /// sandbox.
     pub sandbox: bool,
     /// Let sandboxed commands reach the network (default true: package
     /// managers need it; writes are still confined).
@@ -207,9 +208,12 @@ impl DaemonConfig {
     /// Root of the sandbox's private state (tool caches, per-workdir `$TMPDIR`).
     pub fn sandbox_state_dir(&self) -> PathBuf { self.data_dir.join("sandbox") }
 
-    /// Does Seatbelt enclose everything that agents run: the daemon's commands, `claude` and the ADK runners? The switches
-    /// are [`Self::sandbox`] and `MLC_CLAUDE_SANDBOX=0`.
-    pub fn enclosed(&self) -> bool { self.sandbox && mlc_policy::sandbox::sandbox_available() && mlc_claude_code::sandbox::sandbox_default() }
+    /// Does a sandbox enclose everything that agents run: the daemon's commands, `claude` and the ADK runners? On macOS the
+    /// switches are [`Self::sandbox`] and `MLC_CLAUDE_SANDBOX=0`. On Linux there is none: where it cannot enclose them, no
+    /// agent starts ([`may_start`]).
+    pub fn enclosed(&self) -> bool {
+        cfg!(target_os = "linux") || self.sandbox && mlc_policy::sandbox::sandbox_available() && mlc_claude_code::sandbox::sandbox_default()
+    }
 
     /// The `mlc` binary path used for Claude Code's MCP bridge.
     pub fn resolved_mlc_binary(&self) -> PathBuf {
@@ -221,6 +225,13 @@ impl DaemonConfig {
             .and_then(|p| p.parent().map(|d| d.join("mlc")))
             .unwrap_or_else(|| PathBuf::from("mlc"))
     }
+}
+
+/// May an agent start on this machine? The error is one sentence for the owner.
+pub(crate) fn may_start() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    mlc_jail::ready().map_err(|r| r.0)?;
+    Ok(())
 }
 
 impl std::fmt::Debug for DaemonConfig {

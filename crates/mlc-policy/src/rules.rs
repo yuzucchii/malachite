@@ -18,6 +18,7 @@
 //!
 //! [defaults]
 //! unblocked = ["defaults"]    # non-critical defaults only; critical names here are ignored
+//! never_read = ["~/private"]  # folders no agent can read or write, also below a project; needs a restart
 //! ```
 //!
 //! Rules are evaluated per simple command (after wrapper unwrapping, so
@@ -28,7 +29,7 @@
 use mlc_protocol::locks::{self, Block, Lock, DEFAULT_LOCKS};
 use mlc_protocol::PermissionMode;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,11 +86,31 @@ pub struct DefaultsTable {
     /// row (`mount` also unblocks `umount`); any other name unblocks just itself.
     #[serde(default)]
     pub unblocked: Vec<String>,
+    /// Folders that agents can never read or write, whatever they were granted: full paths, or `~/…`. The daemon closes
+    /// them at its start ([`crate::never_read`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_read: Vec<String>,
 }
 
 impl DefaultsTable {
     pub fn is_empty(&self) -> bool {
-        self.unblocked.is_empty()
+        self.unblocked.is_empty() && self.never_read.is_empty()
+    }
+
+    /// [`Self::never_read`] as paths. The error is one sentence for the owner: a folder that is meant to be closed must
+    /// not stay open because of a slip.
+    pub fn closed_folders(&self) -> Result<Vec<PathBuf>, String> {
+        let one = |s: &String| {
+            let s = s.trim();
+            let p = match s.strip_prefix("~/") {
+                Some(rest) => crate::pathutil::home().map(|h| h.join(rest)),
+                None => Some(PathBuf::from(s)),
+            };
+            p.map(|p| crate::pathutil::lexical(&p))
+                .filter(|p| p.is_absolute() && p != Path::new("/"))
+                .ok_or_else(|| format!("`{s}` in [defaults] never_read of policy.toml must be the full path of a folder."))
+        };
+        self.never_read.iter().map(one).collect()
     }
 }
 
@@ -331,6 +352,7 @@ impl RuleSet {
         self.rules.extend(other.rules);
         self.blocks.extend(other.blocks);
         self.defaults.unblocked.extend(other.defaults.unblocked);
+        self.defaults.never_read.extend(other.defaults.never_read);
     }
 }
 
@@ -410,6 +432,9 @@ mod tests {
         assert!(rs.find("make deploy prod", PermissionMode::FullAuto).is_some());
         assert!(rs.find("make deploy prod", PermissionMode::WorkspaceWrite).is_none());
         assert!(RuleSet::from_toml_str("[[rule]]\nmatch = 1").is_err());
+        let closed = |s: &str| RuleSet::from_toml_str(&format!("[defaults]\nnever_read = [\"{s}\"]")).unwrap().defaults.closed_folders();
+        assert_eq!(closed("/projects/general/").unwrap(), [Path::new("/projects/general")]);
+        assert!(closed("general").is_err() && closed("/").is_err() && closed("").is_err());
         let back = RuleSet::from_toml_str(&rs.to_toml_string()).unwrap();
         assert_eq!(back, rs);
     }

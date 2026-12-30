@@ -1,19 +1,27 @@
 //! `subzero` — Malachite's init system.
 //!
 //! ```text
-//! subzero run                 # what launchd runs (RunAtLoad + KeepAlive)
-//! subzero install|uninstall   # LaunchAgent (also via `mlc subzero install`)
+//! subzero run                 # what launchd or systemd runs, and always starts again
+//! subzero install|uninstall   # LaunchAgent or systemd service (also via `mlc subzero install`)
 //! subzero status
 //! ```
 //!
 //! `install` / `uninstall` do not ask for confirmation: running them is the
 //! explicit user action (`mlc subzero install` explains and asks first).
+//!
+//! On Linux an installer that runs as root sets up a service of the whole system, which runs as an ordinary user:
+//! `subzero install --system --user <name> --env-file <file>`.
 
 use anyhow::{bail, Context};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+#[cfg(target_os = "linux")]
+use mlc_protocol::service::{self, Kind};
 use mlc_protocol::subzero::*;
 use mlc_protocol::wire;
+#[cfg(target_os = "macos")]
 use mlc_subzero::launchd::{self, LaunchdStatus};
+#[cfg(target_os = "linux")]
+use mlc_subzero::systemd;
 use mlc_subzero::{Config, SubZero};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -53,16 +61,16 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Supervise (what the LaunchAgent runs). Refuses to start if another sub-zero answers.
+    /// Supervise (what the LaunchAgent or the systemd service runs). Refuses to start if another sub-zero answers.
     Run {
-        /// Data dir (default: $MLC_HOME or ~/Library/Application Support/malachite).
+        /// Data dir (default: $MLC_HOME, or ~/Library/Application Support/malachite, on Linux ~/.local/share/malachite).
         #[arg(long)]
         home: Option<PathBuf>,
         /// Log filter (overrides RUST_LOG), e.g. `info,mlc_subzero=debug`.
         #[arg(long)]
         log: Option<String>,
     },
-    /// Install and load the LaunchAgent, write and enable `daemons/mlcd.bash`.
+    /// Install and load the LaunchAgent (on Linux: a systemd service), write and enable `daemons/mlcd.bash`.
     Install {
         /// Accepted for scripts; install never prompts.
         #[arg(long, short)]
@@ -70,18 +78,53 @@ enum Cmd {
         /// Data dir to supervise (default: $MLC_HOME or the default data dir).
         #[arg(long)]
         home: Option<PathBuf>,
+        #[command(flatten)]
+        service: InstallArgs,
     },
-    /// Unload and remove the LaunchAgent (stops sub-zero and everything it runs).
+    /// Unload and remove the LaunchAgent or systemd service (stops sub-zero and everything it runs).
     Uninstall {
         /// Accepted for scripts; uninstall never prompts.
         #[arg(long, short)]
         yes: bool,
+        #[command(flatten)]
+        service: UninstallArgs,
     },
-    /// LaunchAgent state and, if sub-zero is running, its status.
+    /// State of the LaunchAgent or systemd service and, if sub-zero is running, its status.
     Status {
         #[arg(long)]
         json: bool,
     },
+    /// Prepare the data dir as the user who owns it (`install --system` starts this as that user).
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Prepare {
+        #[arg(long)]
+        home: PathBuf,
+    },
+}
+
+#[derive(Args, Debug)]
+struct InstallArgs {
+    /// A service of the system, from the start of the machine on, for a machine set up by an installer. Needs root.
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "user")]
+    system: bool,
+    /// The ordinary user it runs as.
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "system")]
+    user: Option<String>,
+    /// NAME=value lines for sub-zero and everything it starts; also read from `<FILE>.local`, if that is there.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "FILE", requires = "system")]
+    env_file: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct UninstallArgs {
+    /// The service of the system. Needs root.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    system: bool,
 }
 
 fn main() {
@@ -91,9 +134,11 @@ fn main() {
     let cli = Cli::parse();
     let res = match cli.cmd {
         Cmd::Run { home, log } => run(home, log),
-        Cmd::Install { yes: _, home } => install(home),
-        Cmd::Uninstall { yes: _ } => uninstall(),
+        Cmd::Install { yes: _, home, service } => install(home, service),
+        Cmd::Uninstall { yes: _, service } => uninstall(service),
         Cmd::Status { json } => status(json),
+        #[cfg(target_os = "linux")]
+        Cmd::Prepare { home } => prepare(&home),
     };
     match res {
         Ok(code) => std::process::exit(code),
@@ -116,14 +161,18 @@ fn run(home: Option<PathBuf>, log: Option<String>) -> anyhow::Result<i32> {
 
     let mut cfg = Config::from_env();
     cfg.run = Some(run_id);
-    cfg.launchd = launchd::started_by_launchd();
+    #[cfg(target_os = "macos")]
+    let by_service = launchd::started_by_launchd();
+    #[cfg(target_os = "linux")]
+    let by_service = systemd::started_by_systemd();
+    cfg.launchd = by_service;
     std::fs::create_dir_all(cfg.subzero_dir()).with_context(|| format!("creating {}", cfg.subzero_dir().display()))?;
 
     let filter = match &log {
         Some(f) => EnvFilter::new(f),
         None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
     };
-    if cfg.launchd {
+    if cfg!(target_os = "macos") && cfg.launchd {
         // launchd already sends stdout/stderr to subzero.log.
         tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(std::io::stderr).init();
     } else {
@@ -154,39 +203,79 @@ fn run(home: Option<PathBuf>, log: Option<String>) -> anyhow::Result<i32> {
 
 fn data_dir(home: Option<PathBuf>) -> PathBuf { home.unwrap_or_else(mlc_protocol::paths::data_dir) }
 
-fn install(home: Option<PathBuf>) -> anyhow::Result<i32> {
-    let data_dir = data_dir(home);
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .context("cannot locate the subzero binary")?;
-    // Run from inside a release (`releases/<id>/bin/subzero`, what §7.9 tells the user to do after an update),
-    // the LaunchAgent must name the stable `releases/current/bin/subzero`: a versioned directory goes away when
-    // old releases are pruned, and sub-zero would then never move on to a newer release.
-    let exe = mlc_subzero::releases::launch_agent_binary(&data_dir, &exe);
-    let bin_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-
+/// The daemon scripts, with mlcd enabled. The scripts exist from the first start on, but only this enables one.
+fn prepare(data_dir: &Path) -> anyhow::Result<i32> {
     let set = mlc_subzero::daemons::DaemonSet::new(data_dir.join("daemons"));
     set.ensure_defaults()?;
     set.enable("mlcd")?;
     println!("enabled daemon mlcd ({})", set.script_path("mlcd").display());
-    if !bin_dir.join("mlcd").is_file() {
-        println!("warning: {} not found; mlcd.bash runs \"$MLC_BIN_DIR/mlcd\" and will fail until it exists", bin_dir.join("mlcd").display());
+    Ok(0)
+}
+
+fn install(home: Option<PathBuf>, service: InstallArgs) -> anyhow::Result<i32> {
+    #[cfg(target_os = "linux")]
+    if !systemd::booted() {
+        bail!(systemd::NO_SYSTEMD);
     }
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .context("cannot locate the subzero binary")?;
+    #[cfg(target_os = "linux")]
+    if service.system {
+        return install_system(home, service, &exe);
+    }
+    #[cfg(target_os = "linux")]
+    if service::installed() == Some(Kind::System) {
+        bail!("sub-zero is a service of this system already ({})", service::unit_file(Kind::System).display());
+    }
+    let InstallArgs { .. } = service;
+    let data_dir = data_dir(home);
+    // Run from inside a release (`releases/<id>/bin/subzero`, what §7.9 tells the user to do after an update),
+    // the LaunchAgent must name the stable `releases/current/bin/subzero`: a versioned directory goes away when
+    // old releases are pruned, and sub-zero would then never move on to a newer release.
+    let exe = mlc_subzero::releases::launch_agent_binary(&data_dir, &exe);
+    prepare(&data_dir)?;
+    warn_without_mlcd(&exe);
 
-    launchd::install(&exe, &data_dir)?;
-    println!("installed LaunchAgent {LAUNCHD_LABEL} ({})", mlc_protocol::paths::launch_agent_plist().display());
+    #[cfg(target_os = "macos")]
+    {
+        launchd::install(&exe, &data_dir)?;
+        println!("installed LaunchAgent {LAUNCHD_LABEL} ({})", mlc_protocol::paths::launch_agent_plist().display());
+        let hint = format!("launchctl print gui/$(id -u)/{LAUNCHD_LABEL}");
+        wait_until_running(&data_dir, &socket_for(&data_dir), &hint)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let exe = systemd::stable_binary(&exe);
+        // systemd starts it in another folder than this one.
+        let home = std::path::absolute(&data_dir)?;
+        systemd::install(&systemd::Unit { subzero: exe, home: Some(home), scope: systemd::Scope::User })?;
+        println!("installed the systemd service {} ({})", service::UNIT, service::unit_file(Kind::User).display());
+        if !systemd::lingers() {
+            println!("it ends when you log out; to keep it running: loginctl enable-linger");
+        }
+        wait_for_service(Kind::User, &data_dir, &socket_for(&data_dir))
+    }
+}
 
-    let socket = socket_for(&data_dir);
+fn warn_without_mlcd(subzero: &Path) {
+    let mlcd = subzero.with_file_name("mlcd");
+    if !mlcd.is_file() {
+        println!("warning: {} not found; mlcd.bash runs \"$MLC_BIN_DIR/mlcd\" and will fail until it exists", mlcd.display());
+    }
+}
+
+fn wait_until_running(data_dir: &Path, socket: &Path, hint: &str) -> anyhow::Result<i32> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match query_status(&socket) {
+        match query_status(socket) {
             Ok(st) => {
                 println!("sub-zero is running (pid {}, run {}) on {}", st.pid, st.run, socket.display());
                 return Ok(0);
             }
             Err(e) if Instant::now() >= deadline => {
                 eprintln!("sub-zero did not answer on {} yet: {e:#}", socket.display());
-                eprintln!("check {} and `launchctl print gui/$(id -u)/{LAUNCHD_LABEL}`", data_dir.join("subzero/subzero.log").display());
+                eprintln!("check {} and `{hint}`", data_dir.join("subzero/subzero.log").display());
                 return Ok(1);
             }
             Err(_) => std::thread::sleep(Duration::from_millis(200)),
@@ -194,38 +283,126 @@ fn install(home: Option<PathBuf>) -> anyhow::Result<i32> {
     }
 }
 
-fn uninstall() -> anyhow::Result<i32> {
+/// `install --system`, for an installer. Safe to repeat: after an update of the programs it starts the new ones.
+#[cfg(target_os = "linux")]
+fn install_system(home: Option<PathBuf>, args: InstallArgs, exe: &Path) -> anyhow::Result<i32> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: geteuid never fails.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("a service of the system can be set up only by root: run this with sudo");
+    }
+    let user = args.user.unwrap_or_default();
+    let request = systemd::SystemRequest { user: user.clone(), env_file: args.env_file.clone(), home };
+    let plan = request.plan()?;
+    let exe = systemd::stable_binary(&mlc_subzero::releases::launch_agent_binary(&plan.home, exe));
+    systemd::make_home(&plan.home, &plan.account)?;
+    // As that user, so that nothing in their folder belongs to root; it also shows that they can run the program.
+    let done = std::process::Command::new(&exe)
+        .arg("prepare")
+        .arg("--home")
+        .arg(&plan.home)
+        .uid(plan.account.uid)
+        .gid(plan.account.gid)
+        .current_dir("/")
+        .status()
+        .with_context(|| format!("running {} as {user}", exe.display()))?;
+    if !done.success() {
+        bail!("{user} cannot prepare {}", plan.home.display());
+    }
+    warn_without_mlcd(&exe);
+
+    let scope = systemd::Scope::System { user: user.clone(), env_file: args.env_file };
+    systemd::install(&systemd::Unit { subzero: exe, home: plan.home_in_unit.then(|| plan.home.clone()), scope })?;
+    println!("installed the systemd service {} ({}), as {user}", service::UNIT, service::unit_file(Kind::System).display());
+    wait_for_service(Kind::System, &plan.home, &plan.socket)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_service(kind: Kind, data_dir: &Path, socket: &Path) -> anyhow::Result<i32> {
+    let log = if kind == Kind::User { "journalctl --user -u malachite" } else { "journalctl -u malachite" };
+    let code = wait_until_running(data_dir, socket, log)?;
+    // One that somebody started by hand answers on the same socket and keeps ours from starting.
+    if let Ok(st) = query_status(socket)
+        && systemd::status(kind).pid != Some(st.pid)
+    {
+        eprintln!("but it is not the one of the service: end the sub-zero with pid {}, then the service takes over", st.pid);
+        return Ok(1);
+    }
+    Ok(code)
+}
+
+#[cfg(target_os = "macos")]
+fn uninstall(_: UninstallArgs) -> anyhow::Result<i32> {
     launchd::uninstall()?;
     println!("removed LaunchAgent {LAUNCHD_LABEL}; sub-zero and everything it ran were stopped");
     Ok(0)
 }
 
-fn status(json: bool) -> anyhow::Result<i32> {
+#[cfg(target_os = "linux")]
+fn uninstall(args: UninstallArgs) -> anyhow::Result<i32> {
+    let kind = if args.system { Kind::System } else { Kind::User };
+    let unit = service::unit_file(kind);
+    if !unit.exists() {
+        if service::installed() == Some(Kind::System) {
+            bail!("sub-zero is a service of this system: remove it as root with `subzero uninstall --system`");
+        }
+        println!("there is no systemd service {} to remove", unit.display());
+        return Ok(0);
+    }
+    systemd::uninstall(kind)?;
+    println!("removed the systemd service {}; sub-zero and everything it ran were stopped", service::UNIT);
+    Ok(0)
+}
+
+#[cfg(target_os = "macos")]
+fn service_state() -> (&'static str, serde_json::Value, String) {
     let ld = launchd::status();
+    let (installed, running, pid) = match &ld {
+        LaunchdStatus::NotInstalled => (false, false, None),
+        LaunchdStatus::Installed { running, pid } => (true, *running, *pid),
+    };
+    let v = serde_json::json!({ "installed": installed, "running": running, "pid": pid,
+                                "plist": mlc_protocol::paths::launch_agent_plist() });
+    ("launch_agent", v, format!("LaunchAgent: {}", state_text(installed, running, pid)))
+}
+
+/// Name for `--json`, the state for it, and the line for people.
+#[cfg(target_os = "linux")]
+fn service_state() -> (&'static str, serde_json::Value, String) {
+    let kind = service::installed();
+    let st = kind.map(systemd::status).unwrap_or_default();
+    let unit = service::unit_file(kind.unwrap_or(Kind::User));
+    let of = if kind == Some(Kind::System) { "system" } else { "user" };
+    let v = serde_json::json!({ "installed": kind.is_some(), "running": st.running, "pid": st.pid, "kind": of, "unit": unit });
+    let line = match kind {
+        None if !systemd::booted() => format!("systemd service: {}", systemd::NO_SYSTEMD),
+        _ => format!("systemd service of the {of}: {}", state_text(kind.is_some(), st.running, st.pid)),
+    };
+    ("service", v, line)
+}
+
+fn state_text(installed: bool, running: bool, pid: Option<u32>) -> String {
+    if !installed {
+        return "not installed (run `mlc subzero install`)".into();
+    }
+    let pid = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+    format!("installed, {}{pid}", if running { "running" } else { "not running" })
+}
+
+fn status(json: bool) -> anyhow::Result<i32> {
+    let (name, state, line) = service_state();
     let socket = mlc_protocol::paths::subzero_socket();
     let sz = query_status(&socket);
     if json {
-        let (installed, running, pid) = match &ld {
-            LaunchdStatus::NotInstalled => (false, false, None),
-            LaunchdStatus::Installed { running, pid } => (true, *running, *pid),
-        };
         let v = serde_json::json!({
-            "launch_agent": { "installed": installed, "running": running, "pid": pid,
-                              "plist": mlc_protocol::paths::launch_agent_plist() },
+            name: state,
             "socket": socket,
             "status": sz.as_ref().ok(),
             "error": sz.as_ref().err().map(|e| format!("{e:#}")),
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
-        match &ld {
-            LaunchdStatus::NotInstalled => println!("LaunchAgent: not installed (run `mlc subzero install`)"),
-            LaunchdStatus::Installed { running, pid } => println!(
-                "LaunchAgent: installed, {}{}",
-                if *running { "running" } else { "not running" },
-                pid.map(|p| format!(" (pid {p})")).unwrap_or_default()
-            ),
-        }
+        println!("{line}");
         match &sz {
             Ok(st) => println!(
                 "sub-zero {}: run {}, pid {}, {} processes ({} overdue, {} unbounded){}",
@@ -235,13 +412,15 @@ fn status(json: bool) -> anyhow::Result<i32> {
                 st.procs,
                 st.overdue,
                 st.unbounded,
-                if st.launchd { "" } else { ", not started by launchd" }
+                if st.launchd { "" } else { NOT_BY_SERVICE }
             ),
             Err(e) => println!("sub-zero: not answering on {}: {e:#}", socket.display()),
         }
     }
     Ok(if sz.is_ok() { 0 } else { 1 })
 }
+
+const NOT_BY_SERVICE: &str = if cfg!(target_os = "macos") { ", not started by launchd" } else { ", not started by systemd" };
 
 fn socket_for(data_dir: &Path) -> PathBuf {
     match std::env::var_os("MLC_SUBZERO_SOCKET") {

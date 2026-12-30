@@ -30,7 +30,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const LAUNCHER: &str = "chrome-headless-shell";
 /// Flags the launcher puts before the caller's: no nested Chromium sandbox, WebGL on the GPU (Metal), SwiftShader as
 /// the fallback. A caller's own `--use-angle=…` comes later and wins.
+#[cfg(not(target_os = "linux"))]
 pub const LAUNCHER_FLAGS: &[&str] = &["--no-sandbox", "--use-angle=metal", "--enable-unsafe-swiftshader"];
+/// On Linux the sandbox shows no graphics device: WebGL is drawn by the processor.
+#[cfg(target_os = "linux")]
+pub const LAUNCHER_FLAGS: &[&str] = &["--no-sandbox", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"];
 
 /// Registry entries (`<prefix><revision>`) linked from the owner's cache: the headless shell, the only Chromium that
 /// starts inside the sandbox, and ffmpeg (Playwright's video recording).
@@ -46,12 +50,12 @@ pub fn private_registry(state: &Path) -> PathBuf { state.join("cache").join("ms-
 pub fn launcher(state: &Path) -> PathBuf { state.join("browsers").join(LAUNCHER) }
 
 /// The owner's Playwright browsers: this process's `PLAYWRIGHT_BROWSERS_PATH` when it is absolute, else
-/// `~/Library/Caches/ms-playwright`.
+/// `~/Library/Caches/ms-playwright` (on Linux `~/.cache/ms-playwright`).
 pub fn owner_registry() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").map(PathBuf::from).filter(|p| p.is_absolute()) {
         return Some(p);
     }
-    home().map(|h| h.join("Library/Caches/ms-playwright"))
+    home().map(|h| h.join(if cfg!(target_os = "linux") { ".cache/ms-playwright" } else { "Library/Caches/ms-playwright" }))
 }
 
 fn revision(name: &str, prefix: &str) -> Option<u64> { name.strip_prefix(prefix)?.parse().ok() }
@@ -261,7 +265,7 @@ mod tests {
     fn launcher_puts_its_flags_first_and_quotes_the_path() {
         let s = launcher_script(Some(Path::new("/a b/it's/chrome-headless-shell")), Path::new("/r"));
         assert!(s.starts_with("#!/bin/sh\n"));
-        assert!(s.contains("exec '/a b/it'\\''s/chrome-headless-shell' --no-sandbox --use-angle=metal --enable-unsafe-swiftshader \"$@\"\n"), "{s}");
+        assert!(s.contains(&format!("exec '/a b/it'\\''s/chrome-headless-shell' {} \"$@\"\n", LAUNCHER_FLAGS.join(" "))), "{s}");
     }
 
     /// Without a browser the launcher finds one installed later, else explains how to get one.

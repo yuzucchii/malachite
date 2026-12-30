@@ -15,7 +15,9 @@
 //! Seatbelt profile with only a private scratch folder writable. That profile refuses `osascript`, so PDFKit runs in a
 //! narrower profile of its own: no network, no Apple Events or LaunchServices, no other programs, no forks, writes
 //! only to its scratch folder, credentials unreadable. Each call works in its own scratch folder (mode 0700) under
-//! [`Runner::scratch`] and removes it when it ends. Text read from a file is untrusted content: callers fence it.
+//! [`Runner::scratch`] and removes it when it ends. Text read from a file is untrusted content: callers fence it. On Linux
+//! none of the macOS tools exist and a file that needs one is refused; what does run there (`ffmpeg`) runs in the sandbox of
+//! the agents' commands, and the narrower one is `crate::jail::narrow`.
 //!
 //! On top of them, `service` answers the agents' media-in requests (the native route, the vision and audio helpers,
 //! PDF and document text) and `cache` keeps its answers under `<data>/perceive/cache`.
@@ -95,6 +97,7 @@ pub enum PerceiveError {
 impl std::fmt::Display for PerceiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            PerceiveError::Missing { tool } if cfg!(target_os = "linux") => write!(f, "`{tool}` is part of macOS and not on this computer, so Malachite cannot read this file"),
             PerceiveError::Missing { tool } => write!(f, "`{tool}` is not on this Mac (it is part of macOS), so Malachite cannot read this file"),
             PerceiveError::Input(s) | PerceiveError::Io(s) => f.write_str(s),
             PerceiveError::Failed { tool, message } => write!(f, "`{tool}` failed: {message}"),
@@ -121,7 +124,7 @@ pub struct Runner {
     /// Root of the scratch folders; each call makes its own folder inside and removes it afterwards.
     pub scratch: PathBuf,
     /// Run tools in a Seatbelt profile (the daemon's `sandbox` setting). Off only in tests and when the owner turned
-    /// the sandbox off.
+    /// the sandbox off. Has no effect on Linux.
     pub sandboxed: bool,
     /// Sockets the tools must never reach (the daemon's control socket).
     pub deny_unix_sockets: Vec<PathBuf>,
@@ -197,6 +200,10 @@ impl Runner {
         if !is_executable(program) {
             return Err(PerceiveError::Missing { tool });
         }
+        #[cfg(target_os = "linux")]
+        if narrow {
+            return self.exec_narrow(tool, program, args, dir).await;
+        }
         let program = program.to_string_lossy().into_owned();
         let mut words: Vec<String> = Vec::with_capacity(args.len() + 4);
         let mut sandboxed = self.sandboxed;
@@ -219,13 +226,45 @@ impl Runner {
         req.env.push(("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()));
         let out = mlc_policy::exec(req).await.map_err(|e| PerceiveError::Failed { tool, message: format!("it could not start: {e}") })?;
         if out.timed_out {
-            let limit = if self.timeout.as_secs() >= 1 { format!("{} seconds", self.timeout.as_secs()) } else { format!("{} ms", self.timeout.as_millis()) };
-            return Err(PerceiveError::Failed { tool, message: format!("it did not finish within {limit} and was stopped") });
+            return Err(self.too_slow(tool));
         }
         if out.exit_code != 0 {
             return Err(PerceiveError::Failed { tool, message: format!("it exited with code {}{}", out.exit_code, tail(&out.stderr)) });
         }
         Ok(Ran { stdout: out.stdout, stderr: out.stderr })
+    }
+
+    /// The program itself in `crate::jail::narrow`: no shell, which would need to start it.
+    #[cfg(target_os = "linux")]
+    async fn exec_narrow(&self, tool: &'static str, program: &Path, args: &[String], dir: &Scratch) -> Result<Ran, PerceiveError> {
+        use mlc_claude_code::oneshot::{AnswerFormat, Supervised, run_supervised};
+        let run = Supervised {
+            program: program.to_path_buf(),
+            args: args.iter().map(Into::into).collect(),
+            cwd: dir.path().to_path_buf(),
+            env: vec![("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()), ("TMPDIR".into(), dir.path().display().to_string())],
+            withhold_env: mlc_policy::sandbox::is_secret_env,
+            timeout: self.timeout,
+            owner: self.owner.clone(),
+            signature: tool.into(),
+            format: AnswerFormat::Text,
+            max_output: MAX_LOG,
+            kill_grace: Duration::ZERO,
+            jail: crate::jail::narrow(program, dir.path(), &self.secret_paths, &self.deny_unix_sockets),
+        };
+        let out = run_supervised(run).await.map_err(|e| PerceiveError::Failed { tool, message: format!("it could not start: {e}") })?;
+        if out.timed_out {
+            return Err(self.too_slow(tool));
+        }
+        if out.exit_code != 0 {
+            return Err(PerceiveError::Failed { tool, message: format!("it exited with code {}{}", out.exit_code, tail(&out.stderr_tail)) });
+        }
+        Ok(Ran { stdout: out.text, stderr: out.stderr_tail })
+    }
+
+    fn too_slow(&self, tool: &'static str) -> PerceiveError {
+        let limit = if self.timeout.as_secs() >= 1 { format!("{} seconds", self.timeout.as_secs()) } else { format!("{} ms", self.timeout.as_millis()) };
+        PerceiveError::Failed { tool, message: format!("it did not finish within {limit} and was stopped") }
     }
 
     /// The Seatbelt profile for a program the agents' profile refuses (PDFKit through `osascript`): everything not
@@ -494,7 +533,9 @@ mod tests {
 
     #[test]
     fn errors_read_as_sentences() {
-        assert_eq!(PerceiveError::Missing { tool: "sips" }.to_string(), "`sips` is not on this Mac (it is part of macOS), so Malachite cannot read this file");
+        let missing = PerceiveError::Missing { tool: "sips" }.to_string();
+        let words = if cfg!(target_os = "linux") { "`sips` is part of macOS and not on this computer" } else { "`sips` is not on this Mac (it is part of macOS)" };
+        assert_eq!(missing, format!("{words}, so Malachite cannot read this file"));
         assert_eq!(PerceiveError::Failed { tool: "afconvert", message: "it exited with code 1".into() }.to_string(), "`afconvert` failed: it exited with code 1");
         assert_eq!(tail("2026-12-19 osascript[1:2] _LSModifyNotification returned -50\nexecution error: Error: boom (-2700)\n"), ": execution error: Error: boom (-2700)");
         assert_eq!(tail("2026-12-19 osascript[1:2] _LSModifyNotification returned -50\n"), "");
@@ -536,6 +577,43 @@ mod tests {
         run.sandboxed = false;
         let ran = run.run_narrow("osascript", Path::new(OSASCRIPT), &["-l".into(), "JavaScript".into(), "-e".into(), "1 + 1".into()], &dir).await.unwrap();
         assert_eq!(ran.stdout.trim(), "2");
+    }
+
+    /// The same on Linux, with python in the place of osascript.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_narrow_sandbox_confines_a_reader() {
+        // Outside `/tmp`, which is not shown anyway.
+        let root = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::write(root.join("m.db"), "sekrit").unwrap();
+        let mut run = Runner::new(root.join("scratch"));
+        run.sandboxed = false; // opens nothing here
+        run.secret_paths = vec![root.join("m.db")];
+        let dir = run.scratch().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let script = r#"
+import os, socket, sys
+def can(f):
+    try: f(); return "yes"
+    except OSError: return "no"
+a = sys.argv
+print(can(lambda: open(a[1], "w").write("x")), can(lambda: open(a[2], "w").write("x")), can(lambda: open(a[3]).read()),
+      can(lambda: socket.create_connection(("127.0.0.1", int(a[4])), 2)), can(lambda: os.posix_spawn("/bin/true", ["true"], {})), can(os.fork))
+"#;
+        let args = |w: &Path| {
+            let (inside, outside, db) = (w.join("in.txt"), root.join("out.txt"), root.join("m.db"));
+            let port = listener.local_addr().unwrap().port();
+            ["-c".to_string(), script.into(), inside.display().to_string(), outside.display().to_string(), db.display().to_string(), port.to_string()]
+        };
+        let ran = run.run_narrow("python3", Path::new("/usr/bin/python3"), &args(dir.path()), &dir).await.unwrap();
+        assert_eq!(ran.stdout.trim(), "yes no no no no no", "{}", ran.stderr);
+        assert!(dir.path().join("in.txt").exists() && !root.join("out.txt").exists());
+        assert!(listener.accept().is_err(), "nothing connected");
+        run.timeout = Duration::from_millis(300);
+        let e = run.run_narrow("python3", Path::new("/usr/bin/python3"), &["-c".into(), "import time; time.sleep(9)".into()], &dir).await.err().unwrap();
+        assert_eq!(e.to_string(), "`python3` failed: it did not finish within 300 ms and was stopped");
     }
 
     #[tokio::test]

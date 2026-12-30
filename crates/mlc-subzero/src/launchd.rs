@@ -6,14 +6,14 @@
 //! Every `launchctl` call goes through the internal [`Launchctl`] trait, so the
 //! command sequences are unit-tested without ever running the real tool.
 
+use crate::tools::{Output as LcOutput, run_with_timeout, write_atomic};
 use anyhow::{Context, bail};
 use mlc_protocol::subzero::LAUNCHD_LABEL;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Any single `launchctl` call is killed after this long.
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -110,19 +110,6 @@ fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// Result of one `launchctl` invocation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LcOutput {
-    pub success: bool,
-    pub code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-impl LcOutput {
-    fn text(&self) -> String { format!("{} {}", self.stdout.trim(), self.stderr.trim()).trim().to_string() }
-}
-
 /// How `launchctl` is run (real binary, or a recorder in tests).
 pub(crate) trait Launchctl {
     fn run(&self, args: &[&str]) -> io::Result<LcOutput>;
@@ -131,50 +118,7 @@ pub(crate) trait Launchctl {
 pub(crate) struct SystemLaunchctl;
 
 impl Launchctl for SystemLaunchctl {
-    fn run(&self, args: &[&str]) -> io::Result<LcOutput> { run_with_timeout("/bin/launchctl", args, LAUNCHCTL_TIMEOUT) }
-}
-
-/// Run a short command, capturing output; killed (and reaped) after `timeout`.
-pub(crate) fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> io::Result<LcOutput> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Drain the pipes on short-lived threads so a chatty child can't block on a full pipe.
-    let mut out_pipe = child.stdout.take().expect("piped");
-    let mut err_pipe = child.stderr.take().expect("piped");
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out_pipe.read_to_string(&mut s);
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err_pipe.read_to_string(&mut s);
-        s
-    });
-    let start = Instant::now();
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_t.join();
-            let _ = err_t.join();
-            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out after {timeout:?}")));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    Ok(LcOutput {
-        success: status.success(),
-        code: status.code(),
-        stdout: out_t.join().unwrap_or_default(),
-        stderr: err_t.join().unwrap_or_default(),
-    })
+    fn run(&self, args: &[&str]) -> io::Result<LcOutput> { run_with_timeout(Command::new("/bin/launchctl").args(args), LAUNCHCTL_TIMEOUT) }
 }
 
 fn domain(uid: u32) -> String { format!("gui/{uid}") }
@@ -290,25 +234,11 @@ fn parse_print(out: &str) -> (Option<String>, Option<u32>) {
     (state, pid)
 }
 
-fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.set_permissions(fs::Permissions::from_mode(0o644))?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     /// Records calls; answers from a closure. Never runs launchctl.
@@ -393,7 +323,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("t.plist");
         fs::write(&p, plist_xml(Path::new("/a & b/subzero"), &tmp.path().join("<home>"))).unwrap();
-        let out = run_with_timeout("/usr/bin/plutil", &["-lint", &p.to_string_lossy()], Duration::from_secs(10)).unwrap();
+        let out = run_with_timeout(Command::new("/usr/bin/plutil").arg("-lint").arg(&p), Duration::from_secs(10)).unwrap();
         assert!(out.success, "{}", out.text());
     }
 

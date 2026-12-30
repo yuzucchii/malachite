@@ -37,6 +37,8 @@
 //!   nudges, watches and the coordinator's subscriptions) and [`locks`] (blocked commands and what to do instead).
 //! * Running turns (docs/specs/live-turn.md): [`timeline`] (where messages stand in a room, where a turn was cut by others'
 //!   messages, and the one projection every view draws them with).
+//! * The system underneath: [`process`] (does a process group still run?) and, on Linux, `machine` (how much memory
+//!   there is for us).
 //! * Disk space: [`storage`] (how much of what, the largest things, what may be cleaned).
 //! * Usage (docs/specs/usage.md): [`usage`] (limit windows, tokens and dollars per provider account, spend per agent,
 //!   holds until a limit resets, dollar caps).
@@ -58,6 +60,8 @@ pub mod ids;
 pub mod keys;
 pub mod locks;
 pub mod lifecycle;
+#[cfg(target_os = "linux")]
+pub mod machine;
 pub mod manage;
 pub mod media;
 pub mod memory;
@@ -66,11 +70,15 @@ pub mod merge;
 pub mod model;
 pub mod paths;
 pub mod pragma;
+#[cfg(unix)]
+pub mod process;
 pub mod providers;
 pub mod reasoning;
 pub mod routing;
 pub mod rpc;
 pub mod schedule;
+#[cfg(target_os = "linux")]
+pub mod service;
 pub mod skills;
 pub mod slash;
 pub mod storage;

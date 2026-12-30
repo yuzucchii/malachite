@@ -46,14 +46,14 @@ async fn start(dir: &Path, chat: &Arc<Script>) -> (DaemonHandle, Client) {
     cfg.extra_backends = vec![Backend::Chat(chat.clone())];
     cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
     cfg.index_watch = false;
-    cfg.sandbox = mlc_policy::sandbox::sandbox_available();
+    cfg.sandbox = mlc_policy::sandbox::there_for_a_test();
     cfg.allow_network = false;
     cfg.subzero = false;
     cfg.claude_binary = Some(dir.join("no-claude-here"));
     let d = Daemon::start(cfg).await.expect("daemon starts");
     let c = Client::connect(d.socket_path(), "builds").await.expect("client connects");
     // Without a sandbox a command that makes a link is a question; it is not what this is about.
-    if !mlc_policy::sandbox::sandbox_available() {
+    if !mlc_policy::sandbox::there_for_a_test() {
         let owner = Client::connect(d.socket_path(), "owner").await.expect("client connects");
         let mut events = d.subscribe();
         tokio::spawn(async move {
@@ -115,7 +115,9 @@ impl Rig {
 
 #[test]
 fn builds_are_there_for_every_agent_that_uses_them() {
-    let home = tempfile::Builder::new().prefix("mlcshared").tempdir().unwrap();
+    // Not in `/tmp` on Linux: of that a command sees only its own.
+    let at = if cfg!(target_os = "linux") { PathBuf::from(env!("CARGO_TARGET_TMPDIR")) } else { std::env::temp_dir() };
+    let home = tempfile::Builder::new().prefix("mlcshared").tempdir_in(at).unwrap();
     // SAFETY: nothing else runs yet.
     unsafe { std::env::set_var("MLC_HOME", home.path()) };
     let run = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();

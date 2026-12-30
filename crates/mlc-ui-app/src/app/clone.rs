@@ -29,7 +29,7 @@ impl CloneProjectDialog {
     pub(super) fn new(source: CategoryId, history: bool, cx: &mut Context<Self>) -> Self {
         let store = AppStore::global(cx);
         let (name, root) =
-            store.read(cx).category(source).map(|c| (c.name.clone(), c.root.display().to_string())).unwrap_or_default();
+            store.read(cx).category(source).map(|c| (c.name.clone(), mlc_ui_state::local_path(&c.root).display().to_string())).unwrap_or_default();
         let path = cx.new(|cx| TextInput::single_line(cx).field("Folder").mono(true).with_text(root));
         let sub = cx.subscribe(&path, |this, _, ev: &InputEvent, cx| match ev {
             InputEvent::Submit(_) => this.submit(cx),

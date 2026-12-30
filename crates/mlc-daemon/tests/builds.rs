@@ -76,7 +76,7 @@ async fn start(dir: &Path, chat: &Arc<Script>) -> (DaemonHandle, Client) {
     cfg.extra_backends = vec![Backend::Chat(chat.clone())];
     cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
     cfg.index_watch = false;
-    cfg.sandbox = mlc_policy::sandbox::sandbox_available();
+    cfg.sandbox = mlc_policy::sandbox::there_for_a_test();
     cfg.allow_network = false;
     cfg.subzero = false;
     cfg.claude_binary = Some(dir.join("no-claude-here"));
@@ -551,7 +551,7 @@ async fn scenario(dir: &Path) {
     r.languages(LanguagesRequest::Add { text: preset.into(), agent: None }).await;
     let out = r.bash("sh kc.sh; echo \"frugal: $KC_FRUGAL\"; echo \"shared: $COURSIER_CACHE\"").await;
     assert!(out.contains("frugal: yes"), "{out}");
-    assert_eq!(out.contains("sandbox/cache/coursier"), mlc_policy::sandbox::sandbox_available(), "{out}");
+    assert_eq!(out.contains("sandbox/cache/coursier"), mlc_policy::sandbox::there_for_a_test(), "{out}");
     assert_eq!(r.kout().await, Some(("kc".into(), BuildState::Plain)));
     let found = r.languages(LanguagesRequest::Check { text: preset.into(), folder: Some(kout.parent().unwrap().into()), agent: None }).await;
     assert_eq!(found.found.iter().map(|f| (f.path.as_str(), f.is.as_str())).collect::<Vec<_>>(), [("kout", "build")]);

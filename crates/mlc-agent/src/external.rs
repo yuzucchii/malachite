@@ -181,6 +181,7 @@ impl ExternalState {
             tuning: eff,
             // The attachment inbox, outside the working copy: Read opens the files saved there.
             extra_read_dirs: core.env.read_dirs(&ctx).await,
+            project_dirs: core.env.project_root(&ctx).await.into_iter().collect(),
         };
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);

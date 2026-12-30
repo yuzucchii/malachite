@@ -1089,7 +1089,7 @@ async fn cmd_apply(ctx: &Ctx, when_idle: bool, drain_minutes: Option<u32>) -> Re
                 ));
                 if differs {
                     outln(&yellow(
-                        "sub-zero itself is not replaced in place: run `mlc subzero install` to point the LaunchAgent at this release's subzero",
+                        "sub-zero itself is not replaced in place: run `mlc subzero install` to point its service at this release's subzero",
                     ));
                 }
             }

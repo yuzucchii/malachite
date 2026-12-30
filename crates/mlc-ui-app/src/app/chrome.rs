@@ -278,7 +278,7 @@ impl MalachiteRoot {
                 if store.can_clone_project(true) {
                     rows.push(Entry::new(ic::FORK, "Fork project with history…", CloneProject { id: *id, history: true }));
                 }
-                rows.push(Entry::new(ic::FOLDER, "Copy project path", Copy(cat.root.display().to_string())));
+                rows.push(Entry::new(ic::FOLDER, "Copy project path", Copy(mlc_ui_state::local_path(&cat.root).display().to_string())));
             }
             Surface::Room(r) => {
                 if s.channel(r.channel).is_none() {

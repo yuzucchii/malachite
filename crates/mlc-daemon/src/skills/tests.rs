@@ -561,10 +561,10 @@ async fn skill_run_has_no_network_unless_granted_and_allowed() {
 }
 
 /// The real sandbox: the script is read from the shelf (under the data dir), writes only into the working copy, and
-/// cannot write into the shelf. Skipped where `sandbox-exec` does not exist.
+/// cannot write into the shelf.
 #[tokio::test]
 async fn skill_run_in_the_real_sandbox_reads_the_shelf_and_cannot_write_it() {
-    if !std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+    if !mlc_policy::sandbox::there_for_a_test() {
         return;
     }
     let f = fx_with(true, false);

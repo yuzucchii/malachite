@@ -17,6 +17,7 @@ use futures::channel::mpsc::{self, UnboundedSender};
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, LlmError, LlmResult, MediaInput};
+use mlc_protocol::process::group_alive;
 use mlc_protocol::subzero::{report_spawn, tag_env_here, LifetimeKind, ProcOwner, Spawned};
 use mlc_protocol::{AgentId, ModelInfo, ProviderId};
 use std::any::Any;
@@ -59,10 +60,12 @@ pub type GoogleEnvSource = Arc<dyn Fn() -> LlmResult<GoogleEnv> + Send + Sync>;
 
 /// How the daemon confines a session (G14): the argv put before the interpreter (`sandbox-exec -p <profile>`), a
 /// replacement daemon socket for the MCP bridge (a filtering proxy), and whatever must live as long as the
-/// session (the proxy).
+/// session (the proxy). On Linux the sandbox is `jail` instead of a prefix.
 #[derive(Default)]
 pub struct SandboxPlan {
     pub prefix: Vec<String>,
+    #[cfg(target_os = "linux")]
+    pub jail: Option<mlc_jail::Jail>,
     pub daemon_socket: Option<PathBuf>,
     pub guard: Option<Box<dyn Any + Send + Sync>>,
 }
@@ -210,6 +213,8 @@ impl AdkBackend {
             cfg,
             state_dir,
             prefix: plan.prefix,
+            #[cfg(target_os = "linux")]
+            jail: plan.jail,
             _guard: plan.guard,
             python,
             runner,
@@ -366,6 +371,8 @@ struct Shared {
     cfg: AgentSessionConfig,
     state_dir: PathBuf,
     prefix: Vec<String>,
+    #[cfg(target_os = "linux")]
+    jail: Option<mlc_jail::Jail>,
     _guard: Option<Box<dyn Any + Send + Sync>>,
     python: PathBuf,
     runner: PathBuf,
@@ -397,11 +404,6 @@ fn signal_group(pgid: u32, sig: libc::c_int) {
             libc::killpg(pgid as libc::pid_t, sig);
         }
     }
-}
-
-fn group_alive(pgid: u32) -> bool {
-    // SAFETY: signal 0 only checks for existence/permission.
-    pgid > 1 && unsafe { libc::killpg(pgid as libc::pid_t, 0) } == 0
 }
 
 /// SIGTERM to the group, SIGKILL once `grace` has passed. Returns as soon as the group is empty.
@@ -475,50 +477,72 @@ impl Shared {
             .map_err(|e| LlmError::Other(format!("writing {}: {e}", instruction.display())))?;
         let resume = this.session_id.lock().unwrap().clone();
         tracing::info!(target: "mlc_adk", agent = %this.cfg.agent_id, model = %this.cfg.model, resumed = resume.is_some(), "starting the ADK runner");
-        let mut cmd = match this.prefix.split_first() {
-            Some((prog, rest)) => {
-                let mut c = Command::new(prog);
-                c.args(rest).arg(&this.python);
-                c
-            }
-            None => Command::new(&this.python),
-        };
-        cmd.arg("-I").arg(&this.runner).env_clear();
-        for k in ENV_ALLOW {
-            if let Some(v) = std::env::var_os(k) {
-                cmd.env(k, v);
-            }
-        }
-        for (k, v) in &this.cfg.env {
-            if !withheld(k) {
-                cmd.env(k, v);
-            }
-        }
-        for (k, v) in adk_env(&this.cfg, &google, &this.state_dir, &instruction) {
-            cmd.env(k, v);
-        }
-        if let Some(sid) = &resume {
-            cmd.env("MLC_ADK_SESSION", sid);
-        }
         // sub-zero attribution; inherited by the `mlc mcp` bridge the runner starts.
         let owner = agent_owner(&this.cfg.agent_id);
-        for (k, v) in tag_env_here(&owner, LifetimeKind::Lease, None, Some("adk")) {
-            cmd.env(k, v);
-        }
-        cmd.current_dir(&this.cfg.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| LlmError::Transport(format!("failed to start the ADK runner {}: {e}", this.python.display())))?;
+        let dress = |cmd: &mut Command| {
+            cmd.arg("-I").arg(&this.runner).env_clear();
+            for k in ENV_ALLOW {
+                if let Some(v) = std::env::var_os(k) {
+                    cmd.env(k, v);
+                }
+            }
+            for (k, v) in &this.cfg.env {
+                if !withheld(k) {
+                    cmd.env(k, v);
+                }
+            }
+            for (k, v) in adk_env(&this.cfg, &google, &this.state_dir, &instruction) {
+                cmd.env(k, v);
+            }
+            if let Some(sid) = &resume {
+                cmd.env("MLC_ADK_SESSION", sid);
+            }
+            for (k, v) in tag_env_here(&owner, LifetimeKind::Lease, None, Some("adk")) {
+                cmd.env(k, v);
+            }
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        };
+        let failed = |e: std::io::Error| LlmError::Transport(format!("failed to start the ADK runner {}: {e}", this.python.display()));
+        #[cfg(target_os = "linux")]
+        let jailed = match &this.jail {
+            Some(jail) => {
+                let make = || {
+                    let mut cmd = Command::from(jail.command(&this.python)?);
+                    dress(&mut cmd);
+                    // The shared folder for temporary files is not there; its own one is found under this name.
+                    cmd.env("TMPDIR", "/tmp");
+                    std::io::Result::Ok(cmd)
+                };
+                // What it said already goes on being the beginning of its stderr.
+                Some(mlc_jail::spawn(make).await.map_err(|e| LlmError::Other(e.to_string()))?)
+            }
+            None => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let jailed: Option<(tokio::process::Child, Vec<u8>)> = None;
+        let (mut child, said) = match jailed {
+            Some(c) => c,
+            None => {
+                let mut cmd = match this.prefix.split_first() {
+                    Some((prog, rest)) => {
+                        let mut c = Command::new(prog);
+                        c.args(rest).arg(&this.python);
+                        c
+                    }
+                    None => Command::new(&this.python),
+                };
+                dress(&mut cmd);
+                cmd.current_dir(&this.cfg.cwd).process_group(0);
+                (cmd.spawn().map_err(failed)?, Vec::new())
+            }
+        };
         let pid = child.id().unwrap_or(0);
         if pid > 0 {
             report_spawn(Spawned { pid, owner, lifetime: LifetimeKind::Lease, deadline_ms: None, signature: Some("adk".into()) });
         }
         let stdin = child.stdin.take().ok_or_else(|| LlmError::Transport("no stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| LlmError::Transport("no stdout".into()))?;
-        let stderr = child.stderr.take();
+        let stderr = child.stderr.take().map(|rest| tokio::io::AsyncReadExt::chain(std::io::Cursor::new(said), rest));
         let generation = this.proc_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let alive = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(Notify::new());
@@ -731,6 +755,17 @@ impl Shared {
         self.proc.lock().await.as_ref().filter(|p| p.alive.load(Ordering::SeqCst)).map(|p| p.pid)
     }
 
+    /// `sig` for the runner and what it started. In a sandbox the group is bubblewrap, which would end at a SIGINT and take
+    /// everything with it.
+    fn signal(&self, pid: u32, sig: i32) {
+        #[cfg(target_os = "linux")]
+        if self.jail.is_some() && sig != libc::SIGKILL {
+            mlc_jail::signal_inside(pid, sig, true);
+            return;
+        }
+        signal_group(pid, sig);
+    }
+
     /// `interrupt` line; SIGINT to the group after `interrupt_grace`; SIGKILL after `kill_grace` more.
     async fn interrupt(self: &Arc<Self>) -> LlmResult<()> {
         let seq = {
@@ -755,7 +790,7 @@ impl Shared {
         if let Err(e) = self.write_line(&interrupt_line()).await {
             tracing::warn!(target: "mlc_adk", "interrupt line failed: {e}; sending SIGINT");
             if let Some(pid) = self.current_pid().await {
-                signal_group(pid, libc::SIGINT);
+                self.signal(pid, libc::SIGINT);
             }
         }
         let this = self.clone();
@@ -768,7 +803,7 @@ impl Shared {
                 }
                 if let Some(pid) = this.current_pid().await {
                     tracing::warn!(target: "mlc_adk", "turn did not stop; sending signal {sig} to the ADK runner's group");
-                    signal_group(pid, sig);
+                    this.signal(pid, sig);
                 }
             }
         });
@@ -879,6 +914,7 @@ mod tests {
             disallowed_tools: vec![],
             tuning: Default::default(),
             extra_read_dirs: vec![],
+            project_dirs: vec![],
         }
     }
 

@@ -155,6 +155,12 @@ impl Fx {
 
     async fn set(&self, key: &str, value: Value) { self.c.call(Request::SetSetting { key: key.into(), value }).await.unwrap(); }
 
+    /// The commands of every agent may write there. (On Linux each has a `/tmp` of its own, whatever `sandbox` says.)
+    async fn grant(&self, dir: &std::path::Path) {
+        let signature = format!("write {}", dir.canonicalize().unwrap().display());
+        self.c.call(Request::AddApproval { scope: PermissionScope::Global, agent: None, category: None, signature }).await.unwrap();
+    }
+
     /// One phase of `n` tasks that change nothing.
     async fn run(&self, n: usize) { self.run_for(&self.boss, n).await }
 
@@ -343,6 +349,7 @@ async fn builds_take_turns_and_the_owners_agents_do_not_wait() {
     let command = format!("make -s -f {} all", mk.display());
     let swarm = Swarm { command: Some(json!({"command": command, "timeout_secs": 5})), ..Swarm::default() };
     let f = Fx::start(swarm, |c| c.mac = FakeMac::new(64 * GB, 500 * GB)).await;
+    f.grant(home.path()).await;
     f.set(settings::PRAGMA_BUILDS, json!(2)).await;
     let mine = agent(&f.c, f.cat, "mine", None).await;
     f.run(5).await;
@@ -380,6 +387,7 @@ async fn a_program_that_is_compiled_takes_a_turn_to_build() {
     let (go, log) = (home.path().join("go"), home.path().join("log"));
     std::fs::write(&go, format!("#!/bin/sh\necho B >> {0}\nsleep 2\necho E >> {0}\n", log.display())).unwrap();
     std::fs::set_permissions(&go, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    f.grant(home.path()).await;
     let run = |agent: AgentId| f.c.call(Request::InvokeTool { agent, name: "run_code".into(), input: json!({"title": "Try it", "language": "go", "code": "package main", "interpreter": go}) });
     let waits = f.until("one waits for its turn", |w| w.tasks().filter(|t| t.note.as_deref() == Some("waits for its turn to build")).count() == 1);
     let (a, b, _) = tokio::join!(run(agents[0]), run(agents[1]), waits);

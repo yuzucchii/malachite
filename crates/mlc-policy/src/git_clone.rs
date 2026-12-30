@@ -491,7 +491,7 @@ mod tests {
     /// resolve. git must fail on the network, not on usage.
     #[tokio::test]
     async fn git_accepts_the_flags() {
-        if !Path::new("/usr/bin/git").exists() || !crate::sandbox::sandbox_available() {
+        if !Path::new("/usr/bin/git").exists() || !crate::sandbox::there_for_a_test() {
             return;
         }
         let f = fx();

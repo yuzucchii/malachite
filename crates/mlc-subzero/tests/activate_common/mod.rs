@@ -75,7 +75,7 @@ impl RelSpec {
     pub fn id(&self) -> ReleaseId { ReleaseId::new(&self.version, &self.commit).unwrap() }
 }
 
-pub const MACHO: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+pub const PROGRAM_MAGIC: [u8; 4] = if cfg!(target_os = "macos") { [0xcf, 0xfa, 0xed, 0xfe] } else { *b"\x7fELF" };
 
 pub fn identity_blob(component: &str, version: &str, commit: &str, api: u32, min_peer_api: u32) -> Vec<u8> {
     let json = serde_json::json!({
@@ -85,9 +85,9 @@ pub fn identity_blob(component: &str, version: &str, commit: &str, api: u32, min
     format!("{BLOB_START}{json}{BLOB_END}").into_bytes()
 }
 
-/// A fake UI binary: Mach-O magic, a tag, and an embedded identity.
+/// A fake UI binary: the first bytes of a program of this system, a tag, and an embedded identity.
 pub fn fake_ui(tag: &str, version: &str, api: u32, min_peer_api: u32) -> Vec<u8> {
-    let mut b = MACHO.to_vec();
+    let mut b = PROGRAM_MAGIC.to_vec();
     b.extend_from_slice(format!("\0fake ui {tag}\0").as_bytes());
     b.extend(identity_blob("malachite-ui", version, "0123456789ab", api, min_peer_api));
     b.extend_from_slice(&[0u8; 64]);
@@ -110,7 +110,7 @@ fn write_exec(path: &Path, bytes: &[u8]) {
 /// Install a release as a signed-source release (committed by hand, exactly like the updater does).
 pub fn commit_release(home: &Path, s: &RelSpec) -> ReleaseInfo {
     let releases = Releases::new(home);
-    let _lock = releases.lock().unwrap();
+    let _lock = lock(&releases);
     let staging = releases.begin_staging(&s.id()).unwrap();
     std::fs::create_dir_all(staging.dir().join("bin")).unwrap();
     let mut artifacts = Vec::new();
@@ -150,6 +150,18 @@ pub fn commit_release(home: &Path, s: &RelSpec) -> ReleaseInfo {
         .unwrap()
 }
 
+/// The lock on `releases/`. A program that another test of this process starts at the same moment holds a copy of the open file
+/// until its `exec`, so wait a little, like sub-zero does.
+fn lock(releases: &Releases) -> mlc_release::layout::ReleaseLock {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match releases.lock() {
+            Err(mlc_release::ReleaseError::Locked) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            other => return other.unwrap(),
+        }
+    }
+}
+
 /// A local (unsigned) release imported from a build directory, like `mlc update install-local`. Its manifest
 /// carries `store_schema` 0 and the digest as commit; its `mlcd` embeds the version `version` and commit `dev`.
 pub fn import_local(home: &Path, version: &str, tag: &str) -> ReleaseInfo {
@@ -165,14 +177,14 @@ pub fn import_local(home: &Path, version: &str, tag: &str) -> ReleaseInfo {
         write_exec(&dir.join(name), &bytes);
     }
     let releases = Releases::new(home);
-    let _lock = releases.lock().unwrap();
+    let _lock = lock(&releases);
     releases.import_local(&dir).unwrap()
 }
 
 /// Make `id` the current release (as an earlier activation would have left it).
 pub fn make_current(home: &Path, id: &ReleaseId) {
     let releases = Releases::new(home);
-    let _lock = releases.lock().unwrap();
+    let _lock = lock(&releases);
     releases.switch_current(id).unwrap();
     releases.set_status(id, ReleaseStatus::Good).unwrap();
 }

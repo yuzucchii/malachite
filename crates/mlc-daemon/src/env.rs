@@ -75,28 +75,46 @@ pub(crate) fn session_ctx(core: &Core, ctx: &AgentCtx) -> CommandCtx {
     command_ctx(ctx).started_with(env, own)
 }
 
+/// Directories the agent may write to beyond its workdir (approved `write <dir>` signatures).
+fn extra_write_paths(core: &Core, ctx: &AgentCtx) -> Vec<PathBuf> {
+    core.policy
+        .approvals()
+        .into_iter()
+        .filter(|a| match a.scope {
+            PermissionScope::Global => true,
+            PermissionScope::Category => a.category == Some(ctx.category),
+            PermissionScope::Agent => core.policy.is_for(a, ctx.agent),
+            PermissionScope::Once => false,
+        })
+        // Approved `write <dir>` signatures are literal directories (no globs).
+        .filter_map(|a| a.signature.strip_prefix("write ").map(PathBuf::from))
+        .filter(|p| p.is_absolute() && p.as_os_str() != "/" && !p.to_string_lossy().contains('*'))
+        .collect()
+}
+
+/// Is `path` on a drive of Windows that this agent does not see in its sandbox either? The daemon could open it.
+pub(crate) fn on_closed_drive(core: &Core, ctx: &AgentCtx, path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    if mlc_jail::on_windows_drive(path) {
+        use mlc_agent::fs::real_path;
+        let real = real_path(path);
+        let mut open = extra_write_paths(core, ctx);
+        open.push(ctx.workdir.clone());
+        open.push(agent_target_dir(core, ctx));
+        open.extend(core.category(ctx.category).ok().map(|c| c.root));
+        return !open.iter().any(|d| real.starts_with(real_path(d)));
+    }
+    let _ = (core, ctx, path);
+    false
+}
+
+/// Why [`on_closed_drive`] refuses, for the agent.
+pub(crate) const CLOSED_DRIVE: &str = "a drive of Windows, of which agents see only their project and the folders the owner granted";
+
 fn rpc(e: RpcError) -> anyhow::Error { anyhow!(e.message) }
 
 impl DaemonEnv {
     pub fn new(core: Arc<Core>) -> Arc<Self> { Arc::new(Self { core }) }
-
-    /// Directories the agent may write to beyond its workdir (approved `write <dir>` signatures).
-    fn extra_write_paths(&self, ctx: &AgentCtx) -> Vec<PathBuf> {
-        self.core
-            .policy
-            .approvals()
-            .into_iter()
-            .filter(|a| match a.scope {
-                PermissionScope::Global => true,
-                PermissionScope::Category => a.category == Some(ctx.category),
-                PermissionScope::Agent => self.core.policy.is_for(a, ctx.agent),
-                PermissionScope::Once => false,
-            })
-            // Approved `write <dir>` signatures are literal directories (no globs).
-            .filter_map(|a| a.signature.strip_prefix("write ").map(PathBuf::from))
-            .filter(|p| p.is_absolute() && p.as_os_str() != "/" && !p.to_string_lossy().contains('*'))
-            .collect()
-    }
 
     /// The agent's working-copy index, up to date (created on first use by
     /// forking the category index).
@@ -170,6 +188,9 @@ impl AgentEnv for DaemonEnv {
         if self.core.is_secret(path) {
             bail!("reading {} is not allowed (credential location)", path.display());
         }
+        if on_closed_drive(&self.core, ctx, path) {
+            bail!("reading {} is not allowed ({CLOSED_DRIVE})", path.display());
+        }
         crate::builds::reach(&self.core, ctx, path).await?;
         mlc_agent::fs::read(path).await
     }
@@ -196,6 +217,9 @@ impl AgentEnv for DaemonEnv {
     async fn fs_list(&self, ctx: &AgentCtx, path: &Path) -> Result<Vec<DirEntry>> {
         if self.core.is_secret(path) {
             bail!("listing {} is not allowed (credential location)", path.display());
+        }
+        if on_closed_drive(&self.core, ctx, path) {
+            bail!("listing {} is not allowed ({CLOSED_DRIVE})", path.display());
         }
         crate::builds::reach(&self.core, ctx, path).await?;
         let mut all = mlc_agent::fs::list(path).await?;
@@ -228,12 +252,15 @@ impl AgentEnv for DaemonEnv {
     async fn exec(&self, ctx: &AgentCtx, req: ExecRequest) -> Result<ExecOutput> {
         let cfg = &self.core.cfg;
         let cwd = if req.cwd.as_os_str().is_empty() { ctx.workdir.clone() } else { req.cwd };
-        let mut extra_write_paths = self.extra_write_paths(ctx);
+        let mut extra_write_paths = extra_write_paths(&self.core, ctx);
         let (env, own) = exec_env(&self.core, ctx);
         create_dirs(&own).await;
         extra_write_paths.extend(own);
         // Builds of a swarm take turns; the command's time begins after the wait.
         let _turn = crate::build_slots::turn(&self.core, ctx.agent, &req.command).await;
+        // What it may read where its sandbox shows nothing else. (On macOS all that is not denied can be read.)
+        let mut read_paths = self.read_dirs(ctx).await;
+        read_paths.extend(self.project_root(ctx).await);
         // What was packed since is there again, and stays while the command runs.
         let _uses = crate::builds::enter(&self.core, ctx, &req.command, Some(&cwd)).await?;
         let preq = mlc_policy::ExecRequest {
@@ -252,6 +279,7 @@ impl AgentEnv for DaemonEnv {
             // The skill shelves too: an agent's shell never reads or writes them (skill_run does, through the plan).
             secret_paths: vec![cfg.auth_dir(), cfg.db_path(), cfg.skills_dir()],
             state_dir: Some(cfg.sandbox_state_dir()),
+            read_paths,
         };
         let out = mlc_policy::exec(preq).await;
         self.core.touch_agent_index(ctx.agent);
@@ -731,6 +759,11 @@ pub(crate) fn check_write_resolved(core: &Core, ctx: &AgentCtx, path: &Path) -> 
     let lexical = core.policy.check_write(&cctx, path);
     if matches!(lexical, PolicyDecision::Deny { .. }) {
         return lexical;
+    }
+    // Asked in every mode: with "allow always" for the folder it is granted, and then the sandbox shows it too.
+    if lexical == PolicyDecision::Allow && on_closed_drive(core, ctx, path) {
+        let dir = path.parent().unwrap_or(path);
+        return PolicyDecision::Ask { reason: format!("{} is on {CLOSED_DRIVE}", path.display()), signature: format!("write {}", dir.display()) };
     }
     let real = mlc_agent::fs::real_path(path);
     if real == path { lexical } else { core.policy.check_write(&cctx, &real) }

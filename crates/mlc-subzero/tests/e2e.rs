@@ -17,7 +17,7 @@ use mlc_client::subzero::SzClient;
 use mlc_protocol::subzero::*;
 use mlc_protocol::{now_ms, ErrorCode};
 use mlc_subzero::enforce::EnforceConfig;
-use mlc_subzero::proc::darwin;
+use mlc_subzero::proc::system;
 use mlc_subzero::{Config, SubZero, SubZeroHandle};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -53,10 +53,10 @@ fn helper() {
             nap();
         }
         "spawn_sleep_setsid" => {
-            // A grandchild in its own session, whose env (/bin/sleep) is invisible:
-            // only ancestry can attribute it.
+            // A grandchild in its own session, whose env says nothing (macOS hides that of /bin/sleep, elsewhere it has
+            // none): only ancestry can attribute it.
             let mut c = Command::new("/bin/sleep");
-            c.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            c.arg("30").env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             unsafe {
                 c.pre_exec(|| {
                     libc::setsid();
@@ -105,7 +105,7 @@ impl Guard {
     }
     fn running(&mut self, pid: u32) -> bool { matches!(self.kid(pid).try_wait(), Ok(None)) }
     fn track_grandchild(&mut self, pid: u32) -> u64 {
-        let start = darwin::bsd_info(pid).expect("grandchild alive").start_us;
+        let start = system::bsd_info(pid).expect("grandchild alive").start_us;
         self.extra.push((pid, start));
         start
     }
@@ -114,8 +114,8 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         for &(pid, start) in &self.extra {
-            if darwin::bsd_info(pid).is_some_and(|b| b.start_us == start) {
-                let _ = darwin::signal(pid, libc::SIGKILL);
+            if system::bsd_info(pid).is_some_and(|b| b.start_us == start) {
+                let _ = system::signal(pid, libc::SIGKILL);
             }
         }
         for c in &mut self.kids {
@@ -127,7 +127,7 @@ impl Drop for Guard {
 
 /// Is (pid, start) still a live, non-zombie process?
 fn alive(pid: u32, start_us: u64) -> bool {
-    darwin::bsd_info_ext(pid).is_some_and(|(b, zombie)| b.start_us == start_us && zombie.is_none())
+    system::bsd_info_ext(pid).is_some_and(|(b, zombie)| b.start_us == start_us && zombie.is_none())
 }
 
 fn wait_dead(pid: u32, start_us: u64) -> bool {
@@ -611,10 +611,10 @@ async fn shutdown_leaves_no_tagged_process_alive() {
 
     // Nothing carrying this test's tag is alive anywhere.
     let needle = format!("/{}", s.owner.tag());
-    let left: Vec<u32> = darwin::list_pids()
+    let left: Vec<u32> = system::list_pids()
         .into_iter()
-        .filter(|&pid| darwin::bsd_info_ext(pid).is_some_and(|(_, z)| z.is_none()))
-        .filter(|&pid| darwin::proc_args(pid).is_some_and(|a| a.env_get(ENV_TAG).is_some_and(|v| v.ends_with(&needle))))
+        .filter(|&pid| system::bsd_info_ext(pid).is_some_and(|(_, z)| z.is_none()))
+        .filter(|&pid| system::proc_args(pid).is_some_and(|a| a.env_get(ENV_TAG).is_some_and(|v| v.ends_with(&needle))))
         .collect();
     assert!(left.is_empty(), "tagged processes left after shutdown: {left:?}");
 
@@ -648,11 +648,12 @@ async fn daemons_and_promotion_under_supervision() {
     let SzEvent::ProcStarted(leader) = ev else { unreachable!() };
     assert_eq!(leader.lifetime, LifetimeKind::Daemon);
     assert_eq!(leader.pgid, leader.key.pid, "daemons lead their own process group");
-    // The background `sleep` is attributed to the daemon through ancestry.
+    // The background `sleep` is attributed to the daemon: through ancestry where its tag is hidden (macOS).
     let bg = s
-        .event("daemon background child", |e| matches!(e, SzEvent::ProcStarted(p) if p.owner == owner && p.tracked_via == TrackedVia::Ancestry))
+        .event("daemon background child", |e| matches!(e, SzEvent::ProcStarted(p) if p.owner == owner && p.key.pid != leader.key.pid))
         .await;
     let SzEvent::ProcStarted(bg) = bg else { unreachable!() };
+    assert!(bg.tracked_via == TrackedVia::Ancestry || (cfg!(target_os = "linux") && bg.tracked_via == TrackedVia::Tag), "{bg:?}");
     match s.call(SzRequest::ListDaemons).await {
         SzResponse::Daemons(v) => {
             let d = v.iter().find(|d| d.name == "napper").expect("listed");
@@ -705,4 +706,19 @@ async fn daemons_and_promotion_under_supervision() {
     s.shutdown().await;
     assert!(!alive(leader2.key.pid, leader2.key.start_us), "daemon stopped on shutdown");
     assert!(g.wait_exit(t).is_some());
+}
+
+/// Where no system service can start it, a person runs `subzero run`, and `mlc` works with that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sub_zero_started_by_hand_counts_on_linux() {
+    let mut s = Sz::start(|_| {}).await;
+    let (socket, service) = (s.home.join("subzero.sock"), s.home.join("no-such-service"));
+    let ask = || mlc_client::subzero::require_at("e2e", Duration::from_secs(5), &socket, &service, false);
+    assert_eq!(ask().await.is_ok(), cfg!(target_os = "linux"));
+    s.shutdown().await;
+    let asked = Instant::now();
+    let e = ask().await.err().expect("nobody answers any more");
+    assert!(matches!(e, mlc_client::subzero::SubzeroMissing::NotInstalled { .. }), "{e}");
+    assert!(e.to_string().contains("mlc subzero install") && e.to_string().contains("no-such-service"), "{e}");
+    assert!(asked.elapsed() < Duration::from_secs(4), "nothing will start it, so there is nothing to wait for");
 }

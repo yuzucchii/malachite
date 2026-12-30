@@ -159,10 +159,13 @@ fn edit(how: &str) -> Step { bash(&format!("sed -i{} '{how}' lib.txt", if cfg!(t
 async fn a_kill_after_two_changes_came_together_does_not_spare_the_check() {
     let lib = b"top\n1\n2\n3\n4\n5\n6\n7\n8\nend\n";
     let team = Team::new(vec![("one", vec![edit("s/^top$/NEW/"), finish("Renamed top.")]), ("two", vec![edit("s/^end$/END/"), finish("Renamed end.").after("two")])], vec![]);
-    let runs = tempfile::NamedTempFile::new().unwrap();
-    let count = || std::fs::read_to_string(runs.path()).unwrap().lines().filter(|l| *l == "both").count();
-    let check = format!("if grep -q NEW lib.txt; then echo both >> {}; sleep 2; fi; grep -q END lib.txt", runs.path().display());
+    let counted = tempfile::tempdir().unwrap();
+    let runs = counted.path().canonicalize().unwrap().join("runs");
+    std::fs::write(&runs, "").unwrap();
+    let count = || std::fs::read_to_string(&runs).unwrap().lines().filter(|l| *l == "both").count();
+    let check = format!("if grep -q NEW lib.txt; then echo both >> {}; sleep 2; fi; grep -q END lib.txt", runs.display());
     let fx = started(team, &[("lib.txt", lib)], plan(vec![phase("p1", vec![task("one"), checked("two", &check)])])).await;
+    fx.grant(counted.path()).await;
     fx.until("one is merged", |w| w.task("one").unwrap().is_done()).await;
     fx.team.open("two");
     fx.when("both are checked", |_| count() == 1).await;

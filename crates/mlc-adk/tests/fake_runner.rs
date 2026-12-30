@@ -138,6 +138,7 @@ fn cfg(work: &Path, resume: Option<&str>) -> AgentSessionConfig {
         disallowed_tools: vec![],
         tuning: Default::default(),
         extra_read_dirs: vec![],
+        project_dirs: vec![],
     }
 }
 
@@ -394,6 +395,7 @@ async fn the_daemon_sandbox_wraps_the_command_and_may_replace_the_socket() {
             prefix: vec!["/usr/bin/env".into(), "MLC_WRAPPED=yes".into()],
             daemon_socket: Some("/tmp/proxy-test.sock".into()),
             guard: Some(Box::new(42u8)),
+            ..SandboxPlan::default()
         })
     }));
     let session = b.start_session(cfg(&env.work, None)).await.unwrap();
@@ -405,6 +407,43 @@ async fn the_daemon_sandbox_wraps_the_command_and_may_replace_the_socket() {
     assert_eq!(cwd, env.work);
     assert_eq!(state, env.dir.path().join("adk/agents").join(AGENT));
     session.shutdown().await.unwrap();
+}
+
+/// In the sandbox of Linux the runner has pids of its own, and the first program of the group is not the runner: an
+/// interrupt by signal must still reach it and nothing else, and a stop must end what it started.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn in_the_sandbox_of_linux_an_interrupt_and_a_stop_reach_the_runner() {
+    if let Err(e) = mlc_jail::ready() {
+        panic!("{e}");
+    }
+    let env = setup();
+    let bin = env.bin.clone();
+    let b = backend(&env).sandbox(Arc::new(move |cfg: &AgentSessionConfig, state: &Path| {
+        let jail = mlc_jail::Jail { cwd: cfg.cwd.clone(), write: vec![cfg.cwd.clone(), state.into()], read: vec![bin.clone()], ..Default::default() };
+        Ok(SandboxPlan { jail: Some(jail), ..SandboxPlan::default() })
+    }));
+    let session = b.start_session(cfg(&env.work, None)).await.unwrap();
+    let mut s = session.send("NOINT please".into()).await.unwrap();
+    s.next().await.unwrap().unwrap(); // SessionStarted
+    assert_eq!(s.next().await.unwrap().unwrap(), AgentEvent::TextDelta { text: "stuck".into() });
+    let first = session.pid().await.unwrap() as i32;
+    session.interrupt().await.unwrap();
+    assert_eq!(collect(s).await, vec![AgentEvent::TurnDone { error: Some("interrupted".into()) }]);
+    assert!(wait_dead(first, Duration::from_secs(5)).await);
+    let ev = collect(session.send("SPAWNBG".into()).await.unwrap()).await;
+    assert_eq!(ev.last(), Some(&AgentEvent::TurnDone { error: None }));
+    assert_eq!(get(&read_env(&env.work), "TMPDIR").as_deref(), Some("/tmp"));
+    // SAFETY: only asks, about the group this test started.
+    let there = |group: i32| unsafe { libc::kill(-group, 0) } == 0;
+    let group = session.pid().await.unwrap() as i32;
+    assert!(there(group) && group != first);
+    session.shutdown().await.unwrap();
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    while there(group) {
+        assert!(tokio::time::Instant::now() < end, "something of the runner survived");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test]

@@ -28,6 +28,7 @@
 //! * [`DaemonRunner::pause`] stops a daemon and keeps it down (release rollback restores the database while
 //!   mlcd is not running); [`DaemonRunner::restart`] or [`DaemonRunner::resume`] ends the pause.
 
+use crate::proc::system::{self, group_alive, peek_exit, signal_group};
 use anyhow::{Context, bail};
 use mlc_protocol::Millis;
 use mlc_protocol::subzero::*;
@@ -615,7 +616,7 @@ impl DaemonRunner {
             // Leader alive.
             if !desired && live.stop.is_none() {
                 tracing::info!("daemon {name}: disabled, stopping (TERM)");
-                signal_group(pgid, libc::SIGTERM);
+                let _ = signal_group(pgid, libc::SIGTERM);
                 live.stop = Some(Stop {
                     reason: StopReason::Disabled,
                     kill_at: Some(now + STOP_GRACE_MS),
@@ -629,7 +630,7 @@ impl DaemonRunner {
                 && stop.kill_at.is_some_and(|t| now >= t)
             {
                 tracing::warn!("daemon {name}: still running {STOP_GRACE_MS} ms after TERM, sending KILL");
-                signal_group(pgid, libc::SIGKILL);
+                let _ = signal_group(pgid, libc::SIGKILL);
                 stop.killed = true;
             }
             if now.saturating_sub(live.log_checked_ms) >= LOG_CHECK_MS {
@@ -649,14 +650,14 @@ impl DaemonRunner {
             });
             if !stop.termed {
                 tracing::info!("daemon {name}: exited, terminating what it left in its process group");
-                signal_group(pgid, libc::SIGTERM);
+                let _ = signal_group(pgid, libc::SIGTERM);
                 stop.termed = true;
                 return changed;
             }
             if !stop.kill_at.is_some_and(|t| now >= t) {
                 return changed;
             }
-            signal_group(pgid, libc::SIGKILL);
+            let _ = signal_group(pgid, libc::SIGKILL);
         }
 
         // Reap.
@@ -695,7 +696,7 @@ impl DaemonRunner {
         true
     }
 
-    /// A daemon's process exited (from the proc table / kqueue). Only notes
+    /// A daemon's process exited (from the proc table or its watcher). Only notes
     /// it; the next tick cleans up its group, reaps it and applies the policy.
     pub fn on_exit(&mut self, pid: u32, _state: &ProcState) {
         for slot in self.slots.values_mut() {
@@ -726,7 +727,7 @@ impl DaemonRunner {
             Some(live) if live.exit.is_none() => match live.stop.as_mut() {
                 Some(stop) => stop.reason = StopReason::Restart,
                 None => {
-                    signal_group(live.key.pid, libc::SIGTERM);
+                    let _ = signal_group(live.key.pid, libc::SIGTERM);
                     live.stop = Some(Stop { reason: StopReason::Restart, kill_at: None, termed: true, killed: false });
                 }
             },
@@ -871,7 +872,7 @@ impl DaemonRunner {
         for (name, slot) in &mut self.slots {
             if let Some(live) = slot.live.as_mut() {
                 tracing::info!("daemon {name}: stopping (shutdown)");
-                signal_group(live.key.pid, libc::SIGTERM);
+                let _ = signal_group(live.key.pid, libc::SIGTERM);
             }
         }
         loop {
@@ -885,7 +886,7 @@ impl DaemonRunner {
         for (name, slot) in &mut self.slots {
             if let Some(live) = slot.live.as_mut() {
                 tracing::warn!("daemon {name}: still running after {grace:?}, sending KILL");
-                signal_group(live.key.pid, libc::SIGKILL);
+                let _ = signal_group(live.key.pid, libc::SIGKILL);
                 pending = true;
             }
         }
@@ -995,7 +996,7 @@ fn spawn_daemon(name: &str, script: &Path, data_dir: &Path, bin_dir: &Path, run:
     let pid = child.id();
     Ok(Live {
         child,
-        key: ProcKey { pid, start_us: start_us(pid).unwrap_or(0) },
+        key: ProcKey { pid, start_us: system::bsd_info(pid).map_or(0, |b| b.start_us) },
         started_ms: now,
         exit: None,
         exit_ms: None,
@@ -1026,55 +1027,6 @@ fn truncate_log_if_big(path: &Path) {
     if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
         let _ = f.set_len(0);
         let _ = writeln!(f, "[sub-zero] log truncated (over {} MiB); previous content in .log.1", LOG_MAX_BYTES >> 20);
-    }
-}
-
-/// Did our child `pid` exit? Doesn't reap it (`WNOWAIT`), so its pid / pgid stay reserved.
-fn peek_exit(pid: u32) -> Option<ProcState> {
-    // SAFETY: plain syscall with a zeroed out-parameter.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let r = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT);
-        if r != 0 || info.si_pid != pid as libc::pid_t {
-            return None;
-        }
-        Some(match info.si_code {
-            libc::CLD_EXITED => ProcState::Exited { code: Some(info.si_status), signal: None },
-            _ => ProcState::Exited { code: None, signal: Some(info.si_status) },
-        })
-    }
-}
-
-/// Does the group still have a live member? (A group holding only our zombie
-/// leader answers EPERM on macOS, so any error means "no".)
-fn group_alive(pgid: u32) -> bool {
-    // SAFETY: signal 0 only probes.
-    unsafe { libc::killpg(pgid as libc::pid_t, 0) == 0 }
-}
-
-fn signal_group(pgid: u32, sig: i32) {
-    if pgid > 1 {
-        // SAFETY: only called on groups led by our own unreaped child.
-        unsafe {
-            libc::killpg(pgid as libc::pid_t, sig);
-        }
-    }
-}
-
-/// Process start time (µs since the epoch), for [`ProcKey`].
-fn start_us(pid: u32) -> Option<u64> {
-    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
-    unsafe {
-        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let r = libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            &mut info as *mut _ as *mut libc::c_void,
-            size,
-        );
-        (r == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
     }
 }
 

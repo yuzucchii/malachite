@@ -23,5 +23,8 @@ libc.workspace = true
 regex.workspace = true
 sha2.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+mlc-jail.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

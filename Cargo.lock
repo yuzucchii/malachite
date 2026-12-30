@@ -4298,6 +4298,7 @@ dependencies = [
  "async-trait",
  "futures",
  "libc",
+ "mlc-jail",
  "mlc-llm",
  "mlc-protocol",
  "serde",
@@ -4375,6 +4376,7 @@ dependencies = [
  "futures",
  "libc",
  "mlc-client",
+ "mlc-jail",
  "mlc-llm",
  "mlc-protocol",
  "serde",
@@ -4415,6 +4417,7 @@ version = "0.1.0"
 dependencies = [
  "mlc-protocol",
  "parking_lot 0.12.5",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4438,6 +4441,7 @@ dependencies = [
  "mlc-claude-code",
  "mlc-client",
  "mlc-index",
+ "mlc-jail",
  "mlc-llm",
  "mlc-memory",
  "mlc-policy",
@@ -4496,6 +4500,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlc-jail"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mlc-llm"
 version = "0.1.0"
 dependencies = [
@@ -4526,6 +4539,7 @@ version = "0.1.0"
 dependencies = [
  "dashmap",
  "libc",
+ "mlc-jail",
  "mlc-protocol",
  "parking_lot 0.12.5",
  "regex",
@@ -4547,6 +4561,7 @@ name = "mlc-protocol"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "libc",
  "mlc-when",
  "serde",
  "serde_json",

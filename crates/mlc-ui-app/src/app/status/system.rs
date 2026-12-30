@@ -255,7 +255,7 @@ mod os {
         (ok && m.private_working_set > 0).then_some(m.private_working_set as u64)
     }
 
-    /// The drive the app runs from: mlcd keeps its data in Docker, so there is no local data dir to measure.
+    /// The drive the app runs from: the disk of mlcd's Linux is beside the app, unless that folder was read-only.
     fn volume() -> Option<(String, u64, u64)> {
         let exe = std::env::current_exe().ok()?;
         let Some(Component::Prefix(drive)) = exe.components().next() else { return None };

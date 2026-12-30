@@ -4,7 +4,7 @@
 mod common;
 
 use mlc_policy::media::{self, detect_tools, detect_tools_in, prepare};
-use mlc_policy::sandbox::sandbox_available;
+use mlc_policy::sandbox::there_for_a_test;
 use mlc_protocol::media::{pcm16_to_wav, sniff_media, ConvertInput, MediaEngine, MediaTool, MediaTools};
 use std::path::{Path, PathBuf};
 
@@ -152,7 +152,7 @@ async fn run_first(work: &Path, c: &ConvertInput, tools: &MediaTools) -> Result<
 
 #[tokio::test]
 async fn real_sips_converts_and_cannot_leave_the_working_copy() {
-    if !sandbox_available() || !Path::new("/usr/bin/sips").exists() {
+    if !there_for_a_test() || !Path::new("/usr/bin/sips").exists() {
         return;
     }
     let (_b, base, work) = dir();
@@ -174,7 +174,7 @@ async fn real_sips_converts_and_cannot_leave_the_working_copy() {
 #[tokio::test]
 async fn real_ffmpeg_converts_audio_and_images() {
     let ffmpeg = Path::new("/opt/homebrew/bin/ffmpeg");
-    if !sandbox_available() || !ffmpeg.exists() {
+    if !there_for_a_test() || !ffmpeg.exists() {
         return;
     }
     let (_b, _base, work) = dir();
@@ -210,7 +210,7 @@ async fn real_ffmpeg_converts_audio_and_images() {
 #[tokio::test]
 async fn real_ffmpeg_never_follows_a_playlist_or_a_network_name() {
     let ffmpeg = Path::new("/opt/homebrew/bin/ffmpeg");
-    if !sandbox_available() || !ffmpeg.exists() {
+    if !there_for_a_test() || !ffmpeg.exists() {
         return;
     }
     let (_b, base, work) = dir();

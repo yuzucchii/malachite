@@ -5,7 +5,7 @@
 mod common;
 
 use mlc_policy::browsers;
-use mlc_policy::sandbox::{self, sandbox_available, ExecRequest};
+use mlc_policy::sandbox::{self, there_for_a_test, ExecRequest};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ fn free_port() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").unwrap().loca
 
 /// The reason to skip, if any.
 fn missing(state: &Path) -> Option<String> {
-    if !sandbox_available() {
+    if !there_for_a_test() {
         return Some("sandbox-exec is not available".into());
     }
     if !Path::new("/usr/bin/python3").exists() {
@@ -114,8 +114,7 @@ async fn nested_chromium_sandbox_needs_no_sandbox() {
 /// themselves are the sandbox's to replace.
 #[tokio::test]
 async fn seeded_browsers_stay_read_only() {
-    if !sandbox_available() {
-        eprintln!("skipping: sandbox-exec is not available");
+    if !there_for_a_test() {
         return;
     }
     let (b, work, state) = dirs();

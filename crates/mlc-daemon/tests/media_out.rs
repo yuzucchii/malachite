@@ -67,7 +67,7 @@ async fn agents_show_and_convert_files_and_the_chat_gets_them() {
     cfg.index_watch = false;
     cfg.allow_network = false;
     // The real sandbox where this machine has one (the unit tests cover the unsandboxed paths).
-    cfg.sandbox = std::path::Path::new("/usr/bin/sandbox-exec").exists();
+    cfg.sandbox = mlc_policy::sandbox::there_for_a_test();
     cfg.claude_binary = Some(home.path().join("no-claude-here"));
     let d = Daemon::start(cfg).await.expect("daemon starts");
     let c = Client::connect(d.socket_path(), "media-test").await.unwrap();

@@ -171,11 +171,13 @@ pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(semver::Version::parse(a).ok()?.cmp_precedence(&semver::Version::parse(b).ok()?))
 }
 
-/// `macos-aarch64`, `macos-x86_64`, or `unsupported-<os>-<arch>`.
+/// `macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`, or `unsupported-<os>-<arch>`.
 pub fn current_platform() -> String {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "macos-aarch64".into(),
         ("macos", "x86_64") => "macos-x86_64".into(),
+        ("linux", "x86_64") => "linux-x86_64".into(),
+        ("linux", "aarch64") => "linux-aarch64".into(),
         (os, arch) => format!("unsupported-{os}-{arch}"),
     }
 }

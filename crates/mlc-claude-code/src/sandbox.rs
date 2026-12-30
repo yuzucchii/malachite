@@ -15,16 +15,22 @@
 //!   unreachable);
 //! * lets signals reach only processes of the same sandbox, and blocks
 //!   LaunchServices / Apple Events (`open`, `osascript`).
+//!
+//! On Linux [`ClaudeSandbox`] goes to bubblewrap instead, with the same rules (`jail.rs`).
 
 use std::path::{Path, PathBuf};
 
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// Env var: set to `0` to run `claude` unconfined.
+/// Env var: set to `0` to run `claude` unconfined (macOS; on Linux there is no such way).
 pub const CLAUDE_SANDBOX_ENV: &str = "MLC_CLAUDE_SANDBOX";
 
 /// Is Seatbelt available, and not disabled through [`CLAUDE_SANDBOX_ENV`]?
 pub fn sandbox_default() -> bool {
+    // On Linux the question is not whether to confine but whether to start: `command` refuses where it cannot.
+    if cfg!(target_os = "linux") {
+        return true;
+    }
     Path::new(SANDBOX_EXEC).exists() && std::env::var(CLAUDE_SANDBOX_ENV).map(|v| v != "0").unwrap_or(true)
 }
 
@@ -45,10 +51,34 @@ pub struct ClaudeSandbox {
     pub deny_sockets: Vec<PathBuf>,
     /// Additional writable directories.
     pub extra_write: Vec<PathBuf>,
+    /// What stays readable where nothing is otherwise shown: on a drive of Windows, in the shared `/tmp`. (On macOS all
+    /// that is not denied can be read.)
+    pub read: Vec<PathBuf>,
+}
+
+/// `program`, confined as `sb` says, in the folder `cwd` and as the leader of a process group of its own; with what is
+/// needed to notice that the confinement no longer holds.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn command(sb: &ClaudeSandbox, program: &Path, cwd: &Path) -> Result<tokio::process::Command, String> {
+    if !Path::new(SANDBOX_EXEC).exists() {
+        return Err(format!("{SANDBOX_EXEC} is not available (set MLC_CLAUDE_SANDBOX=0 to run claude unconfined)"));
+    }
+    let mut c = tokio::process::Command::new(SANDBOX_EXEC);
+    c.arg("-p").arg(claude_profile(sb)).arg(program).current_dir(cwd).process_group(0);
+    Ok(c)
+}
+
+/// Is there a login for Claude Code? Only whether its file exists; Malachite never opens it. `None`: not to be told, because
+/// it is in the keychain.
+pub fn login_there() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    return Some(crate::jail::login_there());
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// Session-state locations under `~/.claude` that Claude Code writes.
-const CLAUDE_STATE_DIRS: &[&str] = &[
+pub(crate) const CLAUDE_STATE_DIRS: &[&str] = &[
     "projects", "sessions", "session-env", "session-data", "shell-snapshots", "todos", "file-history", "paste-cache",
     "plans", "cache", "statsig", "debug", "telemetry", "backups", "metrics", "tasks", "jobs", "logs",
 ];
@@ -110,13 +140,13 @@ fn push_forms(p: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// A directory that may be made writable: absolute, not `/`, not `$HOME`.
-fn safe_root(p: &Path, home: Option<&Path>) -> bool {
+pub(crate) fn safe_root(p: &Path, home: Option<&Path>) -> bool {
     p.is_absolute() && p != Path::new("/") && home.is_none_or(|h| p != h)
 }
 
 /// Does Claude Code need `p` itself (login, its own state)? Such entries of
 /// `deny_paths` are not applied.
-fn needed_by_claude(p: &Path, home: Option<&Path>) -> bool {
+pub(crate) fn needed_by_claude(p: &Path, home: Option<&Path>) -> bool {
     let Some(h) = home else { return false };
     let Ok(rel) = p.strip_prefix(h) else { return false };
     let s = rel.to_string_lossy();
@@ -296,6 +326,7 @@ mod tests {
             ],
             deny_sockets: vec![PathBuf::from("/data/mlcd.sock")],
             extra_write: vec![],
+            read: vec![],
         };
         let p = claude_profile(&sb);
         assert!(p.contains("(subpath \"/Users/u/w\")"));

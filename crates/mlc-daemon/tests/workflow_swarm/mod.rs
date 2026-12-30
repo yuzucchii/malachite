@@ -341,6 +341,13 @@ pub async fn project(team: Arc<Team>, files: &[(&str, &[u8])]) -> Fx {
 impl Fx {
     pub async fn set(&self, key: &str, value: Value) { self.c.call(Request::SetSetting { key: key.into(), value }).await.unwrap(); }
 
+    /// The commands of every agent may write there. (On Linux each has a `/tmp` of its own, whatever `sandbox` says.)
+    #[allow(dead_code)] // not every test binary counts what its commands do
+    pub async fn grant(&self, dir: &std::path::Path) {
+        let signature = format!("write {}", dir.canonicalize().unwrap().display());
+        self.c.call(Request::AddApproval { scope: PermissionScope::Global, agent: None, category: None, signature }).await.unwrap();
+    }
+
     /// The agent of a task now.
     pub async fn agent_of(&self, task: &str) -> AgentInfo {
         let id = self.workflow().await.task(task).and_then(|t| t.agent).unwrap_or_else(|| panic!("no agent of {task}"));

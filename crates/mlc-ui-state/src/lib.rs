@@ -133,6 +133,15 @@ pub use store::{AppStore, GlobalAppStore, RoomInterest, StoreEvent, is_not_found
 
 use std::sync::Arc;
 
+/// `path` of mlcd as this computer names it: on Windows mlcd runs in a Linux of its own, and `/projects/x` there is
+/// `D:\projects\x` here. Elsewhere a path is what it is.
+pub fn local_path(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    return mlc_client::linux::on_windows(path);
+    #[cfg(not(windows))]
+    path.to_path_buf()
+}
+
 /// Pick the data source the app should use: [`MockSource`] when `mock` is
 /// true or `MLC_UI_MOCK=1`, otherwise a [`DaemonSource`] (falls back to the
 /// mock if the runtime thread cannot be created).

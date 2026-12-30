@@ -56,7 +56,7 @@ impl Fx {
         cfg.index_watch = false;
         cfg.allow_network = false;
         // The real sandbox where this machine has one.
-        cfg.sandbox = Path::new("/usr/bin/sandbox-exec").exists();
+        cfg.sandbox = mlc_policy::sandbox::there_for_a_test();
         cfg.claude_binary = Some(base.join("no-claude-here"));
         let d = Daemon::start(cfg).await.expect("daemon starts");
         let c = Client::connect(d.socket_path(), "perceive-test").await.unwrap();

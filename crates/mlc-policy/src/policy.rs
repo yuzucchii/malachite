@@ -419,7 +419,8 @@ impl Policy {
         if crate::pathutil::is_secret_path(&p) {
             let real = real_path(&p);
             let shown = if real != p { format!("{} (→ {})", p.display(), real.display()) } else { p.display().to_string() };
-            PolicyDecision::Deny { reason: format!("{shown} is a credential location") }
+            let what = if crate::pathutil::is_never_read(&p) { "in a folder that is closed to agents" } else { "a credential location" };
+            PolicyDecision::Deny { reason: format!("{shown} is {what}") }
         } else {
             PolicyDecision::Allow
         }

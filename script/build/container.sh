@@ -10,7 +10,7 @@ pack() { # pack <platform dir> <file…>: checksums beside the files
   ls -l "$@"
 }
 
-case "${1:?sync | linux | windows | check | test}" in
+case "${1:?sync | linux | engine | windows | pack-windows | check | test}" in
   sync)
     new="$(mktemp -d /work/src.XXXXXX)"; chmod 755 "$new"; trap 'rm -rf "$new"' EXIT
     mkdir -p "$SRC"
@@ -18,14 +18,16 @@ case "${1:?sync | linux | windows | check | test}" in
     # By content, so an unchanged file keeps its time and cargo rebuilds only what changed.
     rsync -r --links --perms --checksum --delete "$new/" "$SRC/"
     ;;
-  linux)
+  linux|engine) # engine: without the app, for the Linux the Windows app brings
     cd "$SRC"
     export CARGO_TARGET_DIR=/work/target RUSTFLAGS="$RUSTFLAGS_LINUX" CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols
-    cargo build --release --locked -p mlc-daemon --bin mlcd -p mlc-cli --bin mlc -p mlc-ui-app --bin malachite-ui
+    app=(-p mlc-ui-app --bin malachite-ui); [ "$1" = linux ] || app=()
+    cargo build --release --locked -p mlc-daemon --bin mlcd -p mlc-cli --bin mlc -p mlc-subzero --bin subzero "${app[@]}"
     mkdir -p /dist/linux
-    cp /work/target/release/{mlcd,mlc} /dist/linux/
+    cp /work/target/release/{mlcd,mlc,subzero} /dist/linux/
+    [ "$1" = linux ] || exit 0
     cp /work/target/release/malachite-ui /dist/linux/malachite
-    pack linux mlcd mlc malachite
+    pack linux mlcd mlc subzero malachite
     ;;
   windows)
     cd "$SRC"
@@ -36,12 +38,20 @@ case "${1:?sync | linux | windows | check | test}" in
       -C link-arg=/work/malachite-res.o -C link-arg=-Wl,--subsystem,windows
     mkdir -p /dist/windows
     cp /work/wintarget/x86_64-pc-windows-gnu/release/malachite-ui.exe /dist/windows/malachite.exe
-    pack windows malachite.exe
+    ;;
+  pack-windows)
+    # Sorted, without times: the same programs give the same checksum, and the app installs the engine only when it changed.
+    stage="$(mktemp -d)"; chmod 755 "$stage"; trap 'rm -rf "$stage"' EXIT
+    cp /dist/linux/{mlcd,mlc,subzero} "$SRC"/script/build/wsl/* "$stage/"
+    (cd "$stage" && sed -i 's/\r$//' ./*.sh ./*.conf ./*.service && chmod 755 mlcd mlc subzero install.sh)
+    tar -C "$stage" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf /dist/windows/malachite-engine.tar .
+    cd /dist/windows && sha256sum malachite-engine.tar > malachite-engine.sha256
+    pack windows malachite.exe malachite-engine.tar malachite-engine.sha256 malachite-linux.tar
     ;;
   check)
     cd "$SRC"
     export CARGO_TARGET_DIR=/work/target RUSTFLAGS="$RUSTFLAGS_LINUX"
-    cargo check --locked -p mlc-daemon -p mlc-cli -p mlc-ui-app --all-targets
+    cargo check --locked -p mlc-daemon -p mlc-cli -p mlc-subzero -p mlc-ui-app --all-targets
     ;;
   test)
     # test <crate…>: all the test programs are built once, then they run side by side. (One `cargo test -p` per crate
@@ -58,7 +68,11 @@ case "${1:?sync | linux | windows | check | test}" in
     user=(setpriv --reuid=1000 --regid=1000 --clear-groups)
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="${user[*]}" CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"
     install -d /work/target/tmp && chown -R 1000:1000 /work/target/tmp
-    for c in "${crates[@]}"; do
+    # Sub-zero's tests end what they take for leftovers, the ADK runners of other tests too (docs/DECISIONS.md 518): last, alone.
+    in_order=(); for c in "${crates[@]}"; do [ "$c" = mlc-subzero ] || in_order+=("$c"); done
+    [[ " ${crates[*]} " != *" mlc-subzero "* ]] || in_order+=(mlc-subzero)
+    for c in "${in_order[@]}"; do
+      [ "$c" != mlc-subzero ] || wait
       (dir="$SRC/crates/$c"
        # This user is in no passwd file, and a shell on a terminal wants to know who it is for.
        export USER=builder SHELL=/bin/sh HOME="$homes/$c" MLC_HOME="$logs/home-$c" CARGO_MANIFEST_DIR="$dir" CARGO_PKG_NAME="$c"
