@@ -185,7 +185,7 @@ impl CapBadge {
         self
     }
     /// One line under the sentence in the tooltip: who does the work ("Brave Search") or the fix ("Add a Brave
-    /// Search or Firecrawl key in Settings → Keys"). Empty = none.
+    /// Search or Firecrawl key in Settings → Providers"). Empty = none.
     pub fn note(mut self, note: impl Into<SharedString>) -> Self {
         self.note = Some(note.into()).filter(|n| !n.trim().is_empty());
         self
@@ -310,7 +310,7 @@ fn square(d: Stateful<Div>, state: CapState, glyph: &'static str, side: Pixels, 
 }
 
 /// The tooltip: the sentence, then one muted line that may wrap (the kit's [`crate::Tooltip`] keeps its meta on one
-/// line beside the text, too narrow for a fix like "Add a Brave Search or Firecrawl key in Settings → Keys").
+/// line beside the text, too narrow for a fix like "Add a Brave Search or Firecrawl key in Settings → Providers").
 struct CapTip {
     title: SharedString,
     detail: SharedString,
@@ -446,9 +446,9 @@ mod tests {
         let b = CapBadge::new("image_in", CapState::Provided).tool("read_file");
         assert_eq!(b.sentence(), "Images: provided by Malachite (read_file)");
         assert_eq!(b.detail(), CapState::Provided.meaning());
-        let b = CapBadge::new("web_search", CapState::Unavailable).note("Add a Brave Search or Firecrawl key in Settings → Keys");
+        let b = CapBadge::new("web_search", CapState::Unavailable).note("Add a Brave Search or Firecrawl key in Settings → Providers");
         assert_eq!(b.sentence(), "Web search: unavailable");
-        assert_eq!(b.detail(), "Add a Brave Search or Firecrawl key in Settings → Keys");
+        assert_eq!(b.detail(), "Add a Brave Search or Firecrawl key in Settings → Providers");
         let b = CapBadge::new("web_search", CapState::Native).tool("WebSearch").note("  ");
         assert_eq!(b.sentence(), "Web search: native (WebSearch)");
         assert_eq!(b.detail(), CapState::Native.meaning(), "a blank note is no note");

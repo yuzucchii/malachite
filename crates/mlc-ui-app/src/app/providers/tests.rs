@@ -1,4 +1,4 @@
-//! Headless GPUI tests of Settings > API keys & search on the real `init` + `MalachiteRoot`. "The daemon" is the
+//! Headless GPUI tests of Settings > Providers on the real `init` + `MalachiteRoot`. "The daemon" is the
 //! mock (`mock/providers.rs`) behind a wrapper that records what the page sends, can list a synthetic catalog,
 //! can answer "unsupported request" like an mlcd that predates keys, and can fail a key test the way a dead
 //! network does.
@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures::channel::mpsc;
 use gpui::{Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
 use mlc_protocol::providers::{self, ProviderKind};
-use mlc_protocol::{BuildInfo, KeyCheck, KeySlot, KeySource, ProviderId, ProviderKeys, ProviderState, Reach, Request, Response, build};
+use mlc_protocol::{AuthState, AuthStatus, BuildInfo, KeyCheck, KeySlot, KeySource, ProviderId, ProviderKeys, ProviderState, Reach, Request, Response, build};
 use mlc_ui_state::{AppStore, BoxFuture, ConnectionState, DataSource, MockOptions, MockSource, SourceEvent};
 
 use super::*;
@@ -29,8 +29,10 @@ fn test_home() {
 /// How the fake daemon answers the provider requests.
 #[derive(Default)]
 struct Behavior {
-    /// `ListProviders` answers with this many chat providers of the catalog, none with a key.
+    /// `ListProviders` answers with this many chat providers of the catalog, each with a key.
     synthetic: Option<usize>,
+    /// Those have no key, and nobody is signed in anywhere.
+    nothing_connected: bool,
     unsupported: AtomicBool,
     fail_tests: AtomicBool,
     /// "Test sign-in" answers that the Vertex AI API is off.
@@ -54,10 +56,10 @@ impl Fake {
     fn count(&self, matches: impl Fn(&Request) -> bool) -> usize { self.seen.lock().unwrap().iter().filter(|r| matches(r)).count() }
 }
 
-fn synthetic(n: usize) -> Vec<ProviderState> {
+fn synthetic(n: usize, with_key: bool) -> Vec<ProviderState> {
     providers::catalog()
         .iter()
-        // Key providers only: the Google sign-in has a section of its own.
+        // Key providers only, without the Google sign-in.
         .filter(|e| e.kind == ProviderKind::Chat && e.is_direct() && !e.uses_google_adc())
         .take(n)
         .map(|e| ProviderState {
@@ -65,12 +67,17 @@ fn synthetic(n: usize) -> Vec<ProviderState> {
             name: e.name.clone(),
             kind: e.kind,
             entry: Some(e.clone()),
-            keys: ProviderKeys::default(),
-            reach: Reach::Unavailable,
+            keys: if with_key { one_key() } else { ProviderKeys::default() },
+            reach: if with_key { Reach::Direct } else { Reach::Unavailable },
             models: None,
-            note: Some("Add a key to use it.".into()),
+            note: None,
         })
         .collect()
+}
+
+fn one_key() -> ProviderKeys {
+    let slot = KeySlot { id: "default".into(), label: "default".into(), source: KeySource::Stored, hint: "…3f9a".into(), created_ms: 0, last_used_ms: None, last_check: None };
+    ProviderKeys { slots: vec![slot], active: Some("default".into()), ..Default::default() }
 }
 
 impl DataSource for Fake {
@@ -81,8 +88,16 @@ impl DataSource for Fake {
                 return Box::pin(async { Err("BadRequest: unsupported request".to_string()) });
             }
             Request::ListProviders { .. } if self.behavior.synthetic.is_some() => {
-                let list = synthetic(self.behavior.synthetic.unwrap_or(0));
+                let list = synthetic(self.behavior.synthetic.unwrap_or(0), !self.behavior.nothing_connected);
                 return Box::pin(async move { Ok(Response::Providers(list)) });
+            }
+            Request::AuthStatus if self.behavior.nothing_connected => {
+                let missing = AuthState::External { detail: "The `claude` CLI was not found. Install it first.".into() };
+                let list = vec![
+                    AuthStatus { provider: ProviderId::OpenAi, state: AuthState::SignedOut },
+                    AuthStatus { provider: ProviderId::ClaudeCode, state: missing },
+                ];
+                return Box::pin(async move { Ok(Response::AuthStatus(list)) });
             }
             Request::TestKey { .. } if self.behavior.api_off.load(Ordering::SeqCst) => {
                 let message = "The Vertex AI API is off in project demo-project. Turn it on: https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=demo-project";
@@ -137,15 +152,17 @@ fn wait_store(cx: &mut VisualTestContext, store: &Entity<AppStore>, what: &str, 
     wait(cx, what, |cx| store.read_with(cx, |s, _| done(s)));
 }
 
+fn wait_for_auth(cx: &mut TestAppContext, store: &Entity<AppStore>) { pump(cx, store, |s| !s.auth.is_empty()); }
+
 struct Opened {
     root: Entity<MalachiteRoot>,
-    page: Entity<KeysPage>,
+    page: Entity<ProvidersPage>,
 }
 
 fn open(cx: &mut TestAppContext) -> (Opened, &mut VisualTestContext) {
     let (root, vcx) = cx.add_window_view(MalachiteRoot::new);
     vcx.run_until_parked();
-    root.update_in(vcx, |r, w, cx| r.open_settings(SettingsPage::Keys, w, cx));
+    root.update_in(vcx, |r, w, cx| r.open_settings(SettingsPage::Providers, w, cx));
     vcx.run_until_parked();
     let page = LAST_PAGE.with(|p| p.borrow().clone()).and_then(|p| p.upgrade()).expect("the page was created");
     (Opened { root, page }, vcx)
@@ -164,12 +181,41 @@ fn click(cx: &mut VisualTestContext, selector: &str) {
     cx.run_until_parked();
 }
 
-/// Type into the search field.
+/// Open "Add a provider…" and type into its search field.
 fn search(cx: &mut VisualTestContext, text: &str) {
-    click(cx, "keys:search");
+    if !shown(cx, "providers:list") {
+        click(cx, "providers:add");
+    }
     cx.simulate_keystrokes("secondary-a backspace");
     cx.simulate_input(text);
     cx.run_until_parked();
+}
+
+/// Put a provider that is not connected into the list, the way a person does.
+fn add(cx: &mut VisualTestContext, id: &ProviderId) {
+    search(cx, id.catalog_slug().unwrap());
+    click(cx, &format!("providers:add:{}", slug(id)));
+}
+
+/// Scroll the row of `id` to the top and open it.
+fn open_row(page: &Entity<ProvidersPage>, cx: &mut VisualTestContext, id: &ProviderId) {
+    page.update(cx, |p, cx| {
+        let item_ix = p.place_of(id).unwrap_or_else(|| panic!("{id} is not in the list"));
+        p.list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
+        cx.notify();
+    });
+    click(cx, &format!("keys:row:{}", slug(id)));
+}
+
+fn listed(page: &Entity<ProvidersPage>, cx: &mut VisualTestContext) -> Vec<ProviderId> {
+    cx.run_until_parked();
+    page.read_with(cx, |p, _| p.items.iter().filter_map(|i| if let Item::Row(id) = i { Some(id.clone()) } else { None }).collect())
+}
+
+/// The names the open dropdown offers.
+fn offered(page: &Entity<ProvidersPage>, cx: &mut VisualTestContext) -> Vec<ProviderId> {
+    cx.run_until_parked();
+    page.read_with(cx, |p, _| p.entries.iter().filter_map(|e| if let Choice::Provider(id) = &e.choice { Some(id.clone()) } else { None }).collect())
 }
 
 fn slug(id: &ProviderId) -> String { id.to_string() }
@@ -177,7 +223,7 @@ fn slug(id: &ProviderId) -> String { id.to_string() }
 /// The first provider of the mock that takes a key and has none.
 fn keyless(store: &Entity<AppStore>, cx: &mut VisualTestContext) -> ProviderId {
     store.read_with(cx, |s, _| {
-        s.providers.list.iter().find(|p| can_add_key(p) && p.kind == ProviderKind::Chat && !p.keys.has_key()).map(|p| p.id.clone()).expect("a provider without a key")
+        s.providers.list.iter().find(|p| can_add_key(p) && p.kind == ProviderKind::Chat && !p.keys.has_key() && p.keys.detected.is_empty()).map(|p| p.id.clone()).expect("a provider without a key")
     })
 }
 
@@ -185,7 +231,7 @@ fn provider(store: &Entity<AppStore>, cx: &mut VisualTestContext, id: &ProviderI
     store.read_with(cx, |s, _| s.provider(id).cloned().expect("provider"))
 }
 
-fn open_rows(page: &Entity<KeysPage>, cx: &mut VisualTestContext) -> Vec<ProviderId> { page.read_with(cx, |p, _| p.open.iter().cloned().collect()) }
+fn open_rows(page: &Entity<ProvidersPage>, cx: &mut VisualTestContext) -> Vec<ProviderId> { page.read_with(cx, |p, _| p.open.iter().cloned().collect()) }
 
 fn openrouter_var() -> String {
     providers::find("openrouter").and_then(|e| e.key_env.first().cloned()).unwrap_or_else(|| "OPEN_ROUTER_API_KEY".into())
@@ -194,32 +240,102 @@ fn openrouter_var() -> String {
 // ───────────────────────────── the page ─────────────────────────────
 
 #[gpui::test]
-fn the_page_renders_the_mock_with_openrouter_first_and_what_was_detected(cx: &mut TestAppContext) {
+fn the_page_lists_what_is_connected_with_openrouter_first(cx: &mut TestAppContext) {
     let fake = Fake::mock();
-    init(cx, &fake);
+    let store = init(cx, &fake);
     let (opened, vcx) = open(cx);
-    assert!(shown(vcx, "settings-page:keys"));
-    for selector in ["keys:catalog", "keys:refresh-catalog", "keys:non-chat", "keys:search", "keys:list"] {
+    for selector in ["settings-page:providers", "providers:add", "keys:list"] {
         assert!(shown(vcx, selector), "{selector}");
     }
-    let or = slug(&ProviderId::OpenRouter);
-    let var = openrouter_var();
-    assert!(shown(vcx, &format!("keys:provider:{or}")), "OpenRouter is a card at the top");
+    let rows = listed(&opened.page, vcx);
+    assert_eq!(rows.first(), Some(&ProviderId::OpenRouter));
+    for connected in ["deepseek", "groq", "together", "google-cloud", "brave-search", "firecrawl"] {
+        assert!(rows.contains(&ProviderId::from_slug(connected)), "{connected} is set up in the mock: {rows:?}");
+    }
+    // Every provider that has nothing is left out, and so is an account nobody signed in to.
+    let idle = keyless(&store, vcx);
+    assert!(!rows.contains(&idle) && !rows.contains(&ProviderId::OpenAi), "{rows:?}");
+    assert!(!shown(vcx, &format!("keys:row:{}", slug(&idle))));
+    // Web search has its own heading, and the defaults come last.
+    let items = opened.page.read_with(vcx, |p, _| p.items.clone());
+    let heading = items.iter().position(|i| *i == Item::Heading("Web search".into())).expect("a heading for web search");
+    assert_eq!(items[heading + 1..heading + 3].iter().filter(|i| matches!(i, Item::Row(_))).count(), 2);
+    assert_eq!(items.last(), Some(&Item::Defaults));
+
+    // A row opens to what it holds.
+    let (or, var) = (slug(&ProviderId::OpenRouter), openrouter_var());
+    assert!(!shown(vcx, &format!("keys:detected:{or}:{var}")), "closed");
+    open_row(&opened.page, vcx, &ProviderId::OpenRouter);
     assert!(shown(vcx, &format!("keys:detected:{or}:{var}")), "the key found in ~/.zshrc is listed");
     assert!(shown(vcx, &format!("keys:save-detected:{or}:{var}")), "and can be saved");
     assert!(!shown(vcx, &format!("keys:slot:{or}:{}", var.to_lowercase().replace('_', "-"))), "a detected key is one row, not two");
-    let items = opened.page.read_with(vcx, |p, _| p.items.clone());
-    assert_eq!(items.first(), Some(&Item::Card(ProviderId::OpenRouter)));
-    let first_row = items.iter().position(|i| matches!(i, Item::Row(_))).expect("rows");
-    assert!(items[..first_row].iter().any(|i| matches!(i, Item::Card(id) if *id == ProviderId::from_slug("firecrawl"))), "the search providers come before the rows");
+}
+
+#[gpui::test]
+fn a_provider_that_is_added_and_gets_a_key_stays(cx: &mut TestAppContext) {
+    let fake = Fake::mock();
+    let store = init(cx, &fake);
+    let (opened, vcx) = open(cx);
+    let id = keyless(&store, vcx);
+    assert!(!listed(&opened.page, vcx).contains(&id));
+    add(vcx, &id);
+    assert!(!shown(vcx, "providers:list"), "choosing closes the dropdown");
+    assert!(shown(vcx, &format!("keys:row:{}", slug(&id))), "its row is in view");
+    assert_eq!(open_rows(&opened.page, vcx), vec![id.clone()]);
+    // The cursor is in the key field.
+    vcx.simulate_input("sk-test-0123456789abcdef");
+    vcx.simulate_keystrokes("enter");
+    wait_store(vcx, &store, "key stored", |s| s.provider(&id).is_some_and(|p| p.keys.has_key()));
+    wait(vcx, "the page took the answer", |cx| opened.page.read_with(cx, |p, _| p.msgs.contains_key(&id)));
+    vcx.simulate_keystrokes("escape");
+    assert!(open_rows(&opened.page, vcx).is_empty(), "closed");
+    assert!(listed(&opened.page, vcx).contains(&id), "and still in the list");
+    // It is no longer offered.
+    search(vcx, id.catalog_slug().unwrap());
+    assert!(!offered(&opened.page, vcx).contains(&id));
+}
+
+#[gpui::test]
+fn a_provider_that_is_added_and_closed_without_a_key_leaves(cx: &mut TestAppContext) {
+    let fake = Fake::mock();
+    let store = init(cx, &fake);
+    let (opened, vcx) = open(cx);
+    let id = keyless(&store, vcx);
+    let before = listed(&opened.page, vcx);
+    add(vcx, &id);
+    assert_eq!(listed(&opened.page, vcx).len(), before.len() + 1);
+    vcx.simulate_input("sk-half-typed");
+    click(vcx, &format!("keys:row:{}", slug(&id)));
+    assert_eq!(listed(&opened.page, vcx), before);
+    assert_eq!(fake.count(|r| matches!(r, Request::SetKey { .. })), 0);
+    let trigger = opened.page.read_with(vcx, |p, _| p.triggers[Pick::Add.index()].clone());
+    assert!(vcx.update(|w, _| trigger.is_focused(w)), "the keyboard is back on Add a provider");
+}
+
+#[gpui::test]
+fn with_nothing_connected_the_page_offers_the_usual_ones(cx: &mut TestAppContext) {
+    let fake = Fake::new(Behavior { synthetic: Some(40), nothing_connected: true, ..Default::default() });
+    let store = init(cx, &fake);
+    wait_for_auth(cx, &store);
+    let (opened, vcx) = open(cx);
+    assert_eq!(opened.page.read_with(vcx, |p, _| p.items.clone()), vec![Item::Empty]);
+    assert!(shown(vcx, "providers:empty") && shown(vcx, "providers:add"));
+    assert!(shown(vcx, "providers:usual:claude-code"));
+    click(vcx, "providers:usual:openai");
+    assert_eq!(listed(&opened.page, vcx), vec![ProviderId::OpenAi]);
+    assert!(shown(vcx, "settings:sign-in:openai"), "opened at its sign-in");
+    // Closing it without signing in brings the start back.
+    click(vcx, "keys:row:openai");
+    assert_eq!(opened.page.read_with(vcx, |p, _| p.items.clone()), vec![Item::Empty]);
 }
 
 #[gpui::test]
 fn the_credit_line_shows_what_the_last_test_found(cx: &mut TestAppContext) {
     let fake = Fake::mock();
     let store = init(cx, &fake);
-    let (_opened, vcx) = open(cx);
+    let (opened, vcx) = open(cx);
     let or = ProviderId::OpenRouter;
+    open_row(&opened.page, vcx, &or);
     store.update(vcx, |s, cx| s.set_key(ProviderId::OpenRouter, None, None, "sk-or-v1-0123456789abcdef".into(), true, cx)).detach();
     wait_store(vcx, &store, "key stored", |s| s.provider(&ProviderId::OpenRouter).is_some_and(|p| p.keys.slots.iter().any(|x| x.source == KeySource::Stored)));
     let slot = provider(&store, vcx, &or).keys.slots.iter().find(|s| s.source == KeySource::Stored).map(|s| s.id.clone()).expect("stored slot");
@@ -239,13 +355,13 @@ fn the_list_is_virtualized_only_the_visible_rows_exist(cx: &mut TestAppContext) 
     let (opened, vcx) = open(cx);
     let ids: Vec<ProviderId> = store.read_with(vcx, |s, _| s.providers.list.iter().map(|p| p.id.clone()).collect());
     assert_eq!(ids.len(), 40);
-    assert_eq!(opened.page.read_with(vcx, |p, _| p.items.len()), 41, "one heading and 40 rows");
+    assert!(ids.iter().all(|id| listed(&opened.page, vcx).contains(id)));
     let first = format!("keys:row:{}", slug(&ids[0]));
     let last = format!("keys:row:{}", slug(&ids[39]));
     assert!(shown(vcx, &first), "the first row is in view");
     assert!(!shown(vcx, &last), "the last row is far below the fold and is not built");
     let rendered = ids.iter().filter(|id| shown(vcx, &format!("keys:row:{}", slug(id)))).count();
-    assert!((3..25).contains(&rendered), "{rendered} of 40 rows are built");
+    assert!((3..30).contains(&rendered), "{rendered} of 40 rows are built");
 
     // Scrolling brings the end in and lets the start go.
     let list = bounds(vcx, "keys:list").expect("the list");
@@ -258,31 +374,31 @@ fn the_list_is_virtualized_only_the_visible_rows_exist(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn searching_filters_by_name_and_slug_and_says_when_nothing_matches(cx: &mut TestAppContext) {
+fn the_dropdown_finds_by_name_slug_and_alias_and_says_when_nothing_matches(cx: &mut TestAppContext) {
     let fake = Fake::mock();
-    init(cx, &fake);
+    let store = init(cx, &fake);
     let (opened, vcx) = open(cx);
-    let groq = ProviderId::from_slug("groq");
-    let together = ProviderId::from_slug("together");
-    search(vcx, "groq");
-    assert!(shown(vcx, &format!("keys:row:{}", slug(&groq))));
-    assert!(!shown(vcx, &format!("keys:row:{}", slug(&together))));
-    // Groq has a key: it sits under that heading, and the heading of the rest is gone.
-    let titles: Vec<String> = opened.page.read_with(vcx, |p, _| {
-        p.items.iter().filter_map(|i| if let Item::Heading { title, .. } = i { Some(title.to_string()) } else { None }).collect()
+    let id = keyless(&store, vcx);
+    let name = provider(&store, vcx, &id).name.to_uppercase();
+    for text in [id.catalog_slug().unwrap().to_string(), name] {
+        search(vcx, &text);
+        assert!(offered(&opened.page, vcx).contains(&id), "{text}");
+    }
+    let alias = store.read_with(vcx, |s, _| {
+        let entry = |p: &ProviderState| p.entry.as_ref().and_then(|e| e.aliases.first().cloned());
+        s.providers.list.iter().find_map(|p| (p.kind == ProviderKind::Chat && !configured(p, None)).then(|| entry(p)).flatten().map(|a| (p.id.clone(), a))).expect("an alias")
     });
-    assert_eq!(titles, ["With a key (1)"]);
-
-    search(vcx, "TOGETHER");
-    assert!(shown(vcx, &format!("keys:row:{}", slug(&together))), "case does not matter");
-    assert!(!shown(vcx, &format!("keys:row:{}", slug(&groq))));
+    search(vcx, &alias.1);
+    assert!(offered(&opened.page, vcx).contains(&alias.0), "{alias:?}");
+    // What is connected is in the list already.
+    search(vcx, "groq");
+    assert!(!offered(&opened.page, vcx).contains(&ProviderId::from_slug("groq")));
 
     search(vcx, "zzz-no-such-provider");
-    assert!(shown(vcx, "keys:note"));
-    assert_eq!(opened.page.read_with(vcx, |p, _| p.items.clone()), vec![Item::Note("No provider matches “zzz-no-such-provider”.".into())]);
-
-    search(vcx, "");
-    assert!(shown(vcx, &format!("keys:provider:{}", slug(&ProviderId::OpenRouter))), "clearing the search brings everything back");
+    assert!(shown(vcx, "providers:none"));
+    vcx.simulate_keystrokes("escape");
+    assert!(!shown(vcx, "providers:list"), "Escape closes the dropdown only");
+    assert!(opened.root.read_with(vcx, |r, _| r.is_settings_open()));
 }
 
 // ───────────────────────────── adding, using, removing keys ─────────────────────────────
@@ -293,8 +409,7 @@ fn a_key_goes_through_the_store_and_the_input_is_cleared(cx: &mut TestAppContext
     let store = init(cx, &fake);
     let (opened, vcx) = open(cx);
     let id = keyless(&store, vcx);
-    search(vcx, id.catalog_slug().unwrap());
-    click(vcx, &format!("keys:row:{}", slug(&id)));
+    add(vcx, &id);
     assert_eq!(open_rows(&opened.page, vcx), vec![id.clone()], "the row opens");
     // The cursor is already in the key field: a provider without a key is opened to add one.
     let secret = "sk-test-0123456789abcdef";
@@ -325,8 +440,7 @@ fn enter_saves_and_a_second_key_needs_a_name(cx: &mut TestAppContext) {
     let store = init(cx, &fake);
     let (opened, vcx) = open(cx);
     let id = keyless(&store, vcx);
-    search(vcx, id.catalog_slug().unwrap());
-    click(vcx, &format!("keys:row:{}", slug(&id)));
+    add(vcx, &id);
     vcx.simulate_input("sk-first-0123456789abcdef");
     vcx.simulate_keystrokes("enter");
     wait_store(vcx, &store, "first key", |s| s.provider(&id).is_some_and(|p| p.keys.slots.len() == 1));
@@ -361,8 +475,7 @@ fn a_refusal_of_the_daemon_shows_next_to_the_field_and_keeps_what_was_typed(cx: 
     let together = ProviderId::from_slug("together");
     store.update(vcx, |s, cx| s.set_key(ProviderId::from_slug("together"), None, None, "sk-first-0123456789abcdef".into(), false, cx)).detach();
     wait_store(vcx, &store, "first key", |s| s.provider(&together).is_some_and(|p| p.keys.slots.len() == 2));
-    search(vcx, "together");
-    click(vcx, &format!("keys:row:{}", slug(&together)));
+    open_row(&opened.page, vcx, &together);
     click(vcx, &format!("keys:label-input:{}", slug(&together)));
     vcx.simulate_input("TOGETHER_API_KEY");
     click(vcx, &format!("keys:key-input:{}", slug(&together)));
@@ -385,8 +498,7 @@ fn a_failed_test_shows_the_providers_message(cx: &mut TestAppContext) {
     let (opened, vcx) = open(cx);
     // Groq's key failed its last check when the mock started: the line is there before anyone clicks.
     let groq = ProviderId::from_slug("groq");
-    search(vcx, "groq");
-    click(vcx, &format!("keys:row:{}", slug(&groq)));
+    open_row(&opened.page, vcx, &groq);
     let check = format!("keys:check:{}:default", slug(&groq));
     assert!(shown(vcx, &check), "the last check is shown");
     let before = provider(&store, vcx, &groq).keys.slots[0].last_check.clone().expect("a check");
@@ -408,8 +520,7 @@ fn a_test_that_could_not_run_is_shown_even_though_nothing_was_recorded(cx: &mut 
     let store = init(cx, &fake);
     let (opened, vcx) = open(cx);
     let together = ProviderId::from_slug("together");
-    search(vcx, "together");
-    click(vcx, &format!("keys:row:{}", slug(&together)));
+    open_row(&opened.page, vcx, &together);
     let slot = provider(&store, vcx, &together).keys.slots[0].id.clone();
     assert!(!shown(vcx, &format!("keys:check:{}:{slot}", slug(&together))), "never checked: no line yet");
     click(vcx, &format!("keys:test:{}:{slot}", slug(&together)));
@@ -427,8 +538,7 @@ fn use_and_remove_act_on_the_slot_and_remove_asks_first(cx: &mut TestAppContext)
     let store = init(cx, &fake);
     let (opened, vcx) = open(cx);
     let deepseek = ProviderId::from_slug("deepseek");
-    search(vcx, "deepseek");
-    click(vcx, &format!("keys:row:{}", slug(&deepseek)));
+    open_row(&opened.page, vcx, &deepseek);
     let work = format!("keys:use:{}:work", slug(&deepseek));
     assert!(shown(vcx, &work), "the key in use has no Use button, the other has");
     assert!(!shown(vcx, &format!("keys:use:{}:personal", slug(&deepseek))));
@@ -454,8 +564,7 @@ fn escape_cancels_the_removal_question_before_it_closes_the_row(cx: &mut TestApp
     init(cx, &fake);
     let (opened, vcx) = open(cx);
     let deepseek = ProviderId::from_slug("deepseek");
-    search(vcx, "deepseek");
-    click(vcx, &format!("keys:row:{}", slug(&deepseek)));
+    open_row(&opened.page, vcx, &deepseek);
     let remove = format!("keys:remove:{}:work", slug(&deepseek));
     click(vcx, &remove);
     assert!(shown(vcx, &format!("keys:remove-confirm:{}:work", slug(&deepseek))));
@@ -469,9 +578,10 @@ fn escape_cancels_the_removal_question_before_it_closes_the_row(cx: &mut TestApp
 fn a_key_from_the_shell_is_used_or_saved_and_the_environment_cannot_be_removed(cx: &mut TestAppContext) {
     let fake = Fake::mock();
     let store = init(cx, &fake);
-    let (_opened, vcx) = open(cx);
+    let (opened, vcx) = open(cx);
     let or = ProviderId::OpenRouter;
     let var = openrouter_var();
+    open_row(&opened.page, vcx, &or);
     // OpenRouter is one of the providers whose shell key starts on; the switch shows it and turns it off and on.
     let use_it = format!("keys:use-detected:{}:{var}", slug(&or));
     assert!(shown(vcx, &use_it));
@@ -494,8 +604,7 @@ fn a_key_from_the_shell_is_used_or_saved_and_the_environment_cannot_be_removed(c
 
     // A key of the environment is listed with where it comes from and has no Remove.
     let together = ProviderId::from_slug("together");
-    search(vcx, "together");
-    click(vcx, &format!("keys:row:{}", slug(&together)));
+    open_row(&opened.page, vcx, &together);
     let slot = provider(&store, vcx, &together).keys.slots[0].id.clone();
     assert!(shown(vcx, &format!("keys:slot:{}:{slot}", slug(&together))));
     assert!(!shown(vcx, &format!("keys:remove:{}:{slot}", slug(&together))), "Malachite does not delete the environment");
@@ -509,8 +618,7 @@ fn escape_closes_the_open_row_first_and_the_dialog_after_and_a_typed_key_does_no
     let store = init(cx, &fake);
     let (opened, vcx) = open(cx);
     let id = keyless(&store, vcx);
-    search(vcx, id.catalog_slug().unwrap());
-    click(vcx, &format!("keys:row:{}", slug(&id)));
+    add(vcx, &id);
     vcx.simulate_input("sk-half-typed-0123456789");
     assert_eq!(open_rows(&opened.page, vcx), vec![id.clone()]);
 
@@ -518,16 +626,21 @@ fn escape_closes_the_open_row_first_and_the_dialog_after_and_a_typed_key_does_no
     assert!(open_rows(&opened.page, vcx).is_empty(), "the row closed");
     assert!(opened.root.read_with(vcx, |r, _| r.is_settings_open()), "the dialog did not");
     assert!(opened.page.read_with(vcx, |p, _| !p.forms.contains_key(&id)), "the half-typed key went with the row");
-    // Opening it again starts empty.
-    click(vcx, &format!("keys:row:{}", slug(&id)));
+    assert!(!shown(vcx, &format!("keys:row:{}", slug(&id))), "nothing was configured, so the row went too");
+    // Adding it again starts empty.
+    add(vcx, &id);
     opened.page.read_with(vcx, |p, cx| assert_eq!(p.forms[&id].key.read(cx).text(), ""));
-    // Enter on the focused row toggles it: the keyboard way in and out.
     vcx.simulate_keystrokes("escape");
+    // Enter on the focused row toggles it: the keyboard way in and out.
+    let groq = ProviderId::from_slug("groq");
+    open_row(&opened.page, vcx, &groq);
+    vcx.simulate_keystrokes("escape");
+    assert!(open_rows(&opened.page, vcx).is_empty());
     vcx.simulate_keystrokes("enter");
     // GPUI turns Enter into a click on the key's release.
     vcx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
     vcx.run_until_parked();
-    assert_eq!(open_rows(&opened.page, vcx), vec![id.clone()], "Enter on the focused row opens it");
+    assert_eq!(open_rows(&opened.page, vcx), vec![groq], "Enter on the focused row opens it");
     vcx.simulate_keystrokes("escape");
     // Nothing open: Escape is the dialog's again.
     vcx.simulate_keystrokes("escape");
@@ -540,8 +653,7 @@ fn tab_walks_from_the_row_through_its_keys_to_the_fields_in_reading_order(cx: &m
     init(cx, &fake);
     let (opened, vcx) = open(cx);
     let deepseek = ProviderId::from_slug("deepseek");
-    search(vcx, "deepseek");
-    click(vcx, &format!("keys:row:{}", slug(&deepseek)));
+    open_row(&opened.page, vcx, &deepseek);
     let (label, key) = opened.page.read_with(vcx, |p, cx| (p.forms[&deepseek].label.focus_handle(cx), p.forms[&deepseek].key.focus_handle(cx)));
     let row = opened.page.read_with(vcx, |p, _| p.toggles[&deepseek].clone());
     vcx.update(|window, cx| window.focus(&row, cx));
@@ -562,27 +674,34 @@ fn tab_walks_from_the_row_through_its_keys_to_the_fields_in_reading_order(cx: &m
 // ───────────────────────────── other states ─────────────────────────────
 
 #[gpui::test]
-fn an_mlcd_without_keys_gets_one_line_and_nothing_else(cx: &mut TestAppContext) {
+fn an_mlcd_without_keys_gets_one_line_and_its_accounts(cx: &mut TestAppContext) {
     let fake = Fake::mock();
     fake.behavior.unsupported.store(true, Ordering::SeqCst);
     init(cx, &fake);
     let (opened, vcx) = open(cx);
-    assert_eq!(opened.page.read_with(vcx, |p, _| p.items.clone()), vec![Item::Note(UPDATE_MLCD.into())]);
+    assert_eq!(opened.page.read_with(vcx, |p, _| p.items.first().cloned()), Some(Item::Note(UPDATE_MLCD.into())));
     assert!(shown(vcx, "keys:note"));
-    assert!(!shown(vcx, &format!("keys:provider:{}", slug(&ProviderId::OpenRouter))));
+    assert_eq!(listed(&opened.page, vcx), vec![ProviderId::ClaudeCode], "known from its sign-in alone");
 }
 
 #[gpui::test]
-fn showing_providers_without_chat_models_asks_for_them(cx: &mut TestAppContext) {
+fn the_dropdown_offers_providers_without_chat_models_when_asked(cx: &mut TestAppContext) {
     let fake = Fake::mock();
     let store = init(cx, &fake);
-    let (_opened, vcx) = open(cx);
-    let before = store.read_with(vcx, |s, _| s.providers.list.len());
+    let (opened, vcx) = open(cx);
+    wait_store(vcx, &store, "every provider", |s| s.providers.include_non_chat);
+    let other = |id: &ProviderId, cx: &mut VisualTestContext| {
+        let p = provider(&store, cx, id);
+        !p.kind.has_agent_models() && p.kind != ProviderKind::Search
+    };
+    click(vcx, "providers:add");
+    let before = offered(&opened.page, vcx);
+    assert!(!before.is_empty() && !before.iter().any(|id| other(id, vcx)));
     click(vcx, "keys:non-chat");
-    wait_store(vcx, &store, "more providers", |s| s.providers.include_non_chat && s.providers.list.len() > before);
-    assert!(fake.count(|r| matches!(r, Request::ListProviders { include_non_chat: true })) >= 1);
+    let after = offered(&opened.page, vcx);
+    assert!(after.len() > before.len() && after.iter().any(|id| other(id, vcx)));
     click(vcx, "keys:non-chat");
-    wait_store(vcx, &store, "fewer providers", |s| !s.providers.include_non_chat && s.providers.list.len() == before);
+    assert_eq!(offered(&opened.page, vcx), before);
 }
 
 #[gpui::test]
@@ -592,6 +711,8 @@ fn refreshing_the_catalog_asks_the_daemon_and_the_line_says_it_just_happened(cx:
     let (_opened, vcx) = open(cx);
     let line = store.read_with(vcx, |s, _| catalog_line(s.providers.catalog.as_ref(), s.providers.list.len(), now_ms()));
     assert!(line.contains("providers. Refresh"), "before any refresh only the list is known: {line}");
+    click(vcx, "providers:add");
+    assert!(shown(vcx, "keys:catalog"));
     click(vcx, "keys:refresh-catalog");
     wait_store(vcx, &store, "catalog fetched", |s| s.providers.catalog.as_ref().is_some_and(|c| c.fetched_ms.is_some()));
     assert_eq!(fake.count(|r| matches!(r, Request::RefreshCatalog)), 1);
@@ -605,8 +726,7 @@ fn firecrawl_has_an_address_field_and_a_provider_that_has_no_api_says_how_it_is_
     let store = init(cx, &fake);
     let (opened, vcx) = open(cx);
     let firecrawl = ProviderId::from_slug("firecrawl");
-    // Search providers are always open cards.
-    search(vcx, "firecrawl");
+    open_row(&opened.page, vcx, &firecrawl);
     assert!(shown(vcx, &format!("keys:key-input:{}", slug(&firecrawl))));
     let url = format!("keys:url-input:{}", slug(&firecrawl));
     assert!(shown(vcx, &url));
@@ -625,11 +745,10 @@ fn firecrawl_has_an_address_field_and_a_provider_that_has_no_api_says_how_it_is_
 
     // A chat provider without an API of ours is reached through OpenRouter and takes no key here.
     let no_api = store.read_with(vcx, |s, _| s.providers.list.iter().find(|p| gateway_only(p)).map(|p| p.id.clone())).expect("a provider without a direct API");
-    search(vcx, no_api.catalog_slug().unwrap());
-    click(vcx, &format!("keys:row:{}", slug(&no_api)));
+    add(vcx, &no_api);
     assert!(shown(vcx, &format!("keys:provider:{}", slug(&no_api))));
     assert!(!shown(vcx, &format!("keys:key-input:{}", slug(&no_api))));
-    assert_eq!(open_rows(&opened.page, vcx), vec![no_api]);
+    assert!(open_rows(&opened.page, vcx).contains(&no_api));
 }
 
 #[gpui::test]
@@ -642,19 +761,17 @@ fn the_controls_stay_inside_the_dialog_even_in_a_narrow_window(cx: &mut TestAppC
         vcx.run_until_parked();
         let id = keyless(&store, vcx);
         search(vcx, id.catalog_slug().unwrap());
+        // The dropdown lies over the page and may be wider than it, but not than the window.
+        let panel = bounds(vcx, "providers:list").expect("the dropdown");
+        assert!(panel.left() >= px(0.) && panel.right() <= px(width) && panel.bottom() <= px(640.), "{width}: {panel:?}");
+        click(vcx, &format!("providers:add:{}", slug(&id)));
         let row = format!("keys:row:{}", slug(&id));
-        if !shown(vcx, &format!("keys:key-input:{}", slug(&id))) {
-            click(vcx, &row);
-        }
-        let page = bounds(vcx, "settings-page:keys").expect("the page");
+        let page = bounds(vcx, "settings-page:providers").expect("the page");
         let list = bounds(vcx, "keys:list").expect("the list");
         assert!(page.size.width <= px(width), "{width}: the window really got narrower ({page:?})");
         assert!(list.bottom() <= page.bottom() + px(1.), "{width}: the list ends inside the page");
         for selector in [
-            "keys:catalog".to_string(),
-            "keys:non-chat".to_string(),
-            "keys:refresh-catalog".to_string(),
-            "keys:search".to_string(),
+            "providers:add".to_string(),
             row.clone(),
             format!("keys:key-input:{}", slug(&id)),
             format!("keys:save:{}", slug(&id)),
@@ -772,40 +889,71 @@ fn only_https_addresses_are_opened() {
     }
 }
 
+/// How a provider would be reached says nothing about whether anybody signed in.
 #[test]
-fn the_reach_chips_use_the_words_of_the_spec() {
-    let words: Vec<&str> = [Reach::Direct, Reach::Gateway, Reach::Subscription, Reach::Cli, Reach::Unavailable].into_iter().map(reach_label).collect();
-    assert_eq!(words, ["Own key", "Via OpenRouter", "Sign-in", "CLI", "Not configured"]);
+fn only_what_somebody_set_up_counts_as_configured() {
+    let signed_in = AuthState::SignedIn { account: None, expires_ms: None };
+    let chatgpt = from_sign_in(&ProviderId::OpenAi);
+    assert_eq!(chatgpt.reach, Reach::Subscription);
+    assert!(!configured(&chatgpt, None) && !configured(&chatgpt, Some(&AuthState::SignedOut)));
+    assert!(configured(&chatgpt, Some(&signed_in)));
+    let claude = from_sign_in(&ProviderId::ClaudeCode);
+    let external = |detail: &str| AuthState::External { detail: detail.into() };
+    assert!(configured(&claude, Some(&external("Uses your own `claude` CLI login"))));
+    assert!(!configured(&claude, Some(&external("The `claude` CLI was not found. Install it."))));
+
+    let mut p = state("together");
+    assert!(!configured(&p, None));
+    p.keys.base_url = Some("https://proxy.example.com/v1".into());
+    assert!(configured(&p, None), "an address of its own");
+    p.keys = one_key();
+    assert!(configured(&p, None), "a key");
+    let source = KeySource::Env { var: "TOGETHER_API_KEY".into() };
+    p.keys = ProviderKeys::default();
+    p.keys.detected = vec![DetectedKey { var: "TOGETHER_API_KEY".into(), provider: p.id.clone(), source, hint: "…3f9a".into(), saved: false, enabled: false }];
+    assert!(configured(&p, None), "a key that was found");
+}
+
+#[test]
+fn a_row_says_how_it_is_connected_and_whether_that_works() {
+    let now = 50_000_000;
+    let mut p = state("together");
+    assert_eq!(standing(&p, None, false, now), (Tone::Quiet, "Not connected yet".to_string()));
+    assert_eq!(standing(&p, None, true, now), (Tone::Quiet, "Finish signing in in your browser.".to_string()));
+    p.keys = one_key();
+    assert_eq!(standing(&p, None, false, now), (Tone::Good, "Your API key".to_string()));
+    p.keys.slots[0].last_check = Some(KeyCheck { ok: true, message: "Key accepted".into(), checked_ms: now - 3 * 3_600_000, detail: None });
+    assert_eq!(standing(&p, None, false, now), (Tone::Good, "Your API key · worked 3 h ago".to_string()));
+    p.keys.slots[0].last_check = Some(KeyCheck { ok: false, message: "The key was rejected".into(), checked_ms: now, detail: None });
+    assert_eq!(standing(&p, None, false, now), (Tone::Bad, "Your API key · The key was rejected".to_string()));
+    let chatgpt = from_sign_in(&ProviderId::OpenAi);
+    let broken = AuthState::Error { message: "refresh failed".into() };
+    assert_eq!(standing(&chatgpt, Some(&broken), false, now).0, Tone::Bad);
 }
 
 // ───────────────────────────── the Google sign-in (docs/specs/gemini.md §6) ─────────────────────────────
 
 #[gpui::test]
-fn the_google_signin_row_has_its_own_section_a_copy_button_and_no_key_field(cx: &mut TestAppContext) {
+fn the_google_signin_row_has_a_copy_button_and_no_key_field(cx: &mut TestAppContext) {
     let fake = Fake::mock();
     let store = init(cx, &fake);
     let (opened, vcx) = open(cx);
     let cloud = ProviderId::from_slug("google-cloud");
     let adk = ProviderId::from_slug("google-adk");
-    let vertex = ProviderId::from_slug("google-vertex");
 
-    // Its section comes before the keyed providers and the two Google key rows; the sign-in leads, ADK follows.
-    let items = opened.page.read_with(vcx, |p, _| p.items.clone());
-    let at = |want: &Item| items.iter().position(|i| i == want).unwrap_or_else(|| panic!("{want:?} not listed"));
-    let heading = items.iter().position(|i| matches!(i, Item::Heading { title, .. } if title.as_ref() == "Google sign-in")).expect("a Google sign-in heading");
-    assert_eq!(at(&Item::Row(cloud.clone())), heading + 1);
-    assert_eq!(at(&Item::Row(adk.clone())), heading + 2);
-    assert!(at(&Item::Row(cloud.clone())) < at(&Item::Row(vertex.clone())), "above the key rows");
-    let keyed = items.iter().position(|i| matches!(i, Item::Heading { title, .. } if title.starts_with("With a key"))).expect("keyed section");
-    assert!(heading < keyed);
+    // Signed in, so it is in the list; the ADK row waits for its runtime and is found under "Add a provider…".
+    let rows = listed(&opened.page, vcx);
+    assert!(rows.contains(&cloud) && !rows.contains(&adk), "{rows:?}");
+    search(vcx, "google-adk");
+    assert!(offered(&opened.page, vcx).contains(&adk));
+    vcx.simulate_keystrokes("escape");
 
     let p = provider(&store, vcx, &cloud);
     assert_eq!(signin_line(&p), Some((true, "Signed in as you@example.com · project demo-project".to_string())));
-    assert_eq!(count_text(&p), "Signed in");
+    assert_eq!(standing(&p, None, false, 0).0, Tone::Good);
     assert!(!can_add_key(&p), "no key field on this row");
 
-    search(vcx, "google-cloud");
-    click(vcx, &format!("keys:row:{}", slug(&cloud)));
+    open_row(&opened.page, vcx, &cloud);
     assert_eq!(open_rows(&opened.page, vcx), vec![cloud.clone()]);
     assert!(shown(vcx, &format!("keys:signin:{}", slug(&cloud))), "the sign-in line");
     assert!(!shown(vcx, &format!("keys:key-input:{}", slug(&cloud))), "no key input");
@@ -840,7 +988,7 @@ fn the_signin_words_follow_the_daemon(cx: &mut TestAppContext) {
     assert_eq!(signin_line(&out).unwrap(), (false, "Not signed in. Run `agents-cli login -i` in a terminal, then come back.".to_string()));
     out.note = Some("Signed out: your Google sign-in expired.".into());
     assert_eq!(signin_line(&out).unwrap(), (false, "Signed out: your Google sign-in expired.".to_string()));
-    assert_eq!(count_text(&out), "Signed out");
+    assert_eq!(standing(&out, None, false, 0), (Tone::Quiet, "Signed out: your Google sign-in expired.".to_string()));
     // A daemon that says "signed in" only in its note.
     let mut noted = row("google-cloud");
     noted.note = Some("Signed in as you@x.com · project p. Requests go to Vertex AI with your Google sign-in, no key.".into());
@@ -856,9 +1004,9 @@ fn the_signin_words_follow_the_daemon(cx: &mut TestAppContext) {
     let vertex = row("google-vertex");
     assert_eq!(signin_line(&vertex), None);
     assert!(copy_commands(&vertex).is_empty());
-    assert_eq!(count_text(&vertex), "No key");
+    assert_eq!(standing(&vertex, None, false, 0).1, "Not connected yet");
     // No key words on the sign-in rows.
-    for text in [signin_line(&out).unwrap().1, count_text(&out)] {
+    for text in [signin_line(&out).unwrap().1, standing(&out, None, false, 0).1] {
         assert!(!text.to_lowercase().contains("key"), "{text}");
     }
 }
@@ -871,8 +1019,7 @@ fn an_api_that_is_off_can_be_turned_on_from_the_row(cx: &mut TestAppContext) {
     let _store = init(cx, &fake);
     let (opened, vcx) = open(cx);
     let cloud = ProviderId::from_slug("google-cloud");
-    search(vcx, "google-cloud");
-    click(vcx, &format!("keys:row:{}", slug(&cloud)));
+    open_row(&opened.page, vcx, &cloud);
     assert!(!shown(vcx, &format!("keys:enable-api:{}", slug(&cloud))), "nothing to fix before a test");
 
     click(vcx, &format!("keys:test-signin:{}", slug(&cloud)));

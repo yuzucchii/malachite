@@ -17,7 +17,7 @@
 //! line under the section, not the status bar), and an mlcd without `policy.edit.v1` gets the controls off and a
 //! line saying to update it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -34,7 +34,7 @@ use mlc_ui_theme::ActiveTheme as _;
 use serde_json::Value;
 
 use super::super::MalachiteRoot;
-use super::{ROW_INSET, SECTION_GAP, Settings, glyph, line, page_heading, page_scroll, stack, table};
+use super::{ROW_INSET, SECTION_GAP, SECTION_INNER, Settings, glyph, line, page_heading, page_scroll, stack, table};
 
 /// The suggested timeout as the box shows it.
 fn suggested() -> String { TimeoutSetting::Minutes(SUGGESTED_TIMEOUT_MINUTES).describe() }
@@ -94,6 +94,10 @@ pub(super) struct PermissionsPage {
     outdated: bool,
     /// Per row (keyed by its first name).
     boxes: HashMap<String, InsteadBox>,
+    /// The groups shown with all their names and their text.
+    open: HashSet<String>,
+    /// Finds a command, or a group, in the table.
+    filter: Entity<TextInput>,
     /// The add form is open.
     adding: bool,
     add_pattern: Entity<TextInput>,
@@ -156,7 +160,13 @@ impl PermissionsPage {
                 input: cx.new(|cx| TextInput::single_line(cx).field(format!("Timeout for {}", label.to_lowercase())).placeholder("Same as above")),
             })
             .collect();
+        let filter = cx.new(|cx| TextInput::single_line(cx).field("Find a blocked command").placeholder("Find a command, such as nmap").clear_on_submit(false));
         let mut subs = vec![
+            cx.subscribe(&filter, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Changed) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&add_pattern, w, |p, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Submit(_)) {
                     p.add_block(cx)
@@ -198,6 +208,8 @@ impl PermissionsPage {
             view: PolicyView::default(),
             outdated: false,
             boxes: HashMap::new(),
+            open: HashSet::new(),
+            filter,
             adding: false,
             add_pattern,
             add_instead,
@@ -661,8 +673,24 @@ impl PermissionsPage {
         if self.load == Load::Loading && self.view.locks.is_empty() {
             return card.child(div().px(px(ROW_INSET)).py(px(14.)).text_color(c.text_muted).child("Loading…"));
         }
-        for (i, row) in self.view.locks.iter().enumerate() {
-            card = card.child(self.lock_row(row, i > 0, cx));
+        let query = self.filter.read(cx).text().trim().to_lowercase();
+        let found: Vec<&LockRow> = self.view.locks.iter().filter(|row| matches(row, &query)).collect();
+        card = card.child(div().px(px(ROW_INSET)).py(px(10.)).debug_selector(|| "permissions:filter".into()).child(self.filter.clone()));
+        if found.is_empty() && !query.is_empty() {
+            card = card.child(
+                div()
+                    .debug_selector(|| "permissions:none".into())
+                    .px(px(ROW_INSET))
+                    .py(px(14.))
+                    .border_t_1()
+                    .border_color(c.border)
+                    .text_size(t.metrics.text_sm)
+                    .text_color(c.text_muted)
+                    .child(format!("“{query}” is not blocked.")),
+            );
+        }
+        for row in found {
+            card = card.child(self.lock_row(row, &query, cx));
         }
         let disabled = self.disabled();
         if self.adding {
@@ -684,13 +712,16 @@ impl PermissionsPage {
         card
     }
 
-    fn lock_row(&self, row: &LockRow, border: bool, cx: &Context<Self>) -> gpui::Stateful<Div> {
+    /// A group: its title, its first commands and its switch. Open, all of its commands and what agents are told instead.
+    fn lock_row(&self, row: &LockRow, query: &str, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let t = cx.theme();
         let c = &t.colors;
         let name = key(row).to_string();
         let disabled = self.disabled();
         let blocked = !row.unblocked;
-        let names = row.names.join(", ");
+        let names = shown_names(row, query);
+        let heading = if row.title.is_empty() { names.clone() } else { row.title.clone() };
+        let open = self.open.contains(&name);
         let typed = self.boxes.get(&name).map(|b| b.input.read(cx).text().to_string()).unwrap_or_default();
         let dirty = one_line(&typed) != row.instead;
         let changed = !row.custom && row.instead != row.default_instead;
@@ -715,11 +746,11 @@ impl PermissionsPage {
                 .into_any_element()
         } else {
             let label = if row.critical {
-                format!("{names}: always blocked")
+                format!("{heading}: always blocked")
             } else if blocked {
-                format!("{names}: blocked")
+                format!("{heading}: blocked")
             } else {
-                format!("{names}: allowed")
+                format!("{heading}: allowed")
             };
             div()
                 .flex_none()
@@ -737,7 +768,15 @@ impl PermissionsPage {
         };
         let title = line()
             .gap(px(8.))
-            .child(div().font_family(t.fonts.mono.clone()).font_weight(FontWeight::MEDIUM).child(names.clone()))
+            .min_w_0()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(row.title.is_empty(), |d| d.font_family(t.fonts.mono.clone()))
+                    .child(heading.clone()),
+            )
             .when(row.critical, |d| {
                 d.child(
                     line()
@@ -746,6 +785,7 @@ impl PermissionsPage {
                             let n = name.clone();
                             move || format!("permissions:lock:{n}")
                         })
+                        .flex_none()
                         .gap(px(4.))
                         .text_size(t.metrics.text_xs)
                         .text_color(c.text_muted)
@@ -753,8 +793,8 @@ impl PermissionsPage {
                         .child("Always blocked"),
                 )
             })
-            .when(row.custom, |d| d.child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child("Added by you")))
-            .when(!row.custom && !blocked, |d| d.child(div().text_size(t.metrics.text_xs).text_color(c.warning).child("Allowed")));
+            .when(row.custom, |d| d.child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_muted).child("Added by you")))
+            .when(!row.custom && !blocked, |d| d.child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.warning).child("Allowed")));
         let input = self.boxes.get(&name).map(|b| {
             div()
                 .flex_1()
@@ -800,26 +840,78 @@ impl PermissionsPage {
                         .on_click(cx.listener(move |p, _, _, cx| p.reset_instead(&n, cx))),
                 )
         });
+        let (hover, focus) = (c.hover, c.focus);
+        let header = line()
+            .id(gpui::ElementId::Name(format!("permissions-open-{name}").into()))
+            .debug_selector({
+                let n = name.clone();
+                move || format!("permissions:open:{n}")
+            })
+            .role(Role::Button)
+            .aria_expanded(open)
+            .aria_label(heading.clone())
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .flex_1()
+            .min_w_0()
+            .gap(px(10.))
+            .pl(px(ROW_INSET))
+            .py(px(11.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .hover(move |s| s.bg(hover))
+            .focus_visible(move |s| s.border_color(focus))
+            .child(glyph(if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }).text_size(px(14.)).text_color(c.text_muted))
+            .child(stack().flex_1().min_w_0().gap(px(3.)).child(title).when(!open && !row.title.is_empty(), |d| {
+                d.child(div().min_w_0().truncate().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_xs).text_color(c.text_muted).child(names.clone()))
+            }))
+            .on_click({
+                let n = name.clone();
+                cx.listener(move |p, _, _, cx| {
+                    if !p.open.remove(&n) {
+                        p.open.insert(n.clone());
+                    }
+                    cx.notify();
+                })
+            });
         stack()
             .id(gpui::ElementId::Name(format!("permissions-row-{name}").into()))
             .debug_selector({
                 let n = name.clone();
                 move || format!("permissions:row:{n}")
             })
-            .gap(px(8.))
-            .py(px(12.))
-            .px(px(ROW_INSET))
-            .when(border, |r| r.border_t_1().border_color(c.border))
-            .child(line().gap(px(12.)).child(div().flex_1().min_w_0().child(title)).child(control))
-            .child(
-                line()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(div().flex_none().pt(px(6.)).text_size(t.metrics.text_sm).text_color(c.text_muted).child("Instead:"))
-                    .children(input)
-                    .children(save)
-                    .children(reset),
-            )
+            .border_t_1()
+            .border_color(c.border)
+            .child(line().pr(px(ROW_INSET)).gap(px(12.)).child(header).child(control))
+            .when(open, |d| {
+                d.child(
+                    stack()
+                        .gap(px(10.))
+                        .pl(px(ROW_INSET + 26.))
+                        .pr(px(ROW_INSET))
+                        .pb(px(14.))
+                        .when(!row.title.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .debug_selector({
+                                        let n = name.clone();
+                                        move || format!("permissions:names:{n}")
+                                    })
+                                    .font_family(t.fonts.mono.clone())
+                                    .text_size(t.metrics.text_sm)
+                                    .text_color(c.text_muted)
+                                    .child(row.names.join(", ")),
+                            )
+                        })
+                        .child(
+                            stack()
+                                .gap(px(6.))
+                                .child(div().text_size(t.metrics.text_sm).font_weight(FontWeight::MEDIUM).child("What agents are told instead"))
+                                .child(line().items_start().gap(px(8.)).children(input).children(save).children(reset)),
+                        ),
+                )
+            })
     }
 
     fn add_form(&self, _w: &Window, cx: &Context<Self>) -> Div {
@@ -1098,7 +1190,7 @@ fn section(title: &'static str, content: impl IntoElement, cx: &App) -> Div {
     let t = cx.theme();
     stack()
         .flex_none()
-        .gap(px(8.))
+        .gap(px(SECTION_INNER))
         .child(line().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(title))
         .child(content)
 }
@@ -1133,6 +1225,16 @@ fn notice(id: &'static str, selector: &'static str, text: &'static str, cx: &App
 }
 
 // ── pure parts ──
+
+/// Whether `query` (lower case) finds the row: one of its commands, or its title. Nothing typed finds every row.
+fn matches(row: &LockRow, query: &str) -> bool { query.is_empty() || row.title.to_lowercase().contains(query) || row.names.iter().any(|n| n.to_lowercase().contains(query)) }
+
+/// The commands of a closed row, the ones that were looked for first.
+fn shown_names(row: &LockRow, query: &str) -> String {
+    let (mut names, rest): (Vec<&str>, Vec<&str>) = row.names.iter().map(String::as_str).partition(|n| !query.is_empty() && n.to_lowercase().contains(query));
+    names.extend(rest);
+    names.join(", ")
+}
 
 /// A row's key: its first name (what a `[[block]]` override matches).
 fn key(row: &LockRow) -> &str { row.names.first().map(String::as_str).unwrap_or("") }
@@ -1291,6 +1393,7 @@ mod tests {
             locks: locks::DEFAULT_LOCKS
                 .iter()
                 .map(|l| LockRow {
+                    title: l.title.to_string(),
                     names: l.names.iter().map(|n| n.to_string()).collect(),
                     critical: l.critical,
                     instead: l.instead.into(),
@@ -1337,6 +1440,7 @@ mod tests {
         assert_eq!(b, vec![Block { pattern: "git push --force*".into(), instead: "Push normally.".into() }]);
         v.blocks = b;
         v.locks.push(LockRow {
+            title: String::new(),
             names: vec!["git push --force*".into()],
             critical: false,
             instead: "Push normally.".into(),

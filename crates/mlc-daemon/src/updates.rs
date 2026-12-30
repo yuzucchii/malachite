@@ -446,7 +446,7 @@ pub(crate) fn start(core: &Arc<Core>) {
     let marker_pending = restore(core);
     let weak = Arc::downgrade(core);
     tokio::spawn(scheduler(weak.clone()));
-    tokio::spawn(watch_subzero(weak.clone(), core.bus.subscribe()));
+    tokio::spawn(watch_subzero(weak.clone(), core.signals.subscribe()));
     if marker_pending {
         tokio::spawn(resolve_marker(weak));
     }

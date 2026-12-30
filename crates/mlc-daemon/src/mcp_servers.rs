@@ -274,35 +274,39 @@ async fn spawn(core: &Core, config: &McpServer, command: &str, args: &[String]) 
         ..Default::default()
     };
     let sandboxed = config.sandbox && (core.cfg.sandbox || cfg!(target_os = "linux"));
-    let mut cmd = if sandboxed {
-        if !mlc_policy::sandbox::sandbox_available() {
-            bail!("the sandbox is not available on this computer; add the server with --no-sandbox if you trust it");
-        }
-        crate::env::enclosed_program(&request, Path::new(command))?
-    } else {
-        tokio::process::Command::new(command)
-    };
-    // Nothing of the daemon's environment but what a program needs: no key reaches a server by accident.
-    cmd.args(args).current_dir(&dir).env_clear();
-    for k in ["PATH", "HOME", "USER", "LANG", "TMPDIR"] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
+    if sandboxed && !mlc_policy::sandbox::sandbox_available() {
+        bail!("the sandbox is not available on this computer; add the server with --no-sandbox if you trust it");
     }
-    if let Ok(Some(path)) = tokio::task::spawn_blocking(mlc_policy::sandbox::login_path).await {
-        cmd.env("PATH", path);
-    }
-    if sandboxed {
-        for (k, v) in mlc_policy::sandbox::tool_env(&request) {
-            cmd.env(k, v);
-        }
-    }
-    cmd.envs(&config.env);
     let owner = ProcOwner::Other(format!("mcp-server:{}", config.name));
-    for (k, v) in tag_env_here(&owner, LifetimeKind::Lease, None, Some("mcp-server")) {
-        cmd.env(k, v);
-    }
-    let server = Stdio::spawn(cmd)?;
+    let path = tokio::task::spawn_blocking(mlc_policy::sandbox::login_path).await.ok().flatten();
+    let make = || -> Result<tokio::process::Command> {
+        let mut cmd = if sandboxed {
+            crate::env::enclosed_program(&request, Path::new(command))?
+        } else {
+            tokio::process::Command::new(command)
+        };
+        // Nothing of the daemon's environment but what a program needs: no key reaches a server by accident.
+        cmd.args(args).current_dir(&dir).env_clear();
+        for k in ["PATH", "HOME", "USER", "LANG", "TMPDIR"] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        if let Some(path) = &path {
+            cmd.env("PATH", path);
+        }
+        if sandboxed {
+            cmd.envs(mlc_policy::sandbox::tool_env(&request));
+        }
+        cmd.envs(&config.env);
+        for (k, v) in tag_env_here(&owner, LifetimeKind::Lease, None, Some("mcp-server")) {
+            cmd.env(k, v);
+        }
+        Stdio::prepare(&mut cmd);
+        Ok(cmd)
+    };
+    let (child, said) = crate::env::start_enclosed(make).await.map_err(|e| anyhow!("it could not be started: {e}"))?;
+    let server = Stdio::attach(child, &said)?;
     if server.pid() > 0 {
         report_spawn(Spawned { pid: server.pid(), owner, lifetime: LifetimeKind::Lease, deadline_ms: None, signature: Some("mcp-server".into()) });
     }

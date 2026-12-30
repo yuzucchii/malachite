@@ -39,6 +39,9 @@ impl Dock {
         if self.header_editor.as_ref().is_some_and(|e| self.layout.pane(e.pane).is_none()) {
             self.header_editor = None;
         }
+        if self.pane_menu.as_ref().is_some_and(|m| self.layout.pane(m.pane).is_none()) {
+            self.pane_menu = None;
+        }
     }
 
     // ── maximize ────────────────────────────────────────────────────

@@ -33,7 +33,7 @@ pub enum BannerAction {
     RestartDaemon,
     /// Quit and start the app again: a newer app is needed (sub-zero picks the right UI build at launch).
     RelaunchUi,
-    /// Open Settings → Updates & About.
+    /// Open Settings → Updates.
     OpenUpdates,
     /// Nothing to press; the text says it all.
     None,

@@ -600,7 +600,7 @@ impl Render for PragmaSection {
             .debug_selector(|| "agents:pragma".into())
             .w_full()
             .flex_none()
-            .gap(px(8.))
+            .gap(px(super::super::settings::SECTION_INNER))
             .child(line().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child("Pragma"))
             .child(card)
             .children(note)

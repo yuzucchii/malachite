@@ -123,6 +123,8 @@ impl Daemon {
     pub async fn start(mut cfg: DaemonConfig) -> anyhow::Result<DaemonHandle> {
         std::fs::create_dir_all(&cfg.data_dir).with_context(|| format!("create {}", cfg.data_dir.display()))?;
         cfg.data_dir = cfg.data_dir.canonicalize()?;
+        // Conversations, the socket and the sign-ins: nothing of it is for the other users of this computer.
+        close_to_others(&cfg.data_dir);
         if let Some(parent) = cfg.socket.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
@@ -192,7 +194,7 @@ impl Daemon {
         let listener = tokio::net::UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("close {} to others", socket.display()))?;
         }
         // Before the first agent, and with the socket there: it is one of the things that must be out of reach.
         #[cfg(target_os = "linux")]
@@ -255,6 +257,18 @@ impl Daemon {
 
 /// Name of the lock file in the data dir (contains the owner's pid).
 pub const LOCK_FILE: &str = "mlcd.lock";
+
+/// Take `dir` away from the group and from everybody else.
+fn close_to_others(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let closed = std::fs::metadata(dir).and_then(|m| {
+        let mode = m.permissions().mode() & 0o7777;
+        if mode & 0o077 == 0 { Ok(()) } else { std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & !0o077)) }
+    });
+    if let Err(e) = closed {
+        tracing::warn!("other users of this computer may read {}: {e}", dir.display());
+    }
+}
 
 /// Take the exclusive advisory lock `<data_dir>/mlcd.lock` (flock), or fail
 /// fast if another daemon holds it. Released when the returned file is dropped.

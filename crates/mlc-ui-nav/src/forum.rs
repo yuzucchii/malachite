@@ -4,11 +4,12 @@
 //! last clicked in the sidebar, else the first forum of the selected project)
 //! unless pinned to a forum (`{"forum": "<id>"}` state). The search text,
 //! view and sort are saved with the widget (`"filter"`, `"view"`, `"sort"`).
+//! Search, "New post" and the one menu are in the pane header ([`Widget::controls`]).
 
 use crate::forms::DialogRequest;
 use crate::keys;
 use crate::overlay::{focused_forum, open_dialog, overlay_entity};
-use crate::palette::list_nav::{Page, context_key, filter_key, glyph, open_room, options_menu, scroll_anchor, search};
+use crate::palette::list_nav::{Page, context_key, filter_key, glyph, open_room, scroll_anchor, search};
 use crate::sidebar::tick;
 use crate::status::{AgentActivity, agent_label_short};
 use crate::swarms::{Swarms, hidden_unread, stays_visible};
@@ -20,11 +21,11 @@ use gpui::{
 use mlc_protocol::workflow::WorkflowId;
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Avatar, Badge, Button, ButtonSize, Chip, IconButton, InputEvent, Label, Menu, ScrollExt, StatusDot, TextInput, fuzzy_match, icons,
+    Avatar, Badge, Button, ButtonSize, Chip, InputEvent, Label, ScrollExt, StatusDot, TextInput, fuzzy_match, icons,
 };
 use mlc_ui_state::{AppStore, StoreState};
 use mlc_ui_theme::ActiveTheme;
-use mlc_ui_workspace::Widget;
+use mlc_ui_workspace::{MenuChoice, MenuGroup, Widget, WidgetAction, WidgetControls};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -35,7 +36,6 @@ pub struct ForumWidget {
     pinned: Option<ChannelId>,
     filter: Entity<TextInput>,
     searching: bool,
-    options: Option<gpui::Point<gpui::Pixels>>,
     view: PostFilter,
     sort: PostSort,
     /// Workflows whose posts are listed (one card per workflow otherwise).
@@ -122,6 +122,8 @@ enum PostSort {
     Title,
 }
 
+const SORTS: [(&str, PostSort); 3] = [("Activity", PostSort::Active), ("Newest", PostSort::Newest), ("Title", PostSort::Title)];
+
 impl PostSort {
     /// Name in the saved state.
     fn key(self) -> &'static str {
@@ -133,7 +135,7 @@ impl PostSort {
     }
 
     fn from_key(key: &str) -> Option<Self> {
-        [Self::Active, Self::Newest, Self::Title].into_iter().find(|s| s.key() == key)
+        SORTS.iter().map(|(_, s)| *s).find(|s| s.key() == key)
     }
 }
 
@@ -288,7 +290,6 @@ impl ForumWidget {
             pinned,
             filter,
             searching,
-            options: None,
             view,
             sort,
             open_swarms: state
@@ -397,72 +398,61 @@ impl ForumWidget {
         self.filtered(forum, cx).into_iter().map(|p| p.thread.clone()).collect()
     }
 
-    fn actions(&self, forum: ChannelId, category: CategoryId, cx: &Context<Self>) -> Menu {
-        let pinned = self.pinned == Some(forum);
-        let mut menu = Menu::new("forum-options")
-            .on_dismiss(cx.listener(|this, _, _, cx| {
-                this.options = None;
+    fn toggle_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.searching = !self.searching;
+        if self.searching {
+            self.filter.focus_handle(cx).focus(w, cx);
+        } else {
+            self.filter.update(cx, |input, cx| input.clear(cx));
+            self.focus.focus(w, cx);
+        }
+        cx.notify();
+    }
+
+    /// What the pane header says and offers for the forum shown.
+    fn header(this: &Entity<Self>, forum: &Channel, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let state = me.store.read(cx);
+        let (id, category) = (forum.id, forum.category);
+        let project = state.category(category).map(|c| c.name.as_str()).unwrap_or_default();
+        let total = state.threads_of(id).len();
+        let context = match FILTERS.iter().find(|(_, view)| *view == me.view) {
+            Some((name, _)) if me.view != PostFilter::All => format!("{project} · {name}"),
+            _ => format!("{project} · {total} {}", if total == 1 { "post" } else { "posts" }),
+        };
+        let (label, key) = if me.searching { ("Close search", "escape") } else { ("Search posts", "secondary-f") };
+        let actions = vec![
+            WidgetAction::new("forum-search", icons::SEARCH, label, WidgetControls::on(this, |t, w, cx| t.toggle_search(w, cx)))
+                .keys(keys::label(key))
+                .selected(me.searching),
+            WidgetAction::new("forum-new-post", icons::PLUS, "New post", move |_, cx| open_dialog(DialogRequest::NewPost { forum: id }, cx)),
+        ];
+        let filters = FILTERS.iter().enumerate().map(|(ix, &(name, view))| {
+            let run = WidgetControls::on(this, move |t, _, cx| {
+                t.view = view;
+                t.page.reset();
                 cx.notify();
-            }))
-            .item_with(
-                Some(if pinned { icons::UNPIN } else { icons::PIN }.into()),
-                if pinned { "Unpin forum" } else { "Pin forum" },
-                None,
-                cx.listener(move |this, _, _, cx| {
-                    this.options = None;
-                    this.set_pinned((!pinned).then_some(forum), cx);
-                }),
-            )
-            .item_with(
-                Some(icons::SPARK.into()),
-                "New agent in a post…",
-                None,
-                cx.listener(move |this, _, _, cx| {
-                    this.options = None;
-                    open_dialog(
-                        DialogRequest::SpawnAgent {
-                            category: Some(category),
-                            forum: Some(forum),
-                        },
-                        cx,
-                    );
-                    cx.notify();
-                }),
-            )
-            .separator()
-            .header("Show");
-        for (ix, (name, filter)) in FILTERS.into_iter().enumerate() {
-            menu = menu.item_with(
-                (self.view == filter).then(|| icons::CHECK.into()),
-                name,
-                Some(keys::label(&format!("alt-{}", ix + 1)).into()),
-                cx.listener(move |this, _, _, cx| {
-                    this.options = None;
-                    this.view = filter;
-                    this.page.reset();
-                    cx.notify();
-                }),
-            );
-        }
-        menu = menu.separator().header("Sort by");
-        for (name, sort) in [
-            ("Activity", PostSort::Active),
-            ("Newest", PostSort::Newest),
-            ("Title", PostSort::Title),
-        ] {
-            menu = menu.item_with(
-                (self.sort == sort).then(|| icons::CHECK.into()),
-                name,
-                None,
-                cx.listener(move |this, _, _, cx| {
-                    this.options = None;
-                    this.sort = sort;
-                    this.page.reset();
-                    cx.notify();
-                }),
-            );
-        }
-        menu
+            });
+            MenuChoice::choose(format!("forum-show-{}", view.key()), name, me.view == view, run).keys(keys::label(&format!("alt-{}", ix + 1)))
+        });
+        let sorts = SORTS.iter().map(|&(name, sort)| {
+            let run = WidgetControls::on(this, move |t, _, cx| {
+                t.sort = sort;
+                t.page.reset();
+                cx.notify();
+            });
+            MenuChoice::choose(format!("forum-sort-{}", sort.key()), name, me.sort == sort, run)
+        });
+        let pinned = me.pinned == Some(id);
+        let acts = vec![
+            MenuChoice::act("forum-new-agent", icons::SPARK, "New agent in a post…", move |_, cx| {
+                open_dialog(DialogRequest::SpawnAgent { category: Some(category), forum: Some(id) }, cx)
+            }),
+            // Else the view goes along with the selected room.
+            MenuChoice::choose("forum-pin", "Always show this forum", pinned, WidgetControls::on(this, move |t, _, cx| t.set_pinned((!pinned).then_some(id), cx))),
+        ];
+        let menu = vec![MenuGroup::new("Show", filters.collect()), MenuGroup::new("Sort by", sorts.collect()), MenuGroup::new("", acts)];
+        WidgetControls { context: Some(context.into()), actions, menu }
     }
 
     /// `slot` is the card's index among the page's cards (its scroll child).
@@ -607,7 +597,6 @@ impl Render for ForumWidget {
         if self.last_forum != forum_id {
             self.last_forum = forum_id;
             if self.shown {
-                self.options = None;
                 self.filter.update(cx, |input, cx| input.clear(cx));
                 self.view = PostFilter::All;
                 self.searching = false;
@@ -634,12 +623,7 @@ impl Render for ForumWidget {
                 d.capture_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, w, cx| {
                     let editing = this.filter.read(cx).is_focused(w);
                     let active = editing || this.focus.is_focused(w);
-                    if this.options.is_some() {
-                        if ev.keystroke.key != "escape" {
-                            return;
-                        }
-                        this.options = None;
-                    } else if context_key(ev) && active {
+                    if context_key(ev) && active {
                         let Some(forum) = this.forum(cx) else { return };
                         let Some(post) = this.selected_post(forum, cx) else {
                             return;
@@ -712,14 +696,6 @@ impl Render for ForumWidget {
         self.page.sync(len);
         let threads = self.cards(forum.id, cx);
         let total = self.store.read(cx).threads_of(forum.id).len();
-        let cat_name = self
-            .store
-            .read(cx)
-            .category(forum.category)
-            .map(|c| c.name.clone())
-            .unwrap_or_default();
-        let pinned = self.pinned == Some(forum.id);
-        let forum_id = forum.id;
         let focused = self.filter.read(cx).is_focused(window);
         let keyboard = focused || self.focus.is_focused(window);
         let start = self.page.range().start;
@@ -736,52 +712,7 @@ impl Render for ForumWidget {
                     }
                 }
             });
-        let caption = if let Some((name, _)) = FILTERS
-            .iter()
-            .find(|(_, view)| *view == self.view && *view != PostFilter::All)
-        {
-            format!("{cat_name} · {name}")
-        } else {
-            format!("{cat_name} · {total} {}", if total == 1 { "post" } else { "posts" })
-        };
-        let header = mlc_ui_kit::panel::context(caption, cx)
-            .child(
-                IconButton::new("forum-search", if self.searching { icons::CLOSE } else { icons::SEARCH })
-                    .tooltip(if self.searching {
-                        format!("Close search · {}", keys::label("escape"))
-                    } else {
-                        format!("Search posts · {}", keys::label("secondary-f"))
-                    })
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.searching = !this.searching;
-                        if this.searching {
-                            this.filter.focus_handle(cx).focus(w, cx);
-                        } else {
-                            this.filter.update(cx, |input, cx| input.clear(cx));
-                            this.focus.focus(w, cx);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                IconButton::new("forum-options-toggle", icons::PROJECT_OPTIONS)
-                    .selected(self.view != PostFilter::All || self.sort != PostSort::Active || pinned)
-                    .tooltip("Forum actions, filters and sorting")
-                    .on_click(cx.listener(|this, ev: &gpui::ClickEvent, w, cx| {
-                        this.options = Some(ev.position());
-                        this.focus.focus(w, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                IconButton::new("forum-new-post", icons::PLUS)
-                    .tooltip("New post")
-                    .on_click(move |_, _, cx| open_dialog(DialogRequest::NewPost { forum: forum_id }, cx)),
-            );
-        root.child(header)
-            .when_some(self.options, |d, pos| {
-                d.child(options_menu(pos, self.actions(forum_id, forum.category, cx)))
-            })
+        root
             .when(self.searching, |d| d.child(search(&self.filter, window, cx)))
             .when_some(
                 forum.topic.clone().filter(|topic| !topic.is_empty() && !self.searching),
@@ -859,6 +790,11 @@ impl Widget for ForumWidget {
             .and_then(|f| self.store.read(cx).channel(f).map(|c| c.name.clone()))
             .map(SharedString::from)
             .unwrap_or_else(|| "Forum".into())
+    }
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let forum = me.forum(cx).and_then(|id| me.store.read(cx).channel(id));
+        forum.map(|forum| Self::header(this, forum, cx)).unwrap_or_default()
     }
     fn icon(&self, _cx: &App) -> Option<SharedString> {
         Some(icons::FORUM.into())

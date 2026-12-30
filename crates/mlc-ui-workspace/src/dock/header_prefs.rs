@@ -32,7 +32,7 @@ pub enum HeaderButton {
     MoveUp,
     MoveDown,
     MoveRight,
-    /// The widget's own toolbar (the terminal's stop and copy buttons, the chat's status chips, …).
+    /// The widget's own buttons and its menu ("⋯"). Hidden, the buttons are still in the menu.
     WidgetTools,
     /// The caret next to a tab strip that opens the view launcher.
     OpenView,
@@ -99,10 +99,10 @@ impl HeaderButton {
             HeaderButton::MoveUp => "Pulls the widget one step up in the layout. Hold Shift to join the neighbour.",
             HeaderButton::MoveDown => "Pulls the widget one step down in the layout. Hold Shift to join the neighbour.",
             HeaderButton::MoveRight => "Pulls the widget one step to the right in the layout. Hold Shift to join the neighbour.",
-            HeaderButton::WidgetTools => "The buttons the widget itself puts in its header, such as the terminal's stop and copy.",
+            HeaderButton::WidgetTools => "The widget's own buttons, such as search. What you hide here is still in its ⋯ menu.",
             HeaderButton::OpenView => "The caret next to a tab strip that opens or switches views.",
             HeaderButton::Fullscreen => "Fills the whole dock with this widget. The way back always shows while a widget is fullscreen.",
-            HeaderButton::Close => "Closes the view. It stays in the tab menu and on the keyboard shortcut when hidden here.",
+            HeaderButton::Close => "Closes the view. It stays in the ⋯ menu and on the keyboard shortcut when hidden here.",
         }
     }
 

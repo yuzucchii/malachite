@@ -44,10 +44,7 @@ fn card_part(d: &Decision) -> Part { Part::Decision { decision: d.id, class: d.k
 /// Every agent's key of cards, parsed (for the requests that do not name an agent).
 fn all_decisions(core: &Core) -> RpcResult<Vec<Decision>> {
     let mut out = Vec::new();
-    for (key, value) in core.store.list_settings("agent.")? {
-        if !key.ends_with(".decisions") {
-            continue;
-        }
+    for (_, value) in core.store.list_settings_of("agent.", ".decisions")? {
         let serde_json::Value::Array(items) = value else { continue };
         out.extend(items.into_iter().filter_map(|i| serde_json::from_value::<Decision>(i).ok()));
     }

@@ -145,10 +145,8 @@ async fn save(env: &dyn AgentEnv, ctx: &AgentCtx, script: &str, code: &str, mut 
     for (rel, text) in files {
         let abs = ctx.workdir.join(&rel);
         // Asks when the scratchpad is a link that leads out of the workspace.
-        let decision = env.check_write(ctx, &abs).await;
-        let path = crate::env::fs::real_path(&abs);
-        authorize(env, ctx, decision, PermissionSubject::WriteOutside { path }, reborrow(&mut ui)).await?;
-        env.fs_write(ctx, &abs, text.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
+        let real = authorize_place(env, ctx, &abs, reborrow(&mut ui)).await?;
+        env.fs_write(ctx, &real, text.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
     }
     Ok(())
 }

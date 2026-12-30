@@ -17,7 +17,7 @@ const HEIGHTS: [f32; 9] = [900., 700., 500., 420., 360., 300., 260., 230., 200.]
 /// What the gallery shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Look {
-    /// The grid, with this many authors in the filter bar.
+    /// The grid, with images of this many authors.
     Grid(usize),
     /// Only the work of one agent, and an error of the last verdict.
     Work,
@@ -208,7 +208,7 @@ fn first_row(rig: &mut Rig) -> Vec<Region> {
     tiles.into_iter().take_while(|t| (t.top() - top).abs() < TOL).collect()
 }
 
-const SECTIONS: [&str; 5] = ["gallery-filters", "gallery-grid", "gallery-bar", "gallery-stage", "gallery-foot"];
+const SECTIONS: [&str; 5] = ["gallery-notice", "gallery-grid", "gallery-bar", "gallery-stage", "gallery-foot"];
 const FOOT: [&str; 4] = ["gallery-caption", "gallery-actions", "gallery-note", "gallery-error"];
 
 /// Everything whose place a resize decides.
@@ -227,17 +227,20 @@ fn check(rig: &mut Rig, case: &str, look: Look, natural: Option<(f32, f32)>, fou
     for s in &sections {
         found.inside(case, s, &root);
     }
-    let chips = rig.indexed("gallery-chip-", 40);
     let controls = controls(rig);
-    let least = if look == Look::Gone { 1 } else { 4 };
-    assert!(chips.len() + controls.len() >= least, "{case}: {} chips, {} controls", chips.len(), controls.len());
-    found.disjoint(case, &chips);
-    for control in chips.iter().chain(&controls) {
+    let least = match look {
+        Look::Viewer(..) | Look::Error => 4,
+        Look::Nothing | Look::Gone => 1,
+        // The filters are in the pane header: here are only the tiles.
+        Look::Grid(_) | Look::Work | Look::Empty => 0,
+    };
+    assert!(controls.len() >= least, "{case}: {} controls", controls.len());
+    for control in &controls {
         across(found, case, control, &root);
     }
 
-    if let (Some(error), Some(filters)) = (rig.region("gallery-error"), rig.region("gallery-filters")) {
-        found.inside(case, &error, &filters);
+    if let (Some(error), Some(notice)) = (rig.region("gallery-error"), rig.region("gallery-notice")) {
+        found.inside(case, &error, &notice);
         found.check("error", error.height() >= 20., || format!("{case}: {} has no room for a line", error.describe()));
     }
     assert_eq!(matches!(look, Look::Work | Look::Error), rig.region("gallery-error").is_some(), "{case}");
@@ -370,12 +373,12 @@ fn press(rig: &mut Rig, name: &str, place: &str) {
     rig.cx.run_until_parked();
 }
 
-/// In the lowest pane the dock makes, the prompt, the second row of the buttons and that of the bar are a flick of the wheel
+/// In the lowest pane the dock makes, the prompt and the second row of the buttons are a flick of the wheel
 /// away, and work.
 #[gpui::test]
 fn what_gives_way_to_the_image_can_be_scrolled_to(cx: &mut TestAppContext) {
     let project = project(cx, 1);
-    let (mut rig, gallery) = mount(cx, &project, Look::Viewer(Image::Tall, false));
+    let (mut rig, _gallery) = mount(cx, &project, Look::Viewer(Image::Tall, false));
     rig.resize(320., 230.);
     let stage = rig.region("gallery-stage").unwrap();
     assert!(stage.height() >= 90., "{}", stage.describe());
@@ -383,10 +386,6 @@ fn what_gives_way_to_the_image_can_be_scrolled_to(cx: &mut TestAppContext) {
     flick(&mut rig, "gallery-caption", -5000.);
     let (prompt, place) = (rig.region(CAPTION_SELECTOR).unwrap(), rig.region("gallery-caption").unwrap());
     assert!(prompt.height() > 100. && (prompt.bottom() - place.bottom()).abs() <= TOL, "{} ends where {} does", prompt.describe(), place.describe());
-
-    flick(&mut rig, "gallery-bar", -5000.);
-    press(&mut rig, "[100%]", "gallery-bar");
-    assert!(gallery.read_with(rig.cx, |g, _| g.viewer_actual_size()).unwrap());
 
     flick(&mut rig, "gallery-actions", -34.);
     let open = "[Open in #concept-art-for-the-second-season-and-its-posters]";
@@ -415,7 +414,7 @@ fn the_note_has_its_place_in_the_lowest_pane(cx: &mut TestAppContext) {
 fn the_way_out_of_an_empty_grid_can_be_scrolled_to(cx: &mut TestAppContext) {
     let project = project(cx, 4);
     let (mut rig, gallery) = mount(cx, &project, Look::Nothing);
-    rig.resize(320., 230.);
+    rig.resize(320., 170.);
     let (words, grid) = (rig.region("gallery-words").unwrap(), rig.region("gallery-grid").unwrap());
     assert!(words.bottom() > grid.bottom() + 20., "{} does not fit {}", words.describe(), grid.describe());
     flick(&mut rig, "gallery-grid", -5000.);
@@ -484,5 +483,55 @@ fn resizing_never_makes_the_gallery_notify_itself(cx: &mut TestAppContext) {
             rig.resize(w, h);
         }
         assert_eq!(count.get(), 0, "{look:?}");
+    }
+}
+
+/// The filters, the size and the backdrop are in the pane header, which says what is left out.
+#[gpui::test]
+fn the_header_has_every_control(cx: &mut TestAppContext) {
+    let project = project(cx, 4);
+    let (rig, gallery) = mount(cx, &project, Look::Grid(4));
+    let gallery = gallery.upgrade().unwrap();
+    let controls = |rig: &mut Rig| {
+        rig.cx.run_until_parked();
+        let controls = rig.cx.update(|_, cx| GalleryWidget::controls(&gallery, cx));
+        assert_eq!(controls.problems(), Vec::<String>::new());
+        controls
+    };
+    let press = |rig: &mut Rig, id: &str| {
+        let run = controls(rig).run(id).unwrap_or_else(|| panic!("no `{id}`"));
+        rig.cx.update(|window, cx| run(window, cx));
+    };
+    let mut rig = rig;
+    for status in StatusFilter::ALL.iter().rev() {
+        press(&mut rig, &format!("gallery-status:{}", status.as_str()));
+        assert_eq!(gallery.read_with(rig.cx, |g, _| g.status_filter()), *status);
+        let said = controls(&mut rig).context.unwrap_or_default().contains(status.label());
+        assert_eq!(said, *status != StatusFilter::All, "a filter is said in the header");
+    }
+    let author = gallery.read_with(rig.cx, |g, _| g.authors[1].0);
+    press(&mut rig, "gallery-author:1");
+    assert_eq!(gallery.read_with(rig.cx, |g, _| g.author_filter()), Some(author));
+    press(&mut rig, "gallery-everyone");
+    assert_eq!(gallery.read_with(rig.cx, |g, _| g.author_filter()), None);
+    gallery.update(rig.cx, |g, cx| g.set_owner_filter(Some(project.painter), cx));
+    assert!(controls(&mut rig).choice("gallery-owner").is_some_and(|c| c.chosen == Some(true)), "the work of one agent is one of the choices");
+    press(&mut rig, "gallery-owner");
+    assert_eq!(gallery.read_with(rig.cx, |g, _| g.owner_filter()), None);
+
+    // One approval waits (see `project`).
+    press(&mut rig, SEND_APPROVALS_SELECTOR);
+    assert_eq!(gallery.read_with(rig.cx, |g, cx| g.approvals_waiting(cx)), 0);
+    assert!(controls(&mut rig).run(SEND_APPROVALS_SELECTOR).is_none(), "nothing waits any more");
+
+    gallery.update(rig.cx, |g, cx| g.show(g.visible()[2].clone(), cx));
+    assert!(controls(&mut rig).context.unwrap().contains("3 of 24"));
+    press(&mut rig, "gallery-actual");
+    assert!(gallery.read_with(rig.cx, |g, _| g.viewer_actual_size()));
+    press(&mut rig, "gallery-fit");
+    assert!(!gallery.read_with(rig.cx, |g, _| g.viewer_actual_size()));
+    for backdrop in Backdrop::ALL {
+        press(&mut rig, &format!("gallery-backdrop:{}", backdrop.as_str()));
+        assert_eq!(gallery.read_with(rig.cx, |g, _| g.backdrop()), backdrop);
     }
 }

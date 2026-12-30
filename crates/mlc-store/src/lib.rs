@@ -253,6 +253,105 @@ mod tests {
         assert_eq!(store.get_channel(ch).unwrap().unwrap().icon.as_deref(), Some("bug"));
     }
 
+    /// A turn of many calls: what is written while it runs grows with the turn, not with its square (docs/perf.md).
+    #[test]
+    fn a_long_turn_is_not_written_again_at_every_call() {
+        use mlc_protocol::*;
+        const CALLS: usize = 200;
+        let written = |by_parts: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("m.db");
+            let s = Store::open(&path).unwrap();
+            // The log then keeps all that was written.
+            s.inner.writer.lock().pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            let cat = Category { id: CategoryId::new(), name: "p".into(), root: "/p".into(), position: 0, created_ms: 1 };
+            let ch = Channel { id: ChannelId::new(), category: cat.id, name: "g".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1, icon: None, icon_color: None };
+            s.insert_category(&cat).unwrap();
+            s.insert_channel(&ch).unwrap();
+            let mut m = Message {
+                id: MessageId::new(),
+                category: cat.id,
+                room: Room::channel(ch.id),
+                author: Author::Human,
+                created_ms: 1,
+                parts: vec![],
+                status: MessageStatus::Streaming,
+                place: Default::default(),
+            };
+            m.place.seq = s.insert_message(&m).unwrap();
+            for i in 0..CALLS {
+                m.parts.push(Part::ToolResult { call_id: format!("c{i}"), output: "x".repeat(8000), is_error: false });
+                if by_parts {
+                    s.save_parts(&[(m.id, vec![(i, &m.parts[i])])]).unwrap();
+                } else {
+                    s.upsert_message(&m).unwrap();
+                }
+            }
+            assert_eq!(s.get_message(m.id).unwrap().unwrap(), m);
+            m.status = MessageStatus::Complete;
+            s.upsert_message(&m).unwrap();
+            assert_eq!(s.get_message(m.id).unwrap().unwrap(), m);
+            let left: i64 = s.read(|c| Ok(c.query_row("SELECT count(*) FROM message_parts", [], |r| r.get(0))?)).unwrap();
+            assert_eq!(left, 0);
+            std::fs::metadata(path.with_extension("db-wal")).unwrap().len()
+        };
+        let (whole, parts) = (written(false), written(true));
+        println!("PERF a turn of {CALLS} calls with 8 KB each: whole={} KB, by parts={} KB", whole / 1024, parts / 1024);
+        assert!(parts * 10 < whole, "{parts} of {whole}");
+    }
+
+    /// The build before `message_parts` left a database with a running turn; then this one ran, crashed, and that build
+    /// opened the file again.
+    #[test]
+    fn a_database_goes_to_the_build_before_saved_parts_and_back() {
+        use mlc_protocol::*;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.db");
+        let text = |t: &str| Part::Text { text: t.into() };
+        let (cat, ch, id) = (CategoryId::new(), ChannelId::new(), MessageId::new());
+        {
+            let c = Connection::open(&p).unwrap();
+            for step in schema::MIGRATIONS {
+                c.execute_batch(step).unwrap();
+            }
+            c.pragma_update(None, "user_version", SCHEMA_VERSION as i64).unwrap();
+            c.execute("INSERT INTO categories (id, name, root, position, created_ms) VALUES (?1, 'p', '/p', 0, 1)", [cat.to_string()]).unwrap();
+            c.execute(
+                "INSERT INTO channels (id, category, name, kind, position, created_ms) VALUES (?1, ?2, 'g', 'text', 0, 1)",
+                [ch.to_string(), cat.to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO messages (id, category, channel, author, created_ms, status, status_json, parts) VALUES (?1, ?2, ?3, ?4, 1, 'streaming', ?5, ?6)",
+                rusqlite::params![
+                    id.to_string(),
+                    cat.to_string(),
+                    ch.to_string(),
+                    serde_json::to_string(&Author::Human).unwrap(),
+                    serde_json::to_string(&MessageStatus::Streaming).unwrap(),
+                    serde_json::to_string(&[text("one")]).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&p).unwrap();
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION, "an update can be undone");
+        s.save_parts(&[(id, vec![(0, &text("one and")), (1, &text("two"))])]).unwrap();
+        assert_eq!(s.get_message(id).unwrap().unwrap().parts, [text("one and"), text("two")]);
+        drop(s);
+        // That build reads the message as it was written whole, and ends it.
+        let c = Connection::open(&p).unwrap();
+        let parts: String = c.query_row("SELECT parts FROM messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<Part>>(&parts).unwrap(), [text("one")]);
+        c.execute("UPDATE messages SET status = 'complete', status_json = ?1", [serde_json::to_string(&MessageStatus::Complete).unwrap()]).unwrap();
+        drop(c);
+        let s = Store::open(&p).unwrap();
+        assert_eq!(s.get_message(id).unwrap().unwrap().parts, [text("one")], "what it ended stays as it ended it");
+        assert!(s.finish_streaming_messages(&MessageStatus::Cancelled).unwrap().is_empty());
+        let left: i64 = s.read(|c| Ok(c.query_row("SELECT count(*) FROM message_parts", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(left, 0);
+    }
+
     #[test]
     fn write_rolls_back_on_error() {
         let dir = tempfile::tempdir().unwrap();

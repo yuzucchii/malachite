@@ -685,7 +685,7 @@ mod tests {
         let r = resolve_listed(&m, &HarnessServices { web_fetch: true, ..Default::default() });
         let s = render("t", None, &m.provider, &View::of(&m.provider), &r, true);
         assert!(s.contains("Malachite: web_fetch\n"), "{s}");
-        assert!(s.contains("Unavailable: Add a Brave Search or Firecrawl key in Settings → Keys (mlc keys set brave-search -)"), "{s}");
+        assert!(s.contains("Unavailable: Add a Brave Search or Firecrawl key in Settings → Providers (mlc keys set brave-search -)"), "{s}");
         assert!(s.contains("Unavailable: Choose a vision helper in Settings → Models (mlc helpers vision <provider:model>)"), "{s}");
         assert!(s.contains("from the catalog") && s.contains("Prompt line: - Can:"), "{s}");
         let cc = ProviderId::ClaudeCode;

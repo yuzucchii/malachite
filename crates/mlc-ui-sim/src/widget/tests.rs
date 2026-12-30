@@ -150,3 +150,35 @@ fn a_screen_that_is_not_live_takes_no_input(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("a");
     assert!(far.sent.borrow().is_empty(), "{:?}", far.sent.borrow());
 }
+
+/// The devices, Boot or Lock, Home and Shut down are in the pane header.
+#[gpui::test]
+fn the_header_has_every_control(cx: &mut TestAppContext) {
+    let (widget, far, cx) = open(cx, json!(null));
+    let controls = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let controls = cx.update(|_, cx| SimulatorWidget::controls(&widget, cx));
+        assert_eq!(controls.problems(), Vec::<String>::new());
+        controls
+    };
+    let press = |cx: &mut VisualTestContext, id: &str| {
+        let run = controls(cx).run(id).unwrap_or_else(|| panic!("no `{id}`"));
+        cx.update(|window, cx| run(window, cx));
+        cx.run_until_parked();
+    };
+    assert!(controls(cx).run("sim-boot").is_none(), "there is no device yet");
+    live(&far);
+    assert_eq!(controls(cx).context.as_deref(), Some("iPhone 17 Pro · iOS 27.2"));
+    far.sent.borrow_mut().clear();
+    press(cx, "sim-home");
+    press(cx, "sim-lock");
+    press(cx, "sim-shutdown");
+    let sent = [Command::Press(DeviceButton::Home), Command::Press(DeviceButton::Lock), Command::Shutdown("b".into())];
+    assert_eq!(*far.sent.borrow(), sent);
+    far.sent.borrow_mut().clear();
+    press(cx, "sim-device:a");
+    assert_eq!(controls(cx).context.as_deref(), Some("iPhone 14 · iOS 27.2"));
+    assert!(controls(cx).run("sim-home").is_none(), "it is down");
+    press(cx, "sim-boot");
+    assert_eq!(*far.sent.borrow(), vec![Command::Watch(None), Command::Boot("a".into())]);
+}

@@ -660,7 +660,7 @@ fn register(service: &Service, rec: Record) -> Arc<Live> {
 fn launch(core: &Arc<Core>, service: &Arc<Service>, live: Arc<Live>, restarted: bool) {
     let (core, service) = (core.clone(), service.clone());
     // Subscribed here: nothing that happens before the task first runs is missed.
-    let events = core.bus.subscribe();
+    let events = core.signals.subscribe();
     tokio::spawn(async move {
         tokio::select! {
             () = run::drive(&core, &live, events, restarted) => {}

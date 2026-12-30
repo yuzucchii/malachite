@@ -413,6 +413,9 @@ impl AppStore {
     /// Refetch categories, channels, threads, agents, permissions, auth,
     /// models and usage, then reload every room whose history had been requested.
     /// Called automatically on (re)connect and on `Event::Lagged`.
+    ///
+    /// What the sidebar and a room need is shown as soon as it is there. Sign-ins, models and waiting merges look at
+    /// files, the network or a repository (seconds, when one of them is slow): each is applied when it comes.
     pub fn refetch_all(&mut self, cx: &mut Context<Self>) {
         self.refresh_subzero(cx).detach();
         if self.state.can_update() {
@@ -446,6 +449,21 @@ impl AppStore {
         .detach();
         let rooms = self.state.invalidate_rooms();
         let src = self.source.clone();
+        // Asked together with the projects: none of these needs to know them.
+        let agents = src.call(Request::ListAgents { category: None });
+        let perms = src.call(Request::ListPermissions { category: None });
+        let provider_pref = src.call(Request::GetSetting { key: PREFERRED_PROVIDER_SETTING.into() });
+        let favorites_pref = src.call(Request::GetSetting { key: FAVORITE_MODELS_SETTING.into() });
+        self.apply_when_there(Request::AuthStatus, cx, |s, r| {
+            if let Response::AuthStatus(a) = r {
+                s.set_auth(a);
+            }
+        });
+        self.apply_when_there(Request::ListModels { provider: None }, cx, |s, r| {
+            if let Response::Models(m) = r {
+                s.set_models(m);
+            }
+        });
         cx.spawn(async move |this, cx| {
             let cats = match src.call(Request::ListCategories).await.and_then(expect!(Response::Categories(c) => c)) {
                 Ok(c) => c,
@@ -486,26 +504,21 @@ impl AppStore {
                     _ => None,
                 })
                 .collect();
-            let merge_futs = cats.iter().map(|c| {
-                let id = c.id;
-                let f = src.call(Request::PendingMerges { category: id });
-                async move { (id, f.await) }
-            });
-            let (agents, perms, auth, models, merges, provider_pref, favorites_pref) = futures::join!(
-                src.call(Request::ListAgents { category: None }),
-                src.call(Request::ListPermissions { category: None }),
-                src.call(Request::AuthStatus),
-                src.call(Request::ListModels { provider: None }),
-                futures::future::join_all(merge_futs),
-                src.call(Request::GetSetting { key: PREFERRED_PROVIDER_SETTING.into() }),
-                src.call(Request::GetSetting { key: FAVORITE_MODELS_SETTING.into() }),
-            );
+            let (agents, perms, provider_pref, favorites_pref) = futures::join!(agents, perms, provider_pref, favorites_pref);
             let setting = |r: Result<Response, String>| match r {
                 Ok(Response::Setting(v)) => v,
                 _ => None,
             };
             let (provider_pref, favorites_pref) = (setting(provider_pref), setting(favorites_pref));
             let _ = this.update(cx, |s, cx| {
+                for c in &cats {
+                    let category = c.id;
+                    s.apply_when_there(Request::PendingMerges { category }, cx, move |s, r| {
+                        if let Response::PendingMerges(v) = r {
+                            s.set_merges(category, v);
+                        }
+                    });
+                }
                 s.state.set_categories(cats);
                 for (cat, list) in chans {
                     s.state.set_channels(cat, list);
@@ -518,17 +531,6 @@ impl AppStore {
                 }
                 if let Ok(Response::Permissions(p)) = perms {
                     s.state.set_permissions(None, p);
-                }
-                if let Ok(Response::AuthStatus(a)) = auth {
-                    s.state.set_auth(a);
-                }
-                if let Ok(Response::Models(m)) = models {
-                    s.state.set_models(m);
-                }
-                for (cat, r) in merges {
-                    if let Ok(Response::PendingMerges(v)) = r {
-                        s.state.set_merges(cat, v);
-                    }
                 }
                 s.state.update_prefs(|p| p.load_settings(provider_pref, favorites_pref));
                 // Drop selection of rooms that vanished.
@@ -555,6 +557,27 @@ impl AppStore {
                 s.refresh_decisions(cx).detach();
                 s.refresh_all_shelves(cx);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ask `request` and `apply` its answer when it comes. An error, or the answer to an older connection, changes
+    /// nothing; views wake only when the state changed.
+    fn apply_when_there(&self, request: Request, cx: &mut Context<Self>, apply: impl FnOnce(&mut StoreState, Response) + 'static) {
+        let epoch = self.state.connection_epoch();
+        let answer = self.source.call(request);
+        cx.spawn(async move |this, cx| {
+            let Ok(answer) = answer.await else { return };
+            let _ = this.update(cx, |s, cx| {
+                if s.state.connection_epoch() != epoch {
+                    return;
+                }
+                let before = s.state.revision;
+                apply(&mut s.state, answer);
+                if s.state.revision != before {
+                    cx.notify();
+                }
             });
         })
         .detach();

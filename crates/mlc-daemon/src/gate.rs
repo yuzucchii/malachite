@@ -3,8 +3,10 @@
 //! It applies to ALL agents and BOTH routes (the chat loop's `AgentEnv::request_permission` and the Claude Code
 //! `AuthorizeTool` bridge), because both end in [`Core::request_permission`]:
 //!
-//! * a request whose `(agent, signature)` is already waiting on a card **joins** it: no second card, no second event,
-//!   every waiter gets the one answer;
+//! * a request that is already waiting on a card (the same agent, signature and subject: the exact command, or the tool with
+//!   its input) **joins** it: no second card, no second event, every waiter gets the one answer. Another command of the same
+//!   signature gets a card of its own: a yes counts for what was shown. A yes for longer than once ("always") answers the
+//!   other cards of that agent and signature too;
 //! * a signature the owner denied is **remembered** (30 minutes, or until the owner speaks to the agent, brings it
 //!   online again, allows the same signature, or it is removed) and answered at once, with no card;
 //! * the third repeat of the same held or denied request **stops the turn**: a system message says the agent is
@@ -14,7 +16,7 @@
 //!
 //! * a request still waiting after `approvals.detach_after` (2 minutes) **detaches**: the tool call answers `HELD:`
 //!   and the card stays open; when the owner answers later the agent is told (the whole call plus a one-use ticket for
-//!   the same signature within the hour, or the denial) (docs/specs/autonomy.md §5.4);
+//!   that same call within the hour, or the denial) (docs/specs/autonomy.md §5.4);
 //! * every new card carries its recommended option and, when a timeout is set, its deadline (`crate::approvals`).
 //!
 //! The memo and the counters live in memory only: a restart denies every pending permission anyway and every
@@ -31,6 +33,19 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 
 type Key = (AgentId, String);
+
+/// One request: its key and exactly what is asked (the subject, as text).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Ask {
+    key: Key,
+    exact: String,
+}
+
+impl Ask {
+    fn new(agent: AgentId, signature: &str, subject: &PermissionSubject) -> Self {
+        Self { key: (agent, signature.to_string()), exact: serde_json::to_string(subject).unwrap_or_else(|_| format!("{subject:?}")) }
+    }
+}
 
 struct Pending {
     id: PermissionId,
@@ -51,14 +66,14 @@ struct DenyMemo {
 
 #[derive(Default)]
 struct Inner {
-    pending: HashMap<Key, Pending>,
-    by_id: HashMap<PermissionId, Key>,
+    pending: HashMap<Ask, Pending>,
+    by_id: HashMap<PermissionId, Ask>,
     denied: HashMap<Key, DenyMemo>,
     repeats: HashMap<Key, u32>,
     /// Keys whose turn was already stopped (once per key until it resolves).
     stopped: HashSet<Key>,
     /// One-use tickets: a held call the owner allowed later passes once, without asking, until the expiry.
-    tickets: HashMap<Key, Millis>,
+    tickets: HashMap<Ask, Millis>,
 }
 
 #[derive(Default)]
@@ -112,11 +127,12 @@ impl Inner {
 
 impl Gate {
     /// A request arrives. `new_id` is the id of the card to create when none is waiting.
-    pub fn enter(&self, agent: AgentId, signature: &str, new_id: PermissionId) -> Entered {
-        let key = (agent, signature.to_string());
+    pub fn enter(&self, agent: AgentId, signature: &str, subject: &PermissionSubject, new_id: PermissionId) -> Entered {
+        let ask = Ask::new(agent, signature, subject);
+        let key = ask.key.clone();
         let now = now_ms();
         let mut g = self.inner.lock();
-        if let Some(until) = g.tickets.remove(&key)
+        if let Some(until) = g.tickets.remove(&ask)
             && now < until
         {
             return Entered { entry: Entry::Ticket, stop: false };
@@ -126,28 +142,31 @@ impl Gate {
             return Entered { entry: Entry::Memo(reason), stop };
         }
         let (tx, rx) = oneshot::channel();
-        if g.pending.contains_key(&key) {
+        if g.pending.contains_key(&ask) {
             let stop = g.repeat(&key);
-            let p = g.pending.get_mut(&key).expect("checked");
+            let p = g.pending.get_mut(&ask).expect("checked");
             let waiter = p.next_waiter;
             p.next_waiter += 1;
             p.waiters.push((waiter, tx));
             return Entered { entry: Entry::Join { id: p.id, waiter, rx }, stop };
         }
-        g.pending.insert(key.clone(), Pending { id: new_id, waiters: vec![(0, tx)], next_waiter: 1, held: false });
-        g.by_id.insert(new_id, key);
-        Entered { entry: Entry::Create { waiter: 0, rx }, stop: false }
+        // An agent that was told HELD and tries it in other words is still asking for the same thing.
+        let held = g.pending.iter().any(|(a, p)| a.key == key && p.held);
+        let stop = held && g.repeat(&key);
+        g.pending.insert(ask.clone(), Pending { id: new_id, waiters: vec![(0, tx)], next_waiter: 1, held: false });
+        g.by_id.insert(new_id, ask);
+        Entered { entry: Entry::Create { waiter: 0, rx }, stop }
     }
 
     /// Before a card is pushed into a message: denied (counted as a repeat) or already pending, else fresh.
-    pub fn peek(&self, agent: AgentId, signature: &str) -> (PermissionPeek, bool) {
-        let key = (agent, signature.to_string());
+    pub fn peek(&self, agent: AgentId, signature: &str, subject: &PermissionSubject) -> (PermissionPeek, bool) {
+        let ask = Ask::new(agent, signature, subject);
         let mut g = self.inner.lock();
-        if let Some(reason) = g.fresh_memo(&key, now_ms()) {
-            let stop = g.repeat(&key);
+        if let Some(reason) = g.fresh_memo(&ask.key, now_ms()) {
+            let stop = g.repeat(&ask.key);
             return (PermissionPeek::Denied(reason), stop);
         }
-        match g.pending.get(&key) {
+        match g.pending.get(&ask) {
             Some(p) => (PermissionPeek::Pending(p.id), false),
             None => (PermissionPeek::Fresh, false),
         }
@@ -159,18 +178,19 @@ impl Gate {
     pub fn resolve(&self, id: PermissionId, resolution: &PermissionResolution, memo: bool) -> bool { self.resolve_ex(id, resolution, memo).is_some() }
 
     /// [`Gate::resolve`], saying whether the card was held (a waiter detached). An allowed held card leaves a one-use
-    /// ticket for the same agent and signature.
+    /// ticket for the same agent and the same call.
     pub fn resolve_ex(&self, id: PermissionId, resolution: &PermissionResolution, memo: bool) -> Option<Settled> {
         let mut g = self.inner.lock();
-        let key = g.by_id.remove(&id)?;
-        let (waiters, held) = g.pending.remove(&key).map(|p| (p.waiters, p.held)).unwrap_or_default();
+        let ask = g.by_id.remove(&id)?;
+        let (waiters, held) = g.pending.remove(&ask).map(|p| (p.waiters, p.held)).unwrap_or_default();
+        let key = ask.key.clone();
         g.repeats.remove(&key);
         g.stopped.remove(&key);
         match resolution {
             PermissionResolution::Allowed { .. } => {
                 g.denied.remove(&key);
                 if held {
-                    g.tickets.insert(key, now_ms() + TICKET_TTL_MS);
+                    g.tickets.insert(ask, now_ms() + TICKET_TTL_MS);
                 }
             }
             PermissionResolution::Denied { reason } if memo && hold::is_owner_denial(reason.as_deref()) => {
@@ -185,11 +205,17 @@ impl Gate {
         Some(Settled { held })
     }
 
+    /// The other cards that wait for the same agent and signature.
+    pub fn alike(&self, agent: AgentId, signature: &str) -> Vec<PermissionId> {
+        let g = self.inner.lock();
+        g.pending.iter().filter(|(a, _)| a.key.0 == agent && a.key.1 == signature).map(|(_, p)| p.id).collect()
+    }
+
     /// A waiter stopped waiting after `approvals.detach_after`: the card stays open with no waiter (held).
     pub fn detach(&self, id: PermissionId, waiter: u64) {
         let mut g = self.inner.lock();
-        let Some(key) = g.by_id.get(&id).cloned() else { return };
-        if let Some(p) = g.pending.get_mut(&key) {
+        let Some(ask) = g.by_id.get(&id).cloned() else { return };
+        if let Some(p) = g.pending.get_mut(&ask) {
             p.waiters.retain(|(w, _)| *w != waiter);
             p.held = true;
         }
@@ -198,18 +224,18 @@ impl Gate {
     /// Forget a card without an answer (cancelled, expired, restart): never a memo.
     pub fn expire(&self, id: PermissionId) {
         let mut g = self.inner.lock();
-        if let Some(key) = g.by_id.remove(&id) {
-            g.pending.remove(&key);
-            g.repeats.remove(&key);
-            g.stopped.remove(&key);
+        if let Some(ask) = g.by_id.remove(&id) {
+            g.pending.remove(&ask);
+            g.repeats.remove(&ask.key);
+            g.stopped.remove(&ask.key);
         }
     }
 
     /// One waiter stopped waiting. True when it was the last: the caller denies the card as cancelled.
     pub fn leave(&self, id: PermissionId, waiter: u64) -> bool {
         let mut g = self.inner.lock();
-        let Some(key) = g.by_id.get(&id).cloned() else { return false };
-        let empty = match g.pending.get_mut(&key) {
+        let Some(ask) = g.by_id.get(&id).cloned() else { return false };
+        let empty = match g.pending.get_mut(&ask) {
             Some(p) => {
                 p.waiters.retain(|(w, _)| *w != waiter);
                 // A held card stays open for the owner with nobody waiting.
@@ -218,10 +244,10 @@ impl Gate {
             None => false,
         };
         if empty {
-            g.pending.remove(&key);
+            g.pending.remove(&ask);
             g.by_id.remove(&id);
-            g.repeats.remove(&key);
-            g.stopped.remove(&key);
+            g.repeats.remove(&ask.key);
+            g.stopped.remove(&ask.key);
         }
         empty
     }
@@ -284,7 +310,7 @@ impl Core {
     /// A call still waiting after `approvals.detach_after` answers `Denied` with a reason starting `HELD:` (see
     /// [`is_held`]); the card stays open and its answer reaches the agent as a message (autonomy.md §5.4).
     pub async fn request_permission_ex(self: &Arc<Self>, mut req: PermissionRequest) -> (PermissionResolution, bool) {
-        let Entered { entry, stop } = self.gate.enter(req.agent, &req.signature, req.id);
+        let Entered { entry, stop } = self.gate.enter(req.agent, &req.signature, &req.subject, req.id);
         if stop {
             self.stop_turn(req.agent);
         }
@@ -330,7 +356,18 @@ impl Core {
     }
 
     fn resolve_permission_as(&self, id: PermissionId, resolution: PermissionResolution, memo: bool) -> RpcResult<PermissionRequest> {
-        self.settle_permission(id, resolution, memo, None)
+        let done = self.settle_permission(id, resolution.clone(), memo, None)?;
+        // "Always" is an answer for the signature: the agent's other cards of that signature are answered too.
+        if let PermissionResolution::Allowed { scope } = &resolution
+            && *scope != PermissionScope::Once
+        {
+            for other in self.gate.alike(done.agent, &done.signature) {
+                if let Err(e) = self.settle_permission(other, resolution.clone(), memo, None) {
+                    tracing::debug!("answer a card alike: {e}");
+                }
+            }
+        }
+        Ok(done)
     }
 
     /// The timeout took the recommended option (autonomy.md §5.3): marked `decided_by_timeout`, never remembered as a
@@ -396,8 +433,8 @@ impl Core {
     }
 
     /// `AgentEnv::peek_permission`: denied (remembered) or already pending, without raising a card.
-    pub(crate) fn peek_permission(&self, agent: AgentId, signature: &str) -> PermissionPeek {
-        let (peek, stop) = self.gate.peek(agent, signature);
+    pub(crate) fn peek_permission(&self, agent: AgentId, signature: &str, subject: &PermissionSubject) -> PermissionPeek {
+        let (peek, stop) = self.gate.peek(agent, signature, subject);
         if stop {
             self.stop_turn(agent);
         }
@@ -422,9 +459,48 @@ impl Core {
 mod tests {
     use super::*;
 
-    fn gate_enter(g: &Gate, a: AgentId, sig: &str) -> (Entered, PermissionId) {
+    fn line(command: &str) -> PermissionSubject { PermissionSubject::Command { command: command.into(), cwd: "/w".into() } }
+
+    fn gate_enter(g: &Gate, a: AgentId, sig: &str) -> (Entered, PermissionId) { enter_line(g, a, sig, sig) }
+
+    fn enter_line(g: &Gate, a: AgentId, sig: &str, command: &str) -> (Entered, PermissionId) {
         let id = PermissionId::new();
-        (g.enter(a, sig, id), id)
+        (g.enter(a, sig, &line(command), id), id)
+    }
+
+    /// A yes counts for what the card shows: another command of the same signature does not wait on it.
+    #[test]
+    fn another_command_of_the_same_signature_has_its_own_card() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        let (first, id) = enter_line(&g, a, "cargo publish", "cargo publish");
+        let Entry::Create { waiter, .. } = first.entry else { panic!() };
+        let (second, id2) = enter_line(&g, a, "cargo publish", "cargo publish --registry elsewhere");
+        let Entry::Create { rx: mut rx2, .. } = second.entry else { panic!("joined a card that shows another command") };
+        assert!(matches!(g.peek(a, "cargo publish", &line("cargo publish --dry-run")).0, PermissionPeek::Fresh));
+        assert_eq!(g.alike(a, "cargo publish").len(), 2);
+        // Held and allowed later: once, and only that command.
+        g.detach(id, waiter);
+        assert!(g.resolve(id, &PermissionResolution::Allowed { scope: PermissionScope::Once }, true));
+        assert!(rx2.try_recv().is_err(), "the other one still waits");
+        let (third, _) = enter_line(&g, a, "cargo publish", "cargo publish --token x");
+        assert!(matches!(third.entry, Entry::Create { .. }), "the ticket is for the command that was shown");
+        assert!(matches!(enter_line(&g, a, "cargo publish", "cargo publish").0.entry, Entry::Ticket));
+        assert!(g.resolve(id2, &PermissionResolution::Denied { reason: None }, true));
+        assert!(matches!(enter_line(&g, a, "cargo publish", "cargo publish -v").0.entry, Entry::Memo(None)), "a no counts for all of them");
+    }
+
+    /// Told HELD, an agent that tries the thing again in other words is stopped as before.
+    #[test]
+    fn other_words_for_a_held_request_count_as_repeats() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        let (first, id) = enter_line(&g, a, "s", "s 0");
+        let Entry::Create { waiter, .. } = first.entry else { panic!() };
+        assert!(!enter_line(&g, a, "s", "s 1").0.stop, "asked at the same time: no repeat");
+        g.detach(id, waiter);
+        let stops: Vec<bool> = (2..6).map(|n| enter_line(&g, a, "s", &format!("s {n}")).0.stop).collect();
+        assert_eq!(stops, [false, false, true, false]);
     }
 
     #[test]
@@ -456,7 +532,7 @@ mod tests {
         let (third, _) = gate_enter(&g, a, "x");
         assert!(matches!(third.entry, Entry::Memo(Some(ref r)) if r == "no"), "no card the second time");
         assert_eq!(g.counts(), (0, 1));
-        assert!(matches!(g.peek(a, "x").0, PermissionPeek::Denied(Some(_))));
+        assert!(matches!(g.peek(a, "x", &line("x")).0, PermissionPeek::Denied(Some(_))));
         g.clear_agent(a);
         let (again, _) = gate_enter(&g, a, "x");
         assert!(matches!(again.entry, Entry::Create { .. }), "the memo is cleared when the owner speaks");
@@ -503,7 +579,7 @@ mod tests {
         let b = AgentId::new();
         let (_, idb) = gate_enter(&g, b, "w");
         g.resolve(idb, &PermissionResolution::Denied { reason: None }, true);
-        let peeks: Vec<bool> = (0..4).map(|_| g.peek(b, "w").1).collect();
+        let peeks: Vec<bool> = (0..4).map(|_| g.peek(b, "w", &line("w")).1).collect();
         assert_eq!(peeks, [false, false, true, false]);
     }
 

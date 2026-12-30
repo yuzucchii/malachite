@@ -185,6 +185,15 @@ CREATE TABLE IF NOT EXISTS message_cuts (
     cuts     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS message_cuts_by_room ON message_cuts(channel, thread, reach, seq);
+-- Parts of messages that still stream, written since `messages.parts` was (Store::save_parts): `idx` = the place of the
+-- part in the message. The next write of the whole message takes them in, also the one after a crash. A build without
+-- the table shows such a message as it was last written whole.
+CREATE TABLE IF NOT EXISTS message_parts (
+    seq      INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+    idx      INTEGER NOT NULL,
+    part     TEXT NOT NULL,
+    PRIMARY KEY (seq, idx)
+);
 "#;
 
 /// Ordered list of migrations; `MIGRATIONS[i]` upgrades version `i` → `i + 1`.

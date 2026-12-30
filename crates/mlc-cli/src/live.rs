@@ -290,6 +290,7 @@ impl LiveRenderer {
     }
 
     fn emit(&mut self, out: &mut String, text: &str, seg: Seg) {
+        let text = &readable(text);
         if self.seg != seg && self.seg != Seg::None {
             self.break_line(out);
         }
@@ -560,9 +561,12 @@ impl LiveRenderer {
                         subject_summary(&p.subject)
                     ),
                 );
-                let mut detail = p.reason.clone();
+                for l in subject_in_full(&p.subject) {
+                    self.line(&mut out, &format!("  │ {l}"));
+                }
+                let mut detail = one_line(&p.reason);
                 if !p.signature.is_empty() {
-                    detail.push_str(&format!(" · signature `{}`", p.signature));
+                    detail.push_str(&format!(" · signature `{}`", one_line(&p.signature)));
                 }
                 self.line(&mut out, &format!("  {}", dim(&detail)));
                 if self.interactive {

@@ -143,6 +143,13 @@ fn take_news(s: &Shared, method: &str, params: &Value) {
 impl Server {
     /// Start the server in its own process group and do the handshake for the workspace `root`.
     pub async fn start(mut command: Command, root: &Path, options: Value, wait: Duration) -> Result<Server> {
+        Self::prepare(&mut command);
+        let child = command.spawn().map_err(|e| Error::Io(format!("the language server could not be started: {e}")))?;
+        Self::attach(child, "", root, options, wait).await
+    }
+
+    /// Give `command` the pipes and the process group that [`Server::attach`] needs.
+    pub fn prepare(command: &mut Command) {
         command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
         // The sandbox of Linux has made the process a leader already, and refuses to when it is one before.
         #[cfg(target_os = "linux")]
@@ -155,7 +162,10 @@ impl Server {
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         command.process_group(0);
-        let mut child = command.spawn().map_err(|e| Error::Io(format!("the language server could not be started: {e}")))?;
+    }
+
+    /// Talk to a server that was started from a [prepared](Server::prepare) command. `said`: what was read of its stderr already.
+    pub async fn attach(mut child: tokio::process::Child, said: &str, root: &Path, options: Value, wait: Duration) -> Result<Server> {
         let pid = child.id().unwrap_or(0);
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             return Err(Error::Io("the language server has no pipes".into()));
@@ -167,7 +177,7 @@ impl Server {
             busy: Default::default(),
             quiescent: AtomicBool::new(true),
             last_news: Mutex::new(Instant::now()),
-            stderr: Default::default(),
+            stderr: Mutex::new(said.to_string()),
             closed: AtomicBool::new(false),
         });
 

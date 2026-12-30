@@ -126,6 +126,33 @@ fn assert_the_block_moves_alone_then_the_transcript(pane: &mut Docked<ChatWidget
     assert_eq!(all(pane), (0., -10., (0., 0.)), "and from there up, the transcript again");
 }
 
+/// A press on the wheel scrolls the transcript toward the pointer, and the next click only ends that.
+#[gpui::test]
+fn a_press_on_the_wheel_scrolls_the_transcript(cx: &mut TestAppContext) {
+    let (mut pane, _stage) = open(cx, 900., 700., |s| {
+        for i in 0..40 {
+            s.say(agent_author(), text(&format!("{i}\n\n{}", lines(12))));
+        }
+    });
+    let chat = pane.widget.clone();
+    assert!(at_the_end(&chat, pane.cx));
+    let mark = bounds(pane.cx, TRANSCRIPT).center();
+    let up = point(mark.x, mark.y - px(150.));
+    pane.cx.simulate_mouse_down(mark, gpui::MouseButton::Middle, gpui::Modifiers::none());
+    pane.cx.simulate_mouse_up(mark, gpui::MouseButton::Middle, gpui::Modifiers::none());
+    pane.cx.simulate_mouse_move(up, None, gpui::Modifiers::none());
+    for _ in 0..30 {
+        pane.cx.executor().advance_clock(std::time::Duration::from_millis(12));
+        pane.cx.run_until_parked();
+    }
+    let top = list_of(&chat, pane.cx).logical_scroll_top().item_ix;
+    assert!(top < list_of(&chat, pane.cx).item_count() - 1 && !list_of(&chat, pane.cx).is_following_tail(), "it went up to row {top}");
+    assert!(chat.read_with(pane.cx, |c, _| c.autoscroll.is_on()));
+    pane.cx.simulate_click(up, gpui::Modifiers::none());
+    assert!(!chat.read_with(pane.cx, |c, _| c.autoscroll.is_on()));
+    assert_eq!(pane.dock_scroll(), (0., 0.));
+}
+
 // ── the transcript and the dock ──
 
 /// The window is lower than the chat's minimum: the dock scrolls, and so does the transcript in it.

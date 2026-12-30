@@ -513,20 +513,21 @@ mod tests {
         init(cx, &daemon);
         let (root, vcx) = open(cx);
         let pane = vcx.update(|_, cx| root.read(cx).dock().read(cx).active_pane());
-        let tab = vcx.update(|_, cx| root.read(cx).dock().read(cx).active_tab()).expect("an active tab");
         let empty = bounds(vcx, &format!("dock-header:{}", pane.0)).expect("the empty part of the active header");
         vcx.simulate_mouse_down(empty.center(), gpui::MouseButton::Right, Modifiers::none());
         vcx.run_until_parked();
-        assert!(root.read_with(vcx, |r, _| r.is_menu_open()), "a secondary click on a header opens its menu");
-        assert_eq!(root.read_with(vcx, |r, _| r.menu_tab()), Some(tab));
-        let labels = root.read_with(vcx, |r, _| r.menu_labels());
-        assert!(labels.contains(&"Customize header…") && labels.contains(&"Close view"), "{labels:?}");
+        // It is the menu of the dock, the one behind "⋯" too.
+        let open = |vcx: &mut gpui::VisualTestContext| vcx.update(|_, cx| root.read(cx).dock().read(cx).pane_menu_pane());
+        assert_eq!(open(vcx), Some(pane), "a secondary click on a header opens its menu");
+        assert!(!root.read_with(vcx, |r, _| r.is_menu_open()), "and no other one");
+        assert!(bounds(vcx, "pane-menu-header").is_some() && bounds(vcx, "pane-menu-close").is_some());
         // Hiding the close button leaves "Close view" in this menu (the way to close without the button).
         root.update(vcx, |r, cx| r.edit_header_prefs(|p| p.set_visible(HeaderButton::Close, false), cx));
-        vcx.update(|w, cx| root.update(cx, |r, cx| r.close_menu(w, cx)));
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(open(vcx), None);
         vcx.simulate_mouse_down(empty.center(), gpui::MouseButton::Right, Modifiers::none());
         vcx.run_until_parked();
-        assert!(root.read_with(vcx, |r, _| r.menu_labels()).contains(&"Close view"));
+        assert!(bounds(vcx, "pane-menu-close").is_some());
     }
 
     #[gpui::test]

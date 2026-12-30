@@ -80,63 +80,29 @@ impl DiffWidget {
         cx.notify();
     }
 
-    pub(super) fn toolbar(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
-        let project = self.category.and_then(|id| self.store.read(cx).category(id)).map(|c| c.name.as_str()).unwrap_or("Changes");
-        let title = if self.history_open && !self.compact {
-            match (self.matching.len(), self.log.len()) {
-                (1, 1) => format!("{project} · 1 commit"),
-                (n, total) if n == total => format!("{project} · {n} commits"),
-                (n, total) => format!("{project} · {n} of {total}"),
-            }
-        } else {
-            project.to_owned()
-        };
-        let history = self.history_open;
-        let toggle = Button::ghost("diff-history", if history { "Back to diff" } else { "History" })
-            .icon(if history { icons::CHEVRON_LEFT } else { icons::CLOCK })
-            .size(ButtonSize::Sm)
-            .tooltip(if history {
-                format!("Return to changes · {}", keys::label("escape"))
-            } else {
-                format!("Search commits and branches · {}", keys::label("secondary-f"))
-            })
-            .on_click(cx.listener(|this, _, w, cx| {
-                if this.history_open {
-                    this.history_open = false;
-                    w.focus(&this.search.focus_handle(cx), cx);
-                    cx.notify();
-                } else {
-                    this.open_history(w, cx);
-                }
-            }));
-        let header = mlc_ui_kit::panel::context(title, cx).when(self.loading_log, |d| d.child(Spinner::new("log-refresh"))).child(toggle);
-        column()
-            .flex_none()
-            .gap(px(if self.compact { 6. } else { mlc_ui_kit::panel::GAP }))
-            .px(px(mlc_ui_kit::panel::INSET))
-            .pt(px(4.))
-            .pb(px(if self.compact { 6. } else { 10. }))
-            .child(header)
-            .when(history, |d| {
-                let input = search(&self.search, window, cx).when(!self.search.read(cx).is_empty(), |d| {
-                    d.child(
-                        IconButton::new("diff-clear", icons::CLOSE)
-                            .tooltip(format!("Clear search · {}", keys::label("escape")))
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.search.update(cx, |i, cx| i.clear(cx));
-                                w.focus(&this.search.focus_handle(cx), cx)
-                            })),
-                    )
-                });
-                d.child(row().child(input)).child(
-                    row().gap(px(8.)).child(div().min_w_0().flex_1().child(self.branch_select.clone())).child(
-                        IconButton::new("diff-refresh", icons::REFRESH)
-                            .tooltip("Refresh history")
-                            .disabled(self.loading_log)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                    ),
-                )
-            })
+    /// The commit list (searched and filtered), or the changes of the selected commit.
+    pub(super) fn show_history(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open {
+            return self.open_history(window, cx);
+        }
+        self.history_open = false;
+        window.focus(&self.search.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// The search field, over the commits.
+    pub(super) fn search_row(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let input = search(&self.search, window, cx).when(!self.search.read(cx).is_empty(), |d| {
+            d.child(
+                IconButton::new("diff-clear", icons::CLOSE)
+                    .tooltip(format!("Clear search · {}", keys::label("escape")))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.search.update(cx, |i, cx| i.clear(cx));
+                        w.focus(&this.search.focus_handle(cx), cx)
+                    })),
+            )
+        });
+        row().flex_none().px(px(mlc_ui_kit::panel::INSET)).pt(px(8.)).pb(px(if self.compact { 6. } else { 10. })).child(input)
     }
 
     fn commit_row(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
@@ -171,7 +137,9 @@ impl DiffWidget {
             .child(div().flex_none().font_family(t.fonts.mono.clone()).text_color(c.accent).child(hash.chars().take(8).collect::<String>()))
             .child(div().min_w_0().truncate().child(author))
             .child(div().flex_1().min_w_0().truncate().child(cs.branch.clone()));
+        let group = SharedString::from(format!("diff-commit-{ix}"));
         let item = row()
+            .group(group.clone())
             .debug_selector(move || format!("{COMMIT_SELECTOR}-{ix}"))
             .id(("diff-commit", ix))
             .role(gpui::Role::Button)
@@ -208,10 +176,11 @@ impl DiffWidget {
                     .child(slot),
             )
             .when(!history, |d| {
-                d.child(IconButton::new("diff-copy-id", icons::COPY).tooltip("Copy changeset ID").on_click(move |_, _, cx| {
+                let copy = IconButton::new("diff-copy-id", icons::COPY).tooltip("Copy the commit's ID").on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
-                }))
+                });
+                d.child(mlc_ui_kit::panel::row_actions(group, false).child(copy))
             })
             .when(history, |d| d.child(glyph(icons::CHEVRON_RIGHT, c.text_muted)));
         div().h(px(LOG_ROW_HEIGHT)).px(px(8.)).py(px(2.)).child(item).into_any_element()

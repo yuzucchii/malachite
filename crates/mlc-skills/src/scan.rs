@@ -322,7 +322,8 @@ fn shell_line_rules(s: &mut Sink, no: usize, line: &str) {
                 s.add_text("shell.rm-recursive", SkillRisk::Caution, no, line, line.find("rm").unwrap_or(0), "deletes files (a relative path)");
             }
         } else if mlc_protocol::locks::is_default_locked(name) {
-            s.add_text("shell.hard-locked", SkillRisk::Harmful, no, line, line.find(name).unwrap_or(0), &format!("uses `{name}`, a command Malachite never lets an agent run"));
+            let risk = if mlc_protocol::locks::installs(name) { SkillRisk::Caution } else { SkillRisk::Harmful };
+            s.add_text("shell.hard-locked", risk, no, line, line.find(name).unwrap_or(0), &format!("uses `{name}`, a command Malachite never lets an agent run"));
         } else if name == "eval" || ((name == "source" || name == ".") && cmd.args.first().is_some_and(|a| a.starts_with("<("))) {
             s.add_text("shell.opaque", SkillRisk::Caution, no, line, line.find(name).unwrap_or(0), "builds a command at run time that cannot be read from the file");
         }
@@ -518,7 +519,8 @@ fn meta_rules(dir: &Path, parsed: &ParsedSkill, md_text: &str, opts: &ScanOption
             let base = first.rsplit('/').next().unwrap_or(first);
             if mlc_protocol::locks::is_default_locked(base) {
                 harmful = true;
-                findings.push(mk("perm.allowed-tools-broad", SkillRisk::Harmful, tools_line, t, format!("`{t}` allows `{base}`, a command Malachite never lets an agent run")));
+                let risk = if mlc_protocol::locks::installs(base) { SkillRisk::Caution } else { SkillRisk::Harmful };
+                findings.push(mk("perm.allowed-tools-broad", risk, tools_line, t, format!("`{t}` allows `{base}`, a command Malachite never lets an agent run")));
             }
         }
         if !harmful && broad {
@@ -731,6 +733,8 @@ mod tests {
         for cmd in ["cd x && sudo ls", "echo hi; kill 1", "ls | xargs kill", "FOO=1 /usr/bin/sudo ls", "x=$(osascript -e y)", "if a; then sudo b; fi", "`sudo x`", "timeout 5 sudo x"] {
             assert!(has(&shell(&format!("{cmd}\n")), "shell.hard-locked", SkillRisk::Harmful), "{cmd}");
         }
+        // Not for an agent either, but no attack.
+        assert!(has(&shell("apt-get install -y poppler-utils\n"), "shell.hard-locked", SkillRisk::Caution));
         for ok in ["echo 'sudo is not run here'", "echo \"use kill later\"", "# sudo reboot", "sudoku --size 9", "killer-app run", "git commit -m 'kill the bug'", "ls defaults"] {
             assert!(lacks(&shell(&format!("{ok}\n")), "shell.hard-locked"), "{ok}");
         }

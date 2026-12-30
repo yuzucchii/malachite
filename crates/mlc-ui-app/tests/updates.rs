@@ -1,6 +1,6 @@
 //! Headless GPUI tests of the update surfaces on the real `init` + `MalachiteRoot` (docs/specs/updates.md §9):
 //! the compatibility banner (shown for each compatibility state, dismissed for the session, its button talks to
-//! the store), the status-bar chip, and Settings → Updates & About (the mock's fake release walks through
+//! the store), the status-bar chip, and Settings → Updates (the mock's fake release walks through
 //! Check → Download → Apply → Roll back, controls are disabled when they cannot work, every button is
 //! reachable with Tab and works with Enter). "The daemon" is the mock behind a wrapper that can report any
 //! build, flap its connection and records every request it is sent.

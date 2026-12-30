@@ -1,7 +1,7 @@
 //! `DaemonsWidget` (`"daemons"`): the user's bash daemons
 //! (`$MLC_HOME/daemons/*.bash`) with an enabled switch, running pid,
-//! restart count, a restart button and the script path. Only enabled
-//! daemons may run without an end.
+//! restart count and the script path; Restart and Copy path show while the
+//! pointer is on the daemon. Only enabled daemons may run without an end.
 
 use crate::format::{format_bytes, format_cores, state_label, truncate};
 use crate::glyph;
@@ -14,7 +14,7 @@ use mlc_ui_kit::panel;
 use mlc_ui_kit::{Button, ButtonSize, IconButton, ScrollExt, Switch, icons};
 use mlc_ui_state::{AppStore, SubzeroLink};
 use mlc_ui_theme::{ActiveTheme, Theme};
-use mlc_ui_workspace::Widget;
+use mlc_ui_workspace::{MenuChoice, MenuGroup, Widget, WidgetControls};
 use serde_json::Value;
 
 pub struct DaemonsWidget {
@@ -76,7 +76,9 @@ impl DaemonsWidget {
         limits.push(restart.to_string());
         let path = d.path.display().to_string();
         let copy = path.clone();
+        let group = SharedString::from(format!("sz-daemon-{ix}"));
         div()
+            .group(group.clone())
             .id(SharedString::from(format!("sz-daemon-{name}")))
             .debug_selector(move || format!("sz-daemon-card-{ix}"))
             .flex()
@@ -138,12 +140,14 @@ impl DaemonsWidget {
                     )
                     .child(
                         div().debug_selector(move || format!("sz-daemon-restart-{ix}")).flex_none().child(
-                            Button::subtle(SharedString::from(format!("sz-daemon-restart-{name}")), "Restart")
-                                .icon(icons::REFRESH)
-                                .size(ButtonSize::Sm)
-                                .disabled(!d.enabled)
-                                .tooltip(if d.enabled { "Restart the daemon" } else { "Enable the daemon first" })
-                                .on_click(move |_, _, cx| s2.update(cx, |s, cx| s.daemon_restart(n2.clone(), cx)).detach()),
+                            panel::row_actions(group.clone(), false).child(
+                                Button::subtle(SharedString::from(format!("sz-daemon-restart-{name}")), "Restart")
+                                    .icon(icons::REFRESH)
+                                    .size(ButtonSize::Sm)
+                                    .disabled(!d.enabled)
+                                    .tooltip(if d.enabled { "Restart the daemon" } else { "Enable the daemon first" })
+                                    .on_click(move |_, _, cx| s2.update(cx, |s, cx| s.daemon_restart(n2.clone(), cx)).detach()),
+                            ),
                         ),
                     ),
             )
@@ -170,10 +174,12 @@ impl DaemonsWidget {
                             .child(truncate(&path, 240)),
                     )
                     .child(
-                        IconButton::new(SharedString::from(format!("sz-daemon-copy-{name}")), icons::COPY)
-                            .size(ButtonSize::Sm)
-                            .tooltip("Copy script path")
-                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                        panel::row_actions(group, false).child(
+                            IconButton::new(SharedString::from(format!("sz-daemon-copy-{name}")), icons::COPY)
+                                .size(ButtonSize::Sm)
+                                .tooltip("Copy script path")
+                                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                        ),
                     ),
             )
             .into_any_element()
@@ -185,23 +191,19 @@ impl Render for DaemonsWidget {
         let t = cx.theme().clone();
         let c = &t.colors;
         let cards: Vec<AnyElement> = self.daemons.iter().enumerate().map(|(ix, d)| self.render_daemon(ix, d, &t)).collect();
-        let enabled = self.daemons.iter().filter(|d| d.enabled).count();
-        let summary = match self.daemons.len() {
-            0 => "No daemons".to_string(),
-            n => format!("{enabled} of {n} enabled"),
-        };
+        // What it says, and whether trying again may help.
         let notice = match &self.link {
             SubzeroLink::Connected => None,
-            SubzeroLink::Unknown => Some("Connecting to sub-zero…".to_string()),
-            SubzeroLink::Unavailable(r) => Some(format!("sub-zero not connected: {r}")),
+            SubzeroLink::Unknown => Some(("Connecting to sub-zero…".to_string(), false)),
+            SubzeroLink::Unavailable(r) => Some((format!("sub-zero not connected: {r}"), true)),
         };
+        let store = self.store.clone();
         panel::body(cx)
             .debug_selector(|| "sz-daemons".into())
             .track_focus(&self.focus)
             .scroll_y("sz-daemons")
             .track_scroll(&self.scroll)
-            .child(panel::context(summary, cx))
-            .when_some(notice, |d, n| {
+            .when_some(notice, |d, (n, again)| {
                 d.child(
                     div()
                         .flex()
@@ -211,40 +213,29 @@ impl Render for DaemonsWidget {
                         .text_size(t.metrics.text_sm)
                         .text_color(c.warning)
                         .child(glyph(icons::WARNING, px(16.)))
-                        .child(div().flex_1().min_w_0().child(n)),
+                        .child(div().flex_1().min_w_0().child(mlc_ui_kit::select::words("sz-daemons-notice", n)))
+                        .when(again, |d| {
+                            d.child(
+                                Button::subtle("sz-daemons-retry", "Try again")
+                                    .icon(icons::REFRESH)
+                                    .size(ButtonSize::Sm)
+                                    .on_click(move |_, _, cx| store.update(cx, |s, cx| s.refresh_subzero(cx)).detach()),
+                            )
+                        }),
                 )
             })
             .child(
                 div().id("sz-daemons-list").debug_selector(|| "sz-daemons-list".into()).flex().flex_none().flex_col().gap(px(12.)).children(cards),
             )
-            .when(self.daemons.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(8.))
-                        .py(px(24.))
-                        .child(glyph(icons::DAEMON, px(20.)).text_color(c.text_muted))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("No daemons"))
-                        .child(
-                            div()
-                                .text_center()
-                                .text_size(t.metrics.text_sm)
-                                .text_color(c.text_muted)
-                                .child("Make one from a long-running process in Processes (Make daemon…)."),
-                        ),
-                )
+            .map(|d| {
+                if self.daemons.is_empty() {
+                    let detail = "A daemon is a script that Malachite keeps running and starts again when it stops. To make one, open Processes: a process without an end has “Make daemon…”.";
+                    d.child(panel::empty(icons::DAEMON, "No daemons yet", detail, cx))
+                } else {
+                    let words = "Daemons are bash scripts in daemons/. Only enabled daemons may run without an end.";
+                    d.child(div().flex_none().pt(px(4.)).text_size(t.metrics.text_xs).text_color(c.text_faint).child(words))
+                }
             })
-            .child(
-                div()
-                    .flex_none()
-                    .pt(px(4.))
-                    .text_size(t.metrics.text_xs)
-                    .text_color(c.text_faint)
-                    .child("Daemons are bash scripts in daemons/. Only enabled daemons may run without an end."),
-            )
     }
 }
 
@@ -253,4 +244,13 @@ impl Widget for DaemonsWidget {
     fn title(&self, _cx: &App) -> SharedString { "Daemons".into() }
     fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::DAEMON.into()) }
     fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> { Some(self.focus.clone()) }
+
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let enabled = me.daemons.iter().filter(|d| d.enabled).count();
+        let context = (!me.daemons.is_empty()).then(|| format!("{enabled} of {} enabled", me.daemons.len()).into());
+        let refresh = WidgetControls::on(this, |this, _, cx| this.store.update(cx, |s, cx| s.refresh_subzero(cx)).detach());
+        let acts = vec![MenuChoice::act("sz-daemons-refresh", icons::REFRESH, "Refresh", refresh)];
+        WidgetControls { context, actions: Vec::new(), menu: vec![MenuGroup::new("", acts)] }
+    }
 }

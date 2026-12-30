@@ -558,7 +558,7 @@ impl Render for KdlWidget {
         let mut notices = Vec::new();
         if self.missing || self.removed {
             notices.push(notice(
-                format!("widget removed: widgets/{}.kdl no longer exists", self.stem),
+                format!("widgets/{}.kdl was deleted. Close this view, or put the file back and it shows again.", self.stem),
                 c.text_muted,
                 c.surface,
                 &t,
@@ -567,9 +567,9 @@ impl Render for KdlWidget {
         }
         if let Some(e) = &self.error {
             let text = if self.doc.is_some() {
-                format!("widgets/{}.kdl: {e} (showing the last good version)", self.stem)
+                format!("widgets/{}.kdl: {e}. This is the last version that worked; the view follows when the file is saved again.", self.stem)
             } else {
-                format!("widgets/{}.kdl: {e}", self.stem)
+                format!("widgets/{}.kdl: {e}. The view shows when the file is corrected and saved.", self.stem)
             };
             notices.push(notice(text, c.danger, c.danger.opacity(0.12), &t, "kdl-error"));
         }
@@ -608,7 +608,7 @@ impl Render for KdlWidget {
             root = root.child(render_node(&res.root, &rcx));
             if res.truncated {
                 root = root.pb(t.metrics.gap).child(strip(vec![notice(
-                    format!("widget truncated at {} nodes", crate::resolve::MAX_NODES),
+                    format!("Only the first {} parts of this widget are shown. Show fewer rows in its file.", crate::resolve::MAX_NODES),
                     c.text_muted,
                     c.surface,
                     &t,

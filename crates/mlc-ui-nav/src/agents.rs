@@ -2,13 +2,16 @@
 //! presence, state, model, permission mode, token usage, pending permission
 //! requests and stop. The scope, search text, filter and sort are saved with
 //! the widget (`"scope"`/`"category"`, `"query"`, `"filter"`, `"sort"`, `"view"`). `"view"` is the item view
-//! (list rows, grid tiles or cards, switched in the header); an absent value is the list.
+//! (list rows, grid tiles or cards); an absent value is the list.
+//!
+//! It has no bar of its own: search, "New agent" and the one menu are in the pane header (`agents/controls.rs`). A row
+//! says who, where and what state; its details, and at most two buttons, are asked for (`agents/row.rs`).
 
 use crate::forms::DialogRequest;
 use crate::keys;
 use crate::overlay::open_dialog;
 use crate::palette::list_nav::{
-    context_key, filter_key, glyph, menu_anchor, open_room, option_types_ascii, options_menu, search,
+    context_key, filter_key, glyph, menu_anchor, open_room, option_types_ascii, search,
 };
 use crate::status::{AgentActivity, PERMISSION_MODES, agent_state_long, permission_mode_index, provider_label};
 use crate::time::format_count;
@@ -18,22 +21,22 @@ use gpui::{ListAlignment, ListState, list};
 use mlc_protocol::*;
 use mlc_ui_kit::scroll::{AtStart, Edits};
 use mlc_ui_kit::{
-    Avatar, Button, ButtonSize, IconButton, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Label, ListScrollExt as _, Menu, Select,
+    Avatar, Button, ButtonSize, IconButton, InputEvent, ItemCollection, ItemView, Label, ListScrollExt as _, Select,
     SelectEvent, SelectOption, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, ModelAccount, StoreState};
 use mlc_ui_theme::ActiveTheme;
-use mlc_ui_workspace::Widget;
+use mlc_ui_workspace::{Widget, WidgetControls};
 use serde_json::{Value, json};
+mod controls;
 mod model;
 mod review;
 mod row;
 #[cfg(test)]
 mod tests;
-mod toolbar;
 use model::{AgentFilter, AgentSort, Item, PanelRow, Requests, model_label, panel_agents, permission_label, project, requests};
 pub use model::{AgentScope, activity_rank, agents_for_panel, permission_summary};
-pub use review::{FireAgentRequested, FireDialog, fire_button, fired_note, rehire};
+pub use review::{FireAgentRequested, FireDialog, fired_note, rehire};
 pub struct AgentsWidget {
     store: Entity<AppStore>,
     scope: AgentScope,
@@ -42,7 +45,6 @@ pub struct AgentsWidget {
     expanded: Option<AgentId>,
     focus: FocusHandle,
     searching: bool,
-    options: Option<gpui::Point<gpui::Pixels>>,
     filter: AgentFilter,
     sort: AgentSort,
     rows: Vec<PanelRow>,
@@ -114,7 +116,6 @@ impl AgentsWidget {
             expanded: None,
             focus: cx.focus_handle(),
             searching,
-            options: None,
             filter,
             sort,
             rows: Vec::new(),
@@ -174,17 +175,12 @@ impl Widget for AgentsWidget {
     fn kind(&self) -> SharedString {
         "agents".into()
     }
-    fn title(&self, cx: &App) -> SharedString {
-        match self.scope {
-            AgentScope::Pinned(id) => self
-                .store
-                .read(cx)
-                .category(id)
-                .map(|cat| format!("Agents · {}", cat.name).into())
-                .unwrap_or_else(|| "Agents".into()),
-            AgentScope::All => "Agents · All".into(),
-            AgentScope::Project => "Agents".into(),
-        }
+    /// The project shown is said beside it (`controls`).
+    fn title(&self, _cx: &App) -> SharedString {
+        "Agents".into()
+    }
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        controls::of(this, cx)
     }
     fn icon(&self, _cx: &App) -> Option<SharedString> {
         Some(icons::AGENT.into())
@@ -345,8 +341,7 @@ impl Render for AgentsWidget {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::keyboard))
             .overflow_hidden()
-            .child(self.toolbar(window, cx))
-            .children(self.options.map(|position| options_menu(position, self.options(cx))))
+            .children(self.head(window, cx))
             .when(self.rows.is_empty(), |d| d.child(self.empty(cx)))
             .when(!self.rows.is_empty() && self.view.is_wrapped(), |d| {
                 let items = (0..self.rows.len()).map(|ix| self.render_tile(ix, keyboard, cx)).collect();

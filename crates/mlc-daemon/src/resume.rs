@@ -98,7 +98,7 @@ fn notices_key(agent: AgentId) -> String { format!("agent.{agent}.told") }
 /// (`mlc_protocol::skills::notices_setting_key`), and each of the two threw the other's entries away. What is still there
 /// goes where it belongs. Before the agents are back.
 pub(crate) fn split_notices(core: &Core) {
-    let rows = core.store.list_settings("agent.").unwrap_or_else(|e| {
+    let rows = core.store.list_settings_of("agent.", ".notices").unwrap_or_else(|e| {
         tracing::warn!("read what agents were told: {e}");
         Vec::new()
     });

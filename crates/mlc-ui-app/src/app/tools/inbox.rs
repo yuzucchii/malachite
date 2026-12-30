@@ -8,6 +8,9 @@
 //! edits it with `pause_queue`, `move_job` and `remove_job`; recent replies
 //! come from each conversation's `QueueSnapshot::recent`.
 //!
+//! The pane header says whose items these are (all projects, or this one) and its menu changes that. A waiting message has
+//! "earlier" and "remove" while the pointer is on it, and all its actions in its right-click menu.
+//!
 //! Both re-render only when what they show can have changed: approvals on
 //! the store's `meta_revision` (permissions, agents, selection), the outbox
 //! also on `queue_revision`. Streamed message text never re-renders them.
@@ -19,15 +22,16 @@
 //! button is the highlighted one. While a deadline is pending the list
 //! re-renders once a minute, and once a second in the last minute.
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, IntoElement, Render, SharedString, Subscription, Task,
-    Window, div, prelude::*, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, IntoElement, MouseButton, MouseDownEvent, Pixels, Point,
+    Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use mlc_protocol::decision::{PromptRef, Recommended};
 use mlc_protocol::{Millis, PermissionId, PermissionScope, PermissionSubject, Request, Room};
-use mlc_ui_kit::{Button, ButtonSize, IconButton, ScrollExt as _, icons};
+use mlc_ui_kit::panel::{empty, over, row_actions};
+use mlc_ui_kit::{Button, ButtonSize, IconButton, Menu, ScrollExt as _, icons};
 use mlc_ui_state::{AppStore, QueueJobId, QueueMode, StoreEvent};
 use mlc_ui_theme::{ActiveTheme as _, keys};
-use mlc_ui_workspace::{AnyWidget, Widget, WidgetRegistry};
+use mlc_ui_workspace::{AnyWidget, MenuChoice, MenuGroup, Widget, WidgetControls, WidgetRegistry};
 
 use super::{column, panel, row};
 
@@ -53,6 +57,8 @@ struct Inbox {
     focus: FocusHandle,
     scroll: gpui::ScrollHandle,
     seen: (u64, u64),
+    /// The right-click menu of a waiting message: where, and which one.
+    menu: Option<(Point<Pixels>, Room, QueueJobId)>,
     _sub: Subscription,
     /// Re-renders the deadline chips while one is pending (approvals only).
     _tick: Option<Task<()>>,
@@ -71,11 +77,26 @@ impl Widget for Inbox {
     fn focus_handle(&self, _: &App) -> Option<FocusHandle> {
         Some(self.focus.clone())
     }
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let project = me.project(cx).and_then(|id| me.store.read(cx).category(id)).map(|p| p.name.clone());
+        let here = project.unwrap_or_else(|| "the current project".into());
+        let context = if me.project_only { here.clone() } else { "All projects".to_owned() };
+        let scope = |id: &'static str, label: String, only: bool| {
+            MenuChoice::choose(id, label, me.project_only == only, WidgetControls::on(this, move |this, _, cx| this.change_scope(only, cx)))
+        };
+        let only = scope("scope-project", format!("Only {here}"), true).disabled(!me.project_only && me.project(cx).is_none());
+        WidgetControls {
+            context: Some(context.into()),
+            actions: Vec::new(),
+            menu: vec![MenuGroup::new("Show", vec![scope("scope-all", "All projects".into(), false), only])],
+        }
+    }
 }
 
 /// The request as one line of text (what the copy button copies).
 fn subject(s: &PermissionSubject) -> String {
-    match s {
+    match &s.shown() {
         PermissionSubject::Command { command, .. } => command.clone(),
         PermissionSubject::Network { host } => format!("Connect to {host}"),
         PermissionSubject::WriteOutside { path } => format!("Write to {}", path.display()),
@@ -129,6 +150,7 @@ impl Inbox {
             focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             seen,
+            menu: None,
             _sub: sub,
             _tick: tick,
         }
@@ -196,6 +218,60 @@ impl Inbox {
         self.store.update(cx, |s, cx| s.remove_job(room, id, cx));
     }
 
+    /// The menu of a waiting message (gone with the message).
+    fn job_menu(&self, cx: &Context<Self>) -> Option<Div> {
+        let (pos, room, id) = self.menu?;
+        let s = self.store.read(cx);
+        let queue = s.queue(room);
+        let at = queue.jobs.iter().position(|j| j.id == id)?;
+        let job = &queue.jobs[at];
+        let dest = job.targets.first().and_then(|id| s.agents.get(id)).map(|a| a.room).unwrap_or(room);
+        let waits = |job: Option<&mlc_ui_state::QueueJob>| job.is_some_and(|j| !j.running);
+        let (earlier, later) = (!job.running && at > 0 && waits(queue.jobs.get(at - 1)), !job.running && waits(queue.jobs.get(at + 1)));
+        let act = |f: fn(&mut Self, Room, QueueJobId, &mut Context<Self>)| {
+            cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                this.menu = None;
+                f(this, room, id, cx);
+                cx.notify();
+            })
+        };
+        let text = job.text.clone();
+        let mut menu = Menu::new("job-menu").min_width(px(200.)).on_dismiss(cx.listener(|this, _, _, cx| {
+            this.menu = None;
+            cx.notify();
+        }));
+        menu = menu.item_with(
+            Some(icons::CHAT.into()),
+            format!("Open {}", s.room_title(dest)),
+            None,
+            cx.listener(move |this, _, _, cx| {
+                this.menu = None;
+                this.open(dest, cx);
+                cx.notify();
+            }),
+        );
+        menu = menu.item_with(
+            Some(icons::COPY.into()),
+            "Copy message",
+            None,
+            cx.listener(move |this, _, _, cx| {
+                this.menu = None;
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                cx.notify();
+            }),
+        );
+        if earlier {
+            menu = menu.item_with(Some(icons::UP.into()), "Move earlier", None, act(|this, room, id, cx| this.move_job(room, id, true, cx)));
+        }
+        if later {
+            menu = menu.item_with(Some(icons::DOWN.into()), "Move later", None, act(|this, room, id, cx| this.move_job(room, id, false, cx)));
+        }
+        if !job.running {
+            menu = menu.separator().danger_item("Remove from the queue", act(|this, room, id, cx| this.remove_job(room, id, cx)));
+        }
+        Some(over(menu, pos))
+    }
+
     /// The project shown when scoped to one.
     fn project(&self, cx: &App) -> Option<mlc_protocol::CategoryId> {
         mlc_ui_chat::effective_category(self.store.read(cx), None)
@@ -218,7 +294,8 @@ impl Inbox {
         let label = if self.project_only { s.room_title(room) } else { format!("{name}  /  {}", s.room_title(room)) };
         column()
             .flex_none()
-            .when(ix > 0, |d| d.pt(px(12.)).border_t_1().border_color(t.colors.border))
+            .group("card")
+            .when(ix > 0, |d| d.pt(px(14.)).border_t_1().border_color(t.colors.border))
             .gap(px(10.))
             .child(
                 row()
@@ -226,7 +303,7 @@ impl Inbox {
                     .child(
                         IconButton::new("source", icons::EXTERNAL)
                             .size(ButtonSize::Sm)
-                            .tooltip(format!("Open {label}"))
+                            .tooltip(format!("Open the chat {label}"))
                             .on_click(cx.listener(move |this, _, _, cx| this.open(room, cx))),
                     ),
             )
@@ -275,7 +352,7 @@ impl Inbox {
             if self.project_only && project != Some(p.category) {
                 continue;
             }
-            if !seen.insert((p.agent, p.signature.as_str())) {
+            if !seen.insert(p.ask()) {
                 continue;
             }
             let Some(agent) = s.agents.get(&p.agent) else { continue };
@@ -312,10 +389,12 @@ impl Inbox {
                                 .child(request.clone()),
                         )
                         .child(
-                            IconButton::new("copy-request", icons::COPY)
-                                .size(ButtonSize::Sm)
-                                .tooltip("Copy request")
-                                .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(request.clone()))),
+                            row_actions("card", false).child(
+                                IconButton::new("copy-request", icons::COPY)
+                                    .size(ButtonSize::Sm)
+                                    .tooltip("Copy request")
+                                    .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(request.clone()))),
+                            ),
                         ),
                 )
                 .when_some(cwd, |d, path| {
@@ -325,12 +404,13 @@ impl Inbox {
                             .text_size(t.metrics.text_xs)
                             .child(div().font_family(icons::FONT).text_size(t.metrics.text_base).child(icons::FOLDER))
                             .child(div().flex_1().min_w_0().truncate().text_ellipsis_middle().child(path.clone()))
-                            .child(
+                            // Under the other copy button (the box has 4 px of its own).
+                            .child(row_actions("card", false).pr(px(4.)).child(
                                 IconButton::new("copy-workdir", icons::COPY)
                                     .size(ButtonSize::Sm)
                                     .tooltip(format!("Copy folder · {path}"))
                                     .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.clone()))),
-                            ),
+                            )),
                     )
                 })
                 .when_some(mlc_ui_state::deadline_chip(p.deadline_ms, p.recommended.as_ref(), mlc_protocol::now_ms()), |d, chip| {
@@ -405,18 +485,18 @@ impl Inbox {
                             Button::subtle("pause-lane", if paused { "Resume" } else { "Pause" })
                                 .icon(if paused { icons::PLAY } else { icons::PAUSE })
                                 .size(ButtonSize::Sm)
-                                .tooltip(if paused { "Resume deliveries from this conversation" } else { "Hold new deliveries from this conversation" })
+                                .tooltip(if paused { "Send the waiting messages of this chat" } else { "Keep the messages of this chat waiting" })
                                 .on_click(cx.listener(move |this, _, _, cx| this.pause(room, !paused, cx))),
                         ),
                     ),
             );
             let first = q.jobs.iter().position(|j| !j.running);
-            let last = q.jobs.iter().rposition(|j| !j.running);
             for (position, job) in q.jobs.iter().enumerate() {
                 let id = job.id;
                 let mode = mode_label(job.mode);
                 let names = job.targets.iter().filter_map(|id| s.agents.get(id)).map(|a| a.spec.name.as_str()).collect::<Vec<_>>().join(" → ");
                 let dest = job.targets.first().and_then(|id| s.agents.get(id)).map(|a| a.room).unwrap_or(room);
+                let group = SharedString::from(format!("job-{}", id.0));
                 let (status, tint) = if job.running && s.room_needs_attention(dest) {
                     ("Needs review", c.warning)
                 } else if job.running {
@@ -432,8 +512,21 @@ impl Inbox {
                 };
                 card = card.child(
                     row()
-                        .id(SharedString::from(format!("job-{}", id.0)))
+                        .id(group.clone())
+                        .group(group.clone())
+                        .debug_selector({
+                            let selector = format!("{lane_key}-job-{}", id.0);
+                            move || selector
+                        })
                         .py(px(4.))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.menu = Some((ev.position, room, id));
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             column()
                                 .flex_1()
@@ -447,39 +540,34 @@ impl Inbox {
                                         .child(div().flex_1().min_w_0().truncate().text_color(c.text_muted).child(delivery)),
                                 ),
                         )
-                        .when(!job.running && Some(position) != first, |d| {
+                        // A running message has one button (its chat); a waiting one can go earlier or away. The rest is in the menu.
+                        .child(if job.running {
+                            row_actions(group, status == "Needs review").child(
+                                IconButton::new("visit-job", icons::CHAT)
+                                    .size(ButtonSize::Sm)
+                                    .tooltip(format!("Open {}", s.room_title(dest)))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.open(dest, cx))),
+                            )
+                        } else {
                             let selector = format!("{lane_key}-job-{}-earlier", id.0);
-                            d.child(
-                                div().debug_selector(move || selector).child(
-                                    IconButton::new("advance-job", icons::UP)
+                            row_actions(group, false)
+                                .when(Some(position) != first, |d| {
+                                    d.child(
+                                        div().debug_selector(move || selector).child(
+                                            IconButton::new("advance-job", icons::UP)
+                                                .size(ButtonSize::Sm)
+                                                .tooltip("Move earlier")
+                                                .on_click(cx.listener(move |this, _, _, cx| this.move_job(room, id, true, cx))),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    IconButton::new("remove-job", icons::TRASH)
                                         .size(ButtonSize::Sm)
-                                        .tooltip("Move earlier")
-                                        .on_click(cx.listener(move |this, _, _, cx| this.move_job(room, id, true, cx))),
-                                ),
-                            )
-                        })
-                        .when(!job.running && Some(position) != last, |d| {
-                            d.child(
-                                IconButton::new("delay-job", icons::DOWN)
-                                    .size(ButtonSize::Sm)
-                                    .tooltip("Move later")
-                                    .on_click(cx.listener(move |this, _, _, cx| this.move_job(room, id, false, cx))),
-                            )
-                        })
-                        .when(!job.running, |d| {
-                            d.child(
-                                IconButton::new("remove-job", icons::TRASH)
-                                    .size(ButtonSize::Sm)
-                                    .tooltip("Remove from the queue")
-                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_job(room, id, cx))),
-                            )
-                        })
-                        .child(
-                            IconButton::new("visit-job", icons::CHAT)
-                                .size(ButtonSize::Sm)
-                                .tooltip("Open destination")
-                                .on_click(cx.listener(move |this, _, _, cx| this.open(dest, cx))),
-                        ),
+                                        .tooltip("Remove from the queue")
+                                        .on_click(cx.listener(move |this, _, _, cx| this.remove_job(room, id, cx))),
+                                )
+                        }),
                 );
             }
             for (i, reply) in q.recent.iter().enumerate() {
@@ -506,55 +594,27 @@ impl Inbox {
 
 impl Render for Inbox {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme();
-        let c = &t.colors;
-        let project = self.project(cx);
-        let s = self.store.read(cx);
-        let scope = if self.project_only {
-            project.and_then(|id| s.category(id)).map(|p| p.name.clone()).unwrap_or_else(|| "Current project".into())
-        } else {
-            "All projects".into()
-        };
         let items = if self.kind == "approvals" { self.approvals(cx) } else { self.outbox(cx) };
-        let empty = items.is_empty();
+        let none = items.is_empty();
         panel(cx)
             .track_focus(&self.focus)
             .track_scroll(&self.scroll)
             .on_key_down(cx.listener(Self::navigate))
-            .child(
-                mlc_ui_kit::panel::context(scope, cx).child(
-                    IconButton::new("project-scope", icons::PROJECT_OPTIONS)
-                        .size(ButtonSize::Sm)
-                        .selected(self.project_only)
-                        .disabled(!self.project_only && project.is_none())
-                        .tooltip(if self.project_only { "Show all projects" } else { "Only show this project" })
-                        .on_click(cx.listener(|this, _, _, cx| this.change_scope(!this.project_only, cx))),
-                ),
-            )
             .children(items)
-            .when(empty, |d| {
+            .children(self.job_menu(cx))
+            .when(none, |d| {
                 let (title, detail) = if self.kind == "outbox" {
-                    ("Queue is empty", format!("Press {} in a chat to schedule messages.", keys::label("secondary-shift-d")))
+                    let key = keys::label("secondary-shift-d");
+                    ("Nothing is waiting to be sent", format!("Messages for a busy agent wait here for their turn. In a chat, {key} puts one in line."))
                 } else {
-                    ("No pending approvals", "Access requests will appear here.".to_owned())
+                    ("Nothing to approve", "When an agent wants to do something it may not do alone, it asks here.".to_owned())
                 };
-                d.child(
-                    column()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(8.))
-                        .py(px(32.))
-                        .text_center()
-                        .child(div().font_family(icons::FONT).text_color(c.text_muted).text_size(px(20.)).child(self.glyph))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                        .child(div().text_center().text_size(t.metrics.text_sm).text_color(c.text_muted).child(detail))
-                        .when(self.project_only, |d| {
-                            d.child(Button::subtle("inbox-show-all", "Show all projects").size(ButtonSize::Sm).on_click(cx.listener(|this, _, w, cx| {
-                                this.change_scope(false, cx);
-                                w.focus(&this.focus, cx);
-                            })))
-                        }),
-                )
+                d.child(empty(self.glyph, title, detail, cx).when(self.project_only, |d| {
+                    d.child(Button::subtle("inbox-show-all", "Show all projects").size(ButtonSize::Sm).on_click(cx.listener(|this, _, w, cx| {
+                        this.change_scope(false, cx);
+                        w.focus(&this.focus, cx);
+                    })))
+                }))
             })
     }
 }
@@ -641,6 +701,25 @@ mod tests {
         assert!(vcx.debug_bounds("goal-paused-41").is_some(), "the notice is shown");
     }
 
+    /// Whose items these are is in the header and is changed in its menu.
+    #[gpui::test]
+    fn the_scope_is_in_the_header(cx: &mut TestAppContext) {
+        let (store, _mock) = mock_store(cx);
+        let bolt = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Bolt").unwrap().room);
+        store.update(cx, |s, cx| s.select_room(Some(bolt), cx));
+        for kind in ["approvals", "outbox"] {
+            let (inbox, vcx) = open(kind, cx);
+            for (id, says) in [("scope-project", "malachite"), ("scope-all", "All projects")] {
+                let controls = vcx.update(|_, cx| Inbox::controls(&inbox, cx));
+                assert_eq!(controls.problems(), Vec::<String>::new());
+                let run = controls.run(id).unwrap();
+                vcx.update(|window, cx| run(window, cx));
+                let controls = vcx.update(|_, cx| Inbox::controls(&inbox, cx));
+                assert_eq!((controls.context.as_deref(), controls.choice(id).unwrap().chosen), (Some(says), Some(true)), "{kind}");
+            }
+        }
+    }
+
     #[test]
     fn requests_read_as_one_line() {
         assert_eq!(subject(&PermissionSubject::Network { host: "crates.io".into() }), "Connect to crates.io");
@@ -717,7 +796,16 @@ mod tests {
         click(vcx, format!("{lane}-pause"));
         assert!(!store.read_with(vcx, |s, _| s.is_queue_paused(room)));
 
+        // The rest of what a message can do is in its right-click menu.
+        let row = vcx.debug_bounds(Box::leak(format!("{lane}-job-{}", third.0).into_boxed_str())).unwrap();
+        vcx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+        vcx.run_until_parked();
+        assert!(inbox.read_with(vcx, |i, _| i.menu.is_some_and(|m| m.2 == third)));
+        inbox.update(vcx, |i, cx| i.move_job(room, third, false, cx));
+        assert_eq!(texts(vcx), ["first", "second", "third"]);
+
         inbox.update(vcx, |i, cx| i.remove_job(room, third, cx));
         assert_eq!(texts(vcx), ["first", "second"]);
+        vcx.update(|_, cx| inbox.update(cx, |i, cx| assert!(i.job_menu(cx).is_none(), "its menu goes with it")));
     }
 }

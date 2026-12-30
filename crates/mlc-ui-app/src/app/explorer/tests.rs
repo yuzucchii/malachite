@@ -249,16 +249,21 @@ fn the_branch_picker_lists_a_branch_and_previews_from_it(cx: &mut TestAppContext
     let Ok(Response::Branches(branches)) = source.mock.handle(Request::Branches { category: id }) else { panic!("branches") };
     let Some(branch) = branches.into_iter().map(|b| b.name).find(|n| n != MAIN) else { panic!("the demo has agent branches") };
     let (explorer, cx) = open(&store, json!({ "category": id.to_string() }), cx);
-    explorer.read_with(cx, |e, cx| {
-        assert!(e.branch_count > 1);
-        assert!(e.branches.read(cx).options().iter().any(|o| o.value.as_ref() == branch));
-        assert_eq!(e.branches.read(cx).selected_value().as_deref(), Some(MAIN));
-    });
-    explorer.update(cx, |e, cx| {
-        e.open_preview("README.md".into(), None, cx);
-        e.set_branch(Some(branch.clone()), cx);
-    });
+    let controls = |cx: &mut VisualTestContext| cx.update(|_, cx| Explorer::controls(&explorer, cx));
+    let chosen = |controls: &WidgetControls| {
+        let group = controls.menu.iter().find(|g| g.title == "Branch").expect("a group of branches");
+        group.items.iter().filter(|i| i.chosen == Some(true)).map(|i| i.label.to_string()).collect::<Vec<_>>()
+    };
+    let before = controls(cx);
+    assert_eq!(chosen(&before), [MAIN]);
+    explorer.update(cx, |e, cx| e.open_preview("README.md".into(), None, cx));
+    let pick = before.run(&format!("file-branch:{branch}")).expect("the branch is in the menu");
+    cx.update(|window, cx| pick(window, cx));
     cx.run_until_parked();
+    let after = controls(cx);
+    assert_eq!(chosen(&after), [branch.as_str()]);
+    assert_eq!(after.context.as_deref(), Some(branch.as_str()), "the header says which branch it is");
+    assert!(after.actions.iter().find(|a| a.id == "file-outline").unwrap().disabled, "the outline is of main");
     let on_branch = |r: &Request| match r {
         Request::ListFiles { branch: Some(b), .. } | Request::ReadFile { branch: Some(b), .. } => *b == branch,
         _ => false,
@@ -389,6 +394,51 @@ fn keyboard_and_menus(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     explorer.read_with(cx, |e, cx| assert!(!e.searching && e.search.read(cx).is_empty()));
+}
+
+/// Everything that was in the bar is in the header or its one menu, and the body starts with the files. A search field is
+/// there only while somebody searches.
+#[gpui::test]
+fn the_header_has_every_control(cx: &mut TestAppContext) {
+    let source = TestSource::new("mock", |_| None);
+    let store = init_store(source, cx);
+    let id = project(&store, "website", cx);
+    let (explorer, cx) = open(&store, json!({ "category": id.to_string() }), cx);
+    let controls = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let controls = cx.update(|_, cx| Explorer::controls(&explorer, cx));
+        assert_eq!(controls.problems(), Vec::<String>::new());
+        controls
+    };
+    let run = |id: &str, cx: &mut VisualTestContext| {
+        let run = controls(cx).run(id).unwrap_or_else(|| panic!("no `{id}`"));
+        cx.update(|window, cx| run(window, cx));
+    };
+    assert!(cx.debug_bounds("file-search").is_none(), "no bar in the body");
+    for (id, left) in [("collapse-all", false), ("expand-all", true)] {
+        run(id, cx);
+        assert_eq!(paths(&explorer, cx).iter().any(|p| p == "prisma/schema.prisma"), left, "{id}");
+    }
+    run("show-dotfiles", cx);
+    assert!(!paths(&explorer, cx).iter().any(|p| p.starts_with('.')));
+    assert_eq!(controls(cx).context.as_deref(), Some("no dotfiles"), "what is hidden is said");
+    run("show-dotfiles", cx);
+    for id in ["reload-files", "show-changes", "open-in-terminal"] {
+        assert!(controls(cx).run(id).is_some(), "{id}");
+    }
+    run("show-search", cx);
+    assert!(controls(cx).actions[0].selected && cx.debug_bounds("file-search").is_some());
+    run("show-search", cx);
+    assert!(!controls(cx).actions[0].selected && cx.debug_bounds("file-search").is_none());
+    // A file: its outline is a button, and what its menu had is in the one menu.
+    explorer.update(cx, |e, cx| e.open_preview("README.md".into(), None, cx));
+    let shown = controls(cx);
+    assert_eq!(shown.actions.iter().map(|a| a.id.as_ref()).collect::<Vec<_>>(), ["show-search", "file-outline"]);
+    for id in ["copy-path", "copy-contents", "show-symbols", "show-changes", "open-in-terminal"] {
+        assert!(shown.run(id).is_some(), "{id}");
+    }
+    run("copy-path", cx);
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("README.md"));
 }
 
 /// Shift+F10 / the Menu key open the selected row's menu under that row (the

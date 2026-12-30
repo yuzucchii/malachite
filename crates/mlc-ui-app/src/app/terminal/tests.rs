@@ -76,6 +76,15 @@ fn the_mock_runs_the_simulated_shell_over_its_files(cx: &mut TestAppContext) {
     run(&terminal, "ls", cx);
     let text = transcript(&terminal, id, cx);
     assert!(text.contains("/ $ ls") && text.contains("README.md") && text.contains("crates/"), "{text}");
+    // Where it is, copy and clear are in the header.
+    let controls = cx.update(|_, cx| Terminal::controls(&terminal, cx));
+    assert_eq!(controls.problems(), Vec::<String>::new());
+    assert_eq!(controls.context.as_deref(), Some("malachite · Simulated"));
+    assert!(controls.run("stop-command").is_none() && controls.run("clear-output").is_some(), "nothing runs");
+    let copy = controls.run("copy-output").unwrap();
+    cx.update(|window, cx| copy(window, cx));
+    assert!(cx.read_from_clipboard().and_then(|c| c.text()).is_some_and(|t| t.contains("README.md")));
+    assert_eq!(cx.update(|_, cx| Terminal::controls(&terminal, cx)).actions[0].label, "Copied");
     assert!(terminal.read_with(cx, |t, cx| t.input.read(cx).is_empty()), "the command line is cleared");
 
     run(&terminal, "cat README.md", cx);

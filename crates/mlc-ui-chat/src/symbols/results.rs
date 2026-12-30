@@ -9,13 +9,13 @@ impl SymbolSearchWidget {
         } else if self.loading && self.visible.is_empty() {
             Spinner::new("sym-searching").label("Searching symbols…").into_any_element()
         } else if let Some(e) = &self.error {
-            show(icons::ERROR, "Couldn’t load symbols", e)
-                .child(Button::subtle("sym-retry", "Refresh").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
+            show(icons::ERROR, "The search did not work", e)
+                .child(Button::subtle("sym-retry", "Try again").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
                 .into_any_element()
         } else if self.shown_query.is_empty() && self.scoped.is_none() {
             // No request is sent for an empty query (mlcd's index answers nothing for it).
             match stats {
-                Some(stats) if stats.symbols == 0 => show(icons::SYMBOL, "No symbols indexed", "Search again once the project index is ready."),
+                Some(stats) if stats.symbols == 0 => show(icons::SYMBOL, "Nothing to search yet", "The code of this project is being read, or it has none. Search again in a moment."),
                 _ => show(icons::SEARCH, "Find a symbol", EMPTY_QUERY_HINT),
             }
             .into_any_element()
@@ -35,9 +35,9 @@ impl SymbolSearchWidget {
                 )
                 .into_any_element()
         } else if self.visible.is_empty() {
-            show(icons::SYMBOL, "No matches of this kind", "The current filter hides all results.")
+            show(icons::SYMBOL, "No matches of this kind", "There are symbols with this name, of other kinds.")
                 .child(Button::subtle("sym-reset-filter", "Show all kinds").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
-                    this.filter.update(cx, |s, cx| s.set_selected(Some(0), cx));
+                    this.filter = FILTERS[0].0;
                     this.rebuild(cx);
                 })))
                 .into_any_element()

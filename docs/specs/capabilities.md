@@ -19,7 +19,7 @@ mlc media tools                         # converters on this Mac
 * For an agent, each capability resolves to exactly one of:
   * **Native**: the model or its backend does it itself, on the route Malachite actually uses.
   * **Provided by Malachite (tool X)**: Malachite fills the gap with a tool or a helper model.
-  * **Unavailable**: nobody can do it, with the fix when there is one ("Add a Brave Search key in Settings → Keys").
+  * **Unavailable**: nobody can do it, with the fix when there is one ("Add a Brave Search key in Settings → Providers").
 * **Native wins.** A Claude Code agent searches the web with its own WebSearch, so Malachite does not also offer its
   `web_search`/`web_fetch` (fewer tools, less context, no double billing). A model without search gets Brave or
   Firecrawl through Malachite. Images for a text-only model go to the **vision helper**. PDFs for a model without
@@ -200,7 +200,7 @@ Rules of `resolve` (pure, no I/O, deterministic; it runs in the UI for hundreds 
 7. **AudioOut**: fact true → Native; else `Unavailable{fix: None}` (speech is planned: `docs/specs/round3-plan.md`, V).
 8. **Reasoning**, **StructuredOutput**: fact true → Native; else `Unavailable{fix: None}`. (Display only; no tool.)
 9. **WebSearch**: fact true → Native; else `web_search` set → `Malachite{tool: "web_search", via: name}`; else
-   `Unavailable{fix: "Add a Brave Search or Firecrawl key in Settings → Keys"}`.
+   `Unavailable{fix: "Add a Brave Search or Firecrawl key in Settings → Providers"}`.
 10. **WebFetch**: fact true → Native; else `web_fetch` → `Malachite{tool: "web_fetch", via: None}`; else Unavailable.
 11. **Browser**: fact true → Native; else `browser` → `Malachite{tool: "run_command", via: "headless Chrome in the
     sandbox"}`; else `Unavailable{fix: None}`.
@@ -405,7 +405,7 @@ As built:
 As built:
 * Chat loop refusal: "Not run: `web_search` is not offered to you. Your model searches the web by itself (always
   on): use that." or, with nobody to search, the fix ("…the owner can change it: Add a Brave Search or Firecrawl key
-  in Settings → Keys").
+  in Settings → Providers").
 * Claude Code is offered `read_file` over MCP (EXTERNAL_TOOLS); `bash`, `write_file` and `edit_file` over MCP stay
   refused (it has its own Bash, Write and Edit, under the permission bridge). Any other `mcp__malachite__*` name the
   bridge does not offer is refused.

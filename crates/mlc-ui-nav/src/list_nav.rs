@@ -292,11 +292,6 @@ pub(crate) fn filter_button(
         .child(label)
 }
 
-/// Secondary list controls share a single viewport-aware menu.
-pub(crate) fn options_menu(position: Point<Pixels>, menu: Menu) -> AnyElement {
-    popup_menu(position, px(10.), menu.min_width(px(210.)))
-}
-
 /// `menu` at `position` (window coordinates, kept `margin` inside the window) over the dimmed window.
 ///
 /// The window behind it is out of reach while the menu is open ([`mlc_ui_theme::backdrop`]). The wheel does not scroll the row away from under its menu, nothing behind lights up, and a click

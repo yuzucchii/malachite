@@ -398,8 +398,8 @@ fn read_only_table() {
 #[test]
 fn grouped_options_are_seen() {
     let ask: Vec<(&str, E)> = [
-        "fd -Hx rm",
-        "fd . -HX rm",
+        "fd -Hx ./x",
+        "fd . -HX ./x",
         "fd -xrm",
         "sort -uo /etc/hosts names.txt",
         "cp -rt /etc src",
@@ -422,6 +422,7 @@ fn grouped_options_are_seen() {
     .map(|c| (*c, E::Ask))
     .collect();
     run_table(PermissionMode::WorkspaceWrite, &ask);
+    run_table(PermissionMode::WorkspaceWrite, &[("fd -Hx rm", E::Deny), ("fd . -HX rm", E::Deny)]);
     let fine: Vec<(&str, E)> = [
         "fd -tx",
         "fd -e txt -Hd 2 foo",

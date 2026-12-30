@@ -485,7 +485,7 @@ fn scrub(s: &str, keep_lines: bool) -> String {
             '\n' | '\t' if keep_lines => c,
             '\n' | '\r' | '\t' => ' ',
             c if c.is_control() => '?',
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}' => '?',
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}' => '?',
             c => c,
         })
         .collect()
@@ -848,6 +848,7 @@ mod tests {
     fn scrub_removes_everything_that_could_move_a_terminal() {
         assert_eq!(safe_line("a\u{1b}[2Jb\u{7}c\r\nd"), "a?[2Jb?c d");
         assert!(!safe_line("x\u{202e}evil\u{200b}").contains('\u{202e}'));
+        assert_eq!(safe_line("a\u{e0041}\u{61c}b"), "a??b");
         assert_eq!(safe_block("l1\nl2\tz\u{1b}x"), "l1\nl2\tz?x");
     }
 

@@ -16,6 +16,7 @@
 //! auto-allow it.
 
 use crate::heredoc::{self, Heredoc};
+use crate::starts::{Started, option_word, started};
 use crate::vars::Vars;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -384,6 +385,7 @@ impl Word {
     /// disk ignores case, so `/bin/RM` and `RM` are `rm`).
     fn program_name(&self) -> Option<String> {
         let name = self.file_name()?;
+        let name = name.strip_prefix('=').filter(|n| !n.is_empty()).unwrap_or(name); // zsh: `=rm` is where `rm` is
         let small = name.to_ascii_lowercase();
         Some(if crate::classify::is_known(&small) { small } else { name.to_string() })
     }
@@ -525,16 +527,35 @@ impl<'s> Walker<'s, '_> {
                 }
                 if !words.is_empty() {
                     let cmd = self.make_cmd(words, node, frame);
-                    self.out.commands.push(cmd);
+                    self.push(cmd, frame);
                 }
+            }
+            "unset_command" => {
+                self.visit_children(node, frame);
+                let mut c = node.walk();
+                let words = std::iter::once(Word::literal("unset")).chain(node.named_children(&mut c).map(|ch| self.word(ch))).collect();
+                let cmd = self.make_cmd(words, node, frame);
+                self.push(cmd, frame);
             }
             "variable_assignment" => {
                 // A bare `NAME=value` statement: a no-op carrying the assignment.
                 self.visit_children(node, frame);
                 let (name, value) = self.assigned(node, Some(false));
                 let mut cmd = self.make_cmd(vec![Word::literal(":")], node, frame);
+                if value.is_static() && runs_as_number(&value.text) {
+                    self.opaque_scan(cmd.clone(), EVALUATED, &value.text, frame, "$((…))"); // where it is used: `$((x))`
+                }
                 cmd.env = vec![(name, value.text)];
                 self.out.commands.push(cmd);
+            }
+            "test_command" => {
+                self.visit_children(node, frame);
+                let mut texts = Vec::new();
+                quoted_texts(node, self.src, &mut texts);
+                for t in texts.into_iter().filter(|t| runs_as_number(t)) {
+                    let cmd = self.make_cmd(vec![Word::literal("test")], node, frame);
+                    self.opaque_scan(cmd, EVALUATED, t.trim_matches('\''), frame, "[ … ]");
+                }
             }
             "file_redirect" | "herestring_redirect" => {
                 let (mut redirs, mut words) = (Vec::new(), Vec::new());
@@ -786,12 +807,16 @@ impl<'s> Walker<'s, '_> {
     fn emit(
         &mut self,
         mut words: Vec<Word>,
-        redirs: Vec<Redirect>,
+        mut redirs: Vec<Redirect>,
         mut env: Vec<(String, String)>,
         mut frame: Frame,
         source: String,
         mut appended: bool,
     ) {
+        if frame.via.len() > MAX_WRAPPERS {
+            self.out.commands.push(opaque_cmd(&source, &frame, "too many commands inside each other"));
+            return;
+        }
         loop {
             if words.is_empty() {
                 return;
@@ -817,15 +842,22 @@ impl<'s> Walker<'s, '_> {
                 return;
             };
             frame.unsure_program |= !w0.is_static() || name != basename(&w0.text);
+            self.started_by(&name, &words, &redirs, &env, &frame, &source);
             let rest = &words[1..];
             // Index (into `words`) where the wrapped command starts, if any.
             let inner: Option<usize> = match name.as_str() {
-                "nohup" | "builtin" | "nocorrect" | "noglob" | "chronic" | "unbuffer" | "busybox"
+                "nohup" | "gnohup" | "builtin" | "nocorrect" | "noglob" | "chronic" | "unbuffer" | "busybox"
                 | "toybox" | "rlwrap" => skip_opts(rest, &[], &[]).map(|i| i + 1),
+                "-" => Some(1), // zsh: starts the command as a login does
                 "setsid" => skip_opts(rest, &[], &[]).map(|i| i + 1),
-                "nice" => skip_opts(rest, &["-n"], &["--adjustment"]).map(|i| i + 1),
-                "time" => skip_opts(rest, &["-o", "-f"], &["--output", "--format"]).map(|i| i + 1),
-                "stdbuf" => skip_opts(rest, &["-i", "-o", "-e"], &["--input", "--output", "--error"]).map(|i| i + 1),
+                "nice" | "gnice" => skip_opts(rest, &["-n"], &["--adjustment"]).map(|i| i + 1),
+                "time" | "gtime" => {
+                    let inner = skip_opts(rest, &["-o", "-f"], &["--output", "--format"]);
+                    let to = option_word(&rest[..inner.unwrap_or(rest.len())], 'o', "--output", "f");
+                    redirs.extend(to.map(|w| Redirect { fd: None, kind: RedirectKind::Write, dynamic: !w.is_static(), target: w.text }));
+                    inner.map(|i| i + 1)
+                }
+                "stdbuf" | "gstdbuf" => skip_opts(rest, &["-i", "-o", "-e"], &["--input", "--output", "--error"]).map(|i| i + 1),
                 "caffeinate" => skip_opts(rest, &["-t", "-w"], &[]).map(|i| i + 1),
                 "arch" => skip_opts(rest, &["-arch", "-e"], &[]).map(|i| i + 1),
                 "exec" => skip_opts(rest, &["-a"], &[]).map(|i| i + 1),
@@ -844,14 +876,14 @@ impl<'s> Walker<'s, '_> {
                     });
                     if query { None } else { skip_opts(rest, &["--sdk", "--toolchain", "--log"], &[]).map(|i| i + 1) }
                 }
-                "env" => {
-                    match self.unwrap_env(&words, &mut env, &frame, &redirs, &source) {
+                "env" | "genv" => {
+                    match self.unwrap_env(&words, &mut env, &frame, &redirs, &source, appended) {
                         EnvUnwrap::Inner(i) => Some(i),
                         EnvUnwrap::Handled => return,
                         EnvUnwrap::None => None,
                     }
                 }
-                "xargs" => {
+                "xargs" | "gxargs" => {
                     let (idx, replace) = xargs_inner(rest);
                     match idx {
                         Some(i) => {
@@ -925,7 +957,7 @@ impl<'s> Walker<'s, '_> {
                         None => None,
                     }
                 }
-                "find" => {
+                "find" | "gfind" => {
                     self.unwrap_find(words, redirs, env, frame, source);
                     return;
                 }
@@ -945,11 +977,46 @@ impl<'s> Walker<'s, '_> {
                 }
                 _ => {
                     let cmd = build_cmd(words, redirs, env, &frame, source, appended);
-                    self.out.commands.push(cmd);
+                    self.push(cmd, &frame);
                     return;
                 }
             }
         }
+    }
+
+    /// Add a command, and what the shell runs when it reads an argument of it as a number or the name of a variable.
+    fn push(&mut self, cmd: SimpleCommand, frame: &Frame) {
+        let evaluates = match cmd.name() {
+            "let" | "test" | "[" | "read" | "unset" | "declare" | "typeset" | "readonly" | "local" | "export" | "mapfile" | "readarray" | "getopts" => true,
+            "printf" | "wait" => cmd.args().iter().any(|a| a.starts_with("-v") || a.starts_with("-p")),
+            _ => false,
+        };
+        let text = (1..cmd.argv.len()).find(|&i| evaluates && !cmd.arg_is_dynamic(i) && runs_as_number(&cmd.argv[i])).map(|i| cmd.argv[i].clone());
+        match text {
+            Some(t) => self.opaque_scan(cmd, EVALUATED, &t, frame, "$((…))"),
+            None => self.out.commands.push(cmd),
+        }
+    }
+
+    /// What a program like `flock` starts, besides that program itself (`starts.rs`).
+    fn started_by(&mut self, name: &str, words: &[Word], redirs: &[Redirect], env: &[(String, String)], frame: &Frame, source: &str) {
+        let Started { words: mut inner, scripts } = started(name, &words[1..]);
+        let had_error = self.out.syntax_error;
+        for s in scripts {
+            self.recurse(&s.text, frame, name);
+        }
+        self.out.syntax_error = had_error;
+        if inner.is_empty() {
+            return;
+        }
+        let per_file = matches!(name, "fd" | "fdfind");
+        for w in inner.iter_mut().filter(|w| per_file && w.text.contains('{')) {
+            w.placeholder();
+        }
+        let mut f = frame.clone();
+        f.via.push(name.to_string());
+        f.stdin_piped &= !per_file && name != "entr";
+        self.emit(inner, redirs.to_vec(), env.to_vec(), f, source.to_string(), per_file);
     }
 
     /// Push an opaque command, then parse the unresolved script text on a best-effort
@@ -974,59 +1041,101 @@ impl<'s> Walker<'s, '_> {
         words: &[Word],
         env: &mut Vec<(String, String)>,
         frame: &Frame,
-        _redirs: &[Redirect],
-        _source: &str,
+        redirs: &[Redirect],
+        source: &str,
+        appended: bool,
     ) -> EnvUnwrap {
         let mut i = 1;
+        let mut dir: Option<Word> = None;
         while i < words.len() {
             let t = words[i].text.as_str();
             if t == "--" {
                 i += 1;
                 break;
             }
-            if t == "-S" || t == "--split-string" || t.starts_with("--split-string=") || (t.starts_with("-S") && t.len() > 2) {
-                // `env -S 'cmd args'` splits the string into words: treat as a script.
-                let (s, next) = if t == "-S" || t == "--split-string" {
-                    match words.get(i + 1) {
-                        Some(w) => (w.clone(), i + 2),
-                        None => return EnvUnwrap::None,
+            // One option, or several in one word (`-iC DIR`, `-vS 'cmd args'`): the first that takes a value ends it.
+            let (opt, value) = if let Some(long) = t.strip_prefix("--") {
+                let (k, v) = long.split_once('=').map_or((long, None), |(k, v)| (k, Some(v)));
+                let is = |full: &str| !k.is_empty() && full.starts_with(k); // it may be shortened
+                match (is("split-string"), is("chdir"), is("unset")) {
+                    (true, ..) => ('S', v),
+                    (_, true, _) => ('C', v),
+                    (.., true) => ('u', v),
+                    _ => {
+                        i += 1;
+                        continue;
                     }
-                } else if let Some(v) = t.strip_prefix("--split-string=") {
-                    (Word { text: v.to_string(), ..words[i].clone() }, i + 1)
-                } else {
-                    (Word { text: t[2..].to_string(), ..words[i].clone() }, i + 1)
-                };
-                let rest = &words[next.min(words.len())..];
-                let mut script = s.text.clone();
-                for w in rest {
-                    script.push(' ');
-                    script.push_str(&shell_quote(&w.text));
                 }
-                if s.is_static() && rest.iter().all(Word::is_static) {
-                    self.recurse(&script, frame, "env");
-                } else {
-                    let cmd = build_cmd(words.to_vec(), Vec::new(), env.clone(), frame, _source.to_string(), false);
-                    self.opaque_scan(cmd, "env -S with a dynamic string", &script, frame, "env");
-                }
-                return EnvUnwrap::Handled;
-            }
-            if matches!(t, "-u" | "-C" | "-P" | "--unset" | "--chdir") {
-                i += 2;
-                continue;
-            }
-            if t.starts_with('-') {
-                i += 1;
-                continue;
-            }
-            if let Some((k, v)) = t.split_once('=')
-                && !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    env.push((k.to_string(), v.to_string()));
+            } else if let Some(flags) = t.strip_prefix('-') {
+                let Some((at, opt)) = flags.char_indices().find(|(_, c)| matches!(c, 'S' | 'C' | 'u' | 'P')) else {
                     i += 1;
                     continue;
+                };
+                (opt, Some(&flags[at + 1..]).filter(|v| !v.is_empty()))
+            } else if let Some((k, v)) = t.split_once('=')
+                && !k.is_empty()
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                env.push((k.to_string(), v.to_string()));
+                i += 1;
+                continue;
+            } else {
+                break;
+            };
+            let value = match value {
+                Some(v) => Word { text: v.to_string(), ..words[i].clone() },
+                None => {
+                    i += 1;
+                    match words.get(i) {
+                        Some(w) => w.clone(),
+                        None => return EnvUnwrap::None,
+                    }
                 }
-            break;
+            };
+            i += 1;
+            match opt {
+                'C' => dir = Some(value),
+                'S' => {
+                    // `env -S 'cmd args'` splits the string into words, and those may begin with more options.
+                    let rest = &words[i.min(words.len())..];
+                    let mut script = if value.text.trim_start().starts_with('-') { format!("env {}", value.text) } else { value.text.clone() };
+                    for w in rest {
+                        script.push(' ');
+                        script.push_str(&shell_quote(&w.text));
+                    }
+                    let back = self.go_to(dir, frame, source);
+                    if value.is_static() && rest.iter().all(Word::is_static) {
+                        self.recurse(&script, frame, "env");
+                    } else {
+                        let cmd = build_cmd(words.to_vec(), Vec::new(), env.clone(), frame, source.to_string(), false);
+                        self.opaque_scan(cmd, "env -S with a dynamic string", &script, frame, "env");
+                    }
+                    self.out.commands.extend(back);
+                    return EnvUnwrap::Handled;
+                }
+                _ => {}
+            }
         }
-        if i < words.len() { EnvUnwrap::Inner(i) } else { EnvUnwrap::None }
+        if i >= words.len() {
+            return EnvUnwrap::None;
+        }
+        if dir.is_some() {
+            let mut f = frame.clone();
+            f.via.push("env".into());
+            let back = self.go_to(dir, frame, source);
+            self.emit(words[i..].to_vec(), redirs.to_vec(), std::mem::take(env), f, source.to_string(), appended);
+            self.out.commands.extend(back);
+            return EnvUnwrap::Handled;
+        }
+        EnvUnwrap::Inner(i)
+    }
+
+    /// What follows runs in `dir`, as after a `cd`. Returns the way back, to stand behind it.
+    fn go_to(&mut self, dir: Option<Word>, frame: &Frame, source: &str) -> Option<SimpleCommand> {
+        let frame = Frame { unsure_program: false, ..frame.clone() };
+        let cd = |to: Word| build_cmd(vec![Word::literal("cd"), to], Vec::new(), Vec::new(), &frame, source.to_string(), false);
+        self.out.commands.push(cd(dir?));
+        Some(cd(Word::literal("-")))
     }
 
     /// Returns true if the shell invocation was fully replaced by its script's commands.
@@ -1172,7 +1281,11 @@ impl<'s> Walker<'s, '_> {
                     let mut f = frame.clone();
                     f.via.push(format!("find {flag}"));
                     f.stdin_piped = false;
+                    // `-execdir` runs it in the folder of each match.
+                    let place = flag.ends_with("dir").then(|| Word::unknown("{}", false));
+                    let back = self.go_to(place, &frame, &source);
                     self.emit(inner, Vec::new(), env.clone(), f, source.clone(), plus);
+                    self.out.commands.extend(back);
                 }
                 i = end + 1;
                 continue;
@@ -1403,9 +1516,38 @@ fn build_cmd(
     }
 }
 
+/// How many programs may start each other in one command.
+const MAX_WRAPPERS: usize = 40;
+
+const EVALUATED: &str = "the shell runs a command in a text that it reads as a number or a name";
+
+/// Does the shell run a command when it reads this text as a number or the name of a variable (`a[$(id)]`)?
+fn runs_as_number(text: &str) -> bool {
+    text.match_indices('[').filter(|(i, _)| text[..*i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')).any(|(i, _)| {
+        let mut depth = 0;
+        let end = text[i..].char_indices().find(|(_, c)| {
+            depth += (*c == '[') as i32 - (*c == ']') as i32;
+            depth == 0
+        });
+        let index = &text[i..end.map_or(text.len(), |(e, _)| i + e)];
+        index.contains("$(") || index.contains('`')
+    })
+}
+
+/// The texts in single quotes below `node`.
+fn quoted_texts<'s>(node: Node, src: &'s str, out: &mut Vec<&'s str>) {
+    if matches!(node.kind(), "raw_string" | "ansi_c_string") {
+        out.push(&src[node.byte_range()]);
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c).filter(|ch| !matches!(ch.kind(), "command_substitution" | "process_substitution")) {
+        quoted_texts(ch, src, out);
+    }
+}
+
 /// Skip leading options of a wrapper. Returns the index (into `rest`) of the
 /// first non-option word, or `None` if there is none.
-fn skip_opts(rest: &[Word], with_arg: &[&str], long_with_arg: &[&str]) -> Option<usize> {
+pub(crate) fn skip_opts(rest: &[Word], with_arg: &[&str], long_with_arg: &[&str]) -> Option<usize> {
     let mut i = 0;
     while i < rest.len() {
         let t = rest[i].text.as_str();

@@ -788,6 +788,10 @@ first."). Output of every tool is capped at 4000 characters (far below `MAX_TOOL
 
 ### 5.1 Layout
 
+*What is built differs from this drawing in one thing: there is no toolbar. The device and its state are said in the pane
+header, Home and Boot (or Lock) are its two buttons, and its one menu has the devices, "Shut down" and "Look for devices again"
+(`Widget::controls`).*
+
 Kind `simulator`, title "Simulator", icon: a Phosphor device glyph (`icons::DEVICE_MOBILE`; `crates/mlc-ui-theme/src/icons.rs`
 has none yet; the code point is looked up in the Phosphor font, not guessed). `KindTraits`
 (`crates/mlc-ui-workspace/src/widget.rs`): `min_size (300, 460)`, not frameless, not a tool, `keywords "ios iphone

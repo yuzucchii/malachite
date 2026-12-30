@@ -56,7 +56,7 @@ fn mount(cx: &mut TestAppContext, look: Look) -> (Rig<'_>, WeakEntity<DiffWidget
 
 /// The parts that are drawn, top to bottom.
 fn parts(rig: &mut Rig, diff: Option<&WeakEntity<DiffWidget>>) -> Vec<Region> {
-    let mut parts = rig.regions(&["diff-toolbar", MERGE_SELECTOR, "diff-error", "diff-current", "diff-controls", "diff-empty"]);
+    let mut parts = rig.regions(&["diff-search", MERGE_SELECTOR, "diff-error", "diff-current", "diff-empty"]);
     if let Some(diff) = diff {
         let (list, name) = diff
             .read_with(rig.cx, |d, _| if d.history_open { (d.log_list.clone(), "the history") } else { (d.diff_list.clone(), "the lines") })
@@ -86,7 +86,7 @@ fn the_parts_of_the_diff_stay_apart_and_in_the_pane_at_every_size(cx: &mut TestA
                     found.inside(&case, part, &root);
                 }
                 let controls = controls(&mut rig);
-                assert!(controls.len() >= 3, "{case}: {} controls", controls.len());
+                assert!(controls.len() >= 2, "{case}: {} controls", controls.len());
                 for control in controls {
                     across(&mut found, &case, &control, &root);
                 }
@@ -133,6 +133,49 @@ fn the_row_of_the_selected_commit_shows_only_in_a_pane_that_is_high_enough(cx: &
         assert_eq!(rig.region("diff-current").is_some(), shown, "at {h}");
         assert_eq!(count.get(), 0, "a resize is no reason to draw once more");
     }
+}
+
+/// Everything the bars had is in the pane header: the body starts with the commit, and has a search field only while the
+/// commits are searched.
+#[gpui::test]
+fn the_header_has_every_control(cx: &mut TestAppContext) {
+    let _stage = project(cx);
+    let (mut rig, diff) = mount(cx, Look::Changes);
+    let diff = diff.upgrade().unwrap();
+    let controls = |rig: &mut Rig| {
+        rig.resize(999., 700.);
+        rig.resize(1000., 700.);
+        let controls = rig.cx.update(|_, cx| DiffWidget::controls(&diff, cx));
+        assert_eq!(controls.problems(), Vec::<String>::new());
+        controls
+    };
+    let press = |rig: &mut Rig, id: &str| {
+        let run = controls(rig).run(id).unwrap_or_else(|| panic!("no `{id}`"));
+        rig.cx.update(|window, cx| run(window, cx));
+    };
+    assert!(rig.region("diff-search").is_none(), "no bar over the changes");
+    press(&mut rig, "diff-context");
+    let shown = controls(&mut rig);
+    assert!(shown.choice("diff-context").unwrap().chosen == Some(true) && shown.context.unwrap().ends_with("changed lines only"));
+    press(&mut rig, "diff-context");
+    if diff.read_with(rig.cx, |d, _| d.summary.starts.len() > 1) {
+        for id in ["diff-next", "diff-prev", "diff-fold"] {
+            press(&mut rig, id);
+        }
+        assert!(diff.read_with(rig.cx, |d, _| d.folded.len() == d.summary.starts.len()));
+        press(&mut rig, "diff-fold");
+    }
+    for (id, open) in [("diff-history", true), ("diff-history", false), ("diff-commits", true), ("diff-changes", false)] {
+        press(&mut rig, id);
+        assert_eq!(controls(&mut rig).actions[0].selected, open, "{id}");
+        assert_eq!(rig.region("diff-search").is_some(), open, "{id}");
+    }
+    assert!(controls(&mut rig).run("diff-refresh").is_some());
+    diff.update(rig.cx, |d, cx| d.set_branch(Some(BRANCH.into()), cx));
+    let shown = controls(&mut rig);
+    assert!(shown.context.as_ref().unwrap().contains(BRANCH), "the filter is said: {:?}", shown.context);
+    press(&mut rig, "diff-all-branches");
+    assert_eq!(controls(&mut rig).choice("diff-all-branches").unwrap().chosen, Some(true));
 }
 
 /// The diff is read only: where a branch is read, one line names the command that merges it. Not for `main`, nor for all

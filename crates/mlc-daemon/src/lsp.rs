@@ -184,33 +184,39 @@ async fn server_for(core: &Arc<Core>, ctx: &AgentCtx, language: Language, root: 
         state_dir: Some(core.cfg.sandbox_state_dir()),
         ..Default::default()
     };
-    let mut cmd = if inside {
-        crate::env::enclosed_program(&request, &binary)?
-    } else {
-        tokio::process::Command::new(&binary)
-    };
-    cmd.current_dir(root).env_clear();
-    for k in ["PATH", "HOME", "USER", "LANG", "TMPDIR", "RUSTUP_HOME", "CARGO_HOME", "DEVELOPER_DIR"] {
-        if let Some(v) = std::env::var_os(k) {
+    let owner = ProcOwner::Agent(ctx.agent);
+    let path = tokio::task::spawn_blocking(mlc_policy::sandbox::login_path).await.ok().flatten();
+    let make = || -> Result<tokio::process::Command> {
+        let mut cmd = if inside {
+            crate::env::enclosed_program(&request, &binary)?
+        } else {
+            tokio::process::Command::new(&binary)
+        };
+        cmd.current_dir(root).env_clear();
+        for k in ["PATH", "HOME", "USER", "LANG", "TMPDIR", "RUSTUP_HOME", "CARGO_HOME", "DEVELOPER_DIR"] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        if let Some(path) = &path {
+            cmd.env("PATH", path);
+        }
+        if inside {
+            cmd.envs(mlc_policy::sandbox::tool_env(&request)).envs(env.iter().map(|(k, v)| (k, v)));
+        }
+        for (k, v) in tag_env_here(&owner, LifetimeKind::Lease, None, Some("lsp")) {
             cmd.env(k, v);
         }
-    }
-    if let Ok(Some(path)) = tokio::task::spawn_blocking(mlc_policy::sandbox::login_path).await {
-        cmd.env("PATH", path);
-    }
-    if inside {
-        cmd.envs(mlc_policy::sandbox::tool_env(&request)).envs(env);
-    }
-    let owner = ProcOwner::Agent(ctx.agent);
-    for (k, v) in tag_env_here(&owner, LifetimeKind::Lease, None, Some("lsp")) {
-        cmd.env(k, v);
-    }
+        Server::prepare(&mut cmd);
+        Ok(cmd)
+    };
     let options = match language {
         // The server watches the files itself: the agent edits them with tools the server is not told about.
         Language::Rust => json!({ "files": { "watcher": "server" } }),
         Language::Swift => json!({ "backgroundIndexing": true }),
     };
-    let server = Arc::new(Server::start(cmd, root, options, START_WAIT).await?);
+    let (child, said) = crate::env::start_enclosed(make).await.map_err(|e| anyhow!("the language server could not be started: {e}"))?;
+    let server = Arc::new(Server::attach(child, &said, root, options, START_WAIT).await?);
     if server.pid() > 0 {
         report_spawn(Spawned { pid: server.pid(), owner, lifetime: LifetimeKind::Lease, deadline_ms: None, signature: Some("lsp".into()) });
     }

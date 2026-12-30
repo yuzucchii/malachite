@@ -345,3 +345,48 @@ fn narrow_process_list_drops_columns_and_settles(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("sz-col-lifetime").is_some());
     assert_eq!(notifies.get(), 0, "the columns follow the width without a second render of the widget");
 }
+
+/// How many there are is in the pane header; its menu opens and closes the groups, and a row's right-click menu has the rest.
+#[gpui::test]
+fn the_header_and_the_row_menus_have_every_control(cx: &mut TestAppContext) {
+    use mlc_ui_workspace::Widget as _;
+    let (root, store, _src, cx) = setup(cx);
+    let (processes, daemons) = root.read_with(cx, |r, _| (r.processes.clone(), r.daemons.clone()));
+    let controls = |cx: &mut VisualTestContext| {
+        let controls = cx.update(|_, cx| ProcessesWidget::controls(&processes, cx));
+        assert_eq!(controls.problems(), Vec::<String>::new());
+        controls
+    };
+    let press = |cx: &mut VisualTestContext, id: &str| {
+        let run = controls(cx).run(id).unwrap_or_else(|| panic!("no `{id}`"));
+        cx.update(|window, cx| run(window, cx));
+        cx.run_until_parked();
+    };
+    let all = processes.read_with(cx, |w, _| w.rows().len());
+    assert!(controls(cx).context.unwrap().ends_with("running"));
+    assert!(controls(cx).run("sz-expand-all").is_none(), "they are all open");
+    press(cx, "sz-collapse-all");
+    assert!(processes.read_with(cx, |w, _| w.rows().iter().all(|r| matches!(r, ProcRow::Owner { collapsed: true, .. }))));
+    assert!(controls(cx).run("sz-collapse-all").is_none(), "they are all closed");
+    press(cx, "sz-expand-all");
+    assert_eq!(processes.read_with(cx, |w, _| w.rows().len()), all);
+    press(cx, "sz-refresh");
+
+    let controls = cx.update(|_, cx| DaemonsWidget::controls(&daemons, cx));
+    assert_eq!(controls.problems(), Vec::<String>::new());
+    assert!(controls.context.unwrap().ends_with("enabled"));
+    assert!(controls.menu.iter().flat_map(|g| &g.items).any(|c| c.id == "sz-daemons-refresh"));
+
+    // The right-click menu of the first process, and its last entry: Kill.
+    let key = processes.read_with(cx, |w, _| w.rows().iter().find_map(|r| if let ProcRow::Proc(p) = r { Some(p.key) } else { None })).unwrap();
+    let ix = processes.read_with(cx, |w, _| w.rows().iter().position(|r| matches!(r, ProcRow::Proc(p) if p.key == key))).unwrap();
+    mlc_ui_kit::test_scene::a11y_on(cx);
+    let row = cx.debug_bounds(Box::leak(format!("sz-rowbox-{ix}").into_boxed_str())).expect("the row is drawn");
+    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    let at = |cx: &mut VisualTestContext| mlc_ui_kit::test_scene::a11y_rect(cx, Some(gpui::accesskit::Role::MenuItem), "Kill");
+    let (left, top, right, bottom) = at(cx).expect("the menu has Kill");
+    cx.simulate_click(gpui::point(px((left + right) / 2.), px((top + bottom) / 2.)), Modifiers::none());
+    vpump(cx, |cx| store.read(cx).subzero.proc(key).is_none());
+}

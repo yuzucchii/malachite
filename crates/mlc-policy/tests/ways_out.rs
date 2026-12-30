@@ -250,8 +250,15 @@ async fn a_program_without_a_shell_has_the_same_walls() {
          try:\n  socket.create_connection(('1.1.1.1', 53), 2); print('CONNECTED')\nexcept OSError: print('no net')",
         secret.display()
     );
-    let mut cmd = mlc_policy::enclosed::program(&req, Path::new("python3")).unwrap();
-    let out = cmd.args(["-c", &code]).kill_on_drop(true).output().await.unwrap();
+    // As the daemon does: a socket of another test may go away while the sandbox is built, which then gives up.
+    let (child, _) = mlc_jail::spawn(|| {
+        let mut cmd = mlc_policy::enclosed::program(&req, Path::new("python3")).map_err(std::io::Error::other)?;
+        cmd.args(["-c", &code]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+        Ok::<_, std::io::Error>(cmd)
+    })
+    .await
+    .unwrap();
+    let out = child.wait_with_output().await.unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains("no write") && said.contains("no net") && !said.contains("WROTE") && !said.contains("CONNECTED"), "{out:?}");
     assert_eq!(std::fs::read_to_string(p.work.join("mine")).unwrap(), "x");

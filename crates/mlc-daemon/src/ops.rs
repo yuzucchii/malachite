@@ -61,10 +61,12 @@ pub(crate) fn start_indexing(core: &Arc<Core>, rt: Arc<CatRt>) {
         if !core.cfg.index_watch || core.is_shutting_down() || !still_there {
             return;
         }
-        let bus = core.bus.clone();
+        let weak = Arc::downgrade(&core);
         match idx.watch(move |r| {
-            if r.changed() {
-                let _ = bus.send(Event::IndexUpdated { category, stats: r.stats.clone() });
+            if r.changed()
+                && let Some(core) = weak.upgrade()
+            {
+                core.send(Event::IndexUpdated { category, stats: r.stats.clone() });
             }
         }) {
             Ok(w) => *rt.watcher.lock() = Some(w),

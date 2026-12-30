@@ -391,6 +391,52 @@ pub enum PermissionSubject {
     Tool { name: String, input: serde_json::Value },
 }
 
+impl PermissionSubject {
+    /// The request as an owner has to see it before a yes: nothing in it can hide a part or draw over another (control characters
+    /// as their pictures, characters that show nothing or turn the writing around as `<U+202E>`).
+    pub fn shown(&self) -> PermissionSubject {
+        match self {
+            Self::Command { command, cwd } => Self::Command { command: shown(command), cwd: shown(&cwd.display().to_string()).into() },
+            Self::WriteOutside { path } => Self::WriteOutside { path: shown(&path.display().to_string()).into() },
+            Self::Network { host } => Self::Network { host: shown(host) },
+            Self::Tool { name, input } => Self::Tool { name: shown(name), input: shown_value(input) },
+        }
+    }
+}
+
+/// Text an agent wrote, with everything in it to be seen (see [`PermissionSubject::shown`]). Line ends and tabs stay.
+pub fn shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\0'..='\x1f' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?')),
+            '\x7f'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn shown_value(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(shown(s)),
+        Value::Array(list) => Value::Array(list.iter().map(shown_value).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (shown(k), shown_value(v))).collect()),
+        other => other.clone(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionScope {
@@ -440,6 +486,12 @@ pub struct PermissionRequest {
 impl PermissionRequest {
     /// The reason for a place that shows no Markdown: without the marks around code.
     pub fn why(&self) -> String { self.reason.trim().replace('`', "") }
+
+    /// What makes two requests the same one, so that one card answers both: the agent, the signature and exactly what is asked.
+    /// Another command of the same signature needs an answer of its own.
+    pub fn ask(&self) -> (AgentId, &str, String) {
+        (self.agent, self.signature.as_str(), serde_json::to_string(&self.subject).unwrap_or_else(|_| format!("{:?}", self.subject)))
+    }
 }
 
 /// Result of evaluating a policy without user interaction.

@@ -564,7 +564,7 @@ fn section(title: impl Into<SharedString>, end: Option<impl IntoElement>, card: 
     let t = cx.theme();
     stack()
         .flex_none()
-        .gap(px(8.))
+        .gap(px(super::SECTION_INNER))
         .child(
             line()
                 .flex_wrap()

@@ -3,7 +3,7 @@
 //! * **One mechanism.** A goal (`/goal`), a timed check-in (`/nudge`), the owner's custom watches and the coordinator's
 //!   subscriptions are all a [`Watch`]: *when this happens to that agent, do this*. They are stored as the settings
 //!   `watch.<id>` (JSON) and loaded at the first use; nothing runs in sub-zero.
-//! * **The evaluator** ([`eval`]) is one `core.bus` loop plus a tick: it computes the agent events of §2.1 and §8.1
+//! * **The evaluator** ([`eval`]) is one `core.signals` loop plus a tick: it computes the agent events of §2.1 and §8.1
 //!   (idle after a 3 s settle, silent, waiting for the owner, failed, out of credit, online, offline, finished) and
 //!   fires the matching watches within the storm limits of §2.4. Its clock is the usage clock (`crate::usage::now`),
 //!   so the tests move it the same way.

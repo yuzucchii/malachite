@@ -170,7 +170,7 @@ fn pending_cards(msg: &Message) -> Vec<PermissionId> {
 /// and later deltas or checkpoints have nothing to write).
 async fn cancel_and_settle(core: &Core, rts: &[Arc<AgentRt>], messages: &[MessageId]) {
     // Subscribed before cancelling: the finish can't be missed.
-    let mut rx = core.bus.subscribe();
+    let mut rx = core.signals.subscribe();
     for rt in rts {
         rt.handle.cancel();
     }

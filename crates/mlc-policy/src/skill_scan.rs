@@ -283,7 +283,8 @@ fn scan_command(text: &str, parsed: &Parsed, i: usize, cmd: &SimpleCommand, sink
     if name == "rm" {
         scan_rm(cmd, line, &src, sink);
     } else if is_hard_locked(name) {
-        sink.add("shell.hard-locked", SkillRisk::Harmful, line, &src, &format!("uses `{name}`, a command Malachite never lets an agent run"));
+        let risk = if mlc_protocol::locks::installs(name) { SkillRisk::Caution } else { SkillRisk::Harmful };
+        sink.add("shell.hard-locked", risk, line, &src, &format!("uses `{name}`, a command Malachite never lets an agent run"));
     }
     if name == "crontab" {
         sink.add("persist.autorun", SkillRisk::Harmful, line, &src, "installs a scheduled job that keeps running after the skill is done");

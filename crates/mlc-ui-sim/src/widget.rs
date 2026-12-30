@@ -1,4 +1,4 @@
-//! The widget: one [`mlc_sim::Session`], a device picker, a few buttons, and the device with its live screen.
+//! The widget: one [`mlc_sim::Session`] and the device with its live screen. The devices and the buttons are in the pane header.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,13 +6,13 @@ use std::time::Duration;
 use gpui::{
     Bounds, Context, Corners, DispatchPhase, Entity, FocusHandle, Hitbox, HitboxBehavior, Hsla, ImageFrame, KeyDownEvent, Keystroke,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString,
-    Subscription, Task, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb, size,
+    Task, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use mlc_sim::shape::{self, Shape};
 use mlc_sim::{Button as DeviceButton, Command, Device, DeviceState, Family, Frame, Session, State, Status};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Select, SelectEvent, SelectOption, layout, select};
+use mlc_ui_kit::{Button, ButtonSize, icons, layout, select};
 use mlc_ui_theme::ActiveTheme as _;
-use mlc_ui_workspace::Widget;
+use mlc_ui_workspace::{MenuChoice, MenuGroup, Widget, WidgetAction, WidgetControls};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -67,10 +67,8 @@ pub struct SimulatorWidget {
     /// The finger is down, last sent here.
     touch: Option<(f32, f32)>,
     wheel: Option<Wheel>,
-    picker: Entity<Select>,
     /// Focus of the screen: keys go to the device only while it has this.
     focus: FocusHandle,
-    _picked: Subscription,
     _state_task: Task<()>,
     _frame_task: Task<()>,
     _list_task: Task<()>,
@@ -79,15 +77,7 @@ pub struct SimulatorWidget {
 impl SimulatorWidget {
     pub fn new(link: Link, saved: Value, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Link { send, mut state, mut frames } = link;
-        let picker = cx.new(|cx| Select::new(Vec::new(), cx).placeholder("Choose a device"));
-        let picked = cx.subscribe(&picker, |this, _, event: &SelectEvent, cx| {
-            let SelectEvent::Changed(_, udid) = event;
-            this.lift();
-            this.chosen = Some(udid.to_string());
-            this.clear_picture(cx);
-            this.watch_chosen();
-            cx.notify();
-        });
+
         let state_task = cx.spawn(async move |this, cx| {
             loop {
                 let now = state.borrow_and_update().clone();
@@ -150,9 +140,7 @@ impl SimulatorWidget {
             booting: None,
             touch: None,
             wheel: None,
-            picker,
             focus: cx.focus_handle(),
-            _picked: picked,
             _state_task: state_task,
             _frame_task: frame_task,
             _list_task: list_task,
@@ -176,20 +164,7 @@ impl SimulatorWidget {
         if !self.state.devices.is_empty() && self.device().is_none() {
             self.chosen = sorted(&self.state.devices).first().map(|d| d.udid.clone());
         }
-        let options = sorted(&self.state.devices)
-            .into_iter()
-            .map(|d| {
-                let booted = if d.state == DeviceState::Booted { " · booted" } else { "" };
-                SelectOption::new(d.udid.clone(), d.name.clone()).detail(format!("{}{booted}", d.runtime))
-            })
-            .collect();
-        let chosen = self.chosen.clone();
-        self.picker.update(cx, |picker, cx| {
-            picker.set_options(options, cx);
-            if let Some(udid) = chosen {
-                picker.set_selected_value(&udid, cx);
-            }
-        });
+
         self.watch_chosen();
         if !matches!(self.state.status, Status::Live) {
             self.lift();
@@ -199,6 +174,14 @@ impl SimulatorWidget {
         {
             self.clear_picture(cx);
         }
+        cx.notify();
+    }
+
+    fn choose(&mut self, udid: String, cx: &mut Context<Self>) {
+        self.lift();
+        self.chosen = Some(udid);
+        self.clear_picture(cx);
+        self.watch_chosen();
         cx.notify();
     }
 
@@ -251,6 +234,20 @@ impl SimulatorWidget {
         let Some(udid) = self.device().map(|d| d.udid.clone()) else { return };
         (self.send)(Command::Boot(udid.clone()));
         self.booting = Some(udid);
+    }
+
+    fn can_boot(&self) -> bool {
+        self.device().is_some_and(|d| d.state == DeviceState::Shutdown) && self.booting != self.chosen
+    }
+
+    fn booted(&self) -> bool {
+        self.device().is_some_and(|d| d.state == DeviceState::Booted)
+    }
+
+    fn shut_down(&mut self) {
+        let Some(udid) = self.device().map(|d| d.udid.clone()) else { return };
+        self.lift();
+        (self.send)(Command::Shutdown(udid));
     }
 
     /// Only a live screen takes input: the session calls anything else an error.
@@ -350,14 +347,14 @@ impl SimulatorWidget {
             (Status::NoCompanion, _) => ("For the live screen, install: brew install facebook/fb/idb-companion".into(), true),
             (Status::Failed(why), _) => (why.clone(), true),
             _ if self.state.error.is_some() => (self.state.error.clone().unwrap_or_default(), false),
-            (_, None) => ("No iPhone or iPad simulator listed yet.".into(), true),
+            (_, None) => ("No iPhone or iPad simulator yet. Make one in Xcode: Window, Devices and Simulators.".into(), true),
             (_, Some(DeviceState::Shutdown)) if self.booting.is_some() && self.booting == self.chosen => {
                 (format!("Booting {}…", name.unwrap_or_default()), false)
             }
             (_, Some(DeviceState::Shutdown)) => (format!("{} is shut down.", name.unwrap_or_default()), false),
             (_, Some(DeviceState::ShuttingDown)) => (format!("Shutting down {}…", name.unwrap_or_default()), false),
             (Status::Booting, _) | (_, Some(DeviceState::Booting)) => (format!("Booting {}…", name.unwrap_or_default()), false),
-            _ if self.unreadable => ("The picture from the simulator could not be read.".into(), false),
+            _ if self.unreadable => ("The picture from the simulator could not be read.".into(), true),
             (Status::Live, _) if self.picture.is_some() => return None,
             _ => ("Connecting to the screen…".into(), false),
         })
@@ -521,38 +518,16 @@ impl Render for SimulatorWidget {
         let (background, text, muted, gap) = (theme.colors.background, theme.colors.text, theme.colors.text_muted, theme.metrics.gap_sm);
         let text_size = theme.metrics.text_sm;
         let device = self.device();
-        let state = device.map(|d| d.state);
-        let booted = state == Some(DeviceState::Booted);
-        let down = state == Some(DeviceState::Shutdown);
-        let can_boot = down && self.booting != self.chosen;
-        let live = booted && self.live();
         let this = cx.weak_entity();
-        let button = |id: &'static str, label: &'static str, enabled: bool, run: fn(&mut SimulatorWidget)| {
+        let button = |id: &'static str, label: &'static str, run: fn(&mut SimulatorWidget)| {
             let this = this.clone();
-            Button::new(id, label).size(ButtonSize::Sm).variant(ButtonVariant::Subtle).disabled(!enabled).on_click(move |_, _, cx| {
+            Button::subtle(id, label).size(ButtonSize::Sm).on_click(move |_, _, cx| {
                 _ = this.update(cx, |this, cx| {
                     run(this);
                     cx.notify();
                 });
             })
         };
-        let power = if down || state.is_none() {
-            button("sim-boot", "Boot", can_boot, SimulatorWidget::boot)
-        } else {
-            button("sim-shutdown", "Shut down", booted, |this| {
-                if let Some(udid) = this.device().map(|d| d.udid.clone()) {
-                    this.lift();
-                    (this.send)(Command::Shutdown(udid));
-                }
-            })
-        };
-        let controls = layout::row()
-            .flex_none()
-            .flex_wrap()
-            .gap(gap)
-            .child(power)
-            .child(button("sim-home", "Home", live, |this| (this.send)(Command::Press(DeviceButton::Home))))
-            .child(button("sim-lock", "Lock", live, |this| (this.send)(Command::Press(DeviceButton::Lock))));
 
         let device_type = device.map(|d| d.device_type.clone()).unwrap_or_default();
         let shape = shape::for_device_type(&device_type);
@@ -566,6 +541,7 @@ impl Render for SimulatorWidget {
                 screen = (screen.1, screen.0);
             }
         }
+        let can_boot = self.can_boot();
         let line = self.line().map(|(words, retry)| {
             layout::row()
                 .flex_none()
@@ -574,7 +550,9 @@ impl Render for SimulatorWidget {
                 .text_size(text_size)
                 .text_color(muted)
                 .child(div().min_w_0().child(select::words("sim-line", SharedString::from(words))))
-                .when(retry, |d| d.child(div().flex_none().child(button("sim-retry", "Try again", true, SimulatorWidget::retry))))
+                .when(retry, |d| d.child(div().flex_none().child(button("sim-retry", "Try again", SimulatorWidget::retry))))
+                // The one thing to do about a device that is down.
+                .when(can_boot && !retry, |d| d.child(div().flex_none().child(button("sim-boot-here", "Boot it", SimulatorWidget::boot))))
         });
         let focus = self.focus.clone();
         let weak = this.clone();
@@ -598,8 +576,6 @@ impl Render for SimulatorWidget {
             .gap(gap)
             .bg(background)
             .text_color(text)
-            .child(div().flex_none().min_w_0().child(self.picker.clone()))
-            .child(controls)
             .child(stage)
             .children(line)
     }
@@ -624,6 +600,48 @@ impl Widget for SimulatorWidget {
 
     fn focus_handle(&self, _: &gpui::App) -> Option<FocusHandle> {
         Some(self.focus.clone())
+    }
+
+    /// The device and its state; Home and Boot (or Lock) as buttons, the devices and the rest in the menu.
+    fn controls(this: &Entity<Self>, cx: &gpui::App) -> WidgetControls {
+        let me = this.read(cx);
+        let live = me.booted() && me.live();
+        let down = me.device().is_none_or(|d| d.state == DeviceState::Shutdown);
+        // What a button does, and the header with it.
+        let run = |f: fn(&mut SimulatorWidget)| {
+            WidgetControls::on(this, move |this, _, cx| {
+                f(this);
+                cx.notify();
+            })
+        };
+        let home = WidgetAction::new("sim-home", crate::HOME, "Home", run(|this| (this.send)(Command::Press(DeviceButton::Home))));
+        let power = if down {
+            WidgetAction::new("sim-boot", icons::PLAY, "Boot", run(SimulatorWidget::boot)).disabled(!me.can_boot())
+        } else {
+            WidgetAction::new("sim-lock", icons::LOCK, "Lock", run(|this| (this.send)(Command::Press(DeviceButton::Lock)))).disabled(!live)
+        };
+        let devices: Vec<MenuChoice> = sorted(&me.state.devices)
+            .into_iter()
+            .map(|d| {
+                let udid = d.udid.clone();
+                let label = format!("{} · {}{}", d.name, d.runtime, if d.state == DeviceState::Booted { " · booted" } else { "" });
+                let choose = WidgetControls::on(this, move |this, _, cx| this.choose(udid.clone(), cx));
+                MenuChoice::choose(format!("sim-device:{}", d.udid), label, me.chosen.as_ref() == Some(&d.udid), choose)
+            })
+            .collect();
+        let mut menu = Vec::new();
+        if !devices.is_empty() {
+            menu.push(MenuGroup::new("Device", devices));
+        }
+        menu.push(MenuGroup::new(
+            "",
+            vec![
+                MenuChoice::act("sim-shutdown", crate::POWER, "Shut down", run(SimulatorWidget::shut_down)).disabled(!me.booted()),
+                MenuChoice::act("sim-refresh", icons::REFRESH, "Look for devices again", run(SimulatorWidget::retry)),
+            ],
+        ));
+        let context = me.device().map(|d| format!("{} · {}", d.name, d.runtime).into());
+        WidgetControls { context, actions: vec![power, home.disabled(!live)], menu }
     }
 }
 

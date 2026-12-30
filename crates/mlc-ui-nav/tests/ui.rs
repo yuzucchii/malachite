@@ -1097,3 +1097,107 @@ fn kind_static(kind: &str) -> &'static str {
         other => panic!("unknown kind {other}"),
     }
 }
+
+/// The header of a pane has what the second bar of a widget had: every shortcut and choice, and no rule of the contract
+/// broken (two buttons, one level, the groups in order).
+#[gpui::test]
+fn what_the_header_offers_does_what_the_keys_do(cx: &mut TestAppContext) {
+    use mlc_ui_workspace::{Widget, WidgetControls};
+    let (root, store, cx) = setup(cx);
+    let (sidebar, forum, agents) = root.read_with(cx, |r, _| (r.sidebar.clone(), r.forum.clone(), r.agents.clone()));
+    let of_agents = |cx: &mut VisualTestContext| cx.update(|_, cx| AgentsWidget::controls(&agents, cx));
+    let run = |controls: WidgetControls, id: &str, cx: &mut VisualTestContext| {
+        let run = controls.run(id).unwrap_or_else(|| panic!("`{id}` is there and on"));
+        cx.update(|window, cx| run(window, cx));
+        cx.run_until_parked();
+    };
+    let ids = |c: &WidgetControls| c.menu.iter().map(|g| g.title.to_string()).collect::<Vec<_>>();
+
+    for controls in cx.update(|_, cx| [SidebarWidget::controls(&sidebar, cx), ForumWidget::controls(&forum, cx), AgentsWidget::controls(&agents, cx)]) {
+        assert_eq!(controls.problems(), Vec::<String>::new());
+    }
+
+    // Agents: the project shown, then with the filter that is on.
+    let first = agents.read_with(cx, |a, cx| a.listed(cx)[0]);
+    let room = store.read_with(cx, |s, _| s.agents[&first].room);
+    store.update(cx, |s, cx| s.select_room(Some(room), cx));
+    cx.run_until_parked();
+    let controls = of_agents(cx);
+    let project = store.read_with(cx, |s, _| s.category(s.category_of_room(room).unwrap()).unwrap().name.clone());
+    assert_eq!(controls.context.as_deref(), Some(project.as_str()));
+    assert_eq!(ids(&controls), ["View", "Show", "Sort by", "Projects", ""]);
+    run(controls, "agents-show-live", cx);
+    assert_eq!(of_agents(cx).context.unwrap(), format!("{project} · Live"));
+    run(of_agents(cx), "agents-view-cards", cx);
+    run(of_agents(cx), "agents-sort-name", cx);
+    run(of_agents(cx), "agents-scope-all", cx);
+    let state = cx.update(|_, cx| agents.read(cx).save_state(cx));
+    assert_eq!(state, serde_json::json!({ "scope": "all", "filter": "live", "sort": "name", "view": "cards" }));
+    assert_eq!(of_agents(cx).context.as_deref(), Some("All projects · Live"));
+    // The agent whose room is open can be let go from here.
+    assert!(of_agents(cx).choice("agents-fire").is_some_and(|c| c.danger));
+
+    // The search field is there only while somebody searches.
+    let field = |cx: &mut VisualTestContext| cx.update(|window, cx| agents.read(cx).focus_handle(cx).unwrap().is_focused(window));
+    run(of_agents(cx), "agents-search", cx);
+    assert!(of_agents(cx).actions[0].selected && field(cx), "the field has the keys");
+    cx.simulate_input("nobody has this name");
+    assert!(agents.read_with(cx, |a, cx| a.listed(cx)).is_empty());
+    run(of_agents(cx), "agents-search", cx);
+    assert!(!of_agents(cx).actions[0].selected);
+    assert!(!agents.read_with(cx, |a, cx| a.listed(cx)).is_empty(), "closing it clears it");
+
+    // Forum: how many posts, then the filter.
+    let of_forum = |cx: &mut VisualTestContext| cx.update(|_, cx| ForumWidget::controls(&forum, cx));
+    assert!(of_forum(cx).context.unwrap().ends_with(" posts"));
+    run(of_forum(cx), "forum-show-unassigned", cx);
+    run(of_forum(cx), "forum-sort-title", cx);
+    run(of_forum(cx), "forum-pin", cx);
+    assert!(of_forum(cx).context.unwrap().ends_with(" · Unassigned"));
+    let state = cx.update(|_, cx| forum.read(cx).save_state(cx));
+    assert_eq!((state["view"].as_str(), state["sort"].as_str()), (Some("unassigned"), Some("title")));
+    assert!(state["forum"].is_string(), "it stays on this forum");
+
+    // Projects.
+    let of_sidebar = |cx: &mut VisualTestContext| cx.update(|_, cx| SidebarWidget::controls(&sidebar, cx));
+    assert_eq!(of_sidebar(cx).context, None);
+    run(of_sidebar(cx), "nav-sort-name", cx);
+    run(of_sidebar(cx), "nav-show-live", cx);
+    assert_eq!(of_sidebar(cx).context.as_deref(), Some("Active agents"));
+    let state = cx.update(|_, cx| sidebar.read(cx).save_state(cx));
+    assert_eq!((state["sort"].as_str(), state["filter"].as_str()), (Some("name"), Some("live")));
+}
+
+/// At rest a row is its big button: a click anywhere on it opens the room. Its two buttons come with the pointer and move
+/// nothing, and the menu has the rest.
+#[gpui::test]
+fn a_row_shows_its_buttons_on_hover_and_opens_the_room(cx: &mut TestAppContext) {
+    let (root, store, cx) = setup(cx);
+    let agents = root.read_with(cx, |r, _| r.agents.clone());
+    let opened = record_menus(cx);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let id = agents.read_with(cx, |a, cx| a.listed(cx)[0]);
+    let places = |cx: &mut VisualTestContext| ["agent-card", "agent-details", "agent-room", "agent-action", "agent-options"].map(|s| bounds_of(cx, format!("{s}-{id}")));
+    let rest = places(cx);
+    let [card, details, head, action, options] = rest;
+    assert!(details.right() <= head.left() && head.right() <= action.left() && action.right() <= options.left(), "{rest:?}");
+    // Nothing touches the edge of the background.
+    assert!(details.left() - card.left() >= gpui::px(6.) && card.right() - options.right() >= gpui::px(6.), "{rest:?}");
+    cx.simulate_mouse_move(head.center(), None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(places(cx), rest, "the pointer moves nothing");
+
+    // The menu of the row, from its button as from a secondary click: one place for the rest.
+    cx.simulate_click(options.center(), gpui::Modifiers::none());
+    cx.simulate_mouse_down(head.center(), gpui::MouseButton::Right, gpui::Modifiers::none());
+    assert!(opened.borrow().iter().all(|(target, _)| *target == Surface::Agent(id)) && opened.borrow().len() == 2, "{:?}", opened.borrow());
+
+    store.update(cx, |s, cx| s.select_room(None, cx));
+    cx.run_until_parked();
+    let head = bounds_of(cx, format!("agent-room-{id}"));
+    cx.simulate_click(gpui::point(head.right() - gpui::px(4.), head.center().y), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let room = store.read_with(cx, |s, _| s.agents[&id].room);
+    assert_eq!(store.read_with(cx, |s, _| s.selected_room), Some(room));
+}

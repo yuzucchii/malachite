@@ -9,7 +9,11 @@ impl AgentsWidget {
         let c = &t.colors;
         let id = p.id;
         let body = match &p.subject {
-            PermissionSubject::Command { command, .. } => command.clone(),
+            PermissionSubject::Command { command, .. } => mlc_protocol::shown(command),
+            // A name alone says nothing about what it would do.
+            PermissionSubject::Tool { name, input } if name != "merge_branch" && !input.is_null() => {
+                format!("{}\n{}", permission_summary(&p.subject), mlc_protocol::shown(&serde_json::to_string_pretty(input).unwrap_or_default()))
+            }
             other => permission_summary(other),
         };
         let title = match &p.subject {
@@ -105,7 +109,7 @@ impl AgentsWidget {
 // ───────────────────────────── letting an agent go ─────────────────────────────
 
 /// Ask to let an agent go: opens the confirmation. Nothing is sent until the person presses "Fire".
-/// Rows, menus and the inspector all raise it through [`FireAgentRequested::dispatch`] or [`fire_button`].
+/// The menus and the inspector all raise it through [`FireAgentRequested::dispatch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FireAgentRequested(pub AgentId);
 
@@ -327,28 +331,18 @@ impl Render for FireDialog {
     }
 }
 
-/// The agent's row action: Fire, or Rehire for an agent that was let go. Row and menu code place it; it opens the
-/// confirmation itself (rehiring needs none: nothing is lost and it is one click to undo).
-pub fn fire_button(agent: &AgentInfo, _cx: &App) -> AnyElement {
-    fire_action("agent", agent)
-}
-
-/// `scope` keeps the element ids of the same agent's button apart when two of them are on screen (row and toolbar).
-pub(super) fn fire_action(scope: &str, agent: &AgentInfo) -> AnyElement {
-    let id = agent.id;
-    let name = agent.spec.name.clone();
+/// Lets the agent go, or hires it back if it was let go: an entry of the header's menu. Letting go asks first (hiring back
+/// needs no question: nothing is lost and it is one click to undo).
+pub(super) fn fire_choice(agent: &AgentInfo) -> mlc_ui_workspace::MenuChoice {
+    use mlc_ui_workspace::MenuChoice;
+    let (id, name) = (agent.id, &agent.spec.name);
     if agent.meta.fired.is_some() {
-        return IconButton::new(SharedString::from(format!("{scope}-rehire-{id}")), icons::UNDO)
-            .tooltip(format!("Rehire @{name}"))
-            .on_click(move |_, _, cx| rehire(id, cx))
-            .into_any_element();
+        return MenuChoice::act("agents-rehire", icons::UNDO, format!("Hire {name} back"), move |_, cx| rehire(id, cx));
     }
-    IconButton::new(SharedString::from(format!("{scope}-fire-{id}")), icons::FIRE_AGENT)
-        .tooltip(format!("Fire @{name}"))
-        .on_click(move |_, _, cx| {
-            FireAgentRequested(id).dispatch(cx);
-        })
-        .into_any_element()
+    MenuChoice::act("agents-fire", icons::FIRE_AGENT, format!("Let {name} go…"), move |_, cx| {
+        FireAgentRequested(id).dispatch(cx);
+    })
+    .danger()
 }
 
 /// Hire an agent back. The store reports an error only when the daemon refuses; the agent then simply stays in Fired.

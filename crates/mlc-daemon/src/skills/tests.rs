@@ -736,6 +736,9 @@ fn perm(f: &Fx, signature: &str) -> PermissionRequest {
     }
 }
 
+/// What [`perm`] asks for.
+fn fetch() -> PermissionSubject { PermissionSubject::Tool { name: "WebFetch".into(), input: serde_json::json!({}) } }
+
 fn count_requested(rx: &mut tokio::sync::broadcast::Receiver<Event>) -> usize {
     let mut n = 0;
     while let Ok(ev) = rx.try_recv() {
@@ -761,7 +764,7 @@ async fn identical_requests_share_a_card_and_an_owner_denial_is_answered_instant
     assert_eq!(count_requested(&mut rx), 1, "one card, one event");
     let pending = f.core.store.list_pending_permissions(Some(f.ctx.category)).unwrap();
     assert_eq!(pending.len(), 1);
-    assert!(matches!(f.core.peek_permission(f.ctx.agent, "web_fetch"), mlc_agent::PermissionPeek::Pending(id) if id == pending[0].id));
+    assert!(matches!(f.core.peek_permission(f.ctx.agent, "web_fetch", &fetch()), mlc_agent::PermissionPeek::Pending(id) if id == pending[0].id));
     f.core.resolve_permission(pending[0].id, PermissionResolution::Denied { reason: Some("no thanks".into()) }).unwrap();
     for t in [t1, t2] {
         let (res, memo) = t.await.unwrap();
@@ -772,13 +775,40 @@ async fn identical_requests_share_a_card_and_an_owner_denial_is_answered_instant
     let (res, memo) = f.core.request_permission_ex(perm(&f, "web_fetch")).await;
     assert!(memo && matches!(res, PermissionResolution::Denied { reason: Some(ref r) } if r == "no thanks"));
     assert_eq!(count_requested(&mut rx), 0);
-    assert!(matches!(f.core.peek_permission(f.ctx.agent, "web_fetch"), mlc_agent::PermissionPeek::Denied(Some(ref r)) if r == "no thanks"));
+    assert!(matches!(f.core.peek_permission(f.ctx.agent, "web_fetch", &fetch()), mlc_agent::PermissionPeek::Denied(Some(ref r)) if r == "no thanks"));
     // another signature and another agent are not affected
-    assert!(matches!(f.core.peek_permission(f.ctx.agent, "other"), mlc_agent::PermissionPeek::Fresh));
-    assert!(matches!(f.core.peek_permission(AgentId::new(), "web_fetch"), mlc_agent::PermissionPeek::Fresh));
+    assert!(matches!(f.core.peek_permission(f.ctx.agent, "other", &fetch()), mlc_agent::PermissionPeek::Fresh));
+    assert!(matches!(f.core.peek_permission(AgentId::new(), "web_fetch", &fetch()), mlc_agent::PermissionPeek::Fresh));
     // the owner speaking to the agent clears the memo
     f.core.clear_denials(f.ctx.agent);
-    assert!(matches!(f.core.peek_permission(f.ctx.agent, "web_fetch"), mlc_agent::PermissionPeek::Fresh));
+    assert!(matches!(f.core.peek_permission(f.ctx.agent, "web_fetch", &fetch()), mlc_agent::PermissionPeek::Fresh));
+}
+
+/// "Allow once" is for what the card shows; "always" answers the other cards of that signature too.
+#[tokio::test]
+async fn an_answer_counts_for_the_request_that_was_shown() {
+    let f = fx();
+    let ask = |url: &str| {
+        let mut req = perm(&f, "web_fetch");
+        req.subject = PermissionSubject::Tool { name: "WebFetch".into(), input: serde_json::json!({ "url": url }) };
+        let (core, id) = (f.core.clone(), req.id);
+        (id, tokio::spawn(async move { core.request_permission_ex(req).await.0 }))
+    };
+    let (one, t1) = ask("https://a.test");
+    let (_, t2) = ask("https://b.test/?q=secret");
+    let (_, t3) = ask("https://c.test");
+    settle().await;
+    assert_eq!(f.core.store.list_pending_permissions(Some(f.ctx.category)).unwrap().len(), 3);
+    f.core.resolve_permission(one, PermissionResolution::Allowed { scope: PermissionScope::Once }).unwrap();
+    assert!(matches!(t1.await.unwrap(), PermissionResolution::Allowed { .. }));
+    settle().await;
+    assert!(!t2.is_finished() && !t3.is_finished(), "nobody was shown these");
+    let next = f.core.store.list_pending_permissions(Some(f.ctx.category)).unwrap()[0].id;
+    f.core.resolve_permission(next, PermissionResolution::Allowed { scope: PermissionScope::Agent }).unwrap();
+    for t in [t2, t3] {
+        assert!(matches!(t.await.unwrap(), PermissionResolution::Allowed { scope: PermissionScope::Agent }));
+    }
+    assert!(f.core.store.list_pending_permissions(Some(f.ctx.category)).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -794,7 +824,7 @@ async fn a_cancelled_request_is_not_remembered_as_a_denial() {
     settle().await;
     let stored = f.core.store.get_permission(id).unwrap().unwrap();
     assert!(matches!(&stored.resolution, PermissionResolution::Denied { reason: Some(r) } if r.starts_with("cancelled:")), "{:?}", stored.resolution);
-    assert!(matches!(f.core.peek_permission(f.ctx.agent, "cancel-me"), mlc_agent::PermissionPeek::Fresh));
+    assert!(matches!(f.core.peek_permission(f.ctx.agent, "cancel-me", &fetch()), mlc_agent::PermissionPeek::Fresh));
     // a joiner keeps the card alive when the creator is cancelled
     let (a, b) = (f.core.clone(), f.core.clone());
     let (r1, r2) = (perm(&f, "shared"), perm(&f, "shared"));

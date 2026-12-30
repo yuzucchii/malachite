@@ -1,17 +1,14 @@
-//! The gallery's grid: decoding thumbnails off the main thread (with the alpha scan), the byte budget, the filter
-//! bar and the tiles.
+//! The gallery's grid: decoding thumbnails off the main thread (with the alpha scan), the byte budget and
+//! the tiles.
 
 use std::io::Read as _;
 use std::path::Path;
 
-use gpui::{Div, FontWeight, ImageDecodeLimits, ImageDecoder, ImageFrame, ImageSource, ObjectFit, SvgRenderer, img, px, uniform_list};
-use mlc_ui_kit::layout::column;
-use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, Chip, Label, ScrollExt, Spinner, UniformListScrollExt};
+use gpui::{Div, ImageDecodeLimits, ImageDecoder, ImageFrame, ImageSource, ObjectFit, SvgRenderer, img, px, uniform_list};
+use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, Label, ScrollExt, Spinner, UniformListScrollExt};
 
 use super::*;
-use crate::attachment::truncate_middle;
 use crate::model::relative_time;
-use crate::parts::text_width;
 
 /// Space between tiles and around the grid (logical px).
 pub(crate) const TILE_GAP: f32 = 10.;
@@ -196,119 +193,23 @@ impl GalleryWidget {
 
     // ───────────────────────────── drawing ─────────────────────────────
 
-    /// The filters over the grid in a pane that is `width` wide, and the error of the last verdict. In a low pane they give way
-    /// to the grid: the filters scroll under their first row, and the error stays in view.
-    fn filter_bar(&self, width: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme();
-        let c = &t.colors;
-        // The kit's chip is as wide as its text: a name that is too long for a line is cut in the middle.
-        let (room, text_xs) = (width - px(2. * GRID_PAD + 18.), t.metrics.text_xs);
-        let fit = |text: String| {
-            let wide = |text: &str| text_width(text, text_xs, FontWeight::MEDIUM, window);
-            let share = room / wide(&text).max(px(1.));
-            if share >= 1. {
-                return text;
-            }
-            let about = (text.chars().count() as f32 * share) as usize + 4;
-            (6..about).rev().map(|n| truncate_middle(&text, n)).find(|cut| wide(cut) <= room).unwrap_or_else(|| truncate_middle(&text, 5))
-        };
-        let waiting = self.approvals_waiting(cx);
-        let s = self.store.read(cx);
-        let chip = |ix: usize, chip: Chip| div().debug_selector(move || format!("gallery-chip-{ix}")).child(chip).into_any_element();
-        let statuses = StatusFilter::ALL.iter().enumerate().map(|(n, f)| {
-            let f = *f;
-            chip(
-                n,
-                Chip::new(format!("{} {}", f.label(), self.counts[n]))
-                    .id(("gallery-status", n))
-                    .selected(self.status == f)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_status_filter(f, cx))),
-            )
-        });
-        let owner_chip = self.owner.map(|o| {
-            chip(
-                self.authors.len() + 5,
-                Chip::new(fit(format!("Work of {}", s.author_name(Author::Agent(o)))))
-                    .id("gallery-owner")
-                    .selected(true)
-                    .on_click(cx.listener(|this, _, _, cx| this.set_owner_filter(None, cx))),
-            )
-        });
-        let authors: Vec<AnyElement> = if self.authors.len() > 1 || self.author.is_some() || self.owner.is_some() {
-            std::iter::once(chip(
-                4,
-                Chip::new("Everyone")
-                    .id("gallery-author-all")
-                    .selected(self.author.is_none() && self.owner.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.set_author_filter(None, cx))),
-            ))
-            .chain(self.authors.iter().enumerate().map(|(n, (a, count))| {
-                let a = *a;
-                chip(
-                    n + 5,
-                    Chip::new(fit(format!("{} {count}", s.author_name(a))))
-                        .id(("gallery-author", n))
-                        .selected(self.author == Some(a))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_author_filter(Some(a), cx))),
-                )
-            }))
-            .chain(owner_chip)
-            .collect()
-        } else {
-            Vec::new()
-        };
-        let chips = column()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .children(statuses)
-                    .child(div().flex_1())
-                    .when(waiting > 0, |d| {
-                        d.child(
-                            div().debug_selector(|| SEND_APPROVALS_SELECTOR.to_string()).child(
-                                Button::primary("gallery-send-approvals", if waiting == 1 { "Send 1 approval".to_string() } else { format!("Send {waiting} approvals") })
-                                    .size(ButtonSize::Sm)
-                                    .icon(icons::SEND)
-                                    .tooltip("Tell the agents which images you approved")
-                                    .on_click(cx.listener(|this, _, _, cx| this.send_approvals(cx))),
-                            ),
-                        )
-                    }),
-            )
-            .when(!authors.is_empty(), |d| d.child(div().flex().flex_wrap().items_center().gap(px(6.)).children(authors)));
-        let row = f32::from(text_xs) + 10.;
+    /// The tiles in a pane of `size`, under the error of the last verdict when there is one. The filters are in the menu of the
+    /// pane header.
+    pub(crate) fn render_grid(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let line = small_line(cx);
+        // In a low pane it gives way to the grid, down to a line that scrolls.
         let error = self.error.clone().map(|e| {
-            div()
-                .debug_selector(|| "gallery-error".into())
-                .flex_shrink(1.)
-                .min_h(px(line))
-                .scroll_y("gallery-error")
-                .child(Label::new(e).small().color(mlc_ui_kit::LabelColor::Danger).selectable("error"))
+            div().debug_selector(|| "gallery-notice".into()).flex_shrink(GIVES_WAY).min_h(px(line + 16.)).flex().flex_col().px(px(GRID_PAD)).py(px(8.)).child(
+                div()
+                    .debug_selector(|| "gallery-error".into())
+                    .flex_shrink(1.)
+                    .min_h(px(line))
+                    .scroll_y("gallery-error")
+                    .child(Label::new(e).small().color(mlc_ui_kit::LabelColor::Danger).selectable("error")),
+            )
         });
-        column()
-            .debug_selector(|| "gallery-filters".into())
-            .flex_shrink(GIVES_WAY)
-            .min_h(px(row + 17. + if error.is_some() { line + 6. } else { 0. }))
-            .gap(px(6.))
-            .px(px(GRID_PAD))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(c.border)
-            .child(div().flex_shrink(GIVES_WAY).min_h(px(row)).scroll_y("gallery-filters").child(chips))
-            .children(error)
-            .into_any_element()
-    }
-
-    /// The filters and the tiles in a pane of `size`.
-    pub(crate) fn render_grid(&mut self, size: Size<Pixels>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let bar = self.filter_bar(size.width, window, cx);
         let body: AnyElement = if self.category.is_none() {
-            empty(icons::FOLDER, "No project selected", "Choose a project to see its images.", cx)
+            empty(icons::FOLDER, "No project selected", "Choose a project in Agents to see its images.", cx)
         } else if self.visible.is_empty() && self.counts[0] == 0 {
             empty(icons::IMAGE, "No images yet", "Images that agents make or send in this project show up here as they arrive.", cx)
         } else if self.visible.is_empty() {
@@ -318,7 +219,7 @@ impl GalleryWidget {
                 .flex_col()
                 .items_center()
                 .gap(px(8.))
-                .child(notice(icons::IMAGE, "Nothing matches these filters", "", cx))
+                .child(notice(icons::IMAGE, "No image like this", "The menu of this pane chooses which images are shown.", cx))
                 .child(Button::subtle("gallery-show-all", "Show all").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.show_all(cx))));
             div().size_full().scroll_y("gallery-words").child(words).into_any_element()
         } else {
@@ -333,10 +234,10 @@ impl GalleryWidget {
             .size_full()
             .into_any_element()
         };
-        // The grid takes what the filters leave. In a low pane it keeps a row, or half of the pane.
+        // The grid takes what the error leaves. In a low pane it keeps a row, or half of the pane.
         let least = ROW_H.min(f32::from(size.height) / 2.);
         let grid = div().debug_selector(|| "gallery-grid".into()).relative().flex_grow_1().flex_basis(px(least)).flex_shrink(1.).min_h_0().child(body);
-        div().size_full().flex().flex_col().child(bar).child(grid).into_any_element()
+        div().size_full().flex().flex_col().children(error).child(grid).into_any_element()
     }
 
     fn render_row(&mut self, row: usize, cols: usize, cx: &mut Context<Self>) -> AnyElement {

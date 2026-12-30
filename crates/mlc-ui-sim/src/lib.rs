@@ -15,6 +15,9 @@ pub const KIND: &str = "simulator";
 
 /// Phosphor "device-mobile".
 const ICON: &str = "\u{e1e0}";
+/// Phosphor "house" and "power", for the buttons in the header.
+const HOME: &str = "\u{e2c2}";
+const POWER: &str = "\u{e3da}";
 
 /// Registers the widget kind. Each widget has a simulator session of its own.
 pub fn register(cx: &mut App) {

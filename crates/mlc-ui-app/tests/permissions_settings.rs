@@ -171,12 +171,31 @@ fn a_critical_row_is_locked_and_a_plain_one_can_be_unblocked(cx: &mut TestAppCon
     assert!(!shown(vcx, "permissions:note"), "no error line");
 }
 
+/// The table is long: a word finds the group that has the command, and a group shows all of its commands once it is open.
+#[gpui::test]
+fn a_command_is_found_and_its_group_opens(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_root, vcx) = open(cx, &daemon);
+    assert!(!shown(vcx, "permissions:instead:rm") && !shown(vcx, "permissions:names:rm"), "groups are closed at first");
+    click(vcx, "permissions:filter");
+    vcx.simulate_input("pkill");
+    assert!(shown(vcx, "permissions:row:kill") && !shown(vcx, "permissions:row:rm"));
+    click(vcx, "permissions:open:kill");
+    assert!(shown(vcx, "permissions:names:kill") && shown(vcx, "permissions:instead:kill"));
+    click(vcx, "permissions:open:kill");
+    assert!(!shown(vcx, "permissions:instead:kill"));
+    click(vcx, "permissions:filter");
+    vcx.simulate_input("zz");
+    assert!(shown(vcx, "permissions:none") && !shown(vcx, "permissions:row:kill"));
+}
+
 #[gpui::test]
 fn an_instead_text_round_trips_and_resets(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
     let (_root, vcx) = open(cx, &daemon);
     assert!(!shown(vcx, "permissions:reset:kill"), "the built-in text needs no reset");
 
+    click(vcx, "permissions:open:kill");
     type_into(vcx, "permissions:instead:kill", "Use fire_child for helpers; nothing else.");
     until(vcx, || row(&daemon.policy(), "kill").instead == "Use fire_child for helpers; nothing else.");
     assert_eq!(daemon.policy().blocks, vec![Block { pattern: "kill".into(), instead: "Use fire_child for helpers; nothing else.".into() }]);
@@ -285,6 +304,7 @@ fn the_page_fits_wide_and_small_dialogs(cx: &mut TestAppContext) {
     let (_root, vcx) = open(cx, &daemon);
     click(vcx, "permissions:timeout-switch");
     wait(vcx, "permissions:timeout-input");
+    click(vcx, "permissions:open:kill");
     for width in [1600., 900.] {
         vcx.simulate_resize(size(px(width), px(800.)));
         vcx.run_until_parked();

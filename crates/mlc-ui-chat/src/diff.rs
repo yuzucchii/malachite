@@ -1,8 +1,9 @@
 //! [`DiffWidget`]: branches + VCS log + colored unified diff of the selected changeset.
 //!
 //! The review view shows the selected commit above its changes (file headers
-//! with fold, copy and counts; changes-only; file stepping). "History" gives
-//! the whole inspector to a searchable commit list with the branch filter.
+//! with fold, copy and counts). "Search commits" gives the whole inspector to a
+//! searchable commit list. The pane header says the branch and what is listed, and
+//! its menu has the view, the branches, changes-only, file stepping and folding.
 //! Branches, log and diffs come from the [`AppStore`] (mock or mlcd alike);
 //! a change released by storage upkeep shows [`UNAVAILABLE_TEXT`].
 
@@ -16,12 +17,11 @@ use gpui::{
 use mlc_protocol::*;
 use mlc_ui_kit::scroll::{AtStart, Edits};
 use mlc_ui_kit::{
-    Button, ButtonSize, DiffLineKind, IconButton, InputEvent, ListScrollExt as _, ScrollExt, Select, SelectEvent, SelectOption, Spinner, SyntaxSpan, TextInput,
-    Tooltip, icons,
+    Button, ButtonSize, DiffLineKind, IconButton, InputEvent, ListScrollExt as _, ScrollExt, Spinner, SyntaxSpan, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, Surface, show_menu};
 use mlc_ui_theme::{ActiveTheme, keys};
-use mlc_ui_workspace::{KindTraits, Widget};
+use mlc_ui_workspace::{KindTraits, MenuChoice, MenuGroup, Widget, WidgetAction, WidgetControls};
 use serde_json::{Value, json};
 
 use crate::inspector::*;
@@ -44,8 +44,7 @@ pub const LOG_LIMIT: u32 = 100;
 /// Diff lines rendered per file before eliding the rest.
 pub const MAX_LINES_PER_FILE: usize = 4000;
 
-/// Branch selector value meaning "all branches / daemon default".
-const ALL_BRANCHES: &str = "";
+
 /// Shown instead of a diff when the change is no longer available. Plain
 /// words only: no recovery command, nothing about storage (docs/VCS_GC_PLAN.md §0).
 pub const UNAVAILABLE_TEXT: &str = "This change is no longer available.";
@@ -109,7 +108,6 @@ pub struct DiffWidget {
     category: Option<CategoryId>,
     branches: Vec<BranchInfo>,
     branch: Option<String>,
-    branch_select: Entity<Select>,
     log: Vec<ChangesetInfo>,
     search: Entity<TextInput>,
     matching: Vec<usize>,
@@ -155,9 +153,7 @@ impl DiffWidget {
     /// filter and the selected changeset, `"changes_only": true` hides context.
     pub fn new(state: Value, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AppStore::global(cx);
-        let branch_select = cx.new(|cx| {
-            Select::new(vec![SelectOption::new(ALL_BRANCHES, "All branches")], cx).selected_index(Some(0)).placeholder("Branch")
-        });
+
         let search = cx.new(|cx| {
             TextInput::single_line(cx)
                 .field("Search commit history")
@@ -178,15 +174,7 @@ impl DiffWidget {
                 }
             }),
             cx.observe(&store, |this, _, cx| this.sync(cx)),
-            cx.subscribe(&branch_select, |this, _, ev: &SelectEvent, cx| {
-                let SelectEvent::Changed(_, value) = ev;
-                let branch = if value.as_ref() == ALL_BRANCHES { None } else { Some(value.to_string()) };
-                if branch != this.branch {
-                    this.branch = branch;
-                    this.selected = None;
-                    this.reload_log(cx);
-                }
-            }),
+
         ];
         let mut this = Self {
             store,
@@ -194,7 +182,6 @@ impl DiffWidget {
             category: None,
             branches: Vec::new(),
             branch: None,
-            branch_select,
             log: Vec::new(),
             search,
             matching: Vec::new(),
@@ -272,13 +259,10 @@ impl DiffWidget {
         if branch == self.branch {
             return;
         }
-        let value = branch.clone().unwrap_or_default();
-        self.branch_select.update(cx, |s, cx| {
-            s.set_selected_value(&value, cx);
-        });
         self.branch = branch;
         self.selected = None;
         self.reload_log(cx);
+        cx.notify();
     }
 
     /// Pin to a category (`None` = follow the selection).
@@ -311,10 +295,6 @@ impl DiffWidget {
             self.unavailable = false;
             self.error = None;
             self.set_rows(Vec::new(), Vec::new());
-            self.branch_select.update(cx, |s, cx| {
-                s.set_options(vec![SelectOption::new(ALL_BRANCHES, "All branches")], cx);
-                s.set_selected(Some(0), cx);
-            });
             self.refresh(cx);
         } else if head != self.seen_head {
             self.seen_head = head;
@@ -339,21 +319,7 @@ impl DiffWidget {
                 }
                 if let Ok(mut branches) = res {
                     branches.sort_by(|a, b| (a.name != "main", &a.name).cmp(&(b.name != "main", &b.name)));
-                    let s = this.store.read(cx);
-                    let mut options = vec![SelectOption::new(ALL_BRANCHES, "All branches")];
-                    options.extend(branches.iter().map(|b| {
-                        let mut o = SelectOption::new(b.name.clone(), b.name.clone());
-                        if let Some(owner) = b.owner {
-                            o = o.detail(s.author_name(Author::Agent(owner)));
-                        }
-                        o
-                    }));
-                    let current = this.branch.clone().unwrap_or_default();
                     this.branches = branches;
-                    this.branch_select.update(cx, |sel, cx| {
-                        sel.set_options(options, cx);
-                        sel.set_selected_value(&current, cx);
-                    });
                     cx.notify();
                 }
             });
@@ -568,6 +534,72 @@ impl Widget for DiffWidget {
     }
 
     fn focus_handle(&self, cx: &App) -> Option<gpui::FocusHandle> { Some(self.search.focus_handle(cx)) }
+
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let s = me.store.read(cx);
+        let Some(project) = me.category.and_then(|id| s.category(id)) else { return WidgetControls::default() };
+        let (history, files) = (me.history_open, me.summary.starts.len());
+        let count = if history {
+            Some(match (me.matching.len(), me.log.len()) {
+                (1, 1) => "1 commit".to_owned(),
+                (n, total) if n == total => format!("{n} commits"),
+                (n, total) => format!("{n} of {total} commits"),
+            })
+        } else {
+            let shown = format!("{} +{} −{}", if files == 1 { "1 file".to_owned() } else { format!("{files} files") }, me.summary.added, me.summary.removed);
+            (files > 0).then_some(shown)
+        };
+        let mut context: Vec<String> = me.pinned.is_none().then(|| project.name.clone()).into_iter().chain(me.branch.clone()).chain(count).collect();
+        if me.changes_only && !history {
+            context.push("changed lines only".into());
+        }
+
+        let mut actions = vec![
+            WidgetAction::new("diff-history", icons::SEARCH, "Search commits", WidgetControls::on(this, |this, window, cx| {
+                let open = !this.history_open;
+                this.show_history(open, window, cx)
+            }))
+            .keys(keys::label("secondary-f"))
+            .selected(history),
+        ];
+        let step = |next: bool| WidgetControls::on(this, move |this: &mut Self, _, cx| this.step_file(next, cx));
+        if !history && files > 1 {
+            actions.push(WidgetAction::new("diff-next", icons::CARET_DOWN, "Next file", step(true)).keys(keys::label("alt-down")));
+        }
+
+        let view = |id: &'static str, label: &'static str, open: bool| {
+            MenuChoice::choose(id, label, history == open, WidgetControls::on(this, move |this, window, cx| this.show_history(open, window, cx)))
+        };
+        let branch = |id: String, label: String, value: Option<String>| {
+            let chosen = me.branch == value;
+            MenuChoice::choose(id, label, chosen, WidgetControls::on(this, move |this, _, cx| this.set_branch(value.clone(), cx)))
+        };
+        let mut branches = vec![branch("diff-all-branches".into(), "All branches".into(), None)];
+        branches.extend(me.branches.iter().map(|b| {
+            let owner = b.owner.map(|id| format!(" · {}", s.author_name(Author::Agent(id)))).unwrap_or_default();
+            branch(format!("diff-branch:{}", b.name), format!("{}{owner}", b.name), Some(b.name.clone()))
+        }));
+        let mut acts = Vec::new();
+        if !history && files > 1 {
+            acts.push(MenuChoice::act("diff-prev", icons::CARET_UP, "Previous file", step(false)).keys(keys::label("alt-up")));
+            let folded = me.folded.len() == files;
+            let (icon, label) = if folded { (icons::EXPAND_ALL, "Expand all files") } else { (icons::COLLAPSE_ALL, "Collapse all files") };
+            acts.push(MenuChoice::act("diff-fold", icon, label, WidgetControls::on(this, move |this, _, cx| this.fold_all(!folded, cx))));
+        }
+        acts.push(MenuChoice::act("diff-refresh", icons::REFRESH, "Refresh", WidgetControls::on(this, |this, _, cx| this.refresh(cx))).disabled(me.loading_log));
+        let only = MenuChoice::choose("diff-context", "Changed lines only", me.changes_only, WidgetControls::on(this, |this, _, cx| this.toggle_context(cx)));
+        WidgetControls {
+            context: (!context.is_empty()).then(|| context.join(" · ").into()),
+            actions,
+            menu: vec![
+                MenuGroup::new("View", vec![view("diff-changes", "Changes of one commit", false), view("diff-commits", "All commits", true)]),
+                MenuGroup::new("Show", vec![only]),
+                MenuGroup::new("Branch", branches),
+                MenuGroup::new("", acts),
+            ],
+        }
+    }
 }
 
 #[cfg(test)]

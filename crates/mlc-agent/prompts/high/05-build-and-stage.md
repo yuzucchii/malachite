@@ -28,6 +28,6 @@ stage_ui_build { "binary": "target-or-workspace path of malachite-ui", "note": "
 
 ### What the human sees
 * mlc-ui-system draws an **"Apply new UI"** card above the status bar for each candidate build. **Apply** makes it `current` (the old one becomes `previous`) and sub-zero restarts the UI; UI state lives in `mlcd`, so nothing is lost and agents keep running. **Dismiss** hides the card locally.
-* The first 30 seconds after an apply are a probation: a crash inside it marks the build bad and rolls back to `previous` automatically; the UI then shows a "UI rolled back to <id>" line. A build that survives becomes good. Settings -> Updates & About says which UI is current (default or custom, and whether the custom one is behind the release).
+* The first 30 seconds after an apply are a probation: a crash inside it marks the build bad and rolls back to `previous` automatically; the UI then shows a "UI rolled back to <id>" line. A build that survives becomes good. Settings -> Updates says which UI is current (default or custom, and whether the custom one is behind the release).
 * When a new release no longer fits a custom build, the shipped UI takes over and the custom build is kept as stale (the human can still pick it).
 

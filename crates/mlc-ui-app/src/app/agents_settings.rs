@@ -26,7 +26,7 @@ use mlc_ui_state::{COMPACT_THRESHOLD_RANGE, CompactionSettings, is_unsupported};
 use mlc_ui_theme::ActiveTheme as _;
 
 use super::MalachiteRoot;
-use super::settings::{ROW_INSET, Settings, glyph, line, page_heading, stack, table};
+use super::settings::{ROW_INSET, SECTION_INNER, Settings, glyph, line, page_heading, stack, table};
 
 /// How long after the last keyboard step the value is saved.
 const SAVE_AFTER: Duration = Duration::from_millis(300);
@@ -415,7 +415,7 @@ fn section(title: &'static str, content: Div, cx: &Context<MalachiteRoot>) -> Di
     let t = cx.theme();
     stack()
         .flex_none()
-        .gap(px(8.))
+        .gap(px(SECTION_INNER))
         .child(line().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(title))
         .child(content)
 }

@@ -3,6 +3,9 @@
 //! file. A kept file lists that file's whole outline (`Outline`) when the
 //! source has one, else the search hits in that file. An empty query sends
 //! nothing and shows a hint (mlcd's index answers nothing for it).
+//!
+//! The body is the search field and its hits. The kinds, the file and the order
+//! are in the menu of the pane header, which says what they leave out.
 
 use std::{cell::OnceCell, time::Duration};
 
@@ -13,12 +16,11 @@ use gpui::{
 };
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Button, ButtonSize, HighlightedLabel, IconButton, InputEvent, ScrollExt, Select, SelectEvent, SelectOption, Spinner, TextInput, Tooltip,
-    UniformListScrollExt, fuzzy_match, icons,
+    Button, ButtonSize, HighlightedLabel, IconButton, InputEvent, ScrollExt, Spinner, TextInput, Tooltip, UniformListScrollExt, fuzzy_match, icons,
 };
 use mlc_ui_state::{AppStore, Surface, show_menu};
 use mlc_ui_theme::{ActiveTheme, keys};
-use mlc_ui_workspace::{KindTraits, Widget};
+use mlc_ui_workspace::{KindTraits, MenuChoice, MenuGroup, Widget, WidgetControls};
 use serde_json::{Value, json};
 
 use crate::inspector::*;
@@ -97,9 +99,9 @@ const FILTERS: &[(&str, &str)] = &[
 ];
 const ORDERS: &[(&str, &str)] = &[("rank", "Relevance"), ("name", "Name A–Z"), ("path", "File & line"), ("kind", "Kind")];
 
-fn options(choices: &[(&'static str, &'static str)], value: Option<&str>, cx: &mut Context<Select>) -> Select {
-    let selected = choices.iter().position(|&(id, _)| Some(id) == value).unwrap_or(0);
-    Select::new(choices.iter().map(|&(id, label)| SelectOption::new(id, label)).collect(), cx).selected_index(Some(selected))
+/// The choice with this id, else the first one.
+fn choice(choices: &'static [(&'static str, &'static str)], id: Option<&str>) -> &'static str {
+    choices.iter().find(|c| Some(c.0) == id).unwrap_or(&choices[0]).0
 }
 
 /// Reorder indices, keeping the original server ranking available without another request.
@@ -156,8 +158,9 @@ pub struct SymbolSearchWidget {
     pinned: Option<CategoryId>,
     category: Option<CategoryId>,
     input: Entity<TextInput>,
-    filter: Entity<Select>,
-    order: Entity<Select>,
+    /// The kind that is shown (an id of [`FILTERS`]) and the order (one of [`ORDERS`]).
+    filter: &'static str,
+    order: &'static str,
     /// Query of the results currently shown.
     shown_query: String,
     results: Vec<SymbolHit>,
@@ -174,7 +177,6 @@ pub struct SymbolSearchWidget {
     selected: Option<usize>,
     /// The pane of the frame being drawn is low (see [`frame`]).
     compact: bool,
-    filters_open: bool,
     details_open: bool,
     /// Keep only this file's symbols.
     file: Option<String>,
@@ -201,12 +203,11 @@ impl SymbolSearchWidget {
         let input = cx.new(|cx| {
             TextInput::single_line(cx).field("Search symbols").bordered(false).clear_on_submit(false).placeholder("Find symbols").with_text(query)
         });
-        let filter = cx.new(|cx| options(FILTERS, state.get("filter").and_then(Value::as_str), cx));
-        let order = cx.new(|cx| options(ORDERS, state.get("order").and_then(Value::as_str), cx));
+        let filter = choice(FILTERS, state.get("filter").and_then(Value::as_str));
+        let order = choice(ORDERS, state.get("order").and_then(Value::as_str));
         let subs = vec![
             cx.observe(&store, |this, _, cx| this.sync(cx)),
-            cx.subscribe(&filter, |this, _, _: &SelectEvent, cx| this.rebuild(cx)),
-            cx.subscribe(&order, |this, _, _: &SelectEvent, cx| this.rebuild(cx)),
+
             cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Changed => {
                     this.details_open = false;
@@ -214,7 +215,6 @@ impl SymbolSearchWidget {
                 }
                 InputEvent::Submit(_) if this.selected.is_some() && !this.loading => {
                     this.details_open = !this.details_open;
-                    this.filters_open = false;
                     cx.notify();
                 }
                 InputEvent::Submit(_) => {
@@ -240,7 +240,6 @@ impl SymbolSearchWidget {
             list: UniformListScrollHandle::new(),
             selected: None,
             compact: false,
-            filters_open: false,
             details_open: false,
             file: None,
             loading: false,
@@ -349,8 +348,7 @@ impl SymbolSearchWidget {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let filter = self.filter.read(cx).selected_value().unwrap_or_default();
-        let order = self.order.read(cx).selected_value().unwrap_or_default();
+
         let previous = self.selected.and_then(|ix| self.visible.get(ix)).and_then(|&ix| self.hits().get(ix)).map(|h| (h.path.clone(), h.line, h.name.clone()));
         let was_scoped = self.scoped.is_some();
         self.scoped = match (&self.file, &self.outline) {
@@ -361,7 +359,7 @@ impl SymbolSearchWidget {
             self.matches = vec![OnceCell::new(); self.hits().len()];
         }
         let hits = self.hits();
-        let mut visible = visible_hits(hits, &filter, &order);
+        let mut visible = visible_hits(hits, self.filter, self.order);
         if let Some(file) = &self.file {
             visible.retain(|&ix| hits[ix].path == *file);
         }
@@ -442,7 +440,6 @@ impl SymbolSearchWidget {
                 this.rebuild(cx);
                 if std::mem::take(&mut this.open_on_result) && this.selected.is_some() {
                     this.details_open = true;
-                    this.filters_open = false;
                 }
             });
         }));
@@ -462,7 +459,7 @@ impl SymbolSearchWidget {
             .size_full()
             .id("symbols-inspector")
             .capture_key_down(cx.listener(Self::keys))
-            .child(self.toolbar(window, cx).debug_selector(|| "sym-toolbar".into()))
+            .child(self.search_row(window, cx).debug_selector(|| "sym-search".into()))
             .when(has_list, |d| d.child(self.results_body(cx)))
             .when(details, |d| d.children(self.render_selection(cx)))
     }
@@ -499,9 +496,9 @@ impl Widget for SymbolSearchWidget {
     /// `{"query": q}` plus the pinned category and non-default filter/order.
     fn save_state(&self, cx: &App) -> Value {
         let mut v = json!({ "query": self.input.read(cx).text() });
-        for (key, select) in [("filter", &self.filter), ("order", &self.order)] {
-            if select.read(cx).selected() != Some(0) {
-                v[key] = json!(select.read(cx).selected_value().unwrap_or_default().to_string());
+        for (key, value, choices) in [("filter", self.filter, FILTERS), ("order", self.order, ORDERS)] {
+            if value != choices[0].0 {
+                v[key] = json!(value);
             }
         }
         if let Some(c) = self.pinned {
@@ -511,6 +508,8 @@ impl Widget for SymbolSearchWidget {
     }
 
     fn focus_handle(&self, cx: &App) -> Option<FocusHandle> { Some(self.input.focus_handle(cx)) }
+
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls { toolbar::controls(this, cx) }
 }
 
 #[cfg(test)]

@@ -1634,7 +1634,7 @@ impl SpawnAgentDialog {
             this.error.clear();
             cx.notify();
         }));
-        subs.push(cx.observe(&store, |this, _, cx| {
+        subs.push(crate::observe_meta_with(&store, cx, |this, cx| {
             this.fields.sync_options(cx);
             this.on_model_changed(cx);
         }));
@@ -1993,7 +1993,7 @@ impl AgentEditDialog {
             let SelectEvent::Changed(..) = ev;
             this.on_provider_changed(cx);
         }));
-        subs.push(cx.observe(&store, |this, _, cx| {
+        subs.push(crate::observe_meta_with(&store, cx, |this, cx| {
             this.fields.sync_options(cx);
             this.on_model_changed(cx);
         }));

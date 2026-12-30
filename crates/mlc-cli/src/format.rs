@@ -44,7 +44,7 @@ impl Names {
     pub fn agent(&self, id: AgentId) -> String {
         self.agents
             .get(&id)
-            .cloned()
+            .map(|n| printable(n))
             .unwrap_or_else(|| short_id(&id.to_string()))
     }
 
@@ -97,7 +97,33 @@ pub fn printable(line: &str) -> String {
                 out.push_str(&" ".repeat(n));
             }
             '\0'..='\x1f' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?')),
-            '\x7f'..='\u{9f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            '\x7f'..='\u{9f}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2065}' | '\u{feff}' => out.push_str(&code_point(c)),
+            c if turns_or_hides(c) => out.push_str(&code_point(c)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn code_point(c: char) -> String { format!("<U+{:04X}>", c as u32) }
+
+/// Characters that turn the direction of writing around or stand for nothing one can see, and that no plain text needs.
+fn turns_or_hides(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Text an agent wrote, of any number of lines, or a piece of it: as it is, but nothing in it steers the terminal. (What joins
+/// emoji and the letters of some languages stays, unlike in [`printable`].)
+pub fn readable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\r' => {}
+            '\0'..='\x1f' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?')),
+            '\x7f'..='\u{9f}' => out.push_str(&code_point(c)),
+            '\u{200b}' => out.push_str(&code_point(c)),
+            c if turns_or_hides(c) => out.push_str(&code_point(c)),
             c => out.push(c),
         }
     }
@@ -107,9 +133,9 @@ pub fn printable(line: &str) -> String {
 /// The first line of a change's message, at most `max` characters of it. Agents write these.
 pub fn headline(message: &str, max: usize) -> String { truncate(&printable(message.lines().next().unwrap_or("").trim()), max) }
 
-/// Collapse whitespace/newlines into one line.
+/// Collapse whitespace/newlines into one [printable] line.
 pub fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    printable(&s.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// `1234` → `1.2k`.
@@ -335,11 +361,11 @@ pub fn subject_summary(s: &PermissionSubject) -> String {
         PermissionSubject::Command { command, .. } => {
             format!("run `{}`", truncate(&one_line(command), 100))
         }
-        PermissionSubject::WriteOutside { path } => format!("write {}", tilde(path)),
-        PermissionSubject::Network { host } => format!("connect to {host}"),
+        PermissionSubject::WriteOutside { path } => format!("write {}", printable(&tilde(path))),
+        PermissionSubject::Network { host } => format!("connect to {}", one_line(host)),
         PermissionSubject::Tool { name, input } if tool_name(name) == "merge_branch" => format!("merge {}", tool_input_summary(name, input)),
         PermissionSubject::Tool { name, input } => {
-            let s = tool_input_summary(name, input);
+            let (name, s) = (one_line(name), tool_input_summary(name, input));
             if s.is_empty() {
                 format!("use {name}")
             } else {
@@ -349,13 +375,45 @@ pub fn subject_summary(s: &PermissionSubject) -> String {
     }
 }
 
+/// The most lines of a request that are shown under its [summary](subject_summary).
+const SUBJECT_LINES: usize = 60;
+
+/// All of what a person is asked to allow, when [`subject_summary`] leaves something of it out: a long command, one of several
+/// lines, a tool with more than one argument. Empty when the summary says it all.
+pub fn subject_in_full(s: &PermissionSubject) -> Vec<String> {
+    let text = match s {
+        PermissionSubject::Command { command, .. } => {
+            let command = command.trim();
+            if !command.contains(['\n', '\r']) && one_line(command).chars().count() <= 100 {
+                return Vec::new();
+            }
+            command.to_string()
+        }
+        PermissionSubject::Tool { name, input } if tool_name(name) != "merge_branch" => {
+            let summary = tool_input_summary("", input);
+            match input {
+                serde_json::Value::Null => return Vec::new(),
+                serde_json::Value::Object(m) if m.values().all(|v| v.as_str().is_some_and(|v| one_line(v) == summary)) => return Vec::new(),
+                _ => serde_json::to_string_pretty(input).unwrap_or_default(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = lines.iter().take(SUBJECT_LINES).map(|l| printable(l)).collect();
+    if lines.len() > SUBJECT_LINES {
+        out.push(format!("… {} more; `mlc perm ls --json` has them all", plural(lines.len() - SUBJECT_LINES, "line")));
+    }
+    out
+}
+
 pub fn resolution_text(r: &PermissionResolution) -> String {
     match r {
         PermissionResolution::Pending => yellow("pending"),
         PermissionResolution::Allowed { scope } => {
             green(&format!("allowed ({})", scope_words(*scope)))
         }
-        PermissionResolution::Denied { reason: Some(r) } => red(&format!("denied: {r}")),
+        PermissionResolution::Denied { reason: Some(r) } => red(&format!("denied: {}", one_line(r))),
         PermissionResolution::Denied { reason: None } => red("denied"),
     }
 }
@@ -432,7 +490,7 @@ pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
         return tool_input_summary("", &serde_json::json!({ "text": t }));
     }
     if tool_name(name) == "merge_branch" {
-        return truncate(&mlc_protocol::merge::merge_branch_line(input), 100);
+        return truncate(&one_line(&mlc_protocol::merge::merge_branch_line(input)), 100);
     }
     const KEYS: [&str; 12] = [
         "command",
@@ -481,7 +539,7 @@ pub fn tool_result_summary(output: &str, is_error: bool) -> String {
             "ok".into()
         };
     }
-    let first = truncate(lines[0], 90);
+    let first = truncate(&printable(lines[0]), 90);
     let more = if lines.len() > 1 {
         format!(" (+{})", plural(lines.len() - 1, "line"))
     } else {
@@ -497,14 +555,14 @@ pub fn tool_result_summary(output: &str, is_error: bool) -> String {
 /// Lines (without indent) for a non-streaming rendering of one part.
 pub fn part_lines(part: &Part, verbose: bool) -> Vec<String> {
     match part {
-        Part::Text { text } => text.trim_end().lines().map(str::to_string).collect(),
+        Part::Text { text } => readable(text.trim_end()).lines().map(str::to_string).collect(),
         Part::Reasoning { text } => {
             let text = text.trim();
             if text.is_empty() {
                 return vec![];
             }
             if verbose {
-                text.lines().map(|l| reasoning(&format!("┆ {l}"))).collect()
+                text.lines().map(|l| reasoning(&format!("┆ {}", readable(l)))).collect()
             } else {
                 let n = text.lines().count();
                 let first = truncate(&one_line(text.lines().next().unwrap_or("")), 80);
@@ -521,7 +579,7 @@ pub fn part_lines(part: &Part, verbose: bool) -> Vec<String> {
             vec![format!(
                 "{} {}{}",
                 cyan("⚙"),
-                cyan(name),
+                cyan(&one_line(name)),
                 if s.is_empty() {
                     String::new()
                 } else {
@@ -559,7 +617,7 @@ pub fn part_lines(part: &Part, verbose: bool) -> Vec<String> {
         )],
         // TODO(D2, docs/specs/skills.md): richer lines for plan, form and grant cards.
         Part::Decision { title, .. } => vec![format!("{} {}", yellow("?"), truncate(&one_line(title), 100))],
-        Part::FilesSent { sent } => vec![dim(&format!("{} ({})", sent.line(), sent.target().display()))],
+        Part::FilesSent { sent } => vec![dim(&printable(&format!("{} ({})", sent.line(), sent.target().display())))],
         Part::Permission { request } => vec![format!(
             "{} permission to {} · {}",
             yellow("?"),
@@ -580,9 +638,9 @@ pub fn part_lines(part: &Part, verbose: bool) -> Vec<String> {
         // C4: attachments (docs/specs/agentic-ui.md Part 5); a plain line until then.
         Part::Attachment { attachment: a } => vec![dim(&format!(
             "attached: {} ({}, {})",
-            a.name,
+            printable(&a.name),
             mlc_protocol::attachment::human_size(a.size),
-            a.mime
+            printable(&a.mime)
         ))],
     }
 }
@@ -924,6 +982,39 @@ mod tests {
             cwd: "/x".into(),
         };
         assert_eq!(subject_summary(&s), "run `cargo test`");
+    }
+
+    /// What an agent asks for is shown as it is: nothing in it can hide a part, or draw something else over it.
+    #[test]
+    fn a_request_hides_nothing() {
+        let run = |c: &str| PermissionSubject::Command { command: c.into(), cwd: "/x".into() };
+        let clean = |s: &str| !s.chars().any(|c| (c.is_control() && c != '\n') || turns_or_hides(c) || ('\u{200b}'..='\u{200f}').contains(&c));
+        let sly = "git push\u{1b}[2K\u{1b}[1G cargo test\u{202e}x\u{200b}\u{e0041}\u{61c}\u{9b}2J\u{ad}";
+        for s in [
+            run(sly),
+            PermissionSubject::Tool { name: sly.into(), input: serde_json::json!({ "url": sly, "b": sly }) },
+            PermissionSubject::WriteOutside { path: sly.into() },
+            PermissionSubject::Network { host: sly.into() },
+        ] {
+            let all = format!("{}\n{}", subject_summary(&s), subject_in_full(&s).join("\n"));
+            assert!(clean(&all) && all.contains("<U+202E>"), "{all:?}");
+        }
+        assert!(clean(&resolution_text(&PermissionResolution::Denied { reason: Some(sly.into()) })));
+        for part in [Part::Text { text: sly.into() }, Part::Reasoning { text: sly.into() }] {
+            assert!(part_lines(&part, true).iter().all(|l| clean(l)));
+        }
+        assert_eq!(readable("a\tb\r\n👩\u{200d}🚀"), "a\tb\n👩\u{200d}🚀", "plain text stays");
+
+        // The end of a long command, and the lines of one of several.
+        let long = format!("cargo test {} && git push --force", "a".repeat(200));
+        assert!(!subject_summary(&run(&long)).contains("--force"));
+        assert_eq!(subject_in_full(&run(&long)), [long]);
+        assert_eq!(subject_in_full(&run("echo a # b\ngit push")), ["echo a # b", "git push"]);
+        assert!(subject_in_full(&run("cargo  test")).is_empty());
+        let tool = |input| subject_in_full(&PermissionSubject::Tool { name: "t".into(), input });
+        assert!(tool(serde_json::json!({ "url": "https://a.test" })).is_empty() && tool(serde_json::json!({})).is_empty());
+        assert!(tool(serde_json::json!({ "path": "a", "to": "/etc" })).join(" ").contains("\"to\": \"/etc\""));
+        assert_eq!(subject_in_full(&run(&"x\n".repeat(500))).len(), SUBJECT_LINES + 1);
     }
 
     #[test]

@@ -28,6 +28,7 @@ mod header;
 mod header_editor;
 mod header_prefs;
 mod launcher;
+mod pane_menu;
 pub use header_editor::header_preview;
 pub use header_prefs::{HeaderButton, PaneHeaderPrefs};
 pub use launcher::{LauncherCommand, LauncherCommands, WidgetTarget, WidgetTargets, matches_target};
@@ -43,9 +44,8 @@ pub enum DockEvent {
     WidgetClosed(EntityId),
     /// A tab (live or hidden) was removed from the dock.
     TabClosed(TabId),
-    /// Secondary click on a tab, or on the rest of a pane's header, or Shift+F10 / the Menu key on the
-    /// focused tab (the pane's view is already active): the app shows its tab menu at `position`
-    /// (window coordinates; under the header for the keyboard).
+    /// Not emitted by the dock any more: it draws the pane's menu itself ([`Dock::open_pane_menu`]). Kept for the app's own
+    /// tab menu.
     TabMenu { tab: TabId, position: Point<Pixels> },
     /// The person changed the header buttons in the dock's own editor ("Customize header"): persist
     /// them. Not emitted for [`Dock::set_header_prefs`], which the app calls itself.
@@ -331,6 +331,10 @@ pub struct Dock {
     header: PaneHeaderPrefs,
     /// The "Customize header" popover (at most one per dock).
     header_editor: Option<header_editor::HeaderEditor>,
+    /// The open menu of a pane (at most one per dock).
+    pane_menu: Option<pane_menu::PaneMenu>,
+    /// What every pane's header showed when it was last laid out.
+    placed: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, pane_menu::Placed>>>,
 }
 
 impl EventEmitter<DockEvent> for Dock {}
@@ -363,6 +367,8 @@ impl Dock {
             header_bounds: Default::default(),
             header: PaneHeaderPrefs::default(),
             header_editor: None,
+            pane_menu: None,
+            placed: Default::default(),
         }
     }
 
@@ -438,6 +444,7 @@ impl Dock {
         let old = std::mem::replace(&mut self.layout, new);
         self.drop_launcher(window, cx);
         self.header_editor = None;
+        self.pane_menu = None;
         self.drop_target = None;
         for (_, _, tab) in old.items() {
             Self::emit_closed(tab, cx);
@@ -852,6 +859,8 @@ impl Dock {
             self.dismiss_launcher(window, cx);
         } else if self.header_editor.is_some() {
             self.close_header_editor(window, cx);
+        } else if self.pane_menu.is_some() {
+            self.close_pane_menu(window, cx);
         } else {
             return false;
         }
@@ -1112,7 +1121,7 @@ impl Dock {
             compact,
             is_active_pane,
         };
-        let menu_open = self.add_menu.as_ref().is_some_and(|m| m.pane == pane_id);
+        let menu_open = self.add_menu.as_ref().is_some_and(|m| m.pane == pane_id) || self.pane_menu_pane() == Some(pane_id);
         let active_title = pane.active_item().map(|tab| tab.title(cx));
         let tab_bar = self.render_header(pane, handles, t, window, cx);
 
@@ -1247,14 +1256,13 @@ impl Dock {
         // Even the narrowest supported widget can show the start of its
         // title and its close button together, without scrolling sideways.
         let width_limit = tab_width_limit(self.widget_minimum(tab.kind_str(), cx));
-        let open_hint = SharedString::from(format!("Open view · {}", self.labels.open));
-        let tip = if single {
-            open_hint.clone()
-        } else if compact {
-            SharedString::from("Switch view")
+        // The title of a pane opens the list of views; only a real strip has titles that are tabs.
+        let switch_hint = SharedString::from(if single {
+            format!("Show another view here · {}", self.labels.open)
         } else {
-            title.clone()
-        };
+            "Show another view here".to_string()
+        });
+        let tip = if heading { switch_hint.clone() } else { title.clone() };
         div()
             .id(("tab", tab_id.0))
             .debug_selector(|| format!("dock-tab:{title}"))
@@ -1266,11 +1274,11 @@ impl Dock {
                     .aria_description("Use Left and Right to switch tabs. Press Enter to focus the view.")
                     .focus_visible(move |s| s.bg(selected).border_color(accent).text_color(accent))
                     .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                        // Shift+F10 / the Menu key: the tab menu, under the header (never at the pointer).
+                        // Shift+F10 / the Menu key: the pane's menu, under the header (never at the pointer).
                         if header::is_context_key(ev) {
                             cx.stop_propagation();
                             let position = this.header_anchor(pane);
-                            cx.emit(DockEvent::TabMenu { tab: tab_id, position });
+                            this.open_pane_menu(pane, Some(position), window, cx);
                             return;
                         }
                         if ev.keystroke.modifiers.modified() {
@@ -1315,7 +1323,7 @@ impl Dock {
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, w, cx| {
                     cx.stop_propagation();
                     this.activate_at(pane, ix, w, cx);
-                    cx.emit(DockEvent::TabMenu { tab: tab_id, position: ev.position });
+                    this.open_pane_menu(pane, Some(ev.position), w, cx);
                 }),
             )
             .relative()
@@ -1342,7 +1350,7 @@ impl Dock {
             })
             .child(div().min_w_0().truncate().child(title.clone()))
             .when(heading, |d| {
-                d.aria_description(if single { open_hint.clone() } else { SharedString::from("Switch view") })
+                d.aria_description(switch_hint.clone())
                     .aria_expanded(self.add_menu.as_ref().is_some_and(|menu| menu.pane == pane))
                     .child(glyph(ic::CARET_DOWN, 13.).text_color(c.text_muted))
             })

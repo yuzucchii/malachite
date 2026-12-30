@@ -474,6 +474,14 @@ pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
     if matches!(own_tool(name), "merge_conflicts" | "finish_merge") {
         return String::new();
     }
+    // What one agent does with another names that agent, then says what.
+    if matches!(own_tool(name), "assign_task" | "nudge_agent" | "ask_child" | "goal_set" | "goal_clear" | "nudge_set" | "nudge_off" | "watch_add" | "agent_on" | "fire_child")
+        && let Some(agent) = input.get("agent").and_then(|v| v.as_str())
+    {
+        let said = ["task", "text", "goal", "every", "on", "reason"].iter().find_map(|k| input.get(k)?.as_str()).map(|s| first_line(s.trim())).filter(|s| !s.is_empty());
+        let line = format!("@{}{}", agent.trim_start_matches('@'), said.map(|s| format!(" · {s}")).unwrap_or_default());
+        return truncate_chars(&line, 160);
+    }
     const KEYS: [&str; 10] = ["command", "cmd", "file_path", "path", "pattern", "query", "url", "channel", "message", "text"];
     if let Some(obj) = input.as_object() {
         for k in KEYS {
@@ -493,7 +501,7 @@ pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
 }
 
 pub fn permission_subject_summary(subject: &PermissionSubject) -> String {
-    match subject {
+    match &subject.shown() {
         PermissionSubject::Command { command, .. } => command.clone(),
         PermissionSubject::WriteOutside { path } => format!("write {}", path.display()),
         PermissionSubject::Network { host } => format!("network {host}"),

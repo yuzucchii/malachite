@@ -344,13 +344,13 @@ impl Render for UsagePage {
         let (title, description, footer) = match self.half {
             Half::Limits => (
                 "Usage limits",
-                "How full each provider account is and when it resets, as mlcd last heard.",
-                "Windows come from the providers' own replies; an estimate says so. Times are local. Refresh asks again.",
+                "How full each account is, and when it resets.",
+                "The numbers come from the providers; an estimate says so. Times are local.",
             ),
             Half::Cost => (
                 "Cost and caps",
-                "What agents spent, from the provider or estimated, and the dollar caps that stop them.",
-                "Subscriptions cost nothing per token. A cap stops an agent before its next turn; raising it does not resume it: Resume now does.",
+                "What agents spent, and the dollar caps that stop them.",
+                "Subscriptions cost nothing per token. A cap stops an agent before its next turn. After raising it, use Resume now.",
             ),
         };
         let mut tabs = line().flex_none().gap(px(2.)).p(px(3.)).rounded(px(9.)).bg(c.surface);
@@ -366,19 +366,7 @@ impl Render for UsagePage {
                     })),
             );
         }
-        let heading = line()
-            .flex_none()
-            .min_h(px(52.))
-            .gap(px(12.))
-            .child(
-                stack()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(3.))
-                    .child(div().text_size(t.metrics.text_xl).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(description)),
-            )
-            .child(tabs);
+        let heading = page_heading(title, description, cx).child(tabs);
         let sections = if !s.can_usage() {
             vec![table(c).child(note_row(ic::USAGE, "This mlcd keeps no usage. Update it to see limits, costs and caps.", t)).into_any_element()]
         } else {
@@ -1078,7 +1066,7 @@ fn action(selector: String, button: Button) -> Div {
 }
 
 fn section_title(title: &'static str, t: &Theme) -> Div {
-    div().flex_none().font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(title)
+    line().flex_none().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(title)
 }
 
 fn chip(text: String, t: &Theme) -> Div {

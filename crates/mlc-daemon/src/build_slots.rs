@@ -239,7 +239,7 @@ pub(crate) async fn turn(core: &Arc<Core>, agent: AgentId, command: &str) -> Opt
 /// Claude Code may run a command now, which nobody here sees end: `held` (its [`Slot`]) stays until its agent leaves the
 /// tool. Call it before the answer goes out.
 pub(crate) fn lend<T: Send + 'static>(core: &Arc<Core>, agent: AgentId, held: T) {
-    let mut events = core.bus.subscribe();
+    let mut events = core.signals.subscribe();
     let state = move |core: &Core| core.agent_rt(agent).filter(|rt| rt.handle.is_alive()).map(|rt| rt.handle.info().state);
     let runs = |s: &AgentState| matches!(s, AgentState::RunningTool { .. });
     let mut begun = state(core).is_some_and(|s| runs(&s));

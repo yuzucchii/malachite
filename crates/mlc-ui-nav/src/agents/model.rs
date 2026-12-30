@@ -93,7 +93,7 @@ pub(super) fn requests(state: &StoreState) -> Requests<'_> {
     // The same request asked again by one agent is one card (the gate joins them): show the oldest.
     let mut seen = std::collections::HashSet::new();
     for p in state.pending_permissions(None) {
-        if !seen.insert((p.agent, p.signature.as_str())) {
+        if !seen.insert(p.ask()) {
             continue;
         }
         by_agent.entry(p.agent).or_insert_with(Vec::new).push(p);
@@ -338,7 +338,7 @@ pub(super) fn toggle_collapsed(id: AgentId) -> bool {
 
 /// One-line summary of what a permission request is about.
 pub fn permission_summary(subject: &PermissionSubject) -> String {
-    match subject {
+    match &subject.shown() {
         PermissionSubject::Command { command, .. } => format!("$ {command}"),
         PermissionSubject::WriteOutside { path } => format!("write {}", path.display()),
         PermissionSubject::Network { host } => format!("network access to {host}"),
@@ -716,6 +716,37 @@ mod family_tests {
             fam.names("", AgentFilter::Stopped, AgentSort::Name),
             vec!["Atlas", "Beryl"],
             "a stopped child is shown under its parent although the parent is not stopped"
+        );
+    }
+
+    /// Each line of the tree ends at the last one it leads to.
+    #[test]
+    fn lines_lead_from_a_parent_to_its_last_child() {
+        let row = |depth| PanelRow {
+            id: AgentId::new(),
+            swarm: None,
+            activity: AgentActivity::Idle,
+            requests: Vec::new(),
+            section: None,
+            depth,
+            group: AgentActivity::Idle,
+            asks: false,
+            descendants: Descendants::default(),
+            collapsed: false,
+        };
+        let rows: Vec<_> = [0, 1, 2, 2, 1, 0, 1].map(row).into();
+        let lines: Vec<_> = (0..rows.len()).map(|ix| super::super::row::branches(&rows, ix)).collect();
+        assert_eq!(
+            lines,
+            vec![
+                (vec![], true),
+                (vec![true], true),
+                (vec![true, true], false),
+                (vec![true, false], false),
+                (vec![false], false),
+                (vec![], true),
+                (vec![false], false),
+            ]
         );
     }
 

@@ -38,6 +38,12 @@ async fn line(reader: &mut (impl AsyncBufRead + Unpin), limit: usize) -> Option<
 impl Stdio {
     /// Start the server. Its pipes are taken, it gets its own process group, and it is killed when this is dropped.
     pub fn spawn(mut command: Command) -> Result<Stdio> {
+        Self::prepare(&mut command);
+        Self::attach(command.spawn().map_err(|e| Error::Transport(format!("it could not be started: {e}")))?, "")
+    }
+
+    /// Give `command` the pipes and the process group that [`Stdio::attach`] needs.
+    pub fn prepare(command: &mut Command) {
         command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
         // The sandbox of Linux has made the process a leader already, and refuses to when it is one before.
         #[cfg(target_os = "linux")]
@@ -50,12 +56,16 @@ impl Stdio {
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         command.process_group(0);
-        let mut child = command.spawn().map_err(|e| Error::Transport(format!("it could not be started: {e}")))?;
+    }
+
+    /// Talk to a server that was started from a [prepared](Stdio::prepare) command. `said`: what was read of its stderr already.
+    pub fn attach(mut child: tokio::process::Child, said: &str) -> Result<Stdio> {
         let pid = child.id().unwrap_or(0);
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             return Err(Error::Transport("it has no pipes".into()));
         };
         let shared = Arc::new(Shared::default());
+        shared.stderr.lock().unwrap().extend(said.lines().map(|l| l.chars().take(300).collect::<String>()));
         let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
 
         let s = shared.clone();
@@ -118,13 +128,30 @@ impl Stdio {
         self.shared.waiting.lock().unwrap().insert(id, tx);
         let _forget = Forget(&self.shared, id);
         if !self.is_open() {
-            return Err(Error::Closed(self.stderr_tail()));
+            return Err(self.ended(String::new()).await);
         }
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await?;
+        if let Err(e) = self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await {
+            return Err(match e {
+                Error::Closed(why) => self.ended(why).await,
+                e => e,
+            });
+        }
         match rx.await {
             Ok(message) => outcome(&message),
-            Err(_) => Err(Error::Closed(self.stderr_tail())),
+            Err(_) => Err(self.ended(String::new()).await),
         }
+    }
+
+    /// The server is gone: what it said last, which may still be on its way, else `why`.
+    async fn ended(&self, why: String) -> Error {
+        for _ in 0..20 {
+            let tail = self.stderr_tail();
+            if !tail.is_empty() {
+                return Error::Closed(tail);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Error::Closed(why)
     }
 }
 

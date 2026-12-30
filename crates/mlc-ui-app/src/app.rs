@@ -15,11 +15,11 @@
 //! * `settings` (+ `usage`) — the settings dialog (Usage, Providers &
 //!   subscriptions, Layout & appearance); `accounts` — the model-account book.
 //! * `explorer` (kind `files`) — project files over `ListFiles` / `ReadFile`.
-//! * `terminal` (+ `session`, `shell`, `live`, `pty`, `screen`, `palette`, `wire`, `state`, `toolbar`; kind `terminal`) — the terminal
+//! * `terminal` (+ `session`, `shell`, `live`, `pty`, `screen`, `palette`, `wire`, `state`, `controls`; kind `terminal`) — the terminal
 //!   widget, several instances: the simulated shell on the mock, real line-mode commands on the daemon.
 //! * `status` (+ `system`) — the status bar and its telemetry entities.
 //! * `compat_banner` — the row under the titlebar that says when mlcd and this app do not fit (and its button);
-//!   `updates` — Settings → Updates & About and the status-bar chip (docs/specs/updates.md §9).
+//!   `updates` — Settings → Updates and the status-bar chip (docs/specs/updates.md §9).
 //! * `skills` (kind `skills`) — one agent's skills shelf: install, scan report, load (permanent), the held
 //!   grant decision and "New agent without skills" (docs/specs/skills.md section 15.2).
 //! * `orchestration` (kind `orchestration`), `tools` (+ `inbox`; kinds

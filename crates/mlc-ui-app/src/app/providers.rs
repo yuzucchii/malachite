@@ -1,51 +1,63 @@
-//! The "API keys" page of Settings (docs/specs/providers.md §6, §10, §12), cmd-3.
+//! The "Providers" page of Settings (docs/specs/providers.md §6, §10, §12), cmd-2: accounts and API keys in one place.
 //!
-//! Every provider of the catalog in one searchable list. OpenRouter leads as a prominent card, then the search
-//! providers (Brave Search, Firecrawl), then the providers that already have a key, then every other provider. Each
-//! provider shows its mark, how it is reached (a chip), how many keys it has and, once expanded, its key slots (add,
-//! name, choose the active one, test, remove) plus the keys found in the environment and in the user's shell files
-//! ("Use it" / "Save to Malachite"). A key value is never displayed: the page holds one only while it sits in a
-//! masked input, and the input is cleared as soon as the key is saved (or the row collapses).
+//! The list holds what is connected or configured ([`configured`]) and nothing else: OpenRouter first, then the other
+//! providers, then web search under its own heading. A row says in one line how it is connected ([`standing`]); opened
+//! it shows its key slots (add, name, choose the active one, test, remove), the keys found in the environment and in the
+//! user's shell files ("Use this key" / "Save to Malachite"), its address, or its sign-in. Every other provider is in the
+//! searchable dropdown "Add a provider…": choosing one opens its row, which leaves again when it is closed without being
+//! configured. A key value is never displayed: the page holds one only while it sits in a masked input, and the input is
+//! cleared as soon as the key is saved (or the row collapses).
 //!
-//! * The page is its own view ([`KeysPage`]) created through `window.use_keyed_state`: it needs state (inputs, which
+//! * The page is its own view ([`ProvidersPage`]) created through `window.use_keyed_state`: it needs state (inputs, which
 //!   rows are open, what is running) that `Settings` has no field for, and a view re-renders only itself when a
-//!   key request finishes. Everything it shows comes from `StoreState::providers`; everything it does is an
-//!   `AppStore` provider action (`set_key`, `use_key`, `remove_key`, `test_key`, `import_keys`,
-//!   `set_provider_base_url`, `refresh_catalog`, `refresh_providers`). Nothing here touches the network.
-//! * The list is a GPUI `list` (virtualized, variable height): 135 providers scroll smoothly because only the rows
-//!   in view, and a little around them, exist. An expanded row is taller than a collapsed one, which a
-//!   `uniform_list` cannot do.
+//!   key request finishes. What it shows comes from the store; what it does is an `AppStore` action (`set_key`,
+//!   `use_key`, `remove_key`, `test_key`, `import_keys`, `set_provider_base_url`, `refresh_catalog`,
+//!   `refresh_providers`). Signing in and out, and the subscriptions of the preview (mock source), belong to the dialog:
+//!   `MalachiteRoot::account_panel` draws them inside the opened row.
+//! * The daemon is asked for every provider, those without chat models included, so that a configured one is always
+//!   listed; the switch in the dropdown only says whether the dropdown offers the others.
+//! * The list is a GPUI `list` (virtualized, variable height): only the rows in view, and a little around them, exist.
+//! * The three dropdowns (add a provider, default provider, favorite models) are one list with a search ([`Pick`]).
 //! * Keyboard: Tab walks the controls, Enter in an input saves, Enter or Space on a row opens it, Escape closes the
-//!   open row (or cancels a pending "Remove?") before it closes the dialog.
+//!   open dropdown, then the open row (or cancels a pending "Remove?"), then the dialog.
 //! * Failures of an action are shown next to the field they belong to (the store returns the daemon's text); a
 //!   test of a key shows the provider's answer next to that key.
 //! * The Google sign-in rows (`ProviderEntry::credentials == "google_adc"`: `google-cloud`, `google-adk`;
-//!   docs/specs/gemini.md §6) have their own section above the keyed providers. They take no key: an open one shows
-//!   the sign-in line, "Copy sign-in command" (`agents-cli login -i`; Malachite runs no Google login itself, G21),
-//!   "Test sign-in" while signed in, and for the ADK row a copy button for `mlc adk install` when the daemon asks
-//!   for it.
+//!   docs/specs/gemini.md §6) take no key: an open one shows the sign-in line, "Copy sign-in command"
+//!   (`agents-cli login -i`; Malachite runs no Google login itself, G21), "Test sign-in" while signed in, and for the ADK
+//!   row a copy button for `mlc adk install` when the daemon asks for it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, ListAlignment, ListState,
-    Render, Role, SharedString, Subscription, Window, div, list, prelude::*, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, ListAlignment, ListOffset,
+    ListState, MouseDownEvent, Pixels, Render, Role, ScrollStrategy, SharedString, Stateful, Subscription, UniformListScrollHandle, WeakEntity, Window, canvas, div, list,
+    prelude::*, px, uniform_list,
 };
 use mlc_protocol::keys::KeyCheck;
 use mlc_protocol::providers::ProviderKind;
-use mlc_protocol::{CatalogSource, CatalogStatus, DetectedKey, KeyId, KeySlot, KeySource, Millis, ProviderId, ProviderState, Reach, now_ms};
+use mlc_protocol::{
+    AuthState, CatalogSource, CatalogStatus, DetectedKey, KeyId, KeySlot, KeySource, Millis, ProviderId, ProviderKeys, ProviderState, Reach, now_ms,
+};
 use mlc_ui_kit::provider_mark::provider_mark;
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Chip, InputEvent, ListScrollExt as _, Spinner, Switch, TextInput, icons as ic};
+use mlc_ui_kit::{
+    Button, ButtonSize, ButtonVariant, Chip, DropdownPlace, InputEvent, ListScrollExt as _, ListScrollbar, Spinner, Switch, TextInput, Tooltip,
+    UniformListScrollExt as _, dropdown, icons as ic, select_button, select_height, select_option, select_panel,
+};
+use mlc_ui_nav::provider_label;
 use mlc_ui_state::AppStore;
-use mlc_ui_theme::{ActiveTheme as _, Colors};
+use mlc_ui_theme::{ActiveTheme as _, Colors, keys};
 
 use super::MalachiteRoot;
-use super::settings::{PAGE_VERTICAL, Settings, glyph, line, stack};
+use super::accounts;
+use super::settings::{PAGE_VERTICAL, ROW_INSET, Settings, control, glyph, line, page_heading, preference_row, preferred_provider, stack, table};
 
 /// What the user reads when the connected mlcd does not know the key requests.
 const UPDATE_MLCD: &str = "Update mlcd to manage keys.";
 /// The height an unmeasured row is assumed to have (a collapsed row), so the scroll range is right from the start.
-const ROW_HEIGHT: f32 = 56.;
+const ROW_HEIGHT: f32 = 60.;
 /// How far beyond the viewport rows are laid out, in pixels.
 const OVERDRAW: f32 = 240.;
 /// Where OpenRouter takes bring-your-own provider keys. Shown as text; the page opens nothing by itself.
@@ -57,25 +69,47 @@ pub(super) const GOOGLE_SIGNIN_COMMAND: &str = "agents-cli login -i";
 /// What installs the ADK runtime (gemini.md §9). Copied, never run by the page.
 pub(super) const ADK_INSTALL_COMMAND: &str = "mlc adk install";
 
+/// An entry of a dropdown, how many show before it scrolls, the width of its list and the height of the rest of it
+/// (search, gaps, border); below the list of providers there is a foot with the catalog's line and the switch.
+const OPTION: f32 = 36.;
+const LIST_ROWS: usize = 8;
+const LIST_W: f32 = 460.;
+const LIST_CHROME: f32 = 52.;
+const LIST_FOOT: f32 = 84.;
+/// Width of a dropdown's button on the page.
+const TRIGGER_W: f32 = 260.;
+
 impl MalachiteRoot {
-    pub(super) fn keys_view(&self, _d: &Settings, inset: f32, _cx: &Context<Self>) -> AnyElement {
-        KeysHost { store: self.store.clone(), inset }.into_any_element()
+    pub(super) fn providers_view(&self, d: &Settings, inset: f32, cx: &Context<Self>) -> AnyElement {
+        ProvidersHost { store: self.store.clone(), root: cx.weak_entity(), manage: d.manage.clone(), inset }.into_any_element()
     }
 }
 
 /// Creates the page view on first use and keeps it while the page is on screen; leaving the page drops it
 /// (and with it every input).
 #[derive(IntoElement)]
-struct KeysHost {
+struct ProvidersHost {
     store: Entity<AppStore>,
+    root: WeakEntity<MalachiteRoot>,
+    /// The provider "Manage" was clicked for: its row opens.
+    manage: Option<ProviderId>,
     inset: f32,
 }
 
-impl RenderOnce for KeysHost {
+impl RenderOnce for ProvidersHost {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let store = self.store.clone();
-        let page = window.use_keyed_state("keys-page", cx, move |window, cx| KeysPage::new(store, window, cx));
-        page.update(cx, |p, _| p.inset = self.inset);
+        let (store, root) = (self.store.clone(), self.root.clone());
+        let page = window.use_keyed_state("providers-page", cx, move |window, cx| ProvidersPage::new(store, root, window, cx));
+        let manage = page.update(cx, |p, _| {
+            p.inset = self.inset;
+            let new = p.manage != self.manage;
+            p.manage = self.manage.clone();
+            self.manage.filter(|_| new)
+        });
+        if let Some(id) = manage {
+            let page = page.clone();
+            window.defer(cx, move |window, cx| page.update(cx, |p, cx| p.show(id, window, cx)));
+        }
         page
     }
 }
@@ -85,13 +119,58 @@ impl RenderOnce for KeysHost {
 /// One entry of the list. Equality decides whether the list has to be rebuilt.
 #[derive(Clone, Debug, PartialEq)]
 enum Item {
-    Heading { title: SharedString, hint: Option<SharedString> },
-    /// A provider drawn as an always-open card (OpenRouter, the search providers).
-    Card(ProviderId),
-    /// A provider drawn as a row that opens.
+    Heading(SharedString),
+    /// A provider: a row that opens.
     Row(ProviderId),
-    /// A message in place of the list (loading, unsupported, no match).
+    /// A message (loading, an mlcd without keys).
     Note(SharedString),
+    /// Nothing is connected: what to start with.
+    Empty,
+    /// The default provider and the favorite models.
+    Defaults,
+}
+
+/// The dropdowns of the page. One is open at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    /// "Add a provider…": every provider that is not in the list.
+    Add,
+    Default,
+    Favorite,
+}
+
+impl Pick {
+    fn index(self) -> usize { self as usize }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Pick::Add => "add",
+            Pick::Default => "default",
+            Pick::Favorite => "favorite",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Pick::Add => "Add a provider",
+            Pick::Default => "Default provider",
+            Pick::Favorite => "Add a favorite model",
+        }
+    }
+}
+
+/// What an entry of a dropdown stands for.
+#[derive(Clone, Debug, PartialEq)]
+enum Choice {
+    Provider(ProviderId),
+    Model(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    choice: Choice,
+    label: SharedString,
+    detail: SharedString,
 }
 
 /// A request that is running. Its button is disabled so the same request cannot race itself.
@@ -148,7 +227,8 @@ struct UrlField {
     current: Option<String>,
 }
 
-/// What the page shows of the store, compared on every store change (which also happens for streamed tokens).
+/// What the page shows of the store, compared on every store change (which also happens for streamed tokens). Sign-ins,
+/// preferences and models are the root's to watch: it draws this page again with itself.
 #[derive(Clone, PartialEq)]
 struct Seen {
     list: Vec<ProviderState>,
@@ -179,21 +259,29 @@ impl Seen {
     }
 }
 
-pub(super) struct KeysPage {
+pub(super) struct ProvidersPage {
     store: Entity<AppStore>,
+    root: WeakEntity<MalachiteRoot>,
+    /// The provider "Manage" was clicked for last.
+    manage: Option<ProviderId>,
     pub(super) inset: f32,
     /// The providers state last rendered; a store change that leaves it alone does not re-render the page.
     seen: Seen,
-    search: Entity<TextInput>,
     list: ListState,
     thumb: mlc_ui_kit::scroll::ThumbDrag,
     items: Vec<Item>,
-    query: String,
+    /// The open rows. An open one is in the list whether or not it is configured.
     open: HashSet<ProviderId>,
+    /// The row that was just opened: once it is measured, scroll until all of it is in view.
+    reveal: Option<ProviderId>,
     toggles: HashMap<ProviderId, FocusHandle>,
     /// One handle per provider that holds the focus of everything inside it (not a tab stop): tells which list entry
     /// the keyboard is in, so Tab can carry on into entries the virtualized list has not drawn.
     shells: HashMap<ProviderId, FocusHandle>,
+    /// The same for the entry with the default provider and the favorite models.
+    defaults: FocusHandle,
+    /// The "Sign in" button of a provider with an account.
+    sign_in: HashMap<ProviderId, FocusHandle>,
     forms: HashMap<ProviderId, Form>,
     msgs: HashMap<ProviderId, Msg>,
     /// What the daemon answered to the "Use this key" switch, shown beside it.
@@ -202,9 +290,20 @@ pub(super) struct KeysPage {
     busy: HashSet<Op>,
     /// The slot whose "Remove" waits for a second click.
     confirm: Option<(ProviderId, KeyId)>,
+    /// The open dropdown, what it offers now and the entry the keyboard is on.
+    picking: Option<Pick>,
+    entries: Rc<Vec<Entry>>,
+    cursor: usize,
+    find: Entity<TextInput>,
+    triggers: [FocusHandle; 3],
+    places: [DropdownPlace; 3],
+    /// Holds the focus of everything inside the open dropdown.
+    panel: FocusHandle,
+    entry_scroll: UniformListScrollHandle,
+    /// The dropdown offers providers without chat models too.
     include_non_chat: bool,
     refreshing: bool,
-    /// Why the catalog or the list could not be refreshed.
+    /// Why the catalog could not be refreshed.
     refresh_error: Option<SharedString>,
     /// Why the first load failed (shown while nothing is loaded).
     load_error: Option<SharedString>,
@@ -214,49 +313,62 @@ pub(super) struct KeysPage {
 #[cfg(test)]
 thread_local! {
     /// The page the test is looking at (a keyed state has no other handle).
-    pub(super) static LAST_PAGE: std::cell::RefCell<Option<gpui::WeakEntity<KeysPage>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static LAST_PAGE: std::cell::RefCell<Option<gpui::WeakEntity<ProvidersPage>>> = const { std::cell::RefCell::new(None) };
 }
 
-impl KeysPage {
-    fn new(store: Entity<AppStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::single_line(cx).field("Search providers").placeholder("Search providers by name"));
-        let (seen, include_non_chat) = {
-            let s = store.read(cx);
-            (Seen::of(s), s.providers.include_non_chat)
-        };
+impl ProvidersPage {
+    fn new(store: Entity<AppStore>, root: WeakEntity<MalachiteRoot>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let find = cx.new(|cx| TextInput::single_line(cx).field("Search").placeholder("Search by name").bordered(false).clear_on_submit(false));
+        let seen = Seen::of(store.read(cx));
         let subscriptions = vec![
             cx.observe(&store, |this, store, cx| {
                 let s = store.read(cx);
                 if this.seen.differs(s) {
                     this.seen = Seen::of(s);
+                    this.remeasure_all_open();
                     cx.notify();
                 }
             }),
-            cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Changed) {
+            cx.subscribe_in(&find, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Changed => {
+                    this.cursor = 0;
+                    this.entry_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
+                InputEvent::Submit(_) => this.choose_at(this.cursor, window, cx),
             }),
         ];
-        let mut page = KeysPage {
+        let stop = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
+        let mut page = ProvidersPage {
             store,
+            root,
+            manage: None,
             inset: 28.,
             seen,
-            search,
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             thumb: Default::default(),
             items: Vec::new(),
-            query: String::new(),
             open: HashSet::new(),
+            reveal: None,
             toggles: HashMap::new(),
             shells: HashMap::new(),
+            defaults: cx.focus_handle().tab_stop(false),
+            sign_in: HashMap::new(),
             forms: HashMap::new(),
             msgs: HashMap::new(),
             detect_msgs: HashMap::new(),
             outcomes: HashMap::new(),
             busy: HashSet::new(),
             confirm: None,
-            include_non_chat,
+            picking: None,
+            entries: Rc::default(),
+            cursor: 0,
+            find,
+            triggers: [stop(cx), stop(cx), stop(cx)],
+            places: Default::default(),
+            panel: cx.focus_handle().tab_stop(false),
+            entry_scroll: UniformListScrollHandle::new(),
+            include_non_chat: false,
             refreshing: false,
             refresh_error: None,
             load_error: None,
@@ -270,8 +382,7 @@ impl KeysPage {
 
     /// Ask for the providers again (quiet: the store keeps its own flag for an mlcd that predates keys).
     fn load(&mut self, cx: &mut Context<Self>) {
-        let include = self.include_non_chat;
-        let task = self.store.update(cx, |s, cx| s.refresh_providers(include, cx));
+        let task = self.store.update(cx, |s, cx| s.refresh_providers(true, cx));
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |page, cx| {
@@ -284,82 +395,88 @@ impl KeysPage {
 
     // ───────────────────────────── the list ─────────────────────────────
 
-    fn items_for(&self, query: &str, cx: &App) -> Vec<Item> {
+    fn items_for(&self, cx: &App) -> Vec<Item> {
         let s = self.store.read(cx);
+        let mut items = Vec::new();
         if !s.can_manage_keys() {
-            return vec![Item::Note(UPDATE_MLCD.into())];
-        }
-        if !s.providers.loaded {
+            items.push(Item::Note(UPDATE_MLCD.into()));
+        } else if !s.providers.loaded {
             let text = match &self.load_error {
                 Some(e) => format!("Could not load providers: {e}"),
                 None if s.connection.is_connected() => "Loading providers…".to_string(),
                 None => "Not connected to mlcd. The providers appear once it is back.".to_string(),
             };
-            return vec![Item::Note(text.into())];
-        }
-        let mut gateway = None;
-        let (mut search, mut google, mut keyed, mut rest) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for p in s.providers.list.iter().filter(|p| matches_query(p, query)) {
-            match (&p.id, p.kind) {
-                (ProviderId::OpenRouter, _) => gateway = Some(Item::Card(p.id.clone())),
-                (_, ProviderKind::Search) => search.push(Item::Card(p.id.clone())),
-                // Above the two Google key rows, which stay where their keys put them (gemini.md §6).
-                _ if google_signin(p) => google.push(Item::Row(p.id.clone())),
-                _ if p.keys.has_key() => keyed.push(Item::Row(p.id.clone())),
-                _ => rest.push(Item::Row(p.id.clone())),
-            }
-        }
-        let mut items: Vec<Item> = gateway.into_iter().collect();
-        let section = |items: &mut Vec<Item>, title: String, hint: Option<&str>, rows: Vec<Item>| {
-            if !rows.is_empty() {
-                items.push(Item::Heading { title: title.into(), hint: hint.map(|h| h.to_string().into()) });
-                items.extend(rows);
-            }
-        };
-        section(&mut items, "Web search".into(), Some("Agents search and read the web with these."), search);
-        // The sign-in itself first, the ADK agents that use it after.
-        google.sort_by_key(|i| !matches!(i, Item::Row(id) if s.provider(id).is_some_and(|p| p.entry.as_ref().is_some_and(|e| !e.is_adk_backend()))));
-        section(&mut items, "Google sign-in".into(), Some("Gemini with your Google account, no key needed."), google);
-        let n = keyed.len();
-        section(&mut items, format!("With a key ({n})"), None, keyed);
-        let n = rest.len();
-        section(&mut items, format!("All providers ({n})"), None, rest);
-        if items.is_empty() {
-            let text = if query.is_empty() { "No providers.".to_string() } else { format!("No provider matches “{query}”.") };
             items.push(Item::Note(text.into()));
+        }
+        let (mut rows, mut search, mut any) = (Vec::new(), Vec::new(), false);
+        for p in known(s).iter() {
+            let connected = connected(p, s, cx);
+            any |= connected;
+            if connected || self.open.contains(&p.id) {
+                if p.kind == ProviderKind::Search { search.push(p.id.clone()) } else { rows.push(p.id.clone()) }
+            }
+        }
+        // The daemon's order otherwise. (`false` sorts first.)
+        rows.sort_by_key(|id| *id != ProviderId::OpenRouter);
+        if !any && items.is_empty() {
+            items.push(Item::Empty);
+        }
+        items.extend(rows.into_iter().map(Item::Row));
+        if !search.is_empty() {
+            items.push(Item::Heading("Web search".into()));
+            items.extend(search.into_iter().map(Item::Row));
+        }
+        if any {
+            items.push(Item::Heading("New agents".into()));
+            items.push(Item::Defaults);
         }
         items
     }
 
-    /// Tell the list what it now holds. A change of the entries starts the measuring over, keeping the scroll
-    /// position unless the search text changed (then the top is where the first match is).
-    fn sync(&mut self, items: Vec<Item>, query: String) {
+    /// Tell the list what it now holds. A change of the entries starts the measuring over, keeping the scroll position.
+    fn sync(&mut self, items: Vec<Item>) {
         if items == self.items {
             return;
         }
         let top = self.list.logical_scroll_top();
-        let keep = query == self.query && top.item_ix < items.len();
+        let keep = top.item_ix < items.len();
         self.list.reset_with_uniform_height(items.len(), px(ROW_HEIGHT));
         if keep {
             self.list.scroll_to(top);
         }
         self.items = items;
-        self.query = query;
     }
+
+    fn place_of(&self, id: &ProviderId) -> Option<usize> { self.items.iter().position(|i| matches!(i, Item::Row(p) if p == id)) }
 
     /// The row of `id` changed height: measure it again (the scroll position stays).
     fn remeasure(&self, id: &ProviderId) {
-        if let Some(ix) = self.items.iter().position(|i| matches!(i, Item::Row(p) | Item::Card(p) if p == id)) {
+        if let Some(ix) = self.place_of(id) {
             self.list.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    /// After the list was laid out: bring the end of the row that was just opened into view, but not its header out of it.
+    fn reveal_opened(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.reveal.take() else { return };
+        let Some(row) = self.place_of(&id).and_then(|ix| self.list.bounds_for_item(ix)) else { return };
+        let view = self.list.viewport_bounds();
+        let by = (row.bottom() - view.bottom()).min(row.top() - view.top());
+        if by > px(0.) {
+            self.list.scroll_by(by);
+            cx.notify();
         }
     }
 
     // ───────────────────────────── opening and closing ─────────────────────────────
 
-    /// The keyboard anchor of a provider: its header. A row's header is a tab stop; a card's only holds the focus
-    /// that would otherwise be lost when a control it was on is replaced.
-    fn toggle_handle(&mut self, id: &ProviderId, tab_stop: bool, cx: &mut Context<Self>) -> FocusHandle {
-        self.toggles.entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(tab_stop)).clone()
+    /// The keyboard anchor of a provider: its header.
+    fn toggle_handle(&mut self, id: &ProviderId, cx: &mut Context<Self>) -> FocusHandle {
+        self.toggles.entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone()
+    }
+
+    fn sign_in_handle(&mut self, id: &ProviderId, cx: &mut Context<Self>) -> FocusHandle {
+        self.sign_in.entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone()
     }
 
     /// Put the keyboard on the provider's header before a control it is on goes away (a button that turns into a
@@ -371,12 +488,11 @@ impl KeysPage {
     }
 
     fn prep(&self, id: &ProviderId, cx: &App) -> Option<Prep> {
-        let s = self.store.read(cx);
-        let p = s.provider(id)?;
+        let p = state_of(self.store.read(cx), id)?;
         Some(Prep {
             name: p.name.clone(),
-            can_key: can_add_key(p),
-            url: url_field(p),
+            can_key: can_add_key(&p),
+            url: url_field(&p),
             has_keys: p.keys.has_key(),
         })
     }
@@ -426,17 +542,44 @@ impl KeysPage {
         self.open.insert(id.clone());
         self.ensure_form(&id, window, cx);
         self.remeasure(&id);
-        // A provider without a key is opened to add one: the cursor goes where the key is pasted.
-        if let (Some(form), Some(prep)) = (self.forms.get(&id), self.prep(&id, cx))
-            && prep.can_key
-            && !prep.has_keys
-        {
-            window.focus(&form.key.focus_handle(cx), cx);
-        }
+        self.reveal = Some(id.clone());
+        self.enter(&id, window, cx);
         cx.notify();
     }
 
-    /// Close a row: its inputs go (a half-typed key with them) and the keyboard returns to the row.
+    /// Open the row of `id`, wherever it was, and bring it to the top of the view: a provider chosen in the dropdown,
+    /// or the one "Manage" was clicked for.
+    fn show(&mut self, id: ProviderId, window: &mut Window, cx: &mut Context<Self>) {
+        if state_of(self.store.read(cx), &id).is_none() {
+            return;
+        }
+        self.open.insert(id.clone());
+        self.ensure_form(&id, window, cx);
+        let items = self.items_for(cx);
+        self.sync(items);
+        self.remeasure(&id);
+        if let Some(item_ix) = self.place_of(&id) {
+            self.list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
+        }
+        self.enter(&id, window, cx);
+        cx.notify();
+    }
+
+    /// The keyboard goes where an opened provider is connected: the field for its key, or its "Sign in" button. One that
+    /// is connected keeps it on its header.
+    fn enter(&mut self, id: &ProviderId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prep) = self.prep(id, cx) else { return };
+        let signed_out = *id == ProviderId::OpenAi && !matches!(self.store.read(cx).auth_for(id).map(|a| &a.state), Some(AuthState::SignedIn { .. }));
+        let target = match self.forms.get(id) {
+            Some(form) if prep.can_key && !prep.has_keys => form.key.focus_handle(cx),
+            _ if signed_out => self.sign_in_handle(id, cx),
+            _ => self.toggle_handle(id, cx),
+        };
+        window.focus(&target, cx);
+    }
+
+    /// Close a row: its inputs go (a half-typed key with them). The keyboard returns to the row, or to "Add a provider…"
+    /// when the row leaves the list because nothing was configured.
     fn collapse(&mut self, id: &ProviderId, window: &mut Window, cx: &mut Context<Self>) {
         self.open.remove(id);
         self.forms.remove(id);
@@ -444,9 +587,12 @@ impl KeysPage {
         if self.confirm.as_ref().is_some_and(|(p, _)| p == id) {
             self.confirm = None;
         }
-        if let Some(h) = self.toggles.get(id) {
-            window.focus(h, cx);
-        }
+        let stays = {
+            let s = self.store.read(cx);
+            state_of(s, id).is_some_and(|p| connected(&p, s, cx))
+        };
+        let target = if stays { self.toggle_handle(id, cx) } else { self.triggers[Pick::Add.index()].clone() };
+        window.focus(&target, cx);
         self.remeasure(id);
         cx.notify();
     }
@@ -459,11 +605,126 @@ impl KeysPage {
             cx.notify();
             return true;
         }
+        // A form or a question of the dialog itself (a subscription of the preview) is the dialog's to cancel.
+        if self.root.upgrade().is_some_and(|root| root.read(cx).settings_asking()) {
+            return false;
+        }
         if self.open.contains(id) {
             self.collapse(id, window, cx);
             return true;
         }
         false
+    }
+
+    // ───────────────────────────── the dropdowns ─────────────────────────────
+
+    fn toggle_list(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking == Some(pick) {
+            return self.close_list(window, cx);
+        }
+        self.picking = Some(pick);
+        self.find.update(cx, |i, cx| i.clear(cx));
+        self.refresh_entries(cx);
+        self.cursor = 0;
+        if pick == Pick::Default {
+            let current = Choice::Provider(preferred_provider(self.store.read(cx)));
+            self.cursor = self.entries.iter().position(|e| e.choice == current).unwrap_or(0);
+        }
+        self.entry_scroll.scroll_to_item(self.cursor, ScrollStrategy::Center);
+        let focus = self.find.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pick) = self.picking.take() {
+            window.focus(&self.triggers[pick.index()], cx);
+        }
+        cx.notify();
+    }
+
+    fn choose_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pick) = self.picking else { return };
+        self.refresh_entries(cx);
+        let Some(entry) = self.entries.get(ix).cloned() else { return };
+        self.close_list(window, cx);
+        match (pick, entry.choice) {
+            (Pick::Add, Choice::Provider(id)) => self.show(id, window, cx),
+            (_, Choice::Provider(id)) => self.store.update(cx, |s, cx| s.set_preferred_provider(Some(id), cx)),
+            (_, Choice::Model(id)) => self.toggle_favorite(&id, cx),
+        }
+    }
+
+    fn toggle_favorite(&mut self, model: &str, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            s.toggle_favorite_model(model, cx);
+        });
+        cx.notify();
+    }
+
+    /// Arrows, page keys and Escape in the open list (Enter comes from the search field).
+    fn list_keys(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.modifiers.modified() {
+            return;
+        }
+        let last = self.entries.len().saturating_sub(1);
+        match ev.keystroke.key.as_str() {
+            "down" => self.cursor = (self.cursor + 1).min(last),
+            "up" => self.cursor = self.cursor.saturating_sub(1),
+            "pagedown" => self.cursor = (self.cursor + LIST_ROWS).min(last),
+            "pageup" => self.cursor = self.cursor.saturating_sub(LIST_ROWS),
+            "escape" => {
+                cx.stop_propagation();
+                return self.close_list(window, cx);
+            }
+            _ => return,
+        }
+        self.entry_scroll.scroll_to_item(self.cursor, ScrollStrategy::Nearest);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// What the open dropdown offers for what was typed.
+    fn refresh_entries(&mut self, cx: &App) {
+        let Some(pick) = self.picking else { return };
+        let query = self.find.read(cx).text().trim().to_lowercase();
+        let s = self.store.read(cx);
+        let provider = |p: &ProviderState, detail: &'static str| Entry { choice: Choice::Provider(p.id.clone()), label: p.name.clone().into(), detail: detail.into() };
+        let entries: Vec<Entry> = match pick {
+            Pick::Add => {
+                let known = known(s);
+                let mut found: Vec<&ProviderState> = known
+                    .iter()
+                    .map(|p| p.as_ref())
+                    .filter(|p| self.include_non_chat || p.kind.has_agent_models() || p.kind == ProviderKind::Search)
+                    .filter(|p| matches_query(p, &query) && !self.open.contains(&p.id) && !connected(p, s, cx))
+                    .collect();
+                // What starts with the words typed first, then by how it is connected, then the daemon's order.
+                found.sort_by_key(|p| (!p.name.to_lowercase().starts_with(&query), way(p)));
+                found.into_iter().map(|p| provider(p, way(p).label())).collect()
+            }
+            Pick::Default => {
+                let current = preferred_provider(s);
+                known(s)
+                    .iter()
+                    .filter(|p| p.kind.has_agent_models() && (p.id == current || connected(p, s, cx)) && matches_query(p, &query))
+                    .map(|p| provider(p, ""))
+                    .collect()
+            }
+            Pick::Favorite => s
+                .models
+                .iter()
+                .filter(|m| !s.prefs.favorite_models.contains(&m.id))
+                .map(|m| Entry { choice: Choice::Model(m.id.clone()), label: m.display_name.clone().into(), detail: provider_label(&m.provider).into() })
+                .filter(|e| {
+                    let Choice::Model(id) = &e.choice else { return false };
+                    let text = format!("{} {} {}", e.label, id, e.detail).to_lowercase();
+                    query.split_whitespace().all(|word| text.contains(word))
+                })
+                .collect(),
+        };
+        self.cursor = self.cursor.min(entries.len().saturating_sub(1));
+        self.entries = Rc::new(entries);
     }
 
     fn say(&mut self, id: &ProviderId, ok: bool, text: impl Into<SharedString>) {
@@ -777,18 +1038,27 @@ impl KeysPage {
     /// The list entry the keyboard is in, if it is in one.
     fn focused_item(&self, window: &Window, cx: &App) -> Option<usize> {
         self.items.iter().position(|i| match i {
-            Item::Row(id) | Item::Card(id) => self.shells.get(id).is_some_and(|h| h.contains_focused(window, cx)),
+            Item::Row(id) => self.shells.get(id).is_some_and(|h| h.contains_focused(window, cx)),
+            Item::Defaults => self.defaults.contains_focused(window, cx),
             _ => false,
         })
     }
 
-    fn has_stop(&self, ix: usize) -> bool { matches!(self.items.get(ix), Some(Item::Row(_) | Item::Card(_))) }
+    fn has_stop(&self, ix: usize) -> bool { matches!(self.items.get(ix), Some(Item::Row(_) | Item::Defaults)) }
 
     /// Tab / Shift-Tab inside the list. GPUI walks only the controls that are drawn, and the list draws the rows in
     /// view and a little around them, so on its own Tab would wrap after the last drawn row. When it would leave
     /// the list (or go the wrong way), carry on into the next entry: scroll to it, and focus it once it is drawn.
+    /// In an open dropdown Tab walks its controls, and leaving the last one closes it.
     /// Returns whether the key was handled; when it was not, focus is where it was.
     fn tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.picking.is_some() && self.panel.contains_focused(window, cx) {
+            if back { window.focus_prev(cx) } else { window.focus_next(cx) }
+            if !self.panel.contains_focused(window, cx) {
+                self.close_list(window, cx);
+            }
+            return true;
+        }
         let Some(cur) = self.focused_item(window, cx) else { return false };
         let before = window.focused(cx);
         if back { window.focus_prev(cx) } else { window.focus_next(cx) }
@@ -810,14 +1080,13 @@ impl KeysPage {
 
     /// Put the keyboard on entry `ix`: its header (Tab goes on from there into the entry's own controls).
     fn focus_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (card, id) = match self.items.get(ix) {
-            Some(Item::Row(id)) => (false, id.clone()),
-            Some(Item::Card(id)) => (true, id.clone()),
+        // The entry may not be drawn yet, so its handle may not exist: make it now; the row adopts it when it is drawn.
+        let handle = match self.items.get(ix).cloned() {
+            Some(Item::Row(id)) => self.toggle_handle(&id, cx),
+            Some(Item::Defaults) => self.triggers[Pick::Default.index()].clone(),
             _ => return,
         };
-        // The entry may not be drawn yet, so its handle may not exist: make it now; the row adopts it when it is drawn.
-        let h = self.toggle_handle(&id, !card, cx);
-        window.focus(&h, cx);
+        window.focus(&handle, cx);
         self.list.scroll_to_reveal_item(ix);
         cx.notify();
     }
@@ -843,21 +1112,176 @@ impl KeysPage {
 
     fn set_non_chat(&mut self, on: bool, cx: &mut Context<Self>) {
         self.include_non_chat = on;
-        self.refresh_error = None;
-        let task = self.store.update(cx, |s, cx| s.refresh_providers(on, cx));
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |page, cx| {
-                page.refresh_error = result.err().map(SharedString::from);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.cursor = 0;
         cx.notify();
     }
 }
 
 // ───────────────────────────── plain helpers (unit tested) ─────────────────────────────
+
+/// Every provider the store knows. An mlcd that predates keys lists none: its accounts are known from their sign-ins.
+fn known(s: &AppStore) -> Vec<Cow<'_, ProviderState>> {
+    let mut all: Vec<Cow<'_, ProviderState>> = s.providers.list.iter().map(Cow::Borrowed).collect();
+    for a in s.auth.iter().filter(|a| a.provider.catalog_slug().is_none()) {
+        if !all.iter().any(|p| p.id == a.provider) {
+            all.push(Cow::Owned(from_sign_in(&a.provider)));
+        }
+    }
+    all
+}
+
+fn state_of<'a>(s: &'a AppStore, id: &ProviderId) -> Option<Cow<'a, ProviderState>> {
+    s.provider(id).map(Cow::Borrowed).or_else(|| (id.catalog_slug().is_none() && s.auth_for(id).is_some()).then(|| Cow::Owned(from_sign_in(id))))
+}
+
+fn from_sign_in(id: &ProviderId) -> ProviderState {
+    let reach = match id {
+        ProviderId::OpenAi => Reach::Subscription,
+        ProviderId::ClaudeCode => Reach::Cli,
+        _ => Reach::Custom,
+    };
+    ProviderState { id: id.clone(), name: id.display_name(), kind: ProviderKind::Chat, entry: None, keys: ProviderKeys::default(), reach, models: None, note: None }
+}
+
+/// Is `p` in the list: [`configured`], or in the preview a provider with subscriptions?
+fn connected(p: &ProviderState, s: &AppStore, cx: &App) -> bool {
+    accounts::read(cx).is_some_and(|book| book.is_demo() && !book.group(&p.id, None).is_empty()) || configured(p, s.auth_for(&p.id).map(|a| &a.state))
+}
+
+/// Has somebody set `p` up? It has a key (also one that was only found, and waits for its switch), an address of its own,
+/// a sign-in, or it is an endpoint of the owner's. How a provider would be reached says nothing here: `Reach::Subscription`
+/// and `Reach::Cli` hold for ChatGPT and Claude Code before anyone signed in. A sign-in that broke stays in the list: it is
+/// there to be repaired.
+fn configured(p: &ProviderState, auth: Option<&AuthState>) -> bool {
+    match &p.id {
+        ProviderId::OpenAi => matches!(auth, Some(AuthState::SignedIn { .. } | AuthState::Error { .. })),
+        ProviderId::ClaudeCode => match auth {
+            Some(AuthState::External { detail }) => cli_found(detail),
+            Some(AuthState::SignedIn { .. }) => true,
+            _ => false,
+        },
+        ProviderId::Custom(_) => true,
+        _ if google_signin(p) => signin_line(p).is_some_and(|(signed_in, _)| signed_in) || matches!(auth, Some(AuthState::Error { .. })),
+        _ => p.keys.has_key() || !p.keys.detected.is_empty() || p.keys.base_url.is_some() || p.keys.signed_in.is_some(),
+    }
+}
+
+/// mlcd cannot see whether the `claude` program is signed in, only whether it is there; it says so in this sentence
+/// (mlc-daemon backends.rs `auth_status`: "The `claude` CLI was not found. …").
+fn cli_found(detail: &str) -> bool { !detail.contains("was not found") }
+
+/// How a provider is connected, in the order the dropdown lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Way {
+    Gateway,
+    SignIn,
+    Key,
+    Search,
+    /// Images, audio, video or embeddings: agents do not run on it.
+    KeyWithoutChat,
+    ThroughOpenRouter,
+}
+
+impl Way {
+    fn label(self) -> &'static str {
+        match self {
+            Way::Gateway => "Gateway, one API key",
+            Way::SignIn => "Sign-in",
+            Way::Key => "API key",
+            Way::Search => "Web search",
+            Way::KeyWithoutChat => "API key, no chat models",
+            Way::ThroughOpenRouter => "Through OpenRouter",
+        }
+    }
+}
+
+fn way(p: &ProviderState) -> Way {
+    match p.kind {
+        _ if !p.id.uses_api_keys() || google_signin(p) => Way::SignIn,
+        ProviderKind::Gateway => Way::Gateway,
+        ProviderKind::Search => Way::Search,
+        _ if gateway_only(p) => Way::ThroughOpenRouter,
+        ProviderKind::Chat => Way::Key,
+        _ => Way::KeyWithoutChat,
+    }
+}
+
+/// How a line stands: a symbol and a colour beside the words, which say it all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Good,
+    Quiet,
+    Bad,
+}
+
+impl Tone {
+    fn icon(self) -> &'static str {
+        match self {
+            Tone::Good => ic::CHECK,
+            Tone::Quiet => ic::INFO,
+            Tone::Bad => ic::WARNING,
+        }
+    }
+
+    fn color(self, c: &Colors) -> Hsla {
+        match self {
+            Tone::Good => c.success,
+            Tone::Quiet => c.text_muted,
+            Tone::Bad => c.danger,
+        }
+    }
+}
+
+/// The one line of a row: how the provider is connected, and whether that works. `signing_in`: the browser is open for it.
+fn standing(p: &ProviderState, auth: Option<&AuthState>, signing_in: bool, now: Millis) -> (Tone, String) {
+    if signing_in {
+        return (Tone::Quiet, "Finish signing in in your browser.".into());
+    }
+    if let Some((signed_in, text)) = signin_line(p) {
+        return (if signed_in { Tone::Good } else { Tone::Quiet }, text);
+    }
+    match (&p.id, auth) {
+        (ProviderId::OpenAi, Some(AuthState::SignedIn { account, .. })) => {
+            return (Tone::Good, account.as_deref().map_or_else(|| "Signed in with ChatGPT".to_string(), |a| format!("Signed in with ChatGPT as {a}")));
+        }
+        (ProviderId::OpenAi, Some(AuthState::Error { .. })) => return (Tone::Bad, "The sign-in no longer works. Sign in again.".into()),
+        (ProviderId::OpenAi, _) => return (Tone::Quiet, "Not signed in".into()),
+        (ProviderId::ClaudeCode, Some(AuthState::External { detail })) if !cli_found(detail) => {
+            return (Tone::Quiet, "The claude program was not found on this computer".into());
+        }
+        (ProviderId::ClaudeCode, _) => return (Tone::Good, "Through the claude program and its own sign-in".into()),
+        (ProviderId::Custom(_), _) => {
+            return (Tone::Good, p.keys.base_url.as_deref().map_or_else(|| "Built in".to_string(), |url| format!("Your own endpoint, {url}")));
+        }
+        _ => {}
+    }
+    if let Some(slot) = p.keys.active_slot().or_else(|| p.keys.slots.first()) {
+        let mut text = match &slot.source {
+            KeySource::Stored if p.keys.slots.len() > 1 => format!("{} keys, “{}” in use", p.keys.slots.len(), if slot.label.trim().is_empty() { &slot.id } else { &slot.label }),
+            KeySource::Stored => "Your API key".to_string(),
+            KeySource::Env { var } => format!("Key from the environment, {var}"),
+            KeySource::ShellRc { var, file } => format!("Key from {file}, {var}"),
+        };
+        return match &slot.last_check {
+            Some(check) if !check.ok => (Tone::Bad, format!("{text} · {}", check.message.trim())),
+            Some(check) => {
+                text.push_str(&format!(" · worked {}", ago(check.checked_ms, now)));
+                (Tone::Good, text)
+            }
+            None => (Tone::Good, text),
+        };
+    }
+    if let Some(d) = p.keys.detected.first() {
+        return (Tone::Quiet, format!("A key was found in {}. It is not used until you switch it on.", source_where(&d.source)));
+    }
+    if let Some(url) = &p.keys.base_url {
+        return (Tone::Good, format!("Your own server, {url}"));
+    }
+    if gateway_only(p) {
+        return (Tone::Quiet, "Reached through OpenRouter, with its key".into());
+    }
+    (Tone::Quiet, "Not connected yet".into())
+}
 
 /// Does `p` match what was typed into the search field (lowercase, trimmed)? Name, slug, id and aliases.
 fn matches_query(p: &ProviderState, query: &str) -> bool {
@@ -932,55 +1356,6 @@ fn url_field(p: &ProviderState) -> Option<UrlField> {
         return None;
     }
     Some(UrlField { placeholder: standard.unwrap_or_else(|| "https://".into()), current: p.keys.base_url.clone() })
-}
-
-fn reach_label(r: Reach) -> &'static str {
-    match r {
-        Reach::Direct => "Own key",
-        Reach::Gateway => "Via OpenRouter",
-        Reach::Subscription => "Sign-in",
-        Reach::Cli => "CLI",
-        Reach::Custom => "Custom",
-        Reach::Unavailable => "Not configured",
-    }
-}
-
-/// What the chip of a provider says. A key that only sits in a shell file or the environment is not "your key in
-/// Malachite": say where it comes from instead of "Own key".
-fn reach_chip(p: &ProviderState) -> &'static str {
-    if p.reach == Reach::Direct && !p.keys.slots.is_empty() && p.keys.slots.iter().all(|s| s.source != KeySource::Stored) {
-        return if p.keys.slots.iter().all(|s| matches!(s.source, KeySource::Env { .. })) { "From environment" } else { "From shell file" };
-    }
-    reach_label(p.reach)
-}
-
-fn reach_color(r: Reach, c: &Colors) -> Option<Hsla> {
-    match r {
-        Reach::Direct => Some(c.success),
-        Reach::Gateway => Some(c.info),
-        Reach::Subscription | Reach::Cli | Reach::Custom => Some(c.accent),
-        Reach::Unavailable => None,
-    }
-}
-
-/// The right-hand count of a row: its keys, or for a Google sign-in row whether it is signed in.
-/// A note up to this long fits the header of its provider.
-const HEADER_NOTE: usize = 80;
-
-fn count_text(p: &ProviderState) -> String {
-    match signin_line(p) {
-        Some((true, _)) => "Signed in".into(),
-        Some((false, _)) => "Signed out".into(),
-        None => key_count(p.keys.slots.len()),
-    }
-}
-
-fn key_count(n: usize) -> String {
-    match n {
-        0 => "No key".into(),
-        1 => "1 key".into(),
-        n => format!("{n} keys"),
-    }
 }
 
 /// `"just now"`, `"5 min ago"`, `"3 h ago"`, `"2 d ago"`.
@@ -1080,59 +1455,22 @@ fn tagged(selector: impl Into<String>, inner: impl IntoElement) -> Div {
 
 fn id_of(parts: &[&str]) -> ElementId { ElementId::Name(SharedString::from(parts.join(":"))) }
 
-impl Render for KeysPage {
+impl Render for ProvidersPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.search.read(cx).text().trim().to_lowercase();
-        let items = self.items_for(&query, cx);
-        self.sync(items, query);
-        let t = cx.theme();
-        let c = &t.colors;
-        let now = now_ms();
-        let _ = window;
-        let (catalog, connected, known) = {
-            let s = self.store.read(cx);
-            (s.providers.catalog.clone(), s.connection.is_connected(), s.providers.list.len())
-        };
-        let refresh_error = self.refresh_error.clone().or_else(|| catalog.as_ref().and_then(|c| c.error.clone().map(|e| format!("The last refresh failed: {e}").into())));
-        let controls = line()
-            .flex_none()
-            .flex_wrap()
-            .gap(px(12.))
-            .child(
-                div()
-                    .id("keys-catalog")
-                    .debug_selector(|| "keys:catalog".into())
-                    .flex_1()
-                    .min_w(px(220.))
-                    .text_size(t.metrics.text_sm)
-                    .text_color(c.text_muted)
-                    .child(catalog_line(catalog.as_ref(), known, now)),
-            )
-            .child(tagged(
-                "keys:non-chat",
-                Switch::new("keys-non-chat", self.include_non_chat)
-                    .label("Show providers without chat models")
-                    .on_change(cx.listener(|page, on: &bool, _, cx| page.set_non_chat(*on, cx))),
-            ))
-            .child(tagged(
-                "keys:refresh-catalog",
-                Button::new("keys-refresh-catalog", if self.refreshing { "Refreshing…" } else { "Refresh catalog" })
-                    .variant(ButtonVariant::Outline)
-                    .size(ButtonSize::Sm)
-                    .icon(ic::REFRESH)
-                    .disabled(self.refreshing || !connected)
-                    .tooltip("Fetch OpenRouter's lists of providers and models now")
-                    .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.refresh_catalog(cx))),
-            ));
+        let items = self.items_for(cx);
+        self.sync(items);
+        self.refresh_entries(cx);
+        let follow = self.root.upgrade().and_then(|root| root.update(cx, |root, cx| root.follow_chat(cx)));
+        let c = &cx.theme().colors;
         stack()
-            .id("keys-body")
-            .debug_selector(|| "settings-page:keys".into())
+            .id("providers-body")
+            .debug_selector(|| "settings-page:providers".into())
             .flex_1()
             .min_h_0()
             .px(px(self.inset))
             .pt(px(PAGE_VERTICAL))
             .pb(px(12.))
-            .gap(px(12.))
+            .gap(px(20.))
             .on_key_down(cx.listener(|page, ev: &KeyDownEvent, window, cx| {
                 let m = ev.keystroke.modifiers;
                 if ev.keystroke.key == "tab" && !m.control && !m.alt && !m.platform && page.tab(m.shift, window, cx) {
@@ -1140,31 +1478,10 @@ impl Render for KeysPage {
                 }
             }))
             .child(
-                stack()
-                    .flex_none()
-                    .gap(px(6.))
-                    .child(div().text_size(t.metrics.text_xl).font_weight(FontWeight::SEMIBOLD).child("API keys"))
-                    .child(
-                        div()
-                            .text_size(t.metrics.text_sm)
-                            .text_color(c.text_muted)
-                            .child("One OpenRouter key reaches every model. Add a provider's own key to use it directly, and a search key for web search."),
-                    ),
+                page_heading("Providers", "The accounts and API keys your agents work with.", cx)
+                    .children(follow)
+                    .child(self.dropdown(Pick::Add, "Add a provider…".into(), true, window, cx).w(px(190.))),
             )
-            .child(controls)
-            .when_some(refresh_error, |v, e| {
-                v.child(
-                    div()
-                        .id("keys-refresh-error")
-                        .role(Role::Alert)
-                        .aria_label(e.clone())
-                        .flex_none()
-                        .text_size(t.metrics.text_sm)
-                        .text_color(c.danger)
-                        .child(mlc_ui_kit::select::words("text", e)),
-                )
-            })
-            .child(tagged("keys:search", div().w_full().child(self.search.clone())).w_full())
             .child(
                 div()
                     .id("keys-list")
@@ -1174,179 +1491,397 @@ impl Render for KeysPage {
                     .min_h_0()
                     .w_full()
                     .child(list(self.list.clone(), cx.processor(|page, ix, window, cx| page.item(ix, window, cx))).guard_scroll(&self.list, ("providers-list", cx.entity_id())).size_full())
+                    .when(self.reveal.is_some(), |v| {
+                        let page = cx.entity();
+                        let laid_out = canvas(move |_, window, cx| window.defer(cx, move |_, cx| page.update(cx, |p, cx| p.reveal_opened(cx))), |_, _, _, _| {});
+                        v.child(laid_out.absolute().size_0())
+                    })
                     .child(div().absolute().top_0().bottom_0().left_0().right(px(-self.inset)).child(mlc_ui_kit::scroll::list_scrollbar(&self.list, c.scrollbar, &self.thumb))),
             )
     }
 }
 
-impl KeysPage {
+impl ProvidersPage {
     fn item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.items.get(ix).cloned() else { return div().into_any_element() };
         let el = match item {
-            Item::Heading { title, hint } => self.heading(title, hint, cx),
+            Item::Heading(title) => self.heading(title, cx),
             Item::Note(text) => self.note(text, cx),
-            Item::Card(id) => self.provider(&id, true, window, cx),
-            Item::Row(id) => self.provider(&id, false, window, cx),
+            Item::Empty => self.empty(cx),
+            Item::Row(id) => self.provider(&id, window, cx),
+            Item::Defaults => self.defaults(window, cx),
         };
         div().w_full().pb(px(8.)).child(el).into_any_element()
     }
 
-    fn heading(&self, title: SharedString, hint: Option<SharedString>, cx: &Context<Self>) -> AnyElement {
+    /// The button of a dropdown, with its list over the page while it is open. The caller sizes it.
+    fn dropdown(&self, pick: Pick, label: SharedString, chosen: bool, window: &Window, cx: &Context<Self>) -> Div {
+        let open = self.picking == Some(pick);
+        let slug = pick.slug();
+        let trigger = select_button(("providers-pick", pick.index()), label.clone(), !chosen, open, false, cx)
+            .debug_selector(move || format!("providers:{slug}"))
+            .aria_label(pick.title())
+            .aria_value(label)
+            .track_focus(&self.triggers[pick.index()])
+            .w_full()
+            .h(select_height(cx))
+            .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                page.toggle_list(pick, window, cx)
+            }))
+            .on_key_down(cx.listener(move |page, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "down" && !ev.keystroke.modifiers.modified() && page.picking != Some(pick) {
+                    cx.stop_propagation();
+                    page.toggle_list(pick, window, cx);
+                }
+            }));
+        let place = &self.places[pick.index()];
+        let chrome = px(LIST_CHROME + if pick == Pick::Add { LIST_FOOT } else { 0. });
+        let (above, height) = place.room(px(OPTION * self.entries.len().clamp(1, LIST_ROWS) as f32) + chrome, window);
+        let list = open.then(|| self.entry_list(pick, height - chrome, window, cx).into_any_element());
+        dropdown(place, trigger, above, list).flex_none()
+    }
+
+    fn entry_list(&self, pick: Pick, height: Pixels, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let t = cx.theme();
         let c = &t.colors;
+        let count = self.entries.len();
+        let entries = if count == 0 {
+            let typed = !self.find.read(cx).is_empty();
+            div()
+                .id("providers-none")
+                .debug_selector(|| "providers:none".into())
+                .role(Role::Status)
+                .h(px(OPTION))
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(t.metrics.text_sm)
+                .text_color(c.text_muted)
+                .child(match pick {
+                    _ if typed => "Nothing has that name.",
+                    Pick::Favorite => "Every model is a favorite already, or none is known yet.",
+                    _ => "There is nothing to choose from yet.",
+                })
+                .into_any_element()
+        } else {
+            uniform_list(
+                ("providers-entries", pick.index()),
+                count,
+                cx.processor(move |page, range: std::ops::Range<usize>, _, cx| range.filter_map(|ix| page.entry_row(pick, ix, cx)).collect::<Vec<_>>()),
+            )
+            .guard_scroll(&self.entry_scroll)
+            .with_decoration(ListScrollbar::new(cx.entity_id(), &self.entry_scroll))
+            .h(height.max(px(OPTION)))
+            .w_full()
+            .into_any_element()
+        };
+        select_panel(("providers-panel", pick.index()), cx)
+            .debug_selector(|| "providers:list".into())
+            .aria_label(pick.title())
+            .track_focus(&self.panel)
+            .capture_key_down(cx.listener(Self::list_keys))
+            .on_mouse_down_out(cx.listener(move |page, ev: &MouseDownEvent, window, cx| {
+                if !page.places[pick.index()].contains(ev.position) {
+                    page.close_list(window, cx);
+                }
+            }))
+            .w(px(LIST_W).min(window.viewport_size().width - px(16.)))
+            .child(mlc_ui_kit::panel::search(&self.find, window, cx))
+            .child(entries)
+            .when(pick == Pick::Add, |panel| panel.child(self.catalog_foot(cx)))
+    }
+
+    fn entry_row(&self, pick: Pick, ix: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let entry = self.entries.get(ix)?;
+        let name = match &entry.choice {
+            Choice::Provider(id) => id.to_string(),
+            Choice::Model(id) => id.clone(),
+        };
+        let selector = format!("providers:{}:{name}", pick.slug());
+        // Only the default provider is a choice that stays; the other two lists add something.
+        let chosen = (pick == Pick::Default).then(|| entry.choice == Choice::Provider(preferred_provider(self.store.read(cx))));
+        let detail = Some(entry.detail.clone()).filter(|d| !d.is_empty());
+        Some(
+            select_option(("providers-entry", ix), entry.label.clone(), detail, chosen, self.cursor == ix, false, cx)
+                .debug_selector(move || selector)
+                .aria_position_in_set(ix + 1)
+                .aria_size_of_set(self.entries.len())
+                .on_mouse_move(cx.listener(move |page, _, _, cx| {
+                    if page.cursor != ix {
+                        page.cursor = ix;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    page.choose_at(ix, window, cx)
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Below the providers to add: how old the list is, and whether it offers those without chat models.
+    fn catalog_foot(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let c = &t.colors;
+        let s = self.store.read(cx);
+        let catalog = s.providers.catalog.as_ref();
+        let error = self.refresh_error.clone().or_else(|| catalog.and_then(|c| c.error.clone().map(|e| format!("The last refresh failed: {e}").into())));
+        let failed = error.is_some();
+        let text = error.unwrap_or_else(|| catalog_line(catalog, s.providers.list.len(), now_ms()).into());
+        stack()
+            .flex_none()
+            .h(px(LIST_FOOT - 4.))
+            .justify_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .border_t_1()
+            .border_color(c.border)
+            .child(
+                line()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("keys-catalog")
+                            .debug_selector(|| "keys:catalog".into())
+                            .role(if failed { Role::Alert } else { Role::Status })
+                            .aria_label(text.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(t.metrics.text_xs)
+                            .text_color(if failed { c.danger } else { c.text_muted })
+                            .tooltip(Tooltip::text(text.clone()))
+                            .child(text),
+                    )
+                    .child(tagged(
+                        "keys:refresh-catalog",
+                        Button::new("keys-refresh-catalog", if self.refreshing { "Refreshing…" } else { "Refresh catalog" })
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Xs)
+                            .icon(ic::REFRESH)
+                            .disabled(self.refreshing || !s.connection.is_connected())
+                            .tooltip("Fetch OpenRouter's lists of providers and models now")
+                            .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.refresh_catalog(cx))),
+                    )),
+            )
+            .child(tagged(
+                "keys:non-chat",
+                Switch::new("keys-non-chat", self.include_non_chat)
+                    .label("Show providers without chat models")
+                    .on_change(cx.listener(|page, on: &bool, _, cx| page.set_non_chat(*on, cx))),
+            ))
+    }
+
+    fn heading(&self, title: SharedString, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
         line()
             .id(ElementId::Name(format!("keys-heading-{title}").into()))
             .role(Role::Heading)
             .aria_label(title.clone())
-            .h(px(32.))
-            .pt(px(10.))
-            .gap(px(8.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(title))
-            .when_some(hint, |h, hint| h.child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(hint)))
+            .min_h(px(32.))
+            .pt(px(20.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(t.metrics.text_lg)
+            .child(title)
             .into_any_element()
     }
 
     fn note(&self, text: SharedString, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
-        let c = &t.colors;
-        line()
-            .id("keys-note")
-            .debug_selector(|| "keys:note".into())
-            .role(Role::Status)
-            .aria_label(text.clone())
-            .min_h(px(ROW_HEIGHT))
-            .px(px(16.))
-            .gap(px(8.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(c.border)
-            .bg(c.surface)
-            .text_size(t.metrics.text_sm)
-            .text_color(c.text_muted)
-            .child(glyph(ic::INFO))
-            .child(text)
+        table(&t.colors)
+            .child(
+                line()
+                    .id("keys-note")
+                    .debug_selector(|| "keys:note".into())
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .min_h(px(ROW_HEIGHT))
+                    .px(px(ROW_INSET))
+                    .gap(px(8.))
+                    .text_size(t.metrics.text_sm)
+                    .text_color(t.colors.text_muted)
+                    .child(glyph(ic::INFO))
+                    .child(div().flex_1().min_w_0().child(text)),
+            )
             .into_any_element()
     }
 
-    /// One provider: a card (always open) or a row (opens). The state it needs is made first, then the store
-    /// is borrowed for drawing.
-    fn provider(&mut self, id: &ProviderId, card: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let handle = self.toggle_handle(id, !card, cx);
-        let shell_handle = self.shells.entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(false)).clone();
-        let open = card || self.open.contains(id);
-        if open {
-            self.ensure_form(id, window, cx);
-        }
-        let store = self.store.clone();
-        let s = store.read(cx);
-        let Some(p) = s.provider(id) else { return div().into_any_element() };
+    /// Nothing is connected: what most people start with, one click away.
+    fn empty(&self, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
         let c = &t.colors;
-        let prominent = *id == ProviderId::OpenRouter;
+        let s = self.store.read(cx);
+        let usual = [
+            (ProviderId::OpenRouter, "OpenRouter", "One key for almost every model"),
+            (ProviderId::OpenAi, "ChatGPT", "Sign in with the plan you have"),
+            (ProviderId::ClaudeCode, "Claude Code", "Your Claude plan, through the claude program"),
+        ];
+        let choices = usual.into_iter().filter(|(id, ..)| state_of(s, id).is_some()).map(|(id, name, what)| {
+            let slug = id.to_string();
+            let mark = provider_mark(&id.mark_key(), name, px(24.), cx);
+            control(id_of(&["providers-usual", &slug]), format!("Connect {name}. {what}").into(), false, false, cx)
+                .debug_selector(move || format!("providers:usual:{slug}"))
+                .w_full()
+                .h(px(ROW_HEIGHT))
+                .px(px(ROW_INSET))
+                .gap(px(12.))
+                .rounded_none()
+                .border_t_1()
+                .border_color(c.border)
+                .text_color(c.text)
+                .child(mark)
+                .child(div().flex_none().child(name))
+                .child(div().flex_1().min_w_0().truncate().text_size(t.metrics.text_sm).font_weight(FontWeight::NORMAL).text_color(c.text_muted).child(what))
+                .child(glyph(ic::PLUS).text_color(c.text_muted))
+                .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| page.show(id.clone(), window, cx)))
+        });
+        table(c)
+            .debug_selector(|| "providers:empty".into())
+            .child(
+                stack()
+                    .px(px(ROW_INSET))
+                    .py(px(16.))
+                    .gap(px(4.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Nothing is connected yet"))
+                    .child(
+                        div()
+                            .text_size(t.metrics.text_sm)
+                            .text_color(c.text_muted)
+                            .child("Agents need a provider to think with. Start with one of these, or find yours under “Add a provider…”."),
+                    ),
+            )
+            .children(choices)
+            .into_any_element()
+    }
+
+    /// What a new agent starts with, and the models that lead the picker.
+    fn defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let s = self.store.read(cx);
+        let chosen = preferred_provider(s);
+        let preferred = state_of(s, &chosen).map_or_else(|| provider_label(&chosen), |p| p.name.clone());
+        let mut chips = line().flex_wrap().gap(px(6.)).px(px(ROW_INSET)).pb(px(14.));
+        for (n, id) in s.prefs.favorite_models.iter().enumerate() {
+            let name = s.models.iter().find(|m| m.id == *id).map_or_else(|| id.clone(), |m| m.display_name.clone());
+            let (model, selector) = (id.clone(), format!("settings:favorite:{id}"));
+            chips = chips.child(
+                control(id_of(&["favorite", id]), format!("Remove favorite {name}").into(), false, false, cx)
+                    .h(px(28.))
+                    .gap(px(6.))
+                    .pl(px(9.))
+                    .pr(px(7.))
+                    .bg(c.hover)
+                    .text_color(c.text)
+                    .text_size(t.metrics.text_sm)
+                    .debug_selector(move || selector)
+                    .tooltip(Tooltip::with_meta("Remove from favorites", id.clone()))
+                    .child(name)
+                    .when(n < 9, |v| v.child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(keys::label(&format!("secondary-{}", n + 1)))))
+                    .child(glyph(ic::CLOSE).text_size(px(12.)).text_color(c.text_muted))
+                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        page.toggle_favorite(&model, cx)
+                    })),
+            );
+        }
+        let any = !s.prefs.favorite_models.is_empty();
+        table(c)
+            .track_focus(&self.defaults)
+            .child(
+                preference_row("Default provider", "Chosen for you when you make a new agent.", false, cx)
+                    .child(self.dropdown(Pick::Default, preferred.into(), true, window, cx).w(px(TRIGGER_W)).max_w(gpui::relative(0.5))),
+            )
+            .child(
+                preference_row("Favorite models", "First in the chat's model picker.", true, cx)
+                    .child(self.dropdown(Pick::Favorite, "Add a favorite…".into(), false, window, cx).w(px(TRIGGER_W)).max_w(gpui::relative(0.5))),
+            )
+            .when(any, |v| v.child(chips))
+            .into_any_element()
+    }
+
+    /// One provider: its row, and what it holds while it is open. The state it needs is made first, then the store
+    /// is borrowed for drawing.
+    fn provider(&mut self, id: &ProviderId, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let handle = self.toggle_handle(id, cx);
+        let shell_handle = self.shells.entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(false)).clone();
+        let open = self.open.contains(id);
+        let mut account = None;
+        let root = self.root.upgrade();
+        if open {
+            self.ensure_form(id, window, cx);
+            let sign_in = self.sign_in_handle(id, cx);
+            account = root.as_ref().and_then(|root| root.update(cx, |root, cx| root.account_panel(id, &sign_in, cx)));
+        }
+        let signing_in = root.is_some_and(|root| root.read(cx).is_signing_in(id));
+        let store = self.store.clone();
+        let s = store.read(cx);
+        let Some(p) = state_of(s, id) else { return div().into_any_element() };
+        let p = p.as_ref();
+        let t = cx.theme();
+        let c = &t.colors;
         let slug = id.to_string();
         let now = now_ms();
 
-        let sub: SharedString = if prominent {
-            match p.models {
-                Some(n) => format!("One key for {} from every provider it lists.", count(n, "model")).into(),
-                None => "One key for every provider it lists.".into(),
-            }
-        } else if let Some((_, text)) = signin_line(p) {
-            text.into()
-        } else {
-            match (&p.note, p.models) {
-                (Some(n), _) => n.clone().into(),
-                (None, Some(n)) => count(n, "model").into(),
-                // Not the headquarters ("US"): that says nothing about keys or models. The variable a key is read from does.
-                (None, None) => p.entry.as_ref().and_then(|e| e.key_env.first()).map(|v| format!("Key variable {v}")).unwrap_or_default().into(),
-            }
-        };
-        let mark = provider_mark(&id.mark_key(), &p.name, px(if prominent { 36. } else { 28. }), cx);
-        let chip = {
-            let chip = Chip::new(reach_chip(p));
-            match reach_color(p.reach, c) {
-                Some(color) => chip.color(color),
-                None => chip,
-            }
-        };
-        let header_inner = line()
+        let (tone, text) = standing(p, s.auth_for(id).map(|a| &a.state), signing_in, now);
+        let default = preferred_provider(s) == *id;
+        let name = p.name.clone();
+        let label = format!("{name}, {text}{}", if default { ", default for new agents" } else { "" });
+        let provider = id.clone();
+        let (accent, hover) = (c.focus, c.hover);
+        let header = line()
+            .id(id_of(&["keys-row", &slug]))
+            .debug_selector({
+                let slug = slug.clone();
+                move || format!("keys:row:{slug}")
+            })
+            .role(Role::Button)
+            .aria_expanded(open)
+            .aria_label(label)
+            .track_focus(&handle)
+            .cursor_pointer()
             .w_full()
             .min_h(px(ROW_HEIGHT))
-            .px(px(14.))
+            .px(px(ROW_INSET))
             .py(px(8.))
             .gap(px(12.))
-            .child(mark)
+            .rounded(px(9.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .hover(move |s| s.bg(hover))
+            .focus_visible(move |s| s.border_color(accent))
+            .child(provider_mark(&id.mark_key(), &p.name, px(28.), cx))
             .child(
                 stack()
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(name))
                     .child(
-                        div()
+                        line()
                             .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(if prominent { t.metrics.text_lg } else { t.metrics.text_base })
-                            .child(p.name.clone()),
-                    )
-                    .child(div().min_w_0().truncate().text_size(t.metrics.text_xs).text_color(c.text_muted).child(sub)),
+                            .gap(px(6.))
+                            .text_size(t.metrics.text_sm)
+                            .child(glyph(tone.icon()).text_size(px(14.)).text_color(tone.color(c)))
+                            .child(div().flex_1().min_w_0().truncate().text_color(if tone == Tone::Bad { c.danger } else { c.text_muted }).child(text)),
+                    ),
             )
-            // "No key" next to "Not configured" says the same twice.
-            .when(count_text(p) != key_count(0), |h| h.child(div().flex_none().text_size(t.metrics.text_sm).text_color(c.text_muted).child(count_text(p))))
-            .child(chip);
-        let label = format!("{}, {}, {}", p.name, reach_chip(p), count_text(p));
-        let (accent, selected) = (c.focus, c.selected);
-        let header: AnyElement = if card {
-            div()
-                .id(id_of(&["keys-card", &slug]))
-                .debug_selector({
-                    let slug = slug.clone();
-                    move || format!("keys:row:{slug}")
-                })
-                .role(Role::Group)
-                .aria_label(label)
-                .track_focus(&handle)
-                .child(header_inner)
-                .into_any_element()
-        } else {
-            let provider = id.clone();
-            let chevron = if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT };
-            div()
-                .id(id_of(&["keys-row", &slug]))
-                .debug_selector({
-                    let slug = slug.clone();
-                    move || format!("keys:row:{slug}")
-                })
-                .role(Role::Button)
-                .aria_expanded(open)
-                .aria_label(label)
-                .track_focus(&handle)
-                .cursor_pointer()
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .hover(move |s| s.bg(selected.opacity(0.5)))
-                .focus_visible(move |s| s.border_color(accent))
-                .child(header_inner.child(div().flex_none().w(px(16.)).font_family(ic::FONT).text_size(px(14.)).text_color(c.text_muted).child(chevron)))
-                .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| page.toggle(provider.clone(), window, cx)))
-                .into_any_element()
-        };
+            .when(default, |h| h.child(tagged(format!("providers:is-default:{slug}"), Chip::new("Default"))))
+            .child(glyph(if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }).text_size(px(14.)).text_color(c.text_muted))
+            .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| page.toggle(provider.clone(), window, cx)));
 
-        let mut shell = stack()
+        let mut shell = table(c)
             .id(id_of(&["keys-provider", &slug]))
             .debug_selector({
                 let slug = slug.clone();
                 move || format!("keys:provider:{slug}")
             })
             .w_full()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(if prominent { c.accent.opacity(0.5) } else { c.border })
-            .bg(c.surface)
-            .overflow_hidden()
             .track_focus(&shell_handle)
             .child(header);
         if open {
-            shell = shell.child(self.body(p, id, prominent, now, cx));
+            shell = shell.child(self.body(p, id, account, now, cx));
         }
         let id = id.clone();
         shell
@@ -1358,24 +1893,32 @@ impl KeysPage {
             .into_any_element()
     }
 
-    /// What an open provider holds, top to bottom: how it is reached, the credit, the keys found outside
+    /// What an open provider holds, top to bottom: its account, how it is reached, the credit, the keys found outside
     /// Malachite, the stored keys, the add-a-key form and the address field.
-    fn body(&self, p: &ProviderState, id: &ProviderId, prominent: bool, now: Millis, cx: &Context<Self>) -> Div {
+    fn body(&self, p: &ProviderState, id: &ProviderId, account: Option<Div>, now: Millis, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let c = &t.colors;
         let slug = id.to_string();
-        let mut body = stack().w_full().gap(px(10.)).px(px(14.)).pb(px(14.)).pt(px(10.)).border_t_1().border_color(c.border);
+        let gateway = *id == ProviderId::OpenRouter;
+        let mut body = stack().w_full().gap(px(10.)).px(px(ROW_INSET)).pb(px(16.)).pt(px(12.)).border_t_1().border_color(c.border).children(account);
         let muted = |text: SharedString| div().min_w_0().text_size(t.metrics.text_sm).text_color(c.text_muted).child(text);
 
         if google_signin(p) {
             return self.signin_body(p, body, cx);
         }
         if !p.id.uses_api_keys() || p.entry.is_none() {
-            let text = p.note.clone().unwrap_or_default();
-            return body
-                .child(muted(text.into()))
-                .child(muted("This one signs in or runs on your machine. It has no API key; sign-in is managed under Providers.".into()));
+            let text: SharedString = match id {
+                ProviderId::OpenAi => "This is your ChatGPT plan. An OpenAI API key is a provider of its own: add “OpenAI”.".into(),
+                ProviderId::ClaudeCode => "This is your own Claude plan. An Anthropic API key is a provider of its own: add “Anthropic”.".into(),
+                _ => p.note.clone().unwrap_or_else(|| "An endpoint of your own.".into()).into(),
+            };
+            return body.child(muted(text));
         }
+        if gateway {
+            let models = p.models.map_or_else(|| "One key for the models of almost every provider.".to_string(), |n| format!("One key for {} of almost every provider.", count(n, "model")));
+            body = body.child(muted(models.into()));
+        }
+
         if gateway_only(p) {
             body = body
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_sm).child("Reached through OpenRouter"))
@@ -1387,11 +1930,21 @@ impl KeysPage {
                         .child(format!("{} has no API of its own that Malachite knows. To use your own account with it, add its key as BYOK (bring your own key) on ", p.name))
                         .child(div().text_color(c.accent).child(BYOK_URL)),
                 );
-        } else if let Some(note) = p.note.clone().filter(|n| !prominent && (signin_line(p).is_some() || n.chars().count() > HEADER_NOTE)) {
-            // A short one is whole in the header already.
+            // Without OpenRouter there is nothing to reach it through: lead there.
+            let ready = self.items.iter().any(|i| *i == Item::Row(ProviderId::OpenRouter));
+            body = body.when(!ready && state_of(self.store.read(cx), &ProviderId::OpenRouter).is_some(), |b| {
+                b.child(line().child(tagged(
+                    format!("providers:set-up-openrouter:{slug}"),
+                    Button::new(id_of(&["providers-set-up-openrouter", &slug]), "Set up OpenRouter")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(|page, _: &ClickEvent, window, cx| page.show(ProviderId::OpenRouter, window, cx))),
+                )))
+            });
+        } else if let Some(note) = p.note.clone().filter(|_| !gateway) {
             body = body.child(muted(note.into()));
         }
-        if prominent && let Some((ok, text)) = credit_line(p, now) {
+        if (gateway || p.kind == ProviderKind::Search) && let Some((ok, text)) = credit_line(p, now) {
             body = body.child(
                 line()
                     .id("keys-credit")

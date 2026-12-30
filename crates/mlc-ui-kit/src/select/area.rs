@@ -158,7 +158,10 @@ pub fn scroll_list(list: &ListState, by: Pixels) -> bool {
         return false;
     }
     let before = list.logical_scroll_top();
-    list.scroll_by(by);
+    // A list that follows its end has its top "after the last row": what is in view is a viewport above that, and less than
+    // two pixels up from there counts as the end again.
+    let at_end = by < px(0.) && before.item_ix >= list.item_count();
+    list.scroll_by(if at_end { by.min(px(-2.)) - list.viewport_bounds().size.height } else { by });
     let now = list.logical_scroll_top();
     (now.item_ix, now.offset_in_item) != (before.item_ix, before.offset_in_item)
 }

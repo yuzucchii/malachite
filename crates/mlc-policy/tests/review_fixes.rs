@@ -265,7 +265,8 @@ fn tilde_user_paths_are_expanded() {
 fn more_credential_locations_are_secret() {
     let p = Policy::new();
     let c = ctx(PermissionMode::FullAuto);
-    for f in [".npmrc", ".pypirc", ".claude.json", ".zsh_history", "Library/Cookies/x", ".vault-token", ".terraform.d/credentials.tfrc.json"] {
+    for f in [".npmrc", ".pypirc", ".claude.json", ".zsh_history", "Library/Cookies/x", ".vault-token", ".terraform.d/credentials.tfrc.json", ".config/git/credentials", ".subversion/auth/svn.simple/x",
+        ".local/share/opencode/auth.json"] {
         let path = home().join(f);
         assert!(is_deny(&p.check_read(&c, &path)), "{f}");
         let r = p.check_command(&c, &format!("cat {}", path.display()));

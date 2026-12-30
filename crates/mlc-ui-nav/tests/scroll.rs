@@ -178,7 +178,7 @@ fn the_controls_stay_apart_and_inside_the_pane_at_every_size(cx: &mut TestAppCon
             // The first agent shows its details: the row with the most buttons.
             rig.resize(900., 700.);
             if kind == "agents" && state["view"] != "grid" {
-                click(&mut rig, None, &format!("Model, capabilities, usage and permissions · {}", mlc_ui_theme::keys::label("alt-d")));
+                click(&mut rig, None, &format!("Details · {}", mlc_ui_theme::keys::label("alt-d")));
             }
             for (w, h) in sizes(&[width, width + 40., 520., 900.], &[height, 420., 700.]) {
                 rig.resize(w, h);
@@ -324,19 +324,20 @@ fn a_text_area_in_a_dialog_scrolls_alone_and_the_form_gets_the_wheel_at_its_end(
 
 // ── an open menu ─────────────────────────────────────────────────────────────────────────────────────────
 
-/// While a menu is open the window behind it is dimmed and out of reach: the wheel does not scroll the list away from
-/// under its menu, a click beside the menu only closes it, and the menu itself is as reachable as before.
-fn menu_over_list<V: Render + Widget>(
-    cx: &mut TestAppContext,
-    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    store: &Entity<AppStore>,
-    (button, row, item): (&str, &str, &str),
-    sort: &str,
-) {
-    let (mut rig, view) = mount_pane(cx, true, |window, cx| cx.new(|cx| build(window, cx)));
-    let what = view.upgrade().map(|v| rig.cx.update(|_, cx| v.read(cx).kind())).unwrap();
-    let saved = |rig: &mut Rig<'_>| rig.cx.update(|_, cx| view.upgrade().unwrap().read(cx).save_state(cx));
-    let open = |rig: &mut Rig<'_>| a11y_rect(rig.cx, Some(Role::MenuItem), item).is_some();
+/// While the menu of a widget is open the window behind it is dimmed and out of reach: the wheel does not scroll the list
+/// away from under its menu, a click beside the menu only closes it, and the menu itself is as reachable as before.
+fn menu_over_list(cx: &mut TestAppContext, what: &str, state: Value, store: &Entity<AppStore>, (row, item): (&str, &str), sort: &str) {
+    let layout = LayoutSnapshot::new(TreeSnapshot::tabs(vec![WidgetSnapshot::new(what, state)]));
+    let mut dock = None;
+    let (_, vcx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Dock::from_snapshot(layout, window, cx));
+        dock = Some(view.clone());
+        Host(view.into())
+    });
+    let (dock, button) = (dock.unwrap(), "Options");
+    let mut rig = Rig::new(vcx);
+    let saved = |rig: &mut Rig<'_>| rig.cx.update(|_, cx| dock.read(cx).find_widget_by_kind(what, cx).unwrap().save_state(cx));
+    let open = |rig: &mut Rig<'_>| a11y_rect(rig.cx, Some(Role::MenuItemCheckBox), item).is_some();
     // Wide and short: the menu opens at its button on the right, the list on the left has more rows than fit.
     rig.resize(900., 220.);
     a11y_on(rig.cx);
@@ -366,7 +367,7 @@ fn menu_over_list<V: Render + Widget>(
     // The menu's own rows get the pointer.
     rig.resize(900., 700.);
     click(&mut rig, Some(Role::Button), button);
-    click(&mut rig, Some(Role::MenuItem), item);
+    click(&mut rig, Some(Role::MenuItemCheckBox), item);
     assert_eq!(saved(&mut rig).get("sort"), Some(&Value::from(sort)), "{what}: a menu row does what it says");
     assert!(!open(&mut rig), "{what}: and closes the menu");
 }
@@ -375,16 +376,14 @@ fn menu_over_list<V: Render + Widget>(
 fn the_sidebar_behind_its_open_menu_is_out_of_reach(cx: &mut TestAppContext) {
     let (store, _) = demo(cx);
     // Row 1 is the first channel of the first project.
-    let menu = ("Project actions, sorting and filters", "nav-row-1", "Newest first");
-    menu_over_list(cx, |window, cx| SidebarWidget::new(Value::Null, window, cx), &store, menu, "newest");
+    menu_over_list(cx, "sidebar", Value::Null, &store, ("nav-row-1", "Newest first"), "newest");
 }
 
 #[gpui::test]
 fn the_posts_behind_the_open_forum_menu_are_out_of_reach(cx: &mut TestAppContext) {
     let (store, _) = demo(cx);
     let card = format!("forum-card-{}", posts(cx, &store)[0].id);
-    let menu = ("Forum actions, filters and sorting", card.as_str(), "Title");
-    menu_over_list(cx, |window, cx| ForumWidget::new(Value::Null, window, cx), &store, menu, "title");
+    menu_over_list(cx, "forum", Value::Null, &store, (&card, "Title"), "title");
 }
 
 #[gpui::test]
@@ -392,9 +391,8 @@ fn the_agents_behind_their_open_menu_are_out_of_reach(cx: &mut TestAppContext) {
     let (store, _) = demo(cx);
     let first = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Atlas").unwrap().id);
     let card = format!("agent-card-{first}");
-    let menu = ("Project scope, filters and sorting", card.as_str(), "Newest");
     let state = json!({ "scope": "all", "sort": "name" });
-    menu_over_list(cx, |window, cx| AgentsWidget::new(state, window, cx), &store, menu, "newest");
+    menu_over_list(cx, "agents", state, &store, (&card, "Newest"), "newest");
 }
 
 // ── the widgets in a dock that scrolls itself ────────────────────────────────────────────────────────────
@@ -432,7 +430,7 @@ fn agents_that_start_and_stop_do_not_move_the_list_that_is_read(cx: &mut TestApp
     let (mut rig, _) = mount_pane(cx, true, |window, cx| cx.new(|cx| AgentsWidget::new(json!({ "scope": "all" }), window, cx)));
     rig.resize(420., 420.);
     let cards: Vec<String> = ids.iter().map(|id| format!("agent-card-{id}")).collect();
-    let (view_top, before) = (100., tops(&mut rig, &cards));
+    let (view_top, before) = (20., tops(&mut rig, &cards));
     for _ in 0..12 {
         rig.cx.simulate_event(wheel(200., 300., -195.));
         rig.cx.run_until_parked();
@@ -480,11 +478,11 @@ fn a_list_in_a_dock_that_is_too_small_scrolls_alone_and_the_dock_gets_the_wheel_
     let numbered = |name: &str| (0..60).map(|i| format!("{name}-{i}")).collect::<Vec<_>>();
     let pane = |kind: &str, state: Value| TreeSnapshot::tabs(vec![WidgetSnapshot::new(kind, state)]);
     let all = || json!({ "scope": "all", "sort": "name" });
-    // The layout, the rows of its (left) widget, and something in that widget that does not scroll with them.
+    // The layout, the rows of its (left) widget, and something in its pane that does not scroll with them.
     for (kind, layout, rows, still) in [
-        ("sidebar", pane("sidebar", Value::Null), numbered("nav-row"), "Search projects by name or path"),
-        ("forum", pane("forum", Value::Null), cards, "Forum actions, filters and sorting"),
-        ("agents", pane("agents", all()), agents, "Project scope, filters and sorting"),
+        ("sidebar", pane("sidebar", Value::Null), numbered("nav-row"), "Options"),
+        ("forum", pane("forum", Value::Null), cards, "Options"),
+        ("agents", pane("agents", all()), agents, "Options"),
         // The palette fits in any window worth the name; beside a taller widget it is in a dock that does not.
         (
             "palette",
@@ -530,21 +528,21 @@ fn a_list_that_slides_under_the_pointer_while_the_dock_scrolls_stays_put(cx: &mu
     let mut rig = Rig::new(vcx);
     rig.resize(380., 160.);
     a11y_on(rig.cx);
-    let toolbar = |rig: &mut Rig<'_>| a11y_rect(rig.cx, None, "Project scope, filters and sorting").expect("the agents are in the dock").1;
-    // The cards by their distance to the toolbar above them: what their own list scrolled.
+    let header = |rig: &mut Rig<'_>| region(rig, "dock-tab:Agents").top();
+    // The cards by their distance to the header above them: what their own list scrolled.
     let cards = |rig: &mut Rig<'_>| {
-        let top = toolbar(rig);
+        let top = header(rig);
         tops(rig, &agents).into_iter().map(|t| t.map(|t| t - top)).collect::<Vec<_>>()
     };
-    let (start, first) = (cards(&mut rig), toolbar(&mut rig));
+    let (start, first) = (cards(&mut rig), header(&mut rig));
     // On the topic line of the forum, which does not scroll.
     let mut over = 0;
     for _ in 0..30 {
-        rig.cx.simulate_event(wheel(190., 110., -20.));
+        rig.cx.simulate_event(wheel(190., 78., -20.));
         assert_eq!(moved(&start, &cards(&mut rig)), 0., "the agents scroll with the dock and not in their list");
-        over += usize::from(toolbar(&mut rig) < 60.);
+        over += usize::from(header(&mut rig) < 20.);
     }
-    assert!(first - toolbar(&mut rig) > 300., "the dock scrolled");
+    assert!(first - header(&mut rig) > 300., "the dock scrolled ({first}, then {})", header(&mut rig));
     assert!(over > 5, "with the agents' list under the pointer for a while ({over} events)");
 }
 

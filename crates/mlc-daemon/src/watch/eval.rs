@@ -1,4 +1,4 @@
-//! The evaluator (docs/specs/autonomy.md §2.1, §2.3, §2.4, §8.1): one `core.bus` loop and a tick.
+//! The evaluator (docs/specs/autonomy.md §2.1, §2.3, §2.4, §8.1): one `core.signals` loop and a tick.
 //!
 //! * Events come from the bus: lifecycle edges of `AgentUpserted` (busy → idle starts a 3 s settle; online, offline,
 //!   failed; a usage hold is "out of credit"), the agents' messages (output, a `finish_task` post, a long message is
@@ -81,7 +81,7 @@ pub(crate) fn start(core: &Arc<Core>) {
         let mut g = inner(core, &s);
         seed(core, &mut g, now(core));
     }
-    let mut rx = core.bus.subscribe();
+    let mut rx = core.signals.subscribe();
     let core = core.clone();
     tokio::spawn(async move {
         let mut shutdown = core.shutdown_tx.subscribe();

@@ -306,6 +306,7 @@ impl RuleSet {
         let mut rows: Vec<locks::LockRow> = DEFAULT_LOCKS
             .iter()
             .map(|l| locks::LockRow {
+                title: l.title.to_string(),
                 names: l.names.iter().map(|n| n.to_string()).collect(),
                 critical: l.critical,
                 instead: self.override_text(l, l.name()).unwrap_or(l.instead).to_string(),
@@ -315,6 +316,7 @@ impl RuleSet {
             })
             .collect();
         rows.extend(self.blocks.iter().filter(|b| !is_default_name(b.pattern.trim())).map(|b| locks::LockRow {
+            title: String::new(),
             names: vec![b.pattern.trim().to_string()],
             critical: false,
             instead: b.instead.clone(),

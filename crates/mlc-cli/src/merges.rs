@@ -284,7 +284,7 @@ fn decision_text(f: &ConflictFile, d: &ConflictDecision, names: &Names) -> Strin
         }
         ConflictPick::Combined => "a combined version".to_string(),
     };
-    let why = if d.why.is_empty() { String::new() } else { format!(": \"{}\"", d.why) };
+    let why = if d.why.is_empty() { String::new() } else { format!(": \"{}\"", one_line(&d.why)) };
     format!("{what} (chosen by {}{why})", names.author_plain(&d.by))
 }
 

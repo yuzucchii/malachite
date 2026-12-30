@@ -517,7 +517,7 @@ impl AgentEnv for FakeEnv {
         Ok(self.fake.answer("ask_user", format!("ask_user:{}", form.questions.len())))
     }
     async fn loaded_skills_prompt(&self, _ctx: &AgentCtx) -> Option<String> { self.fake.prompt.lock().clone() }
-    async fn peek_permission(&self, _ctx: &AgentCtx, signature: &str) -> PermissionPeek {
+    async fn peek_permission(&self, _ctx: &AgentCtx, signature: &str, _subject: &PermissionSubject) -> PermissionPeek {
         self.fake.peeks.lock().push(signature.to_string());
         self.fake.peek.lock().clone().unwrap_or(PermissionPeek::Fresh)
     }

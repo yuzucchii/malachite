@@ -59,6 +59,9 @@ mod queue;
 mod skills;
 pub use skills::SkillSuggestion;
 mod suggestions;
+mod edit;
+pub(in crate::chat) use edit::is_last;
+pub use edit::{EDITING_CANCEL_SELECTOR, EDITING_SELECTOR};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -330,6 +333,8 @@ pub(super) struct Compose {
     drafts: HashMap<Room, String>,
     /// Search field of the model picker.
     search: Entity<TextInput>,
+    /// The message whose text is in the box to be changed.
+    editing: Option<edit::Editing>,
     picker: Option<picker::Picker>,
     popover: assist::Popover,
     effort: effort::EffortUi,
@@ -407,6 +412,7 @@ impl Compose {
         Self {
             drafts: HashMap::new(),
             search,
+            editing: None,
             picker: None,
             popover: Default::default(),
             effort: effort::EffortUi::new(cx),
@@ -917,6 +923,7 @@ impl ChatWidget {
         if old == new {
             return;
         }
+        self.cancel_edit(cx);
         let text = self.composer.read(cx).text().to_string();
         let next = match old {
             Some(old) => {
@@ -1165,7 +1172,11 @@ impl ChatWidget {
     pub(super) fn submit_composer(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         let Some(room) = self.room else { return false };
         if self.queue_engaged(room, &text, cx) {
-            return self.enqueue_composer(room, text, cx);
+            let queued = self.enqueue_composer(room, text, cx);
+            if queued && let Some(editing) = self.take_edit(cx) {
+                self.replace_message(editing, None, cx);
+            }
+            return queued;
         }
         self.send_text(text, true, cx)
     }
@@ -1285,6 +1296,7 @@ impl ChatWidget {
         if from_composer {
             self.composer.update(cx, |c, cx| c.clear(cx));
         }
+        let editing = if from_composer { self.take_edit(cx) } else { None };
         cx.notify();
         let task = self.store.update(cx, |s, cx| s.post_message(room, text.clone(), ids, cx));
         cx.spawn(async move |this, cx| {
@@ -1299,14 +1311,21 @@ impl ChatWidget {
                 match res {
                     Ok(posted) => {
                         release_chips(sent, cx);
+                        if let Some(editing) = editing {
+                            this.replace_message(editing, Some(posted.message.id), cx);
+                        }
                         if here {
+                            this.note_route(&posted);
                             this.assist.notices = post_notices(&posted).into_iter().map(|n| Notice { notice: n, busy: false, error: None }).collect()
                         }
                     }
                     Err(e) => {
                         this.error = Some(format!("Send failed: {}", error_text(&e)));
                         if from_composer && here {
-                            this.restore_unsent(&text, cx);
+                            match editing {
+                                Some(editing) => this.resume_edit(editing, &text, cx),
+                                None => this.restore_unsent(&text, cx),
+                            }
                             let mut back = sent;
                             back.append(&mut this.assist.attachments);
                             this.assist.attachments = back;
@@ -1343,6 +1362,8 @@ impl ChatWidget {
         let Some(category) = self.category(cx) else { return false };
         self.error = None;
         self.composer.update(cx, |c, cx| c.clear(cx));
+        // A command takes nothing's place.
+        self.take_edit(cx);
         let task = self.store.update(cx, |s, cx| s.run_slash(command, category, cx));
         self.track_command(line, true, task, cx);
         true
@@ -2110,7 +2131,7 @@ impl ChatWidget {
             } else {
                 match key {
                     "tab" => this.accept_suggestion(None, cx) || this.pick_completion(0, w, cx),
-                    "escape" => this.dismiss_suggestions(cx) || this.close_popover(cx),
+                    "escape" => this.dismiss_suggestions(cx) || this.close_popover(cx) || this.cancel_edit(cx),
                     _ => false,
                 }
             };
@@ -2375,7 +2396,8 @@ impl ChatWidget {
         let offers = !next.is_empty() && !short && assist::library(cx).show_next;
         let offered = px(if offers { STEPS_ROW + STEPS_GAP } else { 0. });
         let strip = self.assist_strip(if offers { next } else { Vec::new() }, cx);
-        let said: Vec<AnyElement> = [hold, error, cards, strip, attach_hint].into_iter().flatten().collect();
+        let editing = self.render_editing(cx);
+        let said: Vec<AnyElement> = [hold, error, cards, strip, attach_hint, editing].into_iter().flatten().collect();
 
         let shown = budget::Shown { waiting: pane.waiting, notes: !said.is_empty(), files: attachments.is_some().then_some(FILES_GAP) };
         let floors = Floors::of(f32::from(pane.height), m.least(), shown);

@@ -552,11 +552,17 @@ marked underperforming (it can still be fired by hand).
 
 ## 12. Surfaces
 
-* **Settings > API keys & search** (`mlc-ui-app`, cmd-5): §3, §6, §10; OpenRouter first, then the search providers,
-  then providers that have a key, then the rest; a searchable virtualized list, key slots per row (add, name, make
-  active, test, remove), detected keys with "Use it" and "Save to Malachite", a base-URL field, "Refresh catalog", a
-  switch for providers without chat models. A key value exists only in a masked input and is cleared on save.
-* **Settings > Agents & context** (cmd-6): the global auto-compaction switch and threshold slider
+* **Settings > Providers** (`mlc-ui-app`, cmd-2): §3, §6, §10. One page for accounts, API keys and web search. It lists
+  only what somebody set up: a key (also one that was only found in the environment or a shell file), an address, a
+  sign-in, an endpoint of the owner's. `Reach` does not decide this: Subscription and Cli hold before anyone signed in.
+  mlcd cannot see whether the `claude` program is signed in, so Claude Code is listed when the program is there.
+  OpenRouter first, web search under its own heading. A row says how it is connected and whether that works; open it holds
+  the account or the key slots (add, name, make active, test, remove), detected keys with "Use this key" and "Save to
+  Malachite", and a base-URL field. "Add a provider…" is a searchable dropdown (name, slug, alias) with all the others,
+  the switch for providers without chat models and "Refresh catalog"; the chosen one opens in the list and leaves again
+  when it is closed without being set up. Below: the default provider and the favorite models. A key value exists only in
+  a masked input and is cleared on save.
+* **Settings > Context** (cmd-5): the global auto-compaction switch and threshold slider
   (`agents.compaction.enabled`, `.threshold`; "automatic" means each preset's own default). There is no settings page
   for the default preset or the spawn limits: they are daemon settings (`mlc setting agents.guardrails.default ...`).
 * **Model picker** (`mlc-ui-chat`, cmd-shift-M): providers with keys, vendor groups for OpenRouter, search; per model

@@ -618,7 +618,7 @@ async fn authorize(
         PolicyDecision::Ask { reason, signature } => {
             // The owner already said no to this exact request: answer at once, no second card (anti-loop,
             // docs/specs/skills.md section 7). The same request already waiting on a card is joined, not repeated.
-            let peek = env.peek_permission(ctx, &signature).await;
+            let peek = env.peek_permission(ctx, &signature, &subject).await;
             if let PermissionPeek::Denied(why) = &peek {
                 return Err(hold::denied_message(&describe_subject(&subject, &signature), why.as_deref()));
             }
@@ -675,7 +675,8 @@ fn describe_subject(subject: &PermissionSubject, signature: &str) -> String {
     }
 }
 
-/// Write gate: read-only mode asks, then the path policy.
+/// Write gate: read-only mode asks, then the path policy. Answers the place that was judged and shown, without links in it:
+/// that is where the file is written, whatever `abs` leads to by then.
 async fn authorize_write(
     env: &dyn AgentEnv,
     ctx: &AgentCtx,
@@ -683,7 +684,7 @@ async fn authorize_write(
     input: &Value,
     abs: &Path,
     mut ui: Option<&mut dyn PermissionUi>,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     if ctx.mode == PermissionMode::ReadOnly {
         authorize(
             env,
@@ -694,10 +695,23 @@ async fn authorize_write(
         )
         .await?;
     }
-    let decision = env.check_write(ctx, abs).await;
+    authorize_place(env, ctx, abs, ui).await
+}
+
+/// The path policy of [`authorize_write`].
+async fn authorize_place(env: &dyn AgentEnv, ctx: &AgentCtx, abs: &Path, ui: Option<&mut dyn PermissionUi>) -> Result<PathBuf, String> {
     // Show the human where the write really lands (through symlinks).
-    let path = crate::env::fs::real_path(abs);
-    authorize(env, ctx, decision, PermissionSubject::WriteOutside { path }, ui).await
+    let real = crate::env::fs::real_path(abs);
+    let mut decision = env.check_write(ctx, abs).await;
+    // A link may be put elsewhere between the two looks at it: the place itself has to pass too.
+    if real != abs && !matches!(decision, PolicyDecision::Deny { .. }) {
+        match env.check_write(ctx, &real).await {
+            PolicyDecision::Allow => {}
+            stricter => decision = stricter,
+        }
+    }
+    authorize(env, ctx, decision, PermissionSubject::WriteOutside { path: real.clone() }, ui).await?;
+    Ok(real)
 }
 
 // ──────────────────────────────── file tools ────────────────────────────────
@@ -777,9 +791,9 @@ async fn write_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Optio
     let path = s_arg(input, "path")?;
     let content = s_arg(input, "content")?;
     let r = resolve_path(&ctx.workdir, path)?;
-    authorize_write(env, ctx, "write_file", input, &r.abs, ui).await?;
-    let existed = env.fs_read(ctx, &r.abs).await.is_ok();
-    env.fs_write(ctx, &r.abs, content.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
+    let real = authorize_write(env, ctx, "write_file", input, &r.abs, ui).await?;
+    let existed = env.fs_read(ctx, &real).await.is_ok();
+    env.fs_write(ctx, &real, content.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
     let shown = r.rel.clone().unwrap_or_else(|| r.abs.display().to_string());
     let unrecorded = unrecorded_note(env, ctx, r.rel.as_deref()).await;
     Ok(ok(format!("{} {} ({}, {}){unrecorded}", if existed { "Overwrote" } else { "Created" }, shown, plural(content.len(), "byte"), plural(content.lines().count(), "line"))))
@@ -812,9 +826,9 @@ async fn edit_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option
     if count > 1 && !all {
         return Err(format!("old_string occurs {count} times; add surrounding context to make it unique or set replace_all=true"));
     }
-    authorize_write(env, ctx, "edit_file", input, &r.abs, ui).await?;
+    let real = authorize_write(env, ctx, "edit_file", input, &r.abs, ui).await?;
     let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
-    env.fs_write(ctx, &r.abs, updated.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
+    env.fs_write(ctx, &real, updated.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
     let shown = r.rel.clone().unwrap_or_else(|| r.abs.display().to_string());
     let unrecorded = unrecorded_note(env, ctx, r.rel.as_deref()).await;
     Ok(ok(format!("Edited {shown}: replaced {} occurrence{}{unrecorded}", if all { count } else { 1 }, if all && count != 1 { "s" } else { "" })))

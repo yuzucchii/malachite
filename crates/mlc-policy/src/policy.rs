@@ -8,7 +8,7 @@ use crate::pathutil::{
     real_path, secret_dirs, small, within_any, workspace_roots,
 };
 use crate::rules::{RuleDecision, RuleSet, RulesError};
-use crate::signature::{exact, signature, without_noise};
+use crate::signature::{exact, signature, whole, without_noise};
 use dashmap::DashMap;
 use mlc_protocol::{AgentId, CategoryId, PermissionMode, PermissionScope, PolicyDecision};
 use parking_lot::RwLock;
@@ -408,6 +408,9 @@ impl Policy {
                 reason: format!("write {} changes {what}", p.display()),
                 strict: true,
             });
+        }
+        for n in &mut needs {
+            n.signature = whole(std::mem::take(&mut n.signature));
         }
         self.decide(ctx, &Analysis::Needs { needs })
     }
@@ -838,9 +841,16 @@ fn link_spec(cmd: &SimpleCommand) -> Option<LinkSpec> {
     Some(LinkSpec { sources, symbolic, link_dir, link_name })
 }
 
+/// So many places are followed; behind that, the folder counts as unknown.
+const MAX_PLACES: usize = 24;
+
 /// Current directory as tracked through `cd`/`pushd`/`popd`.
 struct Cwd {
     cur: PathBuf,
+    /// Where the command may be instead: a `cd` moves nobody when it fails, or in a subshell, a pipe or the background.
+    others: Vec<PathBuf>,
+    /// Every `cd` has worked when the next command runs: there is nothing but `&&`.
+    sure: bool,
     /// False after a `cd` whose target cannot be resolved statically.
     known: bool,
     old: Option<(PathBuf, bool)>,
@@ -848,6 +858,26 @@ struct Cwd {
 }
 
 impl Cwd {
+    /// `to`: what the `cd` was given, when that is known.
+    fn moved(&mut self, from: PathBuf, to: Option<&str>) {
+        if self.sure {
+            return;
+        }
+        let there: Vec<PathBuf> = to.map(|t| self.others.iter().chain([&from]).map(|o| normalize(o, t)).collect()).unwrap_or_default();
+        for p in std::iter::once(from).chain(there) {
+            if !self.others.contains(&p) {
+                self.others.push(p);
+            }
+        }
+        if self.others.len() > MAX_PLACES {
+            self.known = false;
+        }
+    }
+    /// The places that `path` may name besides the one it seems to.
+    fn elsewhere<'a>(&'a self, path: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+        let relative = !path.starts_with(['/', '~']);
+        self.others.iter().filter(move |o| relative && **o != self.cur).take(MAX_PLACES).map(move |o| normalize(o, path))
+    }
     fn set(&mut self, p: PathBuf, known: bool) {
         self.old = Some((std::mem::replace(&mut self.cur, p), self.known));
         self.known = known;
@@ -859,7 +889,8 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
     let mode = ctx.mode;
     let mut needs: Vec<Need> = Vec::new();
     let start = lexical(&if cwd.is_absolute() { cwd.to_path_buf() } else { ctx.workdir.join(cwd) });
-    let mut wd = Cwd { cur: start, known: true, old: None, stack: Vec::new() };
+    let sure = !command.replace("&&", "").contains([';', '|', '&', '\n', '(', '{', '`']);
+    let mut wd = Cwd { cur: start, others: Vec::new(), sure, known: true, old: None, stack: Vec::new() };
     let raw_sig = exact(command);
     let unknown_cwd_need = |what: &str| Need {
         signature: raw_sig.clone(),
@@ -903,6 +934,7 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
         }
         if cmd.opaque.is_none() && matches!(name, "cd" | "pushd" | "popd") {
             let target = cmd.argv.iter().enumerate().skip(1).find(|(_, a)| !a.starts_with('-') || a.as_str() == "-");
+            let from = wd.cur.clone();
             match (name, target) {
                 ("popd", _) => match wd.stack.pop() {
                     Some((p, k)) => wd.set(p, k),
@@ -943,6 +975,7 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                     }
                 }
             }
+            wd.moved(from, target.filter(|(i, a)| a.as_str() != "-" && !cmd.arg_is_dynamic(*i)).map(|(_, a)| a.as_str()));
             if wd.known && zones.is_secret(&wd.cur) {
                 return Analysis::Deny { reason: format!("`cd` into {} (a credential location)", wd.cur.display()) };
             }
@@ -1003,16 +1036,16 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
             if cmd.arg_is_dynamic(i) {
                 continue;
             }
-            if looks_like_path(val) && zones.is_secret(&normalize(&cur, val)) {
+            if looks_like_path(val) && (zones.is_secret(&normalize(&cur, val)) || wd.elsewhere(val).any(|p| zones.is_secret(&p))) {
                 return Analysis::Deny {
                     reason: format!(
-                        "`{name}` accesses {val}, a credential location. Instead: if you need a key, ask the owner to add it in Settings → Keys."
+                        "`{name}` accesses {val}, a credential location. Instead: if you need a key, ask the owner to add it in Settings → Providers."
                     ),
                 };
             }
         }
         for r in cmd.redirects.iter().filter(|r| matches!(r.kind, RedirectKind::Read | RedirectKind::ReadWrite)) {
-            if !r.dynamic && zones.is_secret(&normalize(&cur, &r.target)) {
+            if !r.dynamic && (zones.is_secret(&normalize(&cur, &r.target)) || wd.elsewhere(&r.target).any(|p| zones.is_secret(&p))) {
                 return Analysis::Deny { reason: format!("reads {}, a credential location", r.target) };
             }
             if may_be_secret(&r.target, r.dynamic) {
@@ -1139,6 +1172,8 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
                 });
             } else if !t.dynamic && linked && let Some(what) = names_sensitive(&t.path) {
                 needs.push(sensitive_need(&t.path, what));
+            } else if !t.dynamic && let Some(what) = wd.elsewhere(&t.path).find_map(|p| zones.sensitive(&ctx.workdir, &p)) {
+                needs.push(sensitive_need(&t.path, what));
             }
         }
 
@@ -1245,7 +1280,8 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
 
     // Deduplicate by signature; a strict need wins over a lax one.
     let mut merged: Vec<Need> = Vec::with_capacity(needs.len());
-    for n in needs {
+    for mut n in needs {
+        n.signature = whole(n.signature);
         match merged.iter_mut().find(|m| m.signature == n.signature) {
             Some(m) => m.strict |= n.strict,
             None => merged.push(n),

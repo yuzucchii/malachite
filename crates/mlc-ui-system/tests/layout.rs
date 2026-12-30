@@ -136,21 +136,21 @@ fn check_frame(rig: &mut Rig<'_>, case: &str, found: &mut Findings) {
         return;
     };
     let (row_h, dock_min) = theme_numbers(rig);
-    // The page: header, then "Needs you", then the process table (or the empty state).
+    // The page: what stays on top, then "Needs you", then the process table (or the empty state).
     let body = if rig.region("sz-body").is_some() { "sz-body" } else { "sz-empty" };
-    let page = rig.regions(&["sz-header", "sz-attention", body]);
+    let page = rig.regions(&["sz-top", "sz-attention", body]);
     found.stacked(case, &page);
     found.disjoint(case, &page);
     for part in &page {
         found.inside(case, part, &root);
     }
 
-    // The header: summary, meter and the connection banner stack inside it.
-    if let Some(header) = rig.region("sz-header") {
-        let parts = rig.regions(&["sz-summary", "sz-meter", "sz-banner"]);
-        found.stacked(&format!("{case} header"), &parts);
+    // The meter and the connection banner stack at the top.
+    if let Some(top) = rig.region("sz-top") {
+        let parts = rig.regions(&["sz-meter", "sz-banner"]);
+        found.stacked(&format!("{case} top"), &parts);
         for part in &parts {
-            found.inside(&format!("{case} header"), part, &header);
+            found.inside(&format!("{case} top"), part, &top);
         }
     }
     // The meter: three columns side by side, each holding its label, value and bar.

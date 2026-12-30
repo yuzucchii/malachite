@@ -5,11 +5,11 @@
 //!   available" (a newer release was found, not downloaded yet) or "mlcd needs restart" (the running daemon
 //!   was started from a binary that has been replaced). It opens the page. The root renders it from its
 //!   `StatusSnapshot`, so deriving it must stay cheap ([`Chip::of`] reads flags and clones one version string).
-//! * The page (`MalachiteRoot::updates_view`, hooked into `settings.rs` as `Page::Updates`, cmd-9) shows what
-//!   runs (the app, mlcd, sub-zero, whether they fit each other), the active release and whether it is signed,
-//!   the feed and the last check, the release notes of what is available or staged, the controls (Check now,
-//!   Download, Apply now / when idle, Roll back, Cancel), progress while downloading, how the last activation
-//!   ended, and which UI is current (default or custom, and whether the custom one is behind).
+//! * The page (`MalachiteRoot::updates_view`, hooked into `settings.rs` as `Page::Updates`, cmd-9) shows the version that
+//!   is installed, whether there is a newer one, the release notes of what is available or staged, the controls (Check
+//!   now, Download, Apply now / when idle, Roll back, Cancel), progress while downloading, how the last activation ended
+//!   and where updates come from. While mlcd has to be restarted it says so, with the button. What is running in detail
+//!   is on the page About (`about.rs`), which draws with the helpers of this file.
 //! * Everything is read from the store ([`mlc_ui_state::StoreState::update`], the sub-zero slice, the build
 //!   identities); the actions are the store's `update_*` and `restart_daemon`. Nothing here talks to the
 //!   network or the disk, so it works the same on the mock (`malachite --mock`), whose fake release walks
@@ -128,19 +128,19 @@ pub(super) enum Do {
     DismissFallbackNotice,
 }
 
-/// What the page needs besides the store (it lives in the open Settings dialog and goes with it).
+/// What the page (and About) needs besides the store (it lives in the open Settings dialog and goes with it).
 #[derive(Default)]
 pub(super) struct PageState {
     /// The facts the page last rendered; the store observer re-renders when they change.
     seen: Option<Watched>,
     /// The request that is running (its button is disabled, and so is every other that would race it).
-    busy: Option<Do>,
+    pub(super) busy: Option<Do>,
     /// The question waiting for an answer (rolling back).
     confirm: Option<Do>,
     /// How the last request ended, when it failed (shown next to the controls).
-    error: Option<SharedString>,
+    pub(super) error: Option<SharedString>,
     /// sub-zero's identity, asked once through mlcd's proxy when the page opens.
-    subzero: Option<BuildInfo>,
+    pub(super) subzero: Option<BuildInfo>,
     asked_subzero: bool,
 }
 
@@ -154,6 +154,8 @@ struct Watched {
     daemon: Option<BuildInfo>,
     /// sub-zero's slice (releases, UI builds, notices): its own change counter.
     subzero: u64,
+    /// The size of the data folder (About).
+    stored: Option<u64>,
 }
 
 impl PageState {
@@ -166,6 +168,7 @@ impl PageState {
             stale: s.daemon_is_stale(),
             daemon: s.daemon_build.clone(),
             subzero: s.subzero.revision,
+            stored: s.storage.status.as_ref().map(|x| x.bytes),
         };
         if self.seen.as_ref() == Some(&now) {
             return false;
@@ -277,7 +280,7 @@ impl MalachiteRoot {
 // ───────────────────────────── plain helpers (unit tested) ─────────────────────────────
 
 /// `"5 minutes ago"`, `"just now"`, `"in 2 hours"` for a moment relative to `now`.
-fn ago(ms: Millis, now: Millis) -> String {
+pub(super) fn ago(ms: Millis, now: Millis) -> String {
     let (secs, future) = if ms > now { ((ms - now) / 1000, true) } else { ((now - ms) / 1000, false) };
     let unit = |n: u64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let span = match secs {
@@ -325,7 +328,7 @@ fn notes_text(notes: &str) -> (String, bool) {
 fn safe_link(url: &str) -> bool { url.trim().get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) }
 
 /// How the active release is signed, in words a person can check against what the maintainer published.
-fn signature_label(release: Option<(&str, bool)>) -> String {
+pub(super) fn signature_label(release: Option<(&str, bool)>) -> String {
     match release {
         Some((_, true)) => "Signed by a trusted release key".into(),
         Some((_, false)) => "Local dev build (not signed)".into(),
@@ -338,7 +341,7 @@ const MAX_KEYS_SHOWN: usize = 4;
 
 /// [`signature_label`] naming the keys that signed it, so that it can be compared with the fingerprint the
 /// maintainer publishes (`mlc update status` prints the same ids).
-fn signature_text(signed: bool, signed_by: &[String], id: &str) -> String {
+pub(super) fn signature_text(signed: bool, signed_by: &[String], id: &str) -> String {
     let label = signature_label(Some((id, signed)));
     if !signed || signed_by.is_empty() {
         return label;
@@ -369,7 +372,7 @@ fn ui_build_label(builds: &[UiBuild], id: &str) -> String {
 
 /// The custom-UI line (spec §10.3): which UI is current and, for a custom one, what it is based on and
 /// whether the default has moved on. `None` while sub-zero has told us of no current build.
-fn ui_line(builds: &[UiBuild], release_version: Option<&str>) -> Option<String> {
+pub(super) fn ui_line(builds: &[UiBuild], release_version: Option<&str>) -> Option<String> {
     let current = builds.iter().find(|b| b.current)?;
     let based_on = current.built_against.as_ref().map(|b| b.version.as_str());
     Some(match current.origin {
@@ -392,7 +395,7 @@ fn ui_line(builds: &[UiBuild], release_version: Option<&str>) -> Option<String> 
 
 /// How serious a line is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tone {
+pub(super) enum Tone {
     Neutral,
     Good,
     Warn,
@@ -524,7 +527,7 @@ fn outcome_line(o: &UpdateOutcome, now: Millis) -> (Tone, String) {
 // ───────────────────────────── the page ─────────────────────────────
 
 /// One labelled fact: `label` on the left, `value` on the right, `extra` (a button) after it.
-fn fact(first: bool, label: &'static str, value: impl Into<SharedString>, tone: Tone, mono: bool, cx: &Context<MalachiteRoot>) -> Div {
+pub(super) fn fact(first: bool, label: &'static str, value: impl Into<SharedString>, tone: Tone, mono: bool, cx: &Context<MalachiteRoot>) -> Div {
     let t = cx.theme();
     let c = &t.colors;
     let value: SharedString = value.into();
@@ -548,7 +551,7 @@ fn fact(first: bool, label: &'static str, value: impl Into<SharedString>, tone: 
         )
 }
 
-fn section(title: &'static str, content: Div, cx: &Context<MalachiteRoot>) -> Div {
+pub(super) fn section(title: &'static str, content: Div, cx: &Context<MalachiteRoot>) -> Div {
     let t = cx.theme();
     stack()
         .flex_none()
@@ -619,11 +622,7 @@ impl MalachiteRoot {
 
         let mut body = super::settings::page_scroll("updates-body", inset, cx)
             .debug_selector(|| "settings-page:updates".into())
-            .child(page_heading(
-                "Updates",
-                "What is running, whether it is signed, and the releases waiting for you.",
-                cx,
-            ));
+            .child(page_heading("Updates", "The version you have, and a newer one when there is one.", cx));
 
         // sub-zero's own notices: a release that was rolled back, a custom UI that gave way to the default.
         if let Some(n) = &s.subzero.release_rollback {
@@ -637,9 +636,15 @@ impl MalachiteRoot {
         }
 
         // ── the update service ──
-        let mut service = table(c).child(
+        let app = s.self_build();
+        let mut service = table(c)
+            .child(fact(true, "Installed", format!("Malachite {} · {} channel", app.version, app.channel), Tone::Neutral, false, cx))
+            .children(self.restart_fact(cx));
+        service = service.child(
             line()
                 .id("updates-headline")
+                .border_t_1()
+                .border_color(c.border)
                 .debug_selector(|| "updates:headline".into())
                 .role(Role::Status)
                 .aria_label(format!("{}. {}", head.title, head.detail))
@@ -820,57 +825,11 @@ impl MalachiteRoot {
             body = body.child(section("What's new", self.notes_card(release, st.staged.is_some(), cx), cx));
         }
 
-        // ── what is running ──
-        let app = s.self_build();
-        let release = st.installed.as_ref().map(|r| (r.id.clone(), r.signed, r.channel.clone(), r.signed_by.clone())).or_else(|| {
-            s.subzero.active_release().map(|r: &ReleaseInfo| (r.id.clone(), r.signed, r.channel.clone(), r.signed_by.clone()))
-        });
-        let stale = s.daemon_is_stale();
-        let (daemon_text, daemon_tone) = match (&s.daemon_build, connected) {
-            (_, false) => ("Not connected".to_string(), Tone::Warn),
-            (Some(b), true) => (identity(b), if stale { Tone::Warn } else { Tone::Neutral }),
-            (None, true) => ("Version not reported (it predates version reporting)".into(), Tone::Warn),
-        };
-        let compat = s.compat();
-        let (compat_text, compat_tone) = match (&compat, connected) {
-            (_, false) => ("Not connected".to_string(), Tone::Neutral),
-            (Compat::Ok, _) => ("The app and mlcd fit each other".into(), Tone::Good),
-            (other, _) => (other.summary("mlcd").unwrap_or_default(), Tone::Warn),
-        };
-        let subzero_text = match (&d.updates.subzero, s.subzero.is_connected()) {
-            (Some(b), _) => identity(b),
-            (None, true) => "Running (version not reported)".into(),
-            (None, false) => "Not connected".into(),
-        };
-        let release_version = st.installed.as_ref().map(|r| r.version.as_str());
-        let ui = ui_line(&s.subzero.ui_builds, release_version).unwrap_or_else(|| "Not reported by sub-zero".into());
-        let mut versions = table(c)
-            .child(fact(true, "Malachite app", format!("{} · {}", identity(app), app.channel), Tone::Neutral, false, cx))
-            .child(
-                fact(false, "mlcd", daemon_text, daemon_tone, false, cx).when(stale || matches!(compat, Compat::PeerUnknown | Compat::PeerTooOld { .. } | Compat::Degraded { .. }), |r| {
-                    r.child(self.update_button(
-                        Btn::new(
-                            "updates:restart-mlcd",
-                            "Restart mlcd",
-                            ic::REFRESH,
-                            Do::RestartDaemon,
-                            if s.update_busy() { super::compat_banner::RESTART_BLOCKED } else { "Restart mlcd so it runs the build on disk" },
-                        )
-                        .enabled(connected && !busy && !s.update_busy()),
-                        cx,
-                    ))
-                }),
-            )
-            .child(fact(false, "sub-zero", subzero_text, Tone::Neutral, false, cx))
-            .child(fact(false, "Compatibility", compat_text, compat_tone, false, cx));
-        let (release_text, signed_tone) = match &release {
-            Some((id, signed, channel, keys)) => (format!("{id} · {channel} channel · {}", signature_text(*signed, keys, id)), if *signed { Tone::Good } else { Tone::Neutral }),
-            None => (format!("No installed release · {}", signature_label(None)), Tone::Neutral),
-        };
-        versions = versions.child(fact(false, "Active release", release_text, signed_tone, false, cx));
+        // ── where updates come from ──
+        let release = active_release(s).unwrap_or_else(|| format!("No installed release · {}", signature_label(None)));
         let feed = match &st.settings {
             Some(x) if st.feed_configured => format!(
-                "Configured · {} channel · checks {} · {} · {} trusted key{}",
+                "{} channel · checks {} · {} · {} trusted key{}",
                 x.channel,
                 match x.check {
                     mlc_protocol::update::CheckEvery::Daily => "daily",
@@ -887,10 +846,49 @@ impl MalachiteRoot {
             _ if st.feed_configured => format!("Configured · {} trusted keys", st.trusted_keys),
             _ => "Not configured: set updates.url".into(),
         };
-        versions = versions.child(fact(false, "Update feed", feed, if st.feed_configured { Tone::Neutral } else { Tone::Warn }, false, cx));
-        versions = versions.child(fact(false, "Interface", ui, Tone::Neutral, false, cx));
-        body = body.child(section("About", versions, cx));
+        let source = table(c).child(fact(true, "Release", release, Tone::Neutral, false, cx)).child(fact(
+            false,
+            "Update feed",
+            feed,
+            if st.feed_configured { Tone::Neutral } else { Tone::Warn },
+            false,
+            cx,
+        ));
+        body = body.child(section("Where updates come from", source, cx));
         body.into_any_element()
+    }
+
+    /// The button that restarts mlcd (Updates while it has to be, About always).
+    pub(super) fn restart_button(&self, cx: &Context<Self>) -> Div {
+        let s = self.store.read(cx);
+        let busy = self.settings.as_ref().is_some_and(|d| d.updates.busy.is_some());
+        self.update_button(
+            Btn::new(
+                "updates:restart-mlcd",
+                "Restart mlcd",
+                ic::REFRESH,
+                Do::RestartDaemon,
+                if s.update_busy() { super::compat_banner::RESTART_BLOCKED } else { "Restart mlcd so it runs the build on disk" },
+            )
+            .enabled(s.connection.is_connected() && !busy && !s.update_busy()),
+            cx,
+        )
+    }
+
+    /// "mlcd runs an older build", with its button, while that is so.
+    fn restart_fact(&self, cx: &Context<Self>) -> Option<Div> {
+        let s = self.store.read(cx);
+        let compat = s.compat();
+        let text = if !s.connection.is_connected() {
+            return None;
+        } else if s.daemon_is_stale() {
+            "Runs an older build than the one installed. Restart it to finish the update.".to_string()
+        } else if matches!(compat, Compat::PeerUnknown | Compat::PeerTooOld { .. } | Compat::Degraded { .. }) {
+            compat.summary("mlcd").unwrap_or_default()
+        } else {
+            return None;
+        };
+        Some(fact(false, "mlcd", text, Tone::Warn, false, cx).child(self.restart_button(cx)))
     }
 
     /// A notice with a dismiss button.
@@ -1003,8 +1001,17 @@ impl MalachiteRoot {
     }
 }
 
+/// The active release, its channel and who signed it; `None` for a build that was not installed as a release.
+pub(super) fn active_release(s: &StoreState) -> Option<String> {
+    let text = |id: &str, signed: bool, channel: &str, keys: &[String]| format!("{id} · {channel} channel · {}", signature_text(signed, keys, id));
+    match &s.update.installed {
+        Some(r) => Some(text(&r.id, r.signed, &r.channel, &r.signed_by)),
+        None => s.subzero.active_release().map(|r: &ReleaseInfo| text(&r.id, r.signed, &r.channel, &r.signed_by)),
+    }
+}
+
 /// `"0.2.0 (a1b2c3d4e5f6)"`.
-fn identity(b: &BuildInfo) -> String { format!("{} ({})", b.version, b.commit) }
+pub(super) fn identity(b: &BuildInfo) -> String { format!("{} ({})", b.version, b.commit) }
 
 #[cfg(test)]
 mod tests {

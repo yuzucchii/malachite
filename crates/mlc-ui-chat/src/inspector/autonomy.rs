@@ -2,7 +2,7 @@
 //! its other watches, and "Plans from this agent: Ask me / Approve the next one / Always approve"
 //! (setting `agent.<id>.plans`). Talks to the daemon only through the store.
 
-use gpui::{Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{App, Context, FontWeight, SharedString, Window, div, prelude::*, px};
 use mlc_protocol::AgentId;
 use mlc_protocol::tuning::settings;
 use mlc_protocol::watch::{Watch, WatchDo, WatchKind};
@@ -37,6 +37,14 @@ pub fn plan_choice(value: Option<&serde_json::Value>) -> &'static str {
     }
 }
 
+/// The agent's goal and nudge, then its other watches, one line each.
+fn lines_of(agent: AgentId, cx: &App) -> Vec<String> {
+    let store = AppStore::global(cx).read(cx);
+    let chips = store.autonomy_chips(agent, mlc_protocol::now_ms()).into_iter().map(|c| c.text);
+    let others = store.watches_of(agent).into_iter().filter(|w| w.kind == WatchKind::Custom && w.state.is_live()).map(watch_line);
+    chips.chain(others).collect()
+}
+
 pub struct AutonomyPanel {
     agent: AgentId,
     /// `agent.<id>.plans` as last read or written.
@@ -46,7 +54,16 @@ pub struct AutonomyPanel {
 
 impl AutonomyPanel {
     pub fn new(agent: AgentId, cx: &mut Context<Self>) -> Self {
-        cx.observe(&AppStore::global(cx), |_, _, cx| cx.notify()).detach();
+        // The store wakes with every word of every room: only a change of the lines shown is a reason to draw.
+        let mut shown = lines_of(agent, cx);
+        cx.observe(&AppStore::global(cx), move |_, _, cx| {
+            let lines = lines_of(agent, cx);
+            if lines != shown {
+                shown = lines;
+                cx.notify();
+            }
+        })
+        .detach();
         let task = AppStore::global(cx).update(cx, |s, cx| s.get_setting(settings::agent_plans(&agent), cx));
         cx.spawn(async move |this, cx| {
             if let Ok(v) = task.await {
@@ -88,20 +105,16 @@ impl AutonomyPanel {
 
 impl Render for AutonomyPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let store = AppStore::global(cx).read(cx);
-        let now = mlc_protocol::now_ms();
-        let chips: Vec<String> = store.autonomy_chips(self.agent, now).into_iter().map(|c| c.text).collect();
-        let others: Vec<String> =
-            store.watches_of(self.agent).into_iter().filter(|w| w.kind == WatchKind::Custom && w.state.is_live()).map(watch_line).collect();
+        let shown = lines_of(self.agent, cx);
         let t = cx.theme();
         let c = &t.colors;
         let id = self.agent;
         let muted = |text: String| div().text_color(c.text_muted).child(text);
         let mut lines = column().gap(px(4.)).debug_selector(|| "autonomy-lines".into());
-        if chips.is_empty() && others.is_empty() {
+        if shown.is_empty() {
             lines = lines.child(muted("No goal or timed nudge. Set one with /goal or /nudge.".into()));
         }
-        for text in chips.into_iter().chain(others) {
+        for text in shown {
             lines = lines.child(div().text_color(c.text).child(text));
         }
         let mut buttons = row().gap(px(6.)).flex_wrap();

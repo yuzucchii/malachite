@@ -4,8 +4,8 @@ use crate::Store;
 use crate::categories::touch_thread_on;
 use crate::codec::{self, sql_u64};
 use crate::error::{Result, StoreError};
-use mlc_protocol::{Cut, Message, MessageId, MessageStatus, Place, Pos, Room, RoomPage};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use mlc_protocol::{Cut, Message, MessageId, MessageStatus, Part, Place, Pos, Room, RoomPage};
+use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use std::collections::{BTreeMap, HashMap};
 
 const MSG_COLS: &str = "id, category, channel, thread, author, created_ms, status_json, parts, seq,
@@ -35,10 +35,28 @@ pub(crate) fn status_tag(s: &MessageStatus) -> &'static str {
     }
 }
 
+/// The messages `rest` selects (what follows `SELECT … FROM messages`), those that still stream with the parts saved
+/// since. Two statements: `c` must be in a transaction.
+fn messages_on(c: &Connection, rest: &str, params: impl Params) -> Result<Vec<Message>> {
+    let mut rows = c
+        .prepare_cached(&format!("SELECT {MSG_COLS} FROM messages {rest}"))?
+        .query_map(params, message_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for m in rows.iter_mut().filter(|m| m.status == MessageStatus::Streaming) {
+        let mut st = c.prepare_cached("SELECT idx, part FROM message_parts WHERE seq = ?1 ORDER BY idx")?;
+        for saved in st.query_map([sql_u64(m.place.seq)], |r| Ok((r.get::<_, i64>(0)?, codec::json::<Part>(r, 1)?)))? {
+            let (idx, part) = saved?;
+            match m.parts.get_mut(idx.max(0) as usize) {
+                Some(slot) => *slot = part,
+                None => m.parts.push(part),
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn get_message_on(c: &Connection, id: MessageId) -> Result<Option<Message>> {
-    Ok(c.prepare_cached(&format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1"))?
-        .query_row([id.to_string()], message_row)
-        .optional()?)
+    Ok(messages_on(c, "WHERE id = ?1", [id.to_string()])?.pop())
 }
 
 /// Write the row and the cuts of its turn. Returns its `seq`, the place it stands at.
@@ -106,7 +124,9 @@ fn write_row(c: &Connection, m: &Message, upsert: bool) -> Result<u64> {
         touch_thread_on(c, th, m.created_ms)?;
     }
     let seq: i64 = if upsert {
-        c.prepare_cached("SELECT seq FROM messages WHERE id = ?1")?.query_row([m.id.to_string()], |r| r.get(0))?
+        let seq = c.prepare_cached("SELECT seq FROM messages WHERE id = ?1")?.query_row([m.id.to_string()], |r| r.get(0))?;
+        c.prepare_cached("DELETE FROM message_parts WHERE seq = ?1")?.execute([seq])?;
+        seq
     } else {
         inserted
     };
@@ -134,6 +154,29 @@ impl Store {
     /// Insert or update a message in place (keeps its position in history).
     /// Used for streaming checkpoints and on finish.
     pub fn upsert_message(&self, m: &Message) -> Result<()> { self.write(|c| write_message(c, m, true).map(|_| ())) }
+
+    /// Save the parts of streaming messages that changed (their place in the message, and what stands there now), all or
+    /// none. Reads give the message with them. [`Store::upsert_message`] writes a turn from its beginning each time,
+    /// which for one of hundreds of calls is megabytes per call. `NotFound` if one is not there or does not stream.
+    pub fn save_parts(&self, msgs: &[(MessageId, Vec<(usize, &Part)>)]) -> Result<()> {
+        self.write(|c| {
+            for (id, parts) in msgs {
+                let seq: i64 = c
+                    .prepare_cached("SELECT seq FROM messages WHERE id = ?1 AND status = 'streaming'")?
+                    .query_row([id.to_string()], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| StoreError::not_found(format!("running message {id}")))?;
+                let mut st = c.prepare_cached(
+                    "INSERT INTO message_parts (seq, idx, part) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(seq, idx) DO UPDATE SET part = excluded.part",
+                )?;
+                for (idx, part) in parts {
+                    st.execute(params![seq, sql_u64(*idx as u64), serde_json::to_string(part)?])?;
+                }
+            }
+            Ok(())
+        })
+    }
 
     /// Upsert many messages in one transaction (e.g. a throttled checkpoint
     /// of all streaming messages). Order of `msgs` is the insertion order.
@@ -165,7 +208,9 @@ impl Store {
         })
     }
 
-    pub fn get_message(&self, id: MessageId) -> Result<Option<Message>> { self.read(|c| get_message_on(c, id)) }
+    pub fn get_message(&self, id: MessageId) -> Result<Option<Message>> {
+        self.read(|c| get_message_on(&*c.unchecked_transaction()?, id))
+    }
 
     /// A room's messages **oldest first**, up to and including `through`
     /// (the whole room when `None`), and the creation time of the message
@@ -184,10 +229,7 @@ impl Store {
                     .optional()?
                     .ok_or_else(|| StoreError::not_found(format!("message {id} in this room")))?,
             };
-            let rows = tx
-                .prepare_cached(&format!("SELECT {MSG_COLS} FROM messages WHERE channel = ?1 AND thread IS ?2 AND seq <= ?3 ORDER BY seq"))?
-                .query_map(params![channel, thread, cut], message_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows = messages_on(&tx, "WHERE channel = ?1 AND thread IS ?2 AND seq <= ?3 ORDER BY seq", params![channel, thread, cut])?;
             let next: Option<i64> = if through.is_none() {
                 None
             } else {
@@ -236,22 +278,17 @@ impl Store {
             let mut rows = match (before, exact) {
                 (None, _) | (Some(_), Some(_)) => {
                     let cursor = exact.unwrap_or(i64::MAX);
-                    tx.prepare_cached(&format!(
-                        "SELECT {MSG_COLS} FROM messages
-                         WHERE channel = ?1 AND thread IS ?2 AND seq < ?3
-                         ORDER BY seq DESC LIMIT ?4"
-                    ))?
-                    .query_map(params![channel, thread, cursor, limit as i64], message_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    messages_on(
+                        &tx,
+                        "WHERE channel = ?1 AND thread IS ?2 AND seq < ?3 ORDER BY seq DESC LIMIT ?4",
+                        params![channel, thread, cursor, limit as i64],
+                    )?
                 }
-                (Some(b), None) => tx
-                    .prepare_cached(&format!(
-                        "SELECT {MSG_COLS} FROM messages
-                         WHERE channel = ?1 AND thread IS ?2 AND id < ?3
-                         ORDER BY seq DESC LIMIT ?4"
-                    ))?
-                    .query_map(params![channel, thread, b.to_string(), limit as i64], message_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                (Some(b), None) => messages_on(
+                    &tx,
+                    "WHERE channel = ?1 AND thread IS ?2 AND id < ?3 ORDER BY seq DESC LIMIT ?4",
+                    params![channel, thread, b.to_string(), limit as i64],
+                )?,
             };
             tx.commit()?;
             rows.reverse();
@@ -269,14 +306,11 @@ impl Store {
         let thread = room.thread.map(|t| t.to_string());
         self.read(|c| {
             let tx = c.unchecked_transaction()?; // one snapshot for the page and what reaches into it
-            let mut messages = tx
-                .prepare_cached(&format!(
-                    "SELECT {MSG_COLS} FROM messages
-                     WHERE channel = ?1 AND thread IS ?2 AND seq < ?3
-                     ORDER BY seq DESC LIMIT ?4"
-                ))?
-                .query_map(params![channel, thread, before.map_or(i64::MAX, sql_u64), limit as i64 + 1], message_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut messages = messages_on(
+                &tx,
+                "WHERE channel = ?1 AND thread IS ?2 AND seq < ?3 ORDER BY seq DESC LIMIT ?4",
+                params![channel, thread, before.map_or(i64::MAX, sql_u64), limit as i64 + 1],
+            )?;
             let has_more = messages.len() > limit as usize;
             messages.truncate(limit as usize);
             messages.reverse();
@@ -289,14 +323,15 @@ impl Store {
             } else {
                 ""
             };
-            let mut reaching_in = tx
-                .prepare_cached(&format!(
-                    "SELECT {MSG_COLS} FROM messages WHERE seq IN (
+            let mut reaching_in = messages_on(
+                &tx,
+                &format!(
+                    "WHERE seq IN (
                          SELECT seq FROM message_cuts WHERE channel = ?1 AND thread IS ?2 AND reach >= ?3 AND seq < ?3 {running}
                      ) ORDER BY seq"
-                ))?
-                .query_map(params![channel, thread, sql_u64(first)], message_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                ),
+                params![channel, thread, sql_u64(first)],
+            )?;
             reaching_in.retain(|m| {
                 m.place.cuts.iter().any(|c| c.at.seq >= first && before.is_none_or(|b| c.at.seq < b))
                     || before.is_none() && m.status == MessageStatus::Streaming
@@ -333,12 +368,7 @@ impl Store {
 
     /// All messages still marked `Streaming` (oldest first).
     pub fn streaming_messages(&self) -> Result<Vec<Message>> {
-        self.read(|c| {
-            let mut st =
-                c.prepare_cached(&format!("SELECT {MSG_COLS} FROM messages WHERE status = 'streaming' ORDER BY seq"))?;
-            let rows = st.query_map([], message_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
+        self.read(|c| messages_on(&*c.unchecked_transaction()?, "WHERE status = 'streaming' ORDER BY seq", []))
     }
 
     /// Set every `Streaming` message to `status` (e.g. `Failed` after a daemon
@@ -347,15 +377,17 @@ impl Store {
         let tag = status_tag(status);
         let json = serde_json::to_string(status)?;
         self.write(|c| {
-            let mut st =
-                c.prepare_cached(&format!("SELECT {MSG_COLS} FROM messages WHERE status = 'streaming' ORDER BY seq"))?;
-            let mut rows = st.query_map([], message_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(st);
+            let mut rows = messages_on(c, "WHERE status = 'streaming' ORDER BY seq", [])?;
             c.prepare_cached("UPDATE messages SET status = ?1, status_json = ?2 WHERE status = 'streaming'")?
                 .execute(params![tag, json])?;
             for m in &mut rows {
+                // What was saved by parts goes into the message.
+                c.prepare_cached("UPDATE messages SET parts = ?2 WHERE seq = ?1 AND seq IN (SELECT seq FROM message_parts)")?
+                    .execute(params![sql_u64(m.place.seq), serde_json::to_string(&m.parts)?])?;
                 m.status = status.clone();
             }
+            // Nothing streams any more. A build without the table can have ended a message and left its parts.
+            c.execute("DELETE FROM message_parts", [])?;
             Ok(rows)
         })
     }

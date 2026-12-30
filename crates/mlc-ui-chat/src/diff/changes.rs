@@ -91,53 +91,13 @@ impl DiffWidget {
         }))
     }
 
-    pub(super) fn review_controls(&self, cx: &Context<Self>) -> gpui::Div {
-        let n = self.summary.starts.len();
-        let folded = self.folded.len() == n;
-        row()
-            .flex_none()
-            .h(px(40.))
-            .pl(px(mlc_ui_kit::panel::INSET))
-            .pr(px(mlc_ui_kit::panel::INSET))
-            .gap(px(8.))
-            .child(caption(if n == 1 { "1 file".to_owned() } else { format!("{n} files") }, cx))
-            .child(counts(self.summary.added, self.summary.removed, cx))
-            .child(div().min_w_0().flex_1())
-            .child(
-                row()
-                    .when(n > 2, |d| {
-                        d.child(
-                            IconButton::new("diff-prev", icons::CARET_UP)
-                                .tooltip(format!("Previous file · {}", keys::label("alt-up")))
-                                .on_click(cx.listener(|this, _, _, cx| this.step_file(false, cx))),
-                        )
-                        .child(
-                            IconButton::new("diff-next", icons::CARET_DOWN)
-                                .tooltip(format!("Next file · {}", keys::label("alt-down")))
-                                .on_click(cx.listener(|this, _, _, cx| this.step_file(true, cx))),
-                        )
-                    })
-                    .child(
-                        IconButton::new("diff-context", icons::DIFF)
-                            .selected(self.changes_only)
-                            .tooltip(if self.changes_only { "Show surrounding code" } else { "Show changes only" })
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_context(cx))),
-                    )
-                    .when(n > 1, |d| {
-                        d.child(
-                            IconButton::new("diff-fold", if folded { icons::EXPAND_ALL } else { icons::COLLAPSE_ALL })
-                                .tooltip(if folded { "Expand all files" } else { "Collapse all files" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.folded.clear();
-                                    if !folded {
-                                        this.folded.extend(this.summary.starts.iter().copied());
-                                    }
-                                    this.rebuild_rows();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
+    pub(super) fn fold_all(&mut self, fold: bool, cx: &mut Context<Self>) {
+        self.folded.clear();
+        if fold {
+            self.folded.extend(self.summary.starts.iter().copied());
+        }
+        self.rebuild_rows();
+        cx.notify();
     }
 
     fn file_header(&self, ix: usize, path: &str, kind: FileChangeKind, added: usize, removed: usize, cx: &Context<Self>) -> AnyElement {
@@ -154,8 +114,10 @@ impl DiffWidget {
         let focus = c.focus;
         let copy = path.to_owned();
         let patch = self.patch_of(ix);
+        let group = SharedString::from(format!("diff-file-{ix}"));
         row()
             .id(("diff-file", ix))
+            .group(group.clone())
             .flex_none()
             .w_full()
             .h(px(44.))
@@ -194,10 +156,12 @@ impl DiffWidget {
             )
             .child(file_location(ElementId::named_usize("diff-location", ix), path, None, cx))
             .child(counts(added, removed, cx))
-            .child(IconButton::new(("diff-copy", ix), icons::COPY).tooltip("Copy file path").on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-            }))
+            .child(mlc_ui_kit::panel::row_actions(group, false).child(IconButton::new(("diff-copy", ix), icons::COPY).tooltip("Copy file path").on_click(
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                },
+            )))
             .into_any_element()
     }
 

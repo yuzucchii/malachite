@@ -212,7 +212,7 @@ pub fn build_snapshot(s: &StoreState, source: &str) -> Value {
         .pending_permissions(None)
         .into_iter()
         .map(|p| {
-            let (kind, summary) = match &p.subject {
+            let (kind, summary) = match &p.subject.shown() {
                 PermissionSubject::Command { command, .. } => ("command", command.clone()),
                 PermissionSubject::WriteOutside { path } => ("write_outside", path.display().to_string()),
                 PermissionSubject::Network { host } => ("network", host.clone()),

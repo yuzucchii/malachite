@@ -87,11 +87,10 @@ fn the_definition_scrolls_alone(cx: &mut TestAppContext) {
     let mut pane = open(cx, 600., 700., "parse");
     click(pane.cx, "symbol-hit-1");
     refresh(pane.cx);
-    a11y_on(pane.cx);
     // The row with the file is under the signature, out of view at first.
-    let file = |cx: &mut VisualTestContext| a11y_rect(cx, None, "Copy file and line").map(|r| r.1);
-    let (back, row) = (a11y_rect(pane.cx, None, "Copy signature").expect("the head of the definition"), at(pane.cx, "symbol-hit-1"));
-    let (x, y) = (100., back.3 + 40.);
+    let file = |cx: &mut VisualTestContext| cx.debug_bounds("sym-place").map(|b| f32::from(b.top()));
+    let (top, row) = (at(pane.cx, "sym-definition").1, at(pane.cx, "symbol-hit-1"));
+    let (x, y) = (100., top + 40.);
     pane.cx.simulate_event(swipe(x, y, -5000.));
     assert_eq!(file(pane.cx).filter(|y| *y < 700.), None, "a swipe to the side does not scroll it down");
     pane.cx.simulate_event(wheel(x, y, -60.));
@@ -103,7 +102,7 @@ fn the_definition_scrolls_alone(cx: &mut TestAppContext) {
     }
     pane.cx.simulate_event(wheel(x, y, -5000.));
     let end = file(pane.cx).expect("the file's row is in view at the end");
-    assert!(end > back.3 && end < 700.);
+    assert!(end > top && end < 700.);
     pause(pane.cx);
     pane.cx.simulate_event(wheel(x, y, -30.));
     assert_eq!((file(pane.cx), results(pane.cx), at(pane.cx, "symbol-hit-1"), pane.dock_scroll()), (Some(end), 0., row, (0., 0.)));

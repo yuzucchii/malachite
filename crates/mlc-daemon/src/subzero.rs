@@ -91,7 +91,7 @@ pub(crate) fn start(core: &Arc<Core>) {
     install_reporter(core, &l);
     let socket = core.cfg.resolved_subzero_socket();
     let connect = tokio::spawn(connect_loop(Arc::downgrade(core), l.clone(), socket));
-    let leases = tokio::spawn(lease_loop(Arc::downgrade(core), l.clone(), core.bus.subscribe()));
+    let leases = tokio::spawn(lease_loop(Arc::downgrade(core), l.clone(), core.signals.subscribe()));
     l.tasks.lock().extend([connect, leases]);
 }
 

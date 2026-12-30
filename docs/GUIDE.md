@@ -97,7 +97,8 @@ mlc send --wait @echo hello
 | An API key | `mlc keys set <provider> -`, then paste the key. |
 | A Google Cloud project | Sign in with `gcloud auth application-default login`, then use the provider `google-cloud`. |
 
-In the app: *Settings* (cmd-,), the pages *Providers & subscriptions* and *API keys & search*.
+In the app: *Settings* (cmd-,) › *Providers*. The page lists what is connected; *Add a provider…* finds the others, by name.
+Click a row for its keys or its sign-in.
 
 ```sh
 mlc keys set deepseek -      # reads the key from the input, so it is not in your shell's history
@@ -666,7 +667,7 @@ mlc version          # do the programs fit together?
 Then quit the app (cmd-q) and start it again. Agents that were at work go on after the restart.
 
 Malachite can also install signed releases by itself (`mlc update status`, `check`, `apply`, `rollback`, or *Settings ›
-Updates & About*). This is off now: there is no address for releases yet, and no key to check them with. How it works is
+Updates*). This is off now: there is no address for releases yet, and no key to check them with. How it works is
 in [specs/updates.md](specs/updates.md).
 
 ## Backup
@@ -721,7 +722,7 @@ Every command explains itself with `--help`. With `--json` it prints data for sc
 | cmd-/ | Saved prompts |
 | cmd-\ | Split the view |
 | cmd-w | Close the view |
-| cmd-, | Settings; there cmd-1 to cmd-9 choose the page |
+| cmd-, | Settings; there cmd-1 to cmd-9 choose the page (no page has cmd-3) |
 | cmd-+, cmd--, cmd-0 | Larger, smaller, normal size |
 
 *View › Reset Layout* brings the first arrangement back.

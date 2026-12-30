@@ -300,7 +300,7 @@ quoted argument, so cron and English both work without quotes (an old quoted cro
 
 ### 4.1 Data model
 
-* The built-in list is one table, `mlc_protocol::locks::DEFAULT_LOCKS`, with `Lock { names, critical, instead }`. `mlc-policy`,
+* The built-in list is one table, `mlc_protocol::locks::DEFAULT_LOCKS`, with `Lock { title, names, critical, instead }`. `mlc-policy`,
   `mlc-skills` and the mock read it.
 * The owner's changes are in **`policy.toml`** in the data folder, beside the `[[rule]]` tables. The UI and `mlc` edit the same file:
 
@@ -325,23 +325,56 @@ unblocked = ["defaults", "osascript"]   # only non-critical defaults may appear 
 
 ### 4.2 The defaults and their replacements
 
-| Commands | Critical | Instead (what the agent is told) |
-|---|---|---|
-| rm, unlink, rmdir, shred, srm, `find -delete` | yes | Use `delete_file`: it removes the file and can be undone. |
-| kill, killall, pkill, xkill | yes | You can't signal processes. Stop a program you left running with `stop_process`. A command you start with bash ends when it finishes or times out: give it `timeout_secs`, and run servers in the same command that uses them. Stop a helper agent with `fire_child`, a workflow with `cancel_workflow`. |
-| sudo, su, doas | yes | Nothing runs as admin here. Ask the owner with `ask_user`, giving the exact command and why; keep working meanwhile. |
-| shutdown, reboot, halt, poweroff | yes | Never needed. If you think the computer needs a restart, tell the owner. |
-| dd, fdisk, diskutil, mkfs*, newfs*, mount, umount | yes (mount/umount: no) | Disk tools are off limits. Use normal file tools inside your workspace; ask the owner for disk work. |
-| launchctl, crontab | yes | To run something on a timetable, ask @chordinator for a schedule in plain English ("every weekday at 9:30"). Background services: ask the owner. |
-| csrutil, nvram, spctl, tccutil, security, pfctl | yes | Mac security settings and the keychain are off limits. For an API key, ask the owner to add it in Settings → Keys. |
-| osascript | no | Controlling other apps is off. Ask the owner, or use a tool Malachite gives you (browser, simulator). |
-| defaults | no | Don't change Mac settings. Put settings in the project's own config files, or ask the owner. |
-| chflags, chown | no | Not needed: every file in your working copy is already yours. |
-| systemsetup, networksetup, scutil | no | System and network settings are off limits; ask the owner. |
+The table is `mlc_protocol::locks::DEFAULT_LOCKS`; this is a copy of it. A name ending in `*` is a prefix, and case does
+not count. The first name of a group stands for it in `policy.toml`. Groups marked "Linux only" are not built on macOS.
+
+| Group | Commands | Critical | Instead (what the agent is told) |
+|---|---|---|---|
+| Deleting files | rm, unlink, rmdir, shred, srm, wipe, nwipe, sfill, sswap, sdmem, grm, gunlink, grmdir, gshred, `find -delete` | yes | Use delete_file: it removes the file and can be undone. |
+| Stopping processes | kill, killall, pkill, xkill, killall5, tkill, snice, fuser, gkill | yes | You can't signal processes. Stop a program you left running with stop_process. A command you start with bash ends when it finishes or times out: give it timeout_secs, and run servers in the same command that uses them. Stop a helper agent with fire_child, a workflow with cancel_workflow. |
+| Admin rights | sudo, su, doas, sudoedit, visudo, sudo-rs, su-rs, ksu, calife, gosu, su-exec, setpriv, capsh, runuser, newgrp, gksu, gksudo, kdesu, kdesudo, beesu | yes | Nothing runs as admin here. Ask the owner with ask_user, giving the exact command and why; keep working meanwhile. |
+| Restarting | shutdown, reboot, halt, poweroff, telinit, pmset, rtcwake, kexec | yes | Never needed. If you think the computer needs a restart, tell the owner. |
+| Disks and partitions | dd, fdisk, diskutil, mkfs\*, newfs\*, gdd, dcfldd, dc3dd, ddrescue, dd_rescue, parted, gparted, partprobe, partx, sfdisk, cfdisk, gdisk, sgdisk, cgdisk, pdisk, gpt, wipefs, blkdiscard, badblocks, mke2fs, mkdosfs, mkntfs, mkswap, swapon, swapoff, losetup, dmsetup, lvm, lvcreate, lvremove, lvresize, lvreduce, lvextend, lvchange, lvconvert, lvrename, vgcreate, vgremove, vgreduce, vgextend, vgchange, vgrename, pvcreate, pvremove, pvmove, pvresize, pvchange, mdadm, zpool, zfs, btrfs, bcachefs, fsck\*, e2fsck, xfs_\*, tune2fs, resize2fs, debugfs, e2image, e2label, ntfsfix, ntfsresize, ntfsclone, fatlabel, hdparm, sdparm, nvme, fstrim, testdisk, photorec, flashrom, fwupdmgr, fwupdtool, asr | yes | Disk tools are off limits. Use normal file tools inside your workspace; ask the owner for disk work. |
+| Mounting | mount, umount, mount_\*, fusermount, fusermount3, sshfs, mknod | no | Disk tools are off limits. Use normal file tools inside your workspace; ask the owner for disk work. |
+| Disk images and drives | hdiutil, eject, udisksctl | no | Disk images and drives are the owner's to open. Ask the owner, giving the exact command and why. |
+| Encryption and backups | fdesetup, cryptsetup, veritysetup, integritysetup, tmutil, timeshift | yes | Disk encryption and backups are off limits; ask the owner. |
+| How it starts | bless, efibootmgr, bootctl, grub-install, grub2-install, grub-mkconfig, grub2-mkconfig, update-grub, mokutil, sbctl, dracut, mkinitcpio, update-initramfs, lilo, syslinux, extlinux, startosinstall, softwareupdate | yes | How the computer starts is off limits. Tell the owner what you need. |
+| Timetables and services | launchctl, crontab, anacron, fcrontab, sfltool, supervisorctl, supervisord, start-stop-daemon | yes | To run something on a timetable, ask @chordinator for a schedule in plain English ("every weekday at 9:30"). Background services: ask the owner. |
+| Mac security | csrutil, nvram, spctl, tccutil, security, pfctl, socketfilterfw, systemextensionsctl, kextload, kextunload, kextutil, kmutil, kextcache, authopen, devtoolssecurity | yes | Mac security settings and the keychain are off limits. For an API key, ask the owner to add it in Settings → Providers. |
+| Users and passwords | passwd, chpasswd, gpasswd, useradd, userdel, usermod, adduser, deluser, groupadd, groupdel, groupmod, addgroup, delgroup, vipw, vigr, chsh, chfn, chage, newusers, pwconv, pwunconv, dscl, sysadminctl, dseditgroup, dsenableroot, dsconfigad, dsconfigldap, dsimport, pwpolicy, odutil | yes | Users, groups and passwords of this computer are off limits; ask the owner. |
+| Controlling other apps | osascript, osacompile, cliclick | no | Controlling other apps is off. Ask the owner, or use a tool Malachite gives you (browser, simulator). |
+| Mac settings | defaults | no | Don't change Mac settings. Put settings in the project's own config files, or ask the owner. |
+| Owner of files | chflags, chown, gchown, setfacl | no | Not needed: every file in your working copy is already yours. |
+| System and network settings | systemsetup, networksetup, scutil, scselect, languagesetup, cupsctl, lpadmin, airport, nmcli, nmtui, wpa_cli, wg, wg-quick, openvpn, tailscale, zerotier-cli | no | System and network settings are off limits; ask the owner. |
+| Watching the computer | screencapture, tcpdump, tshark, dumpcap, tcpflow, ngrep, dtruss, gcore, scanmem, logkeys | no | Reading the network traffic, screen, keys or memory of this computer is off. Take pictures of an app with the tools Malachite gives you (browser, simulator). |
+| Attack tools | nmap, zenmap, masscan, zmap, rustscan, hping3, arpspoof, dnsspoof, macchanger, ettercap, bettercap, aircrack-ng, airmon-ng, airodump-ng, aireplay-ng, reaver, wifite, hydra, medusa, ncrack, patator, hashcat, unshadow, sqlmap, commix, nikto, wpscan, gobuster, dirbuster, msfconsole, msfvenom, msfdb, msfrpcd, evil-winrm, crackmapexec, netexec, mimikatz, lazagne, linpeas, linpeas.sh, pspy, pspy64, slowloris, slowhttptest, goldeneye, setoolkit, beef-xss, weevely, pwncat, pwncat-cs, sliver-server, sliver-client | yes | Tools for breaking in, guessing passwords or scanning other computers are off limits. Test your own code with its test suite; ask the owner for a security check. |
+| Mining | xmrig, xmr-stak, minerd, cpuminer, cpuminer-multi, cgminer, bfgminer, ethminer, nbminer, t-rex, phoenixminer, lolminer | yes | Mining is never part of the work. |
+| Tunnels to the internet | ngrok, cloudflared, frpc, frps, chisel, ligolo-ng, tmate, sshuttle, localtunnel, iodine, dnscat2, ssh-copy-id | no | Opening this computer to the internet is off. Run the server on localhost and look at it with the browser tool; ask the owner if someone else must reach it. |
+| Software of the system | apt, apt-get, aptitude, dpkg, dnf, yum, rpm, zypper, pacman, yay, paru, apk, emerge, xbps-install, eopkg, snap, flatpak, nix-env, mas | no | Don't install software for the whole computer. Use the project's own package manager (npm, cargo, uv, …), or ask the owner to install it. |
+| Services and timetables of Linux (Linux only) | systemctl, systemd-run, loginctl, machinectl, at, batch, atrm, atd, crond, rc-service, rc-update, chkconfig, update-rc.d, invoke-rc.d, initctl, runsv, runsvdir, s6-svc, s6-svscan, systemd-tmpfiles, systemd-sysusers, portablectl | yes | To run something on a timetable, ask @chordinator for a schedule in plain English ("every weekday at 9:30"). Background services: ask the owner. |
+| Sandboxes (Linux only) | nsenter, unshare, bwrap, chroot, firejail, systemd-nspawn, lxc, lxc-start, lxc-attach, lxd, incus, ctr, runc, crun, crictl, nerdctl, pivot_root, switch_root, proot, fakechroot, arch-chroot, debootstrap, schroot, gchroot | yes | Your commands already run in a sandbox of their own, and it holds no second one. Run the program directly. |
+| Admin rights of Linux (Linux only) | pkexec, run0, setcap, pam_tally2, faillock, pam-auth-update, authselect, authconfig, homectl | yes | Nothing runs as admin here. Ask the owner with ask_user, giving the exact command and why; keep working meanwhile. |
+| Firewall and protection (Linux only) | nft, iptables\*, ip6tables\*, ufw, firewall-cmd, ebtables\*, arptables\*, ipset, setenforce, semanage, semodule, setsebool, restorecon, chcon, load_policy, aa-disable, aa-complain, aa-teardown, aa-exec, aa-remove-unknown, apparmor_parser, auditctl, augenrules, fail2ban-client, usbguard | yes | The firewall and the protection of this computer are off limits; ask the owner. |
+| Keyring (Linux only) | secret-tool, keyctl, gnome-keyring-daemon, kwallet-query, kwalletcli | yes | The keyring is off limits. For an API key, ask the owner to add it in Settings → Providers. |
+| Kernel (Linux only) | insmod, modprobe, rmmod, depmod, kmod, dkms, bpftool, bpftrace, stap, kpatch | yes | The kernel and its modules are off limits; ask the owner. |
+| Message bus (Linux only) | busctl, dbus-send, gdbus, qdbus, qdbus6, dbus-launch, dbus-run-session | no | Talking to other programs over the message bus is off. Ask the owner, or use a tool Malachite gives you. |
+| Settings of the desktop (Linux only) | gsettings, dconf, xfconf-query, kwriteconfig5, kwriteconfig6, gconftool-2, update-alternatives | no | Don't change the settings of the desktop. Put settings in the project's own config files, or ask the owner. |
+| Settings of the system (Linux only) | hostnamectl, timedatectl, localectl, resolvectl, hwclock, ntpdate, netplan, ifup, ifdown, iwconfig, iw, brctl, ethtool, tc, dhclient, dhcpcd, ldconfig | no | System and network settings are off limits; ask the owner. |
+| Mouse, keys and screen (Linux only) | xdotool, ydotool, wtype, xte, xinput, evtest, grim, scrot, slurp, wf-recorder | no | Reading the network traffic, screen, keys or memory of this computer is off. Take pictures of an app with the tools Malachite gives you (browser, simulator). |
+| Attributes of files (Linux only) | chattr | no | Not needed: every file in your working copy is already yours. |
+| Windows programs (Linux only) | wsl.exe, cmd.exe, powershell.exe, pwsh.exe, wslg.exe, wslconfig.exe, wt.exe, reg.exe, regedit.exe, sc.exe, schtasks.exe, taskkill.exe, wmic.exe, net.exe, net1.exe, netsh.exe, bcdedit.exe, bootrec.exe, diskpart.exe, format.com, vssadmin.exe, wbadmin.exe, cipher.exe, takeown.exe, icacls.exe, cacls.exe, attrib.exe, rundll32.exe, regsvr32.exe, mshta.exe, cscript.exe, wscript.exe, msiexec.exe, certutil.exe, bitsadmin.exe, explorer.exe, shutdown.exe, runas.exe, fsutil.exe, manage-bde.exe, wevtutil.exe, auditpol.exe, secedit.exe, installutil.exe, msbuild.exe, pnputil.exe, dism.exe, cmdkey.exe, vaultcmd.exe, rasdial.exe, mstsc.exe, control.exe | yes | Windows programs can't be started from here. Use the Linux version of the tool, or ask the owner. |
+
+Left out on purpose, because they have a use in a project or are the name of many a folder and script: `init`, `service`,
+`route`, `format`, `profiles`, `installer`, `skill`, `john`, `ip`, `codesign`, `xattr`, `gdb`, `strace`, `podman`. Those are
+asked about like every unknown command.
+
+A program that starts another one (`env`, `timeout`, `xargs`, `flock`, `script`, `find -exec`, `sh -c`, …) is looked through:
+the command behind it counts. The table is the first of two walls: what a program does by itself (Python code, a
+Makefile, a shebang script) is not visible here, and the sandbox limits what it can reach.
 
 Critical means the command deletes data outside the VCS, kills processes, raises privileges, touches disks or
 boot, persists past Malachite, or weakens security. CLAUDE.md's non-negotiables already forbid the first three
-groups, and the others can't be undone. These can never be unblocked, but their replacement text can be changed.
+groups, and most of the others can't be undone. These can never be unblocked, but their replacement text can be changed.
 Tool names are written for the chat-loop route. For Claude Code agents the daemon rewrites `delete_file` and the
 other tool names to `mcp__malachite__…`.
 
@@ -429,7 +462,8 @@ card stays in the history marked "decided by timeout". A restart computes deadli
   text).
 * If the owner later allows the call, the agent is given the whole call and told to run it if its task still
   needs it (`timeout_text::allowed_call`; the room says "The owner allowed `cargo publish`; …"). The daemon
-  also records a **one-use ticket**: the same agent and signature pass once, without asking, within the next hour.
+  also records a **one-use ticket**: that same call (the exact command, or the tool with its input) passes once, without asking,
+  within the next hour.
   If the owner denies it, the existing denial text is delivered. Plans and questions already work this way
   (`deliver_outcome`).
 * Goals send the waiting text once per card (§3.4), and then wait for the answer.

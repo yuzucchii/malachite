@@ -2,7 +2,7 @@
 //! list only the models that see or hear on their own route, choosing one (or Off, or Automatic) writes the setting
 //! the daemon reads, a refused write says why and puts the control back, PDF text writes "extract"/"off", the
 //! filters narrow the model table, favorites come first, an mlcd without helpers gets the controls switched off, and
-//! the dialog's header fits nine pages. "The daemon" is the mock behind a wrapper that records every `SetSetting`
+//! the dialog's header fits every page. "The daemon" is the mock behind a wrapper that records every `SetSetting`
 //! of the capability keys and can refuse them.
 //!
 //! The header is measured with the real advances of the embedded Geist and Phosphor fonts ([`geist::Fonts`]): the
@@ -168,9 +168,9 @@ fn cmd_7_opens_the_models_page(cx: &mut TestAppContext) {
     assert!(shown(vcx, "settings-page:usage"));
     click(vcx, "settings-tab:models");
     assert!(shown(vcx, "settings-page:models"));
-    vcx.simulate_keystrokes("secondary-3");
+    vcx.simulate_keystrokes("secondary-2");
     vcx.run_until_parked();
-    assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(SettingsPage::Keys));
+    assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(SettingsPage::Providers));
 }
 
 #[gpui::test]
@@ -373,13 +373,13 @@ fn a_starred_model_comes_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_web_line_opens_the_keys_page(cx: &mut TestAppContext) {
+fn the_web_line_opens_the_providers_page(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
     let (root, _store, vcx) = open(cx, &daemon, SettingsPage::Models);
     assert!(shown(vcx, "models:web"));
     click(vcx, "models:open-keys");
-    assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(SettingsPage::Keys));
-    assert!(shown(vcx, "settings-page:keys"));
+    assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(SettingsPage::Providers));
+    assert!(shown(vcx, "settings-page:providers"));
 }
 
 #[gpui::test]
@@ -401,16 +401,17 @@ const NAMED_FROM: f32 = 820.;
 /// The window is the dialog plus 32 px on each side.
 const MARGIN: f32 = 64.;
 
-const TABS: [&str; 9] = [
+const TABS: [&str; 10] = [
     "settings-tab:usage",
     "settings-tab:providers",
-    "settings-tab:keys",
     "settings-tab:models",
     "settings-tab:agents",
     "settings-tab:permissions",
+    "settings-tab:mcp",
     "settings-tab:layout",
     "settings-tab:storage",
     "settings-tab:updates",
+    "settings-tab:about",
 ];
 
 /// The pages one under the other at the left of the open page, the buttons of the title bar above both, everything
@@ -436,7 +437,7 @@ fn pages_fit(cx: &mut VisualTestContext, page: &'static str, what: &str) -> Vec<
 }
 
 #[gpui::test]
-fn nine_pages_are_listed_beside_the_open_one(cx: &mut TestAppContext) {
+fn every_page_is_listed_beside_the_open_one(cx: &mut TestAppContext) {
     // Real glyph widths: a second app on the same dispatcher, with the embedded fonts' advances.
     let mut cx = TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, Arc::new(geist::Fonts::new()));
     let daemon = Daemon::new();

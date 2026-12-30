@@ -1,10 +1,11 @@
+//! The keys, the search field and what the pane header has.
 use super::*;
 
 impl SymbolSearchWidget {
     /// Inspector keys (captured, so they work while the search field has focus):
     /// ⌘F (Ctrl+F elsewhere) focuses the search; with it focused, Up/Down and
     /// PageUp/PageDown move through the hits, Escape closes what is open (the
-    /// pending "open first hit", details, filters), then clears the query, then
+    /// pending "open first hit", details), then clears the query, then
     /// shows all files again, and Shift+F10 or the Menu key opens the symbol
     /// menu under the selected hit.
     pub(super) fn keys(&mut self, ev: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -32,7 +33,6 @@ impl SymbolSearchWidget {
                 "pagedown" => self.navigate(6, cx),
                 "escape" if self.open_on_result => self.open_on_result = false,
                 "escape" if self.details_open => self.details_open = false,
-                "escape" if self.filters_open => self.filters_open = false,
                 "escape" if !self.input.read(cx).is_empty() => self.set_query("", cx),
                 "escape" if self.file.is_some() => self.set_file(None, cx),
                 _ => return,
@@ -73,12 +73,9 @@ impl SymbolSearchWidget {
         })
     }
 
-    pub(super) fn toolbar(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
-        let t = cx.theme();
-        let c = &t.colors;
-        let project = self.category.and_then(|id| self.store.read(cx).category(id)).map(|p| p.name.clone()).unwrap_or_else(|| "Symbols".into());
-        let filtered = self.filter.read(cx).selected() != Some(0) || self.order.read(cx).selected() != Some(0);
-        let controls = search(&self.input, window, cx).when(!self.input.read(cx).is_empty(), |d| {
+    /// The search field (it stays: the hits are what this view is).
+    pub(super) fn search_row(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let field = search(&self.input, window, cx).when(!self.input.read(cx).is_empty(), |d| {
             d.child(
                 IconButton::new("sym-clear", icons::CLOSE).tooltip(format!("Clear search · {}", keys::label("escape"))).on_click(cx.listener(
                     |this, _, w, cx| {
@@ -88,71 +85,53 @@ impl SymbolSearchWidget {
                 )),
             )
         });
-        column()
-            .flex_none()
-            .px(px(mlc_ui_kit::panel::INSET))
-            .pt(px(4.))
-            .pb(px(if self.compact { 6. } else { 10. }))
-            .gap(px(if self.compact { 6. } else { mlc_ui_kit::panel::GAP }))
-            .when(!self.compact, |d| {
-                d.child(
-                    mlc_ui_kit::panel::context(project, cx)
-                        .when(self.loading, |d| d.child(Spinner::new("sym-refreshing")))
-                        .when(!self.loading, |d| d.children(self.count_caption().map(|count| caption(count, cx)))),
-                )
-            })
-            .child(
-                row()
-                    .gap(px(8.))
-                    .child(controls)
-                    .child(
-                        IconButton::new("sym-options", icons::PROJECT_OPTIONS)
-                            .selected(self.filters_open || filtered)
-                            .tooltip("Filter, sort and refresh")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.filters_open = !this.filters_open;
-                                this.details_open = false;
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.compact && self.file.is_some(), |d| {
-                        d.child(
-                            IconButton::new("sym-unlock-file", icons::UNPIN)
-                                .tooltip("Show all files")
-                                .on_click(cx.listener(|this, _, _, cx| this.set_file(None, cx))),
-                        )
-                    }),
-            )
-            .when(self.filters_open, |d| {
-                d.child(
-                    row()
-                        .gap(px(8.))
-                        .child(div().flex_1().min_w_0().child(self.filter.clone()))
-                        .child(div().flex_1().min_w_0().child(self.order.clone()))
-                        .child(
-                            IconButton::new("sym-refresh", icons::REFRESH)
-                                .tooltip("Refresh symbols")
-                                .disabled(self.loading)
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                        ),
-                )
-            })
-            .when_some(self.file.as_ref().filter(|_| !self.compact), |d, path| {
-                d.child(
-                    row()
-                        .h(px(32.))
-                        .rounded(px(9.))
-                        .bg(c.accent_subtle)
-                        .pl(px(10.))
-                        .gap(px(7.))
-                        .child(glyph(icons::PIN, c.accent))
-                        .child(file_location("sym-current-file".into(), path, None, cx))
-                        .child(
-                            IconButton::new("sym-unpin-file", icons::CLOSE)
-                                .tooltip("Show all files")
-                                .on_click(cx.listener(|this, _, _, cx| this.set_file(None, cx))),
-                        ),
-                )
-            })
+        row().flex_none().px(px(mlc_ui_kit::panel::INSET)).pt(px(8.)).pb(px(if self.compact { 6. } else { 10. })).child(field)
+    }
+
+    fn set_kind(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        self.filter = kind;
+        self.rebuild(cx);
+    }
+
+    fn set_order(&mut self, order: &'static str, cx: &mut Context<Self>) {
+        self.order = order;
+        self.rebuild(cx);
+    }
+}
+
+/// The pane header: the project, what is left out and how many there are; the menu has the kinds, the file and the order.
+pub(super) fn controls(this: &Entity<SymbolSearchWidget>, cx: &App) -> WidgetControls {
+    let me = this.read(cx);
+    let Some(project) = me.category.and_then(|id| me.store.read(cx).category(id)) else { return WidgetControls::default() };
+    let label = |choices: &[(&'static str, &'static str)], id: &str| choices.iter().find(|c| c.0 == id).map(|c| c.1.to_owned());
+    let name = |path: &str| file_parts(path).0.to_owned();
+    let context: Vec<String> = me
+        .pinned
+        .is_none()
+        .then(|| project.name.clone())
+        .into_iter()
+        .chain(me.file.as_deref().map(name))
+        .chain(label(FILTERS, me.filter).filter(|_| me.filter != FILTERS[0].0))
+        .chain(me.count_caption())
+        .collect();
+    let mut kinds: Vec<_> = FILTERS
+        .iter()
+        .map(|&(id, label)| MenuChoice::choose(format!("sym-kind:{id}"), label, me.filter == id, WidgetControls::on(this, move |this, _, cx| this.set_kind(id, cx))))
+        .collect();
+    // One file: the one that is kept, else the one of the selected symbol.
+    if let Some(file) = me.file.clone().or_else(|| me.selected_hit().map(|hit| hit.path.clone())) {
+        let kept = me.file.is_some();
+        let set = (!kept).then(|| file.clone());
+        kinds.push(MenuChoice::choose("sym-file", format!("Only in {}", name(&file)), kept, WidgetControls::on(this, move |this, _, cx| this.set_file(set.clone(), cx))));
+    }
+    let orders = ORDERS
+        .iter()
+        .map(|&(id, label)| MenuChoice::choose(format!("sym-order:{id}"), label, me.order == id, WidgetControls::on(this, move |this, _, cx| this.set_order(id, cx))))
+        .collect();
+    let refresh = MenuChoice::act("sym-refresh", icons::REFRESH, "Search again", WidgetControls::on(this, |this, _, cx| this.refresh(cx)));
+    WidgetControls {
+        context: (!context.is_empty()).then(|| context.join(" · ").into()),
+        actions: Vec::new(),
+        menu: vec![MenuGroup::new("Show", kinds), MenuGroup::new("Sort by", orders), MenuGroup::new("", vec![refresh.disabled(me.loading)])],
     }
 }

@@ -1,8 +1,7 @@
 //! Headless GPUI tests of the "shell keys are not accounts" screens on the real `init` + `MalachiteRoot`:
-//! the old Providers page offers a sign-out only for a provider that really signs in (the daemon reports an API
-//! key as "signed in", which is not an account), a key found in a shell file has a "Use this key" switch that
-//! talks to the daemon, and Tab on the API keys page reaches every provider row although the list only draws
-//! the rows in view. "The daemon" is the mock behind a recorder that reports a DeepSeek key as a sign-in.
+//! the Providers page offers a sign-out only for a provider that really signs in (the daemon reports an API key as
+//! "signed in", which is not an account), a key found in a shell file has a "Use this key" switch that talks to the
+//! daemon, and Tab reaches every provider row although the list only draws the rows in view. "The daemon" is the mock behind a recorder that reports a DeepSeek key as a sign-in.
 
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
@@ -101,25 +100,24 @@ fn an_api_key_that_the_daemon_calls_a_sign_in_gets_no_sign_out(cx: &mut TestAppC
     pump(cx, &store, |s| s.auth_for(&deepseek()).is_some());
     let vcx = open(cx, SettingsPage::Providers);
     let slug = deepseek().to_string();
+    click(vcx, &format!("keys:row:{slug}"));
     assert!(bounds(vcx, &format!("settings:sign-out:{slug}")).is_none(), "an API key is not an account");
     assert!(bounds(vcx, &format!("settings:sign-in:{slug}")).is_none());
-    assert!(bounds(vcx, &format!("settings:api-key-line:{slug}")).is_some(), "one line points to the keys page");
+    assert!(bounds(vcx, &format!("keys:key-input:{slug}")).is_some(), "its row holds the key");
+    click(vcx, &format!("keys:row:{slug}"));
     // ChatGPT really signs in.
+    click(vcx, "providers:add");
+    vcx.simulate_input("openai");
+    click(vcx, "providers:add:openai");
     assert!(bounds(vcx, "settings:sign-in:openai").is_some());
-    // The line opens "API keys & search".
-    click(vcx, &format!("settings:api-key-line:{slug}"));
-    assert!(bounds(vcx, "settings-page:keys").is_some());
 }
 
 #[gpui::test]
 fn the_switch_of_a_detected_key_sends_use_detected_key_and_shows_the_answer(cx: &mut TestAppContext) {
     let (_store, daemon) = init(cx);
-    let vcx = open(cx, SettingsPage::Keys);
+    let vcx = open(cx, SettingsPage::Providers);
     let slug = deepseek().to_string();
     let var = providers::find("deepseek").and_then(|e| e.key_env.first().cloned()).expect("a key variable");
-    click(vcx, "keys:search");
-    vcx.simulate_input("deepseek");
-    vcx.run_until_parked();
     click(vcx, &format!("keys:row:{slug}"));
     // The mock finds DeepSeek's key in ~/.zshrc and, as the daemon does, leaves it off.
     let switch = format!("keys:use-detected:{slug}:{var}");
@@ -135,9 +133,11 @@ fn the_switch_of_a_detected_key_sends_use_detected_key_and_shows_the_answer(cx: 
 #[gpui::test]
 fn tab_reaches_a_provider_row_far_below_the_drawn_ones(cx: &mut TestAppContext) {
     let (store, _daemon) = init(cx);
-    let vcx = open(cx, SettingsPage::Keys);
+    let vcx = open(cx, SettingsPage::Providers);
+    // Low enough that the last rows are outside what the list draws.
+    vcx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(380.)));
     let last = store.read_with(vcx, |s, _| {
-        s.providers.list.iter().rev().find(|p| p.kind != ProviderKind::Search && p.id != ProviderId::OpenRouter && !p.keys.has_key()).map(|p| p.id.to_string()).expect("a late provider")
+        s.providers.list.iter().rev().find(|p| p.kind == ProviderKind::Search && p.keys.has_key()).map(|p| p.id.to_string()).expect("a web search provider with a key")
     });
     let row = format!("keys:row:{last}");
     assert!(bounds(vcx, &row).is_none(), "the list does not draw it at first");

@@ -6,7 +6,7 @@ impl DiffWidget {
         let content = if self.category.is_none() {
             notice(icons::FOLDER, "Choose a project", "Select a project in the sidebar to review its changes.", cx)
         } else if let Some(e) = &self.error {
-            notice(icons::ERROR, "Couldn’t load changes", e.clone(), cx)
+            notice(icons::ERROR, "The changes could not be read", e.clone(), cx)
                 .child(sm("diff-retry", "Try again").on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
         } else if self.loading_log || self.loading_diff {
             div().p(px(16.)).child(Spinner::new("diff-spin").label(if self.loading_log { "Loading history…" } else { "Loading changes…" }))
@@ -25,7 +25,7 @@ impl DiffWidget {
             notice(icons::BRANCH, "No commits here", "Look for changes on another branch.", cx)
                 .child(sm("diff-all", "All branches").on_click(cx.listener(|this, _, _, cx| this.set_branch(None, cx))))
         } else {
-            notice(icons::COMMIT, "No commits yet", "The first commit will appear here.", cx)
+            notice(icons::COMMIT, "No commits yet", "Every change that an agent or you commit to this project shows up here.", cx)
         };
         column().scroll_y("diff-empty").debug_selector(|| "diff-empty".into()).flex_1().child(content).into_any_element()
     }
@@ -37,7 +37,6 @@ impl DiffWidget {
         let c = &cx.theme().colors;
         column()
             .flex_1()
-            .child(self.review_controls(cx).debug_selector(|| "diff-controls".into()))
             .child(
                 column().flex_1().bg(c.code_bg).overflow_hidden().child(self.selectable_lines(
                     list(self.diff_list.clone(), cx.processor(|this, ix, _, cx| this.render_diff_row(ix, cx))).guard_scroll(&self.diff_list, "diff-lines")
@@ -67,7 +66,7 @@ impl DiffWidget {
             // Keep the shortcuts active when the search field is hidden.
             .when(!self.history_open, |d| d.track_focus(&self.search.focus_handle(cx)))
             .capture_key_down(cx.listener(Self::keys))
-            .when(self.category.is_some(), |d| d.child(self.toolbar(window, cx).debug_selector(|| "diff-toolbar".into())))
+            .when(self.category.is_some() && self.history_open, |d| d.child(self.search_row(window, cx).debug_selector(|| "diff-search".into())))
             .children(merge)
             .when_some(
                 self.error.as_ref().filter(|_| !self.rows.is_empty() || (self.history_open && !self.matching.is_empty())),

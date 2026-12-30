@@ -10,7 +10,7 @@
 use gpui::{AnyView, App, EntityId, FocusHandle, SharedString, Window};
 use serde_json::Value;
 
-use crate::WidgetSnapshot;
+use crate::{WidgetControls, WidgetSnapshot};
 use crate::widget::{AnyWidget, WidgetRegistry};
 
 /// Stable id of a tab within its dock. Survives the widget being discarded and rebuilt,
@@ -130,6 +130,11 @@ impl Tab {
 
     pub fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         self.widget().and_then(|w| w.focus_handle(cx))
+    }
+
+    /// What the live widget puts in the pane header (hidden tabs have nothing there).
+    pub fn controls(&self, cx: &App) -> WidgetControls {
+        self.widget().map(|w| w.controls(cx)).unwrap_or_default()
     }
 
     /// The live widget's toolbar (hidden tabs have none; the active tab is always live).

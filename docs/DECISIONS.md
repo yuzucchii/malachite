@@ -2279,3 +2279,38 @@ Taken while the parts were put together:
 536. **The app hands the settings of the git on Windows to its Linux** (line endings, name, e-mail, whether commits are signed) with each
      version it installs, in a file that only mlcd's own git reads (`MLC_GIT_CONFIG`). In the environment, agents would have checked out
      scripts with the line endings of Windows. The key is not handed over, so where commits have to be signed the sync stops and says so.
+
+### One header for each widget, and what a message reached (2026-12-30)
+
+537. **A widget has no bar of its own under its pane header.** `Widget::controls` gives a context, at most two buttons and one menu without
+     submenus (View, Show, Sort by, own groups, acts); the dock adds the entries of the pane. ⋯, right click and Shift+F10 open the same
+     menu, and a narrow header moves the buttons into it. A row shows a name, a place and a state; at most two buttons appear on hover or
+     focus, and the rest is in its right-click menu. A search has a field only while somebody searches, unless it is what the widget is for
+     (Symbols). Only the chat keeps `toolbar()`: what it shows changes while one looks at it.
+538. **The pencil edits the last message of the person, and copies the text of an earlier one.** Sending the edit replaces the message, unless
+     somebody has answered it by then: what an agent has read is not rewritten, so the edit goes out as a new message.
+539. **A message says whom it reached and how that goes on** (received, working, needs you, answered, offline), from what the store knows
+     already and without a call of its own. A room also says which agents wait for the person in other rooms of the project.
+540. **Settings has one Providers page.** It lists only what somebody set up (a key, a key that was found, an address, a sign-in, an endpoint);
+     everything else is in a dropdown with a search. Claude Code is listed where its program is installed, because `mlcd` does not read whether
+     it is signed in. Updates and About are a group of their own, and the details that About copies hold only versions, the signature of the
+     release and the system.
+541. **A running message is saved by its parts.** While it streams, only the changed parts are written, to the side table `message_parts`; reads
+     include them, and the next whole write takes them in. Tool results are still stored at once and words every 2 s. The version of the
+     schema stays: after a crash, an *older* build shows that turn as it was last written whole.
+542. **Two channels of events.** `Core::bus` carries every event to the clients, and a connection joins it with its first `Subscribe`.
+     `Core::signals` is for the daemon's own listeners, with at most one `MessageDelta` of a message every 250 ms.
+543. **The snapshot of the index is a cache.** The watcher writes it after 30 s without a change, at least every 10 minutes while files keep
+     changing, and when it stops. After a crash the next start reads the changed files again.
+544. **A yes counts for what was shown.** Requests join, and the ticket of a held call passes, only for the same command or the same input of
+     the tool, and the app folds cards by the same rule (`PermissionRequest::ask`). A yes for longer than once also answers the other cards
+     of that signature of the agent. A no counts for the whole signature.
+545. **The daemon opens the path that it judged.** The file tools follow no link that appeared after the check, and read and write regular files
+     only: a pipe or a device would hold them for ever.
+546. **Only the owner's user and root may connect to `mlcd`**, and the data folder is closed to other users at every start.
+547. **A program that starts another is looked through** (`flock`, `script`, `parallel`, `env -C`, `find -execdir`, …): the command behind it is
+     judged. What runs inside an interpreter, a script or a Makefile is held by the sandbox, not by the list.
+548. **What an agent wrote cannot steer what the owner reads.** In a request, control characters and the invisible ones of Unicode are shown as
+     their code points, and the command is shown whole.
+549. **A started agent hangs from its parent's picture**: a line leads from it to each child, a child's picture is smaller, and the button for
+     its details stands on the line. The indentation alone looked like the same level.

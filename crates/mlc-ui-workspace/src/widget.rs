@@ -11,7 +11,7 @@ use gpui::{
 use mlc_ui_theme::ActiveTheme;
 use serde_json::Value;
 
-use crate::WidgetSnapshot;
+use crate::{WidgetControls, WidgetSnapshot};
 
 /// A dockable view. Implementors are ordinary GPUI views (`Render`) living in an `Entity`.
 ///
@@ -39,6 +39,14 @@ pub trait Widget: Render {
     fn closable(&self, _cx: &App) -> bool {
         true
     }
+    /// What the widget puts in the pane header: its context, up to two buttons and its one menu (`controls.rs` says what goes
+    /// where). Read on every dock render; a widget that changes it notifies the dock as it does for its title. Default: nothing.
+    fn controls(_this: &Entity<Self>, _cx: &App) -> WidgetControls
+    where
+        Self: Sized,
+    {
+        WidgetControls::default()
+    }
     /// Compact, independently reactive controls beside the active tab. The dock fetches it
     /// from the live widget on every render (it never keeps the view), so hidden tabs have
     /// none. Default: none.
@@ -61,6 +69,7 @@ struct WidgetVTable {
     save_state: fn(&AnyView, &App) -> Value,
     focus_handle: fn(&AnyView, &App) -> Option<FocusHandle>,
     closable: fn(&AnyView, &App) -> bool,
+    controls: fn(&AnyView, &App) -> WidgetControls,
     toolbar: fn(&AnyView, &App) -> Option<AnyView>,
     overlay: fn(&AnyView, &App) -> Option<AnyView>,
 }
@@ -81,6 +90,7 @@ impl WidgetVTable {
             save_state: |v, cx| entity::<W>(v).read(cx).save_state(cx),
             focus_handle: |v, cx| entity::<W>(v).read(cx).focus_handle(cx),
             closable: |v, cx| entity::<W>(v).read(cx).closable(cx),
+            controls: |v, cx| W::controls(&entity::<W>(v), cx),
             toolbar: |v, cx| entity::<W>(v).read(cx).toolbar(),
             overlay: |v, cx| entity::<W>(v).read(cx).overlay(),
         }
@@ -144,6 +154,9 @@ impl AnyWidget {
     pub fn closable(&self, cx: &App) -> bool {
         (self.vtable.closable)(&self.view, cx)
     }
+
+    /// What it puts in the pane header (see [`Widget::controls`]).
+    pub fn controls(&self, cx: &App) -> WidgetControls { (self.vtable.controls)(&self.view, cx) }
 
     /// The widget's tab-strip toolbar (see [`Widget::toolbar`]).
     pub fn toolbar(&self, cx: &App) -> Option<AnyView> {

@@ -100,18 +100,17 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, cctx: &CommandCtx, name: &str, 
             };
             let abs = resolve(&ctx.workdir, p);
             // Claude Code follows symlinks: judge the path the write lands on.
+            let real = mlc_agent::fs::real_path(&abs);
             let decision = match policy.check_write(cctx, &abs) {
                 d @ PolicyDecision::Deny { .. } => d,
-                d => {
-                    let real = mlc_agent::fs::real_path(&abs);
-                    if real == abs { d } else { policy.check_write(cctx, &real) }
-                }
+                d if real == abs => d,
+                _ => policy.check_write(cctx, &real),
             };
             match decision {
                 PolicyDecision::Allow => Verdict::Allow,
                 PolicyDecision::Deny { reason } => Verdict::Deny(format!("Blocked by Malachite policy: {reason}")),
                 PolicyDecision::Ask { reason, signature } => {
-                    Verdict::Ask { reason, signature, subject: PermissionSubject::WriteOutside { path: abs } }
+                    Verdict::Ask { reason, signature, subject: PermissionSubject::WriteOutside { path: real } }
                 }
             }
         }
@@ -474,6 +473,22 @@ mod tests {
         assert_eq!(classify(&p, &c, "TodoWrite", &json!({})), Verdict::Allow);
         assert!(matches!(classify(&p, &c, "WebFetch", &json!({"url": "https://x"})), Verdict::Ask { .. }));
         assert_eq!(classify(&p, &ctx(PermissionMode::FullAuto), "WebFetch", &json!({})), Verdict::Allow);
+    }
+
+    #[test]
+    fn the_card_of_a_write_names_the_place_it_lands_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().canonicalize().unwrap().join("work");
+        // Only named, nothing is written there. (The temporary folder is open to commands.)
+        let other = std::fs::canonicalize(std::env::var("HOME").unwrap()).unwrap().join("mlc-no-such-folder");
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        std::os::unix::fs::symlink(&other, work.join("src/notes")).unwrap();
+        let mut c = ctx(PermissionMode::WorkspaceWrite);
+        c.workdir = work.clone();
+        match classify(&Policy::new(), &c, "Write", &json!({"file_path": "src/notes/a.txt", "content": "x"})) {
+            Verdict::Ask { subject: PermissionSubject::WriteOutside { path }, .. } => assert_eq!(path, other.join("a.txt")),
+            v => panic!("{v:?}"),
+        }
     }
 
     #[test]

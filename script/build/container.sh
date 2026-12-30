@@ -10,6 +10,21 @@ pack() { # pack <platform dir> <file…>: checksums beside the files
   ls -l "$@"
 }
 
+# Each build of all the tests leaves some 40 GB of programs and cargo takes none away. The volume shares its disk with every other
+# container, and a database stops when that disk is full.
+make_room() {
+  local used free
+  used="$({ du -s --block-size=1G /work/target 2>/dev/null || true; } | cut -f1)"
+  if [ "${used:-0}" -gt "${MLC_BUILD_MAX_GB:-150}" ]; then
+    echo "the builds take $used GB: taking away those of our own crates"
+    (cd "$SRC" && CARGO_TARGET_DIR=/work/target cargo clean --offline --locked --workspace)
+  fi
+  free="$(df --output=avail --block-size=1G /work | tail -1 | tr -d ' ')"
+  [ "$free" -ge 60 ] || { echo "only $free GB are free on Docker's disk: not building" >&2; exit 1; }
+}
+
+case "${1:?}" in linux|engine|windows|check|test) make_room ;; esac
+
 case "${1:?sync | linux | engine | windows | pack-windows | check | test}" in
   sync)
     new="$(mktemp -d /work/src.XXXXXX)"; chmod 755 "$new"; trap 'rm -rf "$new"' EXIT
@@ -37,6 +52,9 @@ case "${1:?sync | linux | engine | windows | pack-windows | check | test}" in
     cargo rustc --release --locked --target x86_64-pc-windows-gnu -p mlc-ui-app --bin malachite-ui -- \
       -C link-arg=/work/malachite-res.o -C link-arg=-Wl,--subsystem,windows
     mkdir -p /dist/windows
+    # Windows lets nobody write over a program that runs, but it can be moved aside. The next build takes that one away.
+    rm -f /dist/windows/malachite-running.exe /dist/windows/malachite.exe 2>/dev/null || true
+    [ ! -e /dist/windows/malachite.exe ] || mv -f /dist/windows/malachite.exe /dist/windows/malachite-running.exe
     cp /work/wintarget/x86_64-pc-windows-gnu/release/malachite-ui.exe /dist/windows/malachite.exe
     ;;
   pack-windows)

@@ -68,6 +68,7 @@ impl World {
         let mut rows: Vec<LockRow> = locks::DEFAULT_LOCKS
             .iter()
             .map(|l| LockRow {
+                title: l.title.to_string(),
                 names: l.names.iter().map(|n| n.to_string()).collect(),
                 critical: l.critical,
                 instead: blocks.iter().find(|b| b.pattern == l.name()).map(|b| b.instead.clone()).unwrap_or_else(|| l.instead.to_string()),
@@ -77,6 +78,7 @@ impl World {
             })
             .collect();
         rows.extend(blocks.iter().filter(|b| locks::default_lock(&b.pattern).is_none()).map(|b| LockRow {
+            title: String::new(),
             names: vec![b.pattern.clone()],
             critical: false,
             instead: b.instead.clone(),
@@ -327,18 +329,18 @@ async fn blocked_commands_and_approvals() {
 
     let s = mlc(d, &["policy", "blocks"]).await;
     let out = ok(&s);
-    assert!(out.contains("rm, unlink, rmdir, shred, srm  blocked · critical\n    Instead: Use delete_file"), "{out}");
+    assert!(out.contains("Deleting files  blocked · critical\n    rm, unlink, rmdir, shred, srm, ") && out.contains("\n    Instead: Use delete_file"), "{out}");
     assert_eq!(out.matches("    Instead: ").count(), locks::DEFAULT_LOCKS.len());
 
     // rm can't be unblocked: refused before anything is sent.
     let s = mlc(d, &["policy", "unblock", "rm"]).await;
     assert!(s.code != 0 && s.stderr.contains("`rm` can't be unblocked (deleting must stay undoable)"), "{}", s.stderr);
     let s = mlc(d, &["policy", "unblock", "osascript"]).await;
-    assert!(ok(&s).starts_with("Agents may run `osascript` again.\nosascript  unblocked\n"), "{}", s.stdout);
+    assert!(ok(&s).contains(" again.\nControlling other apps  unblocked\n    osascript"), "{}", s.stdout);
     let s = mlc(d, &["policy", "block", "git push --force*", "--instead", "Push normally."]).await;
     assert_eq!(ok(&s), "Agents can no longer run `git push --force*`.\ngit push --force*  blocked · yours\n    Instead: Push normally.\n");
     let s = mlc(d, &["policy", "instead", "kill", "Ask", "@chordinator", "to", "stop", "it."]).await;
-    assert!(ok(&s).ends_with("kill, killall, pkill, xkill  blocked · critical · your text\n    Instead: Ask @chordinator to stop it.\n"), "{}", s.stdout);
+    assert!(ok(&s).contains("Stopping processes  blocked · critical · your text\n    kill, killall, pkill, xkill") && s.stdout.ends_with("    Instead: Ask @chordinator to stop it.\n"), "{}", s.stdout);
     let s = mlc(d, &["policy", "reset", "kill"]).await;
     assert!(ok(&s).contains("Instead: You can't signal processes."), "{}", s.stdout);
     assert_eq!(w.blocks.lock().unwrap().clone(), (vec![Block { pattern: "git push --force*".into(), instead: "Push normally.".into() }], vec!["osascript".to_string()]));

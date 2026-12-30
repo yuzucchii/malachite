@@ -1,6 +1,6 @@
-//! The settings dialog: Usage, Providers & subscriptions, Layout &
-//! appearance (with the font licenses), Storage (`settings/storage.rs`) and Updates & About (`updates.rs`,
-//! cmd-9: versions, signed releases, the update controls).
+//! The settings dialog: Usage, Providers (`providers.rs`: accounts and API keys), Models, the pages about agents, Appearance,
+//! Storage (`settings/storage.rs`) and, in a group of their own, Updates (`updates.rs`, cmd-9: versions, signed releases,
+//! the update controls) and About (`about.rs`).
 //!
 //! Entry points (wired from `app.rs` / `chrome.rs` / `titlebar.rs`):
 //! * [`Page`] — which page to show; re-exported as `crate::SettingsPage`.
@@ -22,10 +22,9 @@
 //! with environments, quota windows and countdowns, dollar estimates, add /
 //! edit / remove / pin to the status bar and a simulated sign-in. On the
 //! daemon it signs in for real (`AppStore::login`, then the browser) and out,
-//! stores API keys for providers without a browser sign-in (xAI, custom
-//! providers), and shows token counts reported by the agents (Claude Code
-//! runs on the user's own subscription: no cost). Both offer the default
-//! provider for new agents and favorite models.
+//! and shows token counts reported by the agents (Claude Code runs on the
+//! user's own subscription: no cost). Both offer the default provider for new
+//! agents and favorite models.
 //!
 //! The root re-renders only for status-bar changes, so the open dialog
 //! watches the store's `meta_revision` (auth, agents, prefs, models) and the
@@ -33,6 +32,8 @@
 //!
 //! Models (cmd-4, `capabilities_settings.rs`) is its own entity: the helpers, web search and every model's
 //! capabilities; it watches the store itself.
+#[path = "about.rs"]
+mod about;
 #[path = "capabilities_settings.rs"]
 mod capabilities_settings;
 #[path = "permissions_settings.rs"]
@@ -47,8 +48,8 @@ mod usage;
 use std::time::{Duration, Instant};
 
 use gpui::{prelude::*, *};
-use mlc_protocol::{AuthState, AuthStatus, ProviderId, Request};
-use mlc_ui_kit::{InputEvent, ScrollExt as _, Select, SelectEvent, SelectOption, TextInput, Tooltip, icons as ic};
+use mlc_protocol::{AuthState, ProviderId};
+use mlc_ui_kit::{InputEvent, ScrollExt as _, TextInput, Tooltip, icons as ic};
 use mlc_ui_nav::provider_label;
 use mlc_ui_state::{AppStore, Surface};
 use mlc_ui_theme::{Accent, ActiveTheme as _, Colors, ReadingWidth, keys};
@@ -63,12 +64,13 @@ use super::updates;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Usage,
+    /// The accounts and API keys that are connected, and a dropdown to add others (`providers.rs`).
     Providers,
-    /// API keys of every provider, web search keys (`providers.rs`).
-    Keys,
     Layout,
-    /// Versions, signed releases, update controls and the custom-UI line (`updates.rs`).
+    /// This version, a newer one, what is new and the update controls (`updates.rs`).
     Updates,
+    /// What is running, where the data lives, licenses and a little more (`about.rs`).
+    About,
     /// When agents summarize their earlier turns (`agents_settings.rs`).
     Agents,
     /// The vision and audio helpers, PDF text, web search and what every model can do (`capabilities_settings.rs`).
@@ -87,7 +89,6 @@ pub enum Page {
 const PAGES: [(Page, &str, &str, &str, Option<char>); 10] = [
     (Page::Usage, "Usage", ic::USAGE, "usage", Some('1')),
     (Page::Providers, "Providers", ic::PLUG, "providers", Some('2')),
-    (Page::Keys, "API keys", ic::KEY, "keys", Some('3')),
     (Page::Models, "Models", ic::CAPABILITY, "models", Some('4')),
     (Page::Agents, "Context", ic::CONTEXT, "agents", Some('5')),
     (Page::Permissions, "Permissions", ic::SHIELD, "permissions", Some('6')),
@@ -95,11 +96,14 @@ const PAGES: [(Page, &str, &str, &str, Option<char>); 10] = [
     (Page::Layout, "Appearance", ic::PALETTE, "layout", Some('7')),
     (Page::Storage, "Storage", ic::DISK, "storage", Some('8')),
     (Page::Updates, "Updates", ic::DOWNLOAD, "updates", Some('9')),
+    (Page::About, "About", ic::INFO, "about", None),
 ];
 
 /// Names pages had before, which a daemon or an older message may still send.
-const FORMER_NAMES: [(&str, Page); 6] = [
-    ("API keys & search", Page::Keys),
+const FORMER_NAMES: [(&str, Page); 8] = [
+    ("Keys", Page::Providers),
+    ("API keys", Page::Providers),
+    ("API keys & search", Page::Providers),
     ("Providers & subscriptions", Page::Providers),
     ("Agents & context", Page::Agents),
     ("Layout & appearance", Page::Layout),
@@ -108,10 +112,11 @@ const FORMER_NAMES: [(&str, Page); 6] = [
 ];
 
 /// The groups of the list: the page each one starts at, and its name.
-const GROUPS: [(Page, &str); 3] = [(Page::Usage, "Models and accounts"), (Page::Agents, "Agents"), (Page::Layout, "Application")];
+const GROUPS: [(Page, &str); 4] =
+    [(Page::Usage, "Models and accounts"), (Page::Agents, "Agents"), (Page::Layout, "Application"), (Page::Updates, "Malachite")];
 
 impl Page {
-    /// The page whose tab slug or name is `page`, any case ("models", "Keys", "API keys & search"); else the first
+    /// The page whose tab slug or name is `page`, any case ("models", "Keys", "API keys"); else the first
     /// tab's page (`Surface::Settings` from chat and nav, which cannot name the app's pages).
     pub fn named(page: &str) -> Page {
         let page = page.trim();
@@ -185,51 +190,34 @@ enum Metric {
     Limits,
 }
 
-/// What an open inline form edits.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Edit {
-    /// Add (`id: None`) or edit a demo subscription.
-    Plan { id: Option<usize>, env: usize },
-    /// Store an API key in the daemon (`busy` while the request runs).
-    ApiKey { busy: bool },
-}
-
+/// The open form of a demo subscription: a new one (`id: None`) or one that is edited.
 struct Editor {
-    edit: Edit,
+    id: Option<usize>,
+    env: usize,
     provider: ProviderId,
     input: Entity<TextInput>,
     error: Option<SharedString>,
     _submit: Subscription,
 }
 
-/// The select that adds a favorite model of one provider.
-struct FavoriteSelect {
-    provider: ProviderId,
-    select: Entity<Select>,
-    _changed: Subscription,
-}
-
 /// The open settings dialog.
 pub(super) struct Settings {
     pub(super) page: Page,
     metric: Metric,
-    /// Provider whose section the Providers page shows first ("Manage").
-    manage: Option<ProviderId>,
+    /// Provider whose row the Providers page opens ("Manage").
+    pub(super) manage: Option<ProviderId>,
     editor: Option<Editor>,
     /// Demo subscription awaiting removal confirmation.
     remove: Option<usize>,
-    /// Font licenses expanded (Layout page).
-    licenses: bool,
     /// Daemon sign-in waiting for the browser.
     pending: Option<ProviderId>,
-    /// The "Add a favorite" select of each provider on the Providers page.
-    favorites: Vec<FavoriteSelect>,
     cancel_remove: FocusHandle,
     pub(super) focus: FocusHandle,
     previous: Option<FocusHandle>,
     refreshed: Option<Instant>,
-    /// What only the Updates & About page needs (`updates.rs`).
+    /// What the Updates and About pages need (`updates.rs`), and what only About does (`about.rs`).
     pub(super) updates: updates::PageState,
+    about: about::PageState,
     /// What only the Agents & context page needs (`agents_settings.rs`).
     pub(super) agents: super::agents_settings::PageState,
     /// The Pragma section of that page, made when the page first opens (`pragma_settings.rs`).
@@ -254,20 +242,14 @@ enum Act {
     Metric(Metric),
     Refresh,
     Pin(Option<usize>),
-    DefaultProvider(ProviderId),
     SignIn(ProviderId),
     SignOut(ProviderId),
-    /// The old inline key form. Keys are managed on the API keys page now (an API key is not an account); the form
-    /// stays reachable by this action only.
-    #[allow(dead_code)]
-    ApiKey(ProviderId),
     Manage(ProviderId),
     Edit(ProviderId, Option<usize>),
     Env(usize),
     Save,
     Cancel,
     Remove(usize),
-    Favorite(String),
     Run(Command),
     Zoom(i8),
     Contrast,
@@ -275,7 +257,7 @@ enum Act {
     Light(bool),
     Accent(Accent),
     Reading(ReadingWidth),
-    Licenses,
+    About(about::Do),
 }
 
 /// How long "Refreshed" stays in the header.
@@ -296,14 +278,13 @@ impl MalachiteRoot {
             manage: None,
             editor: None,
             remove: None,
-            licenses: false,
             pending: None,
-            favorites: Vec::new(),
             cancel_remove: cx.focus_handle().tab_stop(true),
             focus: focus.clone(),
             previous: w.focused(cx),
             refreshed: None,
             updates: updates::PageState::default(),
+            about: Default::default(),
             agents: Default::default(),
             pragma: None,
             models: None,
@@ -316,27 +297,27 @@ impl MalachiteRoot {
         });
         w.focus(&focus, cx);
         self.chrome_changed(cx);
-        self.sync_favorites(cx);
-        if page == Page::Updates {
-            self.updates_opened(cx);
-        }
-        if page == Page::Agents {
-            self.agents_opened(cx);
-            self.pragma_opened(w, cx);
-        }
-        if page == Page::Models {
-            self.models_opened(w, cx);
-        }
-        if page == Page::Permissions {
-            self.permissions_opened(w, cx);
-        }
-        if page == Page::Mcp {
-            self.mcp_opened(cx);
-        }
-        if page == Page::Storage {
-            self.storage_opened(false, cx);
-        }
+        self.page_opened(page, false, w, cx);
         cx.notify();
+    }
+
+    /// `page` is shown now, or `again` when it is refreshed: ask for what it needs.
+    fn page_opened(&mut self, page: Page, again: bool, w: &mut Window, cx: &mut Context<Self>) {
+        match page {
+            Page::Updates => self.updates_opened(cx),
+            Page::About => self.about_opened(cx),
+            Page::Agents => {
+                self.agents_opened(cx);
+                self.pragma_opened(w, cx);
+            }
+            Page::Models => self.models_opened(w, cx),
+            Page::Permissions => self.permissions_opened(w, cx),
+            Page::Mcp => self.mcp_opened(cx),
+            Page::Storage => self.storage_opened(again, cx),
+            // The page asks by itself when it is made.
+            Page::Providers if again => self.store.update(cx, |s, cx| s.refresh_providers(true, cx)).detach(),
+            Page::Providers | Page::Usage | Page::Layout => {}
+        }
     }
 
     /// Open the settings (Layout page) or close them.
@@ -381,8 +362,8 @@ impl MalachiteRoot {
         let store = cx.observe(&self.store, move |this, store, cx| {
             let s = store.read(cx);
             // The update status moves without touching the metadata (download progress, a release applied):
-            // the Updates page compares what it shows itself.
-            let updates_moved = this.settings.as_mut().is_some_and(|d| d.page == Page::Updates && d.updates.watch(s));
+            // the Updates and About pages compare what they show themselves.
+            let updates_moved = this.settings.as_mut().is_some_and(|d| matches!(d.page, Page::Updates | Page::About) && d.updates.watch(s));
             if s.meta_revision == seen {
                 if updates_moved {
                     cx.notify();
@@ -396,7 +377,6 @@ impl MalachiteRoot {
             {
                 d.pending = None;
             }
-            this.sync_favorites(cx);
             cx.notify();
         });
         let book = accounts::book(cx);
@@ -406,46 +386,6 @@ impl MalachiteRoot {
             }
         });
         [store, accounts]
-    }
-
-    /// One select per provider with models, holding those that are not favorites yet.
-    fn sync_favorites(&mut self, cx: &mut Context<Self>) {
-        let s = self.store.read(cx);
-        let mut wanted: Vec<(ProviderId, Vec<SelectOption>)> = Vec::new();
-        for m in s.models.iter() {
-            let at = wanted.iter().position(|(p, _)| *p == m.provider).unwrap_or_else(|| {
-                wanted.push((m.provider.clone(), Vec::new()));
-                wanted.len() - 1
-            });
-            if !s.prefs.favorite_models.contains(&m.id) {
-                let option = SelectOption::new(m.id.clone(), m.display_name.clone());
-                wanted[at].1.push(if m.id == m.display_name { option } else { option.detail(m.id.clone()) });
-            }
-        }
-        let Some(d) = self.settings.as_mut() else { return };
-        let mut old = std::mem::take(&mut d.favorites);
-        let mut favorites = Vec::with_capacity(wanted.len());
-        for (provider, options) in wanted {
-            if let Some(i) = old.iter().position(|f| f.provider == provider) {
-                let kept = old.swap_remove(i);
-                kept.select.update(cx, |select, cx| select.set_options(options, cx));
-                favorites.push(kept);
-                continue;
-            }
-            let name = format!("Add a favorite model of {}", provider_label(&provider));
-            let select = cx.new(|cx| Select::new(options, cx).field(name).placeholder("Add a favorite…").width(px(260.)));
-            let _changed = cx.subscribe(&select, |root, select, ev: &SelectEvent, cx| {
-                let SelectEvent::Changed(_, id) = ev;
-                let id = id.to_string();
-                // The model leaves the list; the select offers the next one.
-                select.update(cx, |select, cx| select.set_selected(None, cx));
-                root.store.update(cx, |s, cx| s.toggle_favorite_model(&id, cx));
-            });
-            favorites.push(FavoriteSelect { provider, select, _changed });
-        }
-        if let Some(d) = self.settings.as_mut() {
-            d.favorites = favorites;
-        }
     }
 
     fn settings_action(&mut self, action: Act, w: &mut Window, cx: &mut Context<Self>) {
@@ -464,25 +404,7 @@ impl MalachiteRoot {
                 d.manage = None;
                 d.editor = None;
                 w.focus(&d.focus, cx);
-                if page == Page::Updates {
-                    self.updates_opened(cx);
-                }
-                if page == Page::Agents {
-                    self.agents_opened(cx);
-                    self.pragma_opened(w, cx);
-                }
-                if page == Page::Models {
-                    self.models_opened(w, cx);
-                }
-                if page == Page::Permissions {
-                    self.permissions_opened(w, cx);
-                }
-                if page == Page::Mcp {
-                    self.mcp_opened(cx);
-                }
-                if page == Page::Storage {
-                    self.storage_opened(false, cx);
-                }
+                self.page_opened(page, false, w, cx);
             }
             Act::Manage(provider) => {
                 d.page = Page::Providers;
@@ -506,23 +428,11 @@ impl MalachiteRoot {
                     s.list_models(None, cx).detach();
                 });
                 let page = d.page;
-                if page == Page::Models {
-                    self.models_opened(w, cx);
-                }
-                if page == Page::Permissions {
-                    self.permissions_opened(w, cx);
-                }
-                if page == Page::Mcp {
-                    self.mcp_opened(cx);
-                }
-                if page == Page::Storage {
-                    self.storage_opened(true, cx);
-                }
+                self.page_opened(page, true, w, cx);
                 // The status bar's memory / disk / process readings too.
                 self.monitor.refresh(cx);
             }
             Act::Pin(id) => accounts::edit(cx, |a| a.pinned = id),
-            Act::DefaultProvider(provider) => self.store.update(cx, |s, cx| s.set_preferred_provider(Some(provider), cx)),
             Act::SignIn(provider) => {
                 // The mock signs in by itself; its URL leads nowhere.
                 if !demo {
@@ -550,16 +460,15 @@ impl MalachiteRoot {
                 d.pending = None;
                 self.store.update(cx, |s, cx| s.logout(provider, cx)).detach();
             }
-            Act::ApiKey(provider) => self.open_editor(provider, Edit::ApiKey { busy: false }, String::new(), w, cx),
             Act::Edit(provider, id) => {
                 let book = accounts::book(cx);
                 let plan = book.read(cx).plans.iter().find(|p| Some(p.id) == id).map(|p| (p.name.clone(), p.env));
                 let (name, env) = plan.unwrap_or_default();
-                self.open_editor(provider, Edit::Plan { id, env }, name, w, cx);
+                self.open_editor(provider, id, env, name, w, cx);
             }
             Act::Env(env) => {
-                if let Some(Editor { edit: Edit::Plan { env: current, .. }, .. }) = &mut d.editor {
-                    *current = env;
+                if let Some(e) = &mut d.editor {
+                    e.env = env;
                 }
             }
             Act::Save => self.save_editor(w, cx),
@@ -579,10 +488,7 @@ impl MalachiteRoot {
                     w.focus(&d.cancel_remove, cx);
                 }
             }
-            Act::Favorite(model) => {
-                self.store.update(cx, |s, cx| s.toggle_favorite_model(&model, cx));
-            }
-            Act::Licenses => d.licenses = !d.licenses,
+            Act::About(action) => self.about_action(action, w, cx),
             Act::Run(command) => {
                 self.close_settings(w, cx);
                 self.run_command(command, Surface::Layout, w, cx);
@@ -597,15 +503,8 @@ impl MalachiteRoot {
         cx.notify();
     }
 
-    fn open_editor(&mut self, provider: ProviderId, edit: Edit, text: String, w: &mut Window, cx: &mut Context<Self>) {
-        let label = provider_label(&provider);
-        let input = cx.new(|cx| {
-            let input = TextInput::single_line(cx);
-            match edit {
-                Edit::ApiKey { .. } => input.field(format!("{label} API key")).placeholder("Paste an API key").masked(true),
-                Edit::Plan { .. } => input.field("Subscription name").placeholder("Subscription name").with_text(text),
-            }
-        });
+    fn open_editor(&mut self, provider: ProviderId, id: Option<usize>, env: usize, text: String, w: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextInput::single_line(cx).field("Subscription name").placeholder("Subscription name").with_text(text));
         w.focus(&input.read(cx).focus_handle(cx), cx);
         let submit = cx.subscribe_in(&input, w, |this, _, ev: &InputEvent, w, cx| {
             if matches!(ev, InputEvent::Submit(_)) {
@@ -613,61 +512,25 @@ impl MalachiteRoot {
             }
         });
         if let Some(d) = self.settings.as_mut() {
-            d.editor = Some(Editor { edit, provider, input, error: None, _submit: submit });
+            d.editor = Some(Editor { id, env, provider, input, error: None, _submit: submit });
         }
     }
 
     fn save_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(e) = self.settings.as_ref().and_then(|d| d.editor.as_ref()) else { return };
-        let (edit, provider, text) = (e.edit, e.provider.clone(), e.input.read(cx).text().trim().to_string());
-        match edit {
-            Edit::Plan { id, env } => {
-                let result = accounts::edit(cx, |a| a.save(id, provider, &text, env));
-                let Some(d) = self.settings.as_mut() else { return };
-                match result {
-                    Ok(()) => {
-                        d.editor = None;
-                        w.focus(&d.focus, cx);
-                    }
-                    Err(message) => {
-                        if let Some(e) = &mut d.editor {
-                            e.error = Some(message.into());
-                            w.focus(&e.input.read(cx).focus_handle(cx), cx);
-                        }
-                    }
-                }
+        let (id, env, provider, text) = (e.id, e.env, e.provider.clone(), e.input.read(cx).text().trim().to_string());
+        let result = accounts::edit(cx, |a| a.save(id, provider, &text, env));
+        let Some(d) = self.settings.as_mut() else { return };
+        match result {
+            Ok(()) => {
+                d.editor = None;
+                w.focus(&d.focus, cx);
             }
-            Edit::ApiKey { busy: true } => {}
-            Edit::ApiKey { busy: false } => {
-                let Some(e) = self.settings.as_mut().and_then(|d| d.editor.as_mut()) else { return };
-                if text.is_empty() {
-                    e.error = Some("Paste an API key first.".into());
-                    return;
+            Err(message) => {
+                if let Some(e) = &mut d.editor {
+                    e.error = Some(message.into());
+                    w.focus(&e.input.read(cx).focus_handle(cx), cx);
                 }
-                e.edit = Edit::ApiKey { busy: true };
-                e.error = None;
-                let task = self.store.update(cx, |s, cx| s.call(Request::SetApiKey { provider: provider.clone(), key: text }, cx));
-                cx.spawn_in(w, async move |this, cx| {
-                    let result = task.await;
-                    let _ = this.update_in(cx, |root, w, cx| {
-                        let Some(d) = root.settings.as_mut() else { return };
-                        let Some(e) = d.editor.as_mut().filter(|e| e.provider == provider && matches!(e.edit, Edit::ApiKey { .. })) else {
-                            return;
-                        };
-                        match result {
-                            Ok(_) => {
-                                d.editor = None;
-                                w.focus(&d.focus, cx);
-                            }
-                            Err(message) => {
-                                e.edit = Edit::ApiKey { busy: false };
-                                e.error = Some(message.into());
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
             }
         }
     }
@@ -729,7 +592,7 @@ fn tick_countdowns(cx: &mut Context<MalachiteRoot>) -> Task<()> {
 
 /// The provider preselected for new agents: the saved preference, else what
 /// the spawn dialog would pick.
-fn preferred_provider(s: &AppStore) -> ProviderId {
+pub(super) fn preferred_provider(s: &AppStore) -> ProviderId {
     s.prefs
         .preferred_provider
         .clone()
@@ -864,7 +727,7 @@ pub(super) fn glyph(icon: &'static str) -> Div {
 }
 
 /// A focusable, clickable row control without content (see [`button`]).
-fn control(id: impl Into<ElementId>, label: SharedString, selected: bool, selectable: bool, cx: &Context<MalachiteRoot>) -> Stateful<Div> {
+pub(super) fn control(id: impl Into<ElementId>, label: SharedString, selected: bool, selectable: bool, cx: &App) -> Stateful<Div> {
     let t = cx.theme();
     let c = &t.colors;
     let hover = if selected { c.selected } else { c.hover };
@@ -903,7 +766,7 @@ fn button(
     let label = label.into();
     let selectable = matches!(
         &action,
-        Act::Page(_) | Act::Metric(_) | Act::Env(_) | Act::Pin(_) | Act::DefaultProvider(_) | Act::Contrast | Act::ReduceTransparency | Act::Light(_) | Act::Reading(_)
+        Act::Page(_) | Act::Metric(_) | Act::Env(_) | Act::Pin(_) | Act::Contrast | Act::ReduceTransparency | Act::Light(_) | Act::Reading(_)
     );
     control(id, label.clone(), selected, selectable, cx)
         .when(!icon.is_empty(), |d| d.child(glyph(icon)))
@@ -1006,7 +869,7 @@ impl MalachiteRoot {
             .when_some(note, |h, note| {
                 h.child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).mr(px(6.)).child(note))
             })
-            .when(!matches!(d.page, Page::Layout | Page::Updates), |h| {
+            .when(!matches!(d.page, Page::Layout | Page::Updates | Page::About), |h| {
                 h.child(
                     symbol("refresh-data", "Refresh status", if recent { ic::CHECK } else { ic::REFRESH }, Act::Refresh, cx)
                         .debug_selector(|| "settings:refresh".into())
@@ -1020,10 +883,10 @@ impl MalachiteRoot {
             );
         let content = match d.page {
             Page::Usage => self.usage_view(d, book, compact, inset, cx),
-            Page::Providers => self.providers_view(d, book, inset, cx),
-            Page::Keys => self.keys_view(d, inset, cx),
-            Page::Layout => self.layout_view(d, inset, cx),
+            Page::Providers => self.providers_view(d, inset, cx),
+            Page::Layout => self.layout_view(inset, cx),
             Page::Updates => self.updates_view(d, inset, cx),
+            Page::About => self.about_view(d, inset, cx),
             Page::Agents => self.agents_view(d, inset, cx),
             Page::Models => self.models_view(d, inset, cx),
             Page::Permissions => self.permissions_view(d, inset, cx),
@@ -1081,107 +944,92 @@ impl MalachiteRoot {
         )
     }
 
-    fn providers_view(&self, d: &Settings, book: &Accounts, inset: f32, cx: &Context<Self>) -> AnyElement {
+    /// A sign-in of `p` waits for the browser.
+    pub(super) fn is_signing_in(&self, p: &ProviderId) -> bool { self.settings.as_ref().is_some_and(|d| d.pending.as_ref() == Some(p)) }
+
+    /// A form or a question of a demo subscription is open: Escape is its to answer.
+    pub(super) fn settings_asking(&self) -> bool { self.settings.as_ref().is_some_and(|d| d.editor.is_some() || d.remove.is_some()) }
+
+    /// In the preview: the status bar follows the subscription of the open chat, or keeps a pinned one.
+    pub(super) fn follow_chat(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let pinned = accounts::read(cx).filter(|book| book.is_demo())?.pinned;
+        let icon = if pinned.is_none() { ic::CHECK } else { ic::CHAT };
+        Some(button("follow-chat", "Follow active chat", icon, pinned.is_none(), Act::Pin(None), cx).debug_selector(|| "settings:follow-chat".into()))
+    }
+
+    /// What the Providers page shows in the opened row of a provider with an account: who uses it and the button to sign
+    /// in or out; in the preview its subscriptions too. `None`: `p` has no account.
+    pub(super) fn account_panel(&self, p: &ProviderId, sign_in: &FocusHandle, cx: &Context<Self>) -> Option<Div> {
+        let d = self.settings.as_ref()?;
+        let book = accounts::read(cx);
+        let demo = book.is_some_and(Accounts::is_demo);
+        if !(if demo { demo_providers().contains(p) } else { matches!(p, ProviderId::OpenAi | ProviderId::ClaudeCode) }) {
+            return None;
+        }
         let t = cx.theme();
         let c = &t.colors;
         let s = self.store.read(cx);
-        let demo = book.is_demo();
-        let active_id = book.active(s, self.active_room(cx)).map(|p| p.id);
-        let preferred = preferred_provider(s);
-        let mut body = page_scroll("providers-body", inset, cx).debug_selector(|| "settings-page:providers".into());
-        body = body.child(if demo {
-            page_heading("Subscriptions", "Choose a default provider and manage demo subscriptions.", cx).child(
-                button(
-                    "follow-chat",
-                    "Follow active chat",
-                    if book.pinned.is_none() { ic::CHECK } else { ic::CHAT },
-                    book.pinned.is_none(),
-                    Act::Pin(None),
-                    cx,
-                )
-                .debug_selector(|| "settings:follow-chat".into()),
-            )
-        } else {
-            page_heading("Providers", "Sign in, choose the default provider for new agents and pick favorite models.", cx)
-        });
-        let mut providers: Vec<ProviderId> =
-            if demo { demo_providers().to_vec() } else { s.auth.iter().map(|a| a.provider.clone()).collect() };
-        if let Some(i) = d.manage.as_ref().and_then(|m| providers.iter().position(|p| p == m)) {
-            let first = providers.remove(i);
-            providers.insert(0, first);
-        }
-        if providers.is_empty() {
-            body = body.child(table(c).child(notice(ic::PLUG, "Sign-in status is not available yet. Refresh to try again.", cx)));
-        }
-        for (i, p) in providers.iter().enumerate() {
-            let auth = s.auth_for(p);
-            let default = preferred == *p;
-            let key = p.to_string();
-            let mut heading = provider_heading(p, cx).child(
-                button(
-                    ("preferred-provider", i),
-                    if default { "Default for agents" } else { "Set as default" },
-                    if default { ic::CHECK } else { "" },
-                    default,
-                    Act::DefaultProvider(p.clone()),
-                    cx,
-                )
-                .debug_selector({
-                    let key = key.clone();
-                    move || format!("settings:default:{key}")
-                }),
-            );
-            heading = heading.children(self.auth_control(i, p, auth, demo, cx));
-            if demo {
-                heading = heading.child(
-                    button(("add-plan", i), "Add subscription", ic::PLUS, false, Act::Edit(p.clone(), None), cx).debug_selector({
-                        let key = key.clone();
-                        move || format!("settings:add-plan:{key}")
-                    }),
-                );
+        let auth = s.auth_for(p).map(|a| &a.state);
+        let (text, tone) = match auth {
+            Some(AuthState::External { detail }) => (detail.clone(), c.text_muted),
+            Some(AuthState::Error { message }) => (message.clone(), c.danger),
+            Some(AuthState::SignedIn { .. }) => {
+                let text = match s.agents.values().filter(|a| a.spec.provider == *p).count() {
+                    0 => "No agent uses it yet.".to_string(),
+                    1 => "1 agent uses it.".to_string(),
+                    n => format!("{n} agents use it."),
+                };
+                (text, c.text_muted)
             }
-            let mut list = table(c);
+            Some(AuthState::SignedOut) | None => (
+                match browser_sign_in(p) {
+                    Some(account) => format!("Sign in with your {account} account. Your browser opens for it."),
+                    None => "Sign in to use it.".to_string(),
+                },
+                c.text_muted,
+            ),
+        };
+        let mut row = line()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(div().flex_1().min_w(px(200.)).text_size(t.metrics.text_sm).text_color(tone).child(text))
+            .children(self.auth_control(p, auth, demo, cx).map(|b| b.track_focus(sign_in)));
+        let mut panel = stack().gap(px(10.));
+        if let Some(book) = book.filter(|_| demo) {
+            row = row.child(button("add-plan", "Add subscription", ic::PLUS, false, Act::Edit(p.clone(), None), cx).debug_selector({
+                let key = p.to_string();
+                move || format!("settings:add-plan:{key}")
+            }));
+            let active = book.active(s, self.active_room(cx)).map(|plan| plan.id);
             let editor = d.editor.as_ref().filter(|e| e.provider == *p);
-            if demo {
-                list = self.plan_rows(list, d, book, p, editor, active_id, cx);
-            } else if let Some(edit) = editor {
-                list = list.child(edit_form(edit, cx));
-            } else {
-                list = list.child(account_row(p, auth, book, d.pending.as_ref() == Some(p), s, cx));
-            }
-            list = list.children(favorite_models(p, d, s, cx));
-            body = body.child(stack().flex_none().gap(px(SECTION_INNER)).child(heading).child(list));
+            panel = panel.child(row).child(self.plan_rows(table(c), d, book, p, editor, active, cx));
+        } else {
+            panel = panel.child(row);
         }
-        body.into_any_element()
+        Some(panel)
     }
 
-    /// Sign in / out, an API key, or the delegated sign-in's note.
-    fn auth_control(&self, i: usize, p: &ProviderId, auth: Option<&AuthStatus>, demo: bool, cx: &Context<Self>) -> Option<AnyElement> {
-        let t = cx.theme();
+    /// "Sign in" or "Sign out", where Malachite does it.
+    fn auth_control(&self, p: &ProviderId, auth: Option<&AuthState>, demo: bool, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if !demo && browser_sign_in(p).is_none() {
+            return None;
+        }
+        let c = &cx.theme().colors;
         let key = p.to_string();
-        let control = match &auth?.state {
-            AuthState::External { detail } => div()
-                .id(("auth-external", i))
-                .px(px(10.))
-                .text_size(t.metrics.text_sm)
-                .text_color(t.colors.text_muted)
-                .child(if *p == ProviderId::ClaudeCode || demo { "External sign-in" } else { "Built-in" })
-                .tooltip(Tooltip::text(detail.clone())),
-            // Only a provider that really signs in has an account to sign out of. A key that sits in a shell file makes
-            // the daemon report "signed in", which is not an account: those get no button (see `account_row`).
-            AuthState::SignedIn { .. } if demo || browser_sign_in(p).is_some() => {
-                button(("auth", i), "Sign out", ic::USER, false, Act::SignOut(p.clone()), cx)
+        let filled = |b: Stateful<Div>| b.bg(c.hover).text_color(c.text);
+        match auth? {
+            AuthState::External { .. } => None,
+            AuthState::SignedIn { .. } => Some(filled(
+                button("auth", "Sign out", ic::USER, false, Act::SignOut(p.clone()), cx)
                     .debug_selector(move || format!("settings:sign-out:{key}"))
-                    .when(demo, |b| b.tooltip(Tooltip::text("Simulated sign-out for this preview")))
-            }
-            AuthState::SignedOut | AuthState::Error { .. } if demo || browser_sign_in(p).is_some() => {
-                button(("auth", i), "Sign in", ic::USER, false, Act::SignIn(p.clone()), cx)
+                    .when(demo, |b| b.tooltip(Tooltip::text("Simulated sign-out for this preview"))),
+            )),
+            AuthState::SignedOut | AuthState::Error { .. } => Some(filled(
+                button("auth", "Sign in", ic::USER, false, Act::SignIn(p.clone()), cx)
                     .debug_selector(move || format!("settings:sign-in:{key}"))
-                    .tooltip(Tooltip::text(if demo { "Simulated sign-in for this preview" } else { "Opens your browser to sign in" }))
-            }
-            AuthState::SignedIn { .. } | AuthState::SignedOut | AuthState::Error { .. } => return None,
-        };
-        Some(control.into_any_element())
+                    .tooltip(Tooltip::text(if demo { "Simulated sign-in for this preview" } else { "Opens your browser to sign in" })),
+            )),
+        }
     }
 
     /// The demo subscriptions of `p` (with the add / edit form).
@@ -1200,7 +1048,7 @@ impl MalachiteRoot {
         let c = &t.colors;
         let zoom = self.appearance.zoom;
         let group = book.group(p, None);
-        if let Some(edit) = editor.filter(|e| matches!(e.edit, Edit::Plan { id: None, .. })) {
+        if let Some(edit) = editor.filter(|e| e.id.is_none()) {
             list = list.child(edit_form(edit, cx));
         } else if group.is_empty() {
             list = list.child(notice(ic::PLUG, "No subscriptions yet. Add one to track usage.", cx));
@@ -1208,7 +1056,7 @@ impl MalachiteRoot {
         for (j, plan) in group.iter().enumerate() {
             let id = plan.id;
             let pinned = book.pinned == Some(id);
-            if let Some(edit) = editor.filter(|e| matches!(e.edit, Edit::Plan { id: Some(other), .. } if other == id)) {
+            if let Some(edit) = editor.filter(|e| e.id == Some(id)) {
                 list = list.child(edit_form(edit, cx));
                 continue;
             }
@@ -1292,7 +1140,7 @@ impl MalachiteRoot {
         list
     }
 
-    fn layout_view(&self, d: &Settings, inset: f32, cx: &Context<Self>) -> AnyElement {
+    fn layout_view(&self, inset: f32, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
         let c = &t.colors;
         let a = self.appearance;
@@ -1394,43 +1242,6 @@ impl MalachiteRoot {
                 cx,
             ))
             .child(super::corner_settings::row(cx));
-        let fonts = mlc_ui_theme::assets::LICENSES.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
-        let about = table(c)
-            .child(
-                line()
-                    .min_h(px(ROW_HEIGHT))
-                    .px(px(ROW_INSET))
-                    .gap(px(12.))
-                    .child(
-                        cell()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(format!("Malachite {}", env!("CARGO_PKG_VERSION"))))
-                            .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(format!("Bundled fonts: {fonts}"))),
-                    )
-                    .child(
-                        button("licenses", if d.licenses { "Hide licenses" } else { "Font licenses" }, ic::INFO, d.licenses, Act::Licenses, cx)
-                            .debug_selector(|| "settings:licenses".into()),
-                    ),
-            )
-            .when(d.licenses, |v| {
-                v.child(
-                    stack()
-                        .debug_selector(|| "settings:license-texts".into())
-                        .max_h(px(220.))
-                        .scroll_y("license-texts")
-                        .gap(px(12.))
-                        .p(px(ROW_INSET))
-                        .border_t_1()
-                        .border_color(c.border)
-                        .bg(c.code_bg)
-                        .text_size(t.metrics.text_xs)
-                        .children(mlc_ui_theme::assets::LICENSES.iter().map(|(name, text)| {
-                            stack()
-                                .gap(px(4.))
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(*name))
-                                .child(div().font_family(t.fonts.mono.clone()).text_color(c.text_muted).child(*text))
-                        })),
-                )
-            });
         let section = |title: &'static str, content: Div| {
             stack()
                 .flex_none()
@@ -1447,137 +1258,11 @@ impl MalachiteRoot {
             .child(section("Workspace", actions))
             .child(super::placement_settings::section(self.dock.read(cx).placement(), cx))
             .child(super::header_settings::section(&header, cx))
-            .child(section("About", about))
             .into_any_element()
     }
 }
 
-/// The daemon account row of `p`: who is signed in, or how to sign in.
-fn account_row(p: &ProviderId, auth: Option<&AuthStatus>, book: &Accounts, pending: bool, s: &AppStore, cx: &Context<MalachiteRoot>) -> Div {
-    let t = cx.theme();
-    let c = &t.colors;
-    let account = book.group(p, None).first().map(|plan| plan.name.clone());
-    let signs_in = browser_sign_in(p).is_some() || book.is_demo();
-    let (title, detail, tone) = match auth.map(|a| &a.state) {
-        Some(AuthState::SignedIn { .. }) if signs_in => (account.unwrap_or_else(|| "Signed in".into()), "Signed in".to_string(), c.text_muted),
-        Some(AuthState::External { detail }) => (account.unwrap_or_else(|| "External sign-in".into()), detail.clone(), c.text_muted),
-        Some(AuthState::Error { message }) if signs_in => ("Sign-in failed".into(), message.clone(), c.danger),
-        Some(AuthState::SignedOut) | None if signs_in => (
-            "Not signed in".into(),
-            match browser_sign_in(p) {
-                Some(account) => format!("Sign in with your {account} account."),
-                None => "Add an API key to use this provider.".to_string(),
-            },
-            c.text_muted,
-        ),
-        // An API-key provider is not an account: one muted line that leads to where keys live.
-        _ => return api_key_line(p, cx),
-    };
-    let detail = if pending { "Finish signing in in your browser.".to_string() } else { detail };
-    let agents = s.agents.values().filter(|a| a.spec.provider == *p).count();
-    line()
-        .min_h(px(ROW_HEIGHT))
-        .px(px(ROW_INSET))
-        .py(px(10.))
-        .gap(px(12.))
-        .child(
-            cell()
-                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_size(t.metrics.text_xs).text_color(tone).child(detail)),
-        )
-        .child(div().flex_none().text_size(t.metrics.text_sm).text_color(c.text_muted).child(match agents {
-            0 => "No agents".to_string(),
-            1 => "1 agent".to_string(),
-            n => format!("{n} agents"),
-        }))
-}
-
-/// "Uses an API key. Manage it under API keys", a link to that page, for a provider that has no sign-in.
-fn api_key_line(p: &ProviderId, cx: &Context<MalachiteRoot>) -> Div {
-    let t = cx.theme();
-    let c = &t.colors;
-    line().min_h(px(ROW_HEIGHT)).px(px(ROW_INSET)).py(px(10.)).child(
-        control(ElementId::Name(format!("api-key-line:{p}").into()), "Uses an API key. Manage it under API keys".into(), false, false, cx)
-            // Its text starts where the other rows' does.
-            .ml(px(-13.))
-            .debug_selector({
-                let key = p.to_string();
-                move || format!("settings:api-key-line:{key}")
-            })
-            .text_size(t.metrics.text_sm)
-            .text_color(c.text_muted)
-            .child(glyph(ic::KEY).text_size(px(15.)))
-            .child("Uses an API key. Manage it under API keys")
-            .on_click(cx.listener(|root, _, w, cx| {
-                cx.stop_propagation();
-                root.settings_action(Act::Page(Page::Keys), w, cx)
-            })),
-    )
-}
-
-/// The favorite models of `p` (they lead the chat's model picker; the first nine get ⌘1…⌘9 there): what it is at the
-/// left; at the right the select that adds one, and under both the chosen ones, a click away from being removed.
-fn favorite_models(p: &ProviderId, d: &Settings, s: &AppStore, cx: &Context<MalachiteRoot>) -> Option<Div> {
-    let t = cx.theme();
-    let c = &t.colors;
-    let select = &d.favorites.iter().find(|f| f.provider == *p)?.select;
-    let chosen: Vec<_> = s
-        .prefs
-        .favorite_models
-        .iter()
-        .enumerate()
-        .filter_map(|(n, id)| s.models.iter().find(|m| m.provider == *p && m.id == *id).map(|m| (n, m)))
-        .collect();
-    let left = !select.read(cx).options().is_empty();
-    let mut chips = line().flex_wrap().gap(px(6.));
-    for (n, m) in &chosen {
-        let (n, id) = (*n, m.id.clone());
-        let selector = format!("settings:favorite:{id}");
-        chips = chips.child(
-            control(ElementId::Name(format!("favorite:{p}:{id}").into()), format!("Remove favorite {}", m.display_name).into(), false, false, cx)
-                .h(px(28.))
-                .gap(px(6.))
-                .pl(px(9.))
-                .pr(px(7.))
-                .bg(c.hover)
-                .text_color(c.text)
-                .text_size(t.metrics.text_sm)
-                .debug_selector(move || selector)
-                .tooltip(Tooltip::with_meta("Remove from favorites", m.id.clone()))
-                .child(m.display_name.clone())
-                .when(n < 9, |v| v.child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(keys::label(&format!("secondary-{}", n + 1)))))
-                .child(glyph(ic::CLOSE).text_size(px(12.)).text_color(c.text_muted))
-                .on_click(cx.listener(move |root, _, w, cx| {
-                    cx.stop_propagation();
-                    root.settings_action(Act::Favorite(id.clone()), w, cx)
-                })),
-        );
-    }
-    Some(
-        stack()
-            .gap(px(10.))
-            .px(px(ROW_INSET))
-            .py(px(10.))
-            .border_t_1()
-            .border_color(c.border)
-            .child(
-                line()
-                    .gap(px(16.))
-                    .child(
-                        cell()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("Favorite models"))
-                            .child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child("First in the chat's model picker.")),
-                    )
-                    .when(left, |v| {
-                        let key = p.to_string();
-                        v.child(div().flex_none().debug_selector(move || format!("settings:favorite-add:{key}")).child(select.clone()))
-                    }),
-            )
-            .when(!chosen.is_empty(), |v| v.child(chips)),
-    )
-}
-
-fn preference_row(title: &'static str, description: &'static str, divided: bool, cx: &App) -> Div {
+pub(super) fn preference_row(title: &'static str, description: &'static str, divided: bool, cx: &App) -> Div {
     let t = cx.theme();
     line()
         .min_h(px(ROW_HEIGHT + 10.))
@@ -1642,17 +1327,16 @@ fn preference_switch(
         )
 }
 
-/// The inline form: a subscription's name and environment, or an API key.
+/// The inline form of a demo subscription: its name and its environment.
 fn edit_form(e: &Editor, cx: &Context<MalachiteRoot>) -> Div {
     let t = cx.theme();
     let c = &t.colors;
-    let mut row = line().gap(px(8.)).child(div().flex_1().min_w_0().child(e.input.clone()));
-    let busy = e.edit == Edit::ApiKey { busy: true };
-    if let Edit::Plan { env, .. } = e.edit {
-        row = row.child(div().text_color(c.text_muted).text_size(t.metrics.text_sm).child("Environment"));
-        for (i, label) in ENVIRONMENTS.iter().enumerate() {
-            row = row.child(button(("env", i), *label, "", i == env, Act::Env(i), cx));
-        }
+    let mut row = line()
+        .gap(px(8.))
+        .child(div().flex_1().min_w_0().child(e.input.clone()))
+        .child(div().text_color(c.text_muted).text_size(t.metrics.text_sm).child("Environment"));
+    for (i, label) in ENVIRONMENTS.iter().enumerate() {
+        row = row.child(button(("env", i), *label, "", i == e.env, Act::Env(i), cx));
     }
     stack()
         .gap(px(6.))
@@ -1663,7 +1347,7 @@ fn edit_form(e: &Editor, cx: &Context<MalachiteRoot>) -> Div {
         .border_color(c.border_strong)
         .child(
             row.child(button("cancel-edit", "Cancel", "", false, Act::Cancel, cx)).child(
-                button("save-edit", if busy { "Saving…" } else { "Save" }, ic::CHECK, false, Act::Save, cx)
+                button("save-edit", "Save", ic::CHECK, false, Act::Save, cx)
                     .debug_selector(|| "settings:save".into())
                     .bg(c.accent_subtle)
                     .text_color(c.text),

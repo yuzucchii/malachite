@@ -105,10 +105,8 @@ fn a_long_error_scrolls_before_the_dock_does(cx: &mut TestAppContext) {
     });
     refresh(pane.cx);
     let list = pane.widget.read_with(pane.cx, |d, _| d.diff_list.clone());
-    // The strip is right under the toolbar, which ends with the History button.
-    a11y_on(pane.cx);
-    let (_, _, _, toolbar) = a11y_rect(pane.cx, None, "History").expect("the toolbar");
-    let (x, y) = (200., toolbar + 30.);
+    let strip = pane.cx.debug_bounds("diff-error").expect("the strip");
+    let (x, y) = (200., f32::from(strip.top()) + 30.);
     let mut flicks = 0;
     while pane.dock_scroll() == (0., 0.) {
         assert!(flicks < 100, "the dock never got the wheel");
@@ -120,29 +118,21 @@ fn a_long_error_scrolls_before_the_dock_does(cx: &mut TestAppContext) {
     assert_eq!((pane.dock_scroll(), f32::from(list.scroll_px_offset_for_scrollbar().y)), ((0., -10.), 0.));
 }
 
-/// Nothing found, in a pane too low for the notice: its button is scrolled to, and only then does the dock get the wheel.
+/// Nothing found, in the lowest pane there is: the notice and its button fit under the search, so the wheel is the dock's.
 #[gpui::test]
-fn the_notice_of_an_empty_history_scrolls_before_the_dock_does(cx: &mut TestAppContext) {
-    let mut pane = open(cx, 420., 220.);
+fn the_notice_of_an_empty_history_fits_the_lowest_pane(cx: &mut TestAppContext) {
+    let mut pane = open(cx, 300., 120.);
     let search = pane.widget.read_with(pane.cx, |d, _| d.search.clone());
     search.update(pane.cx, |input, cx| input.set_text("no such commit", cx));
     pane.cx.run_until_parked();
     assert!(pane.widget.read_with(pane.cx, |d, _| d.history_open && d.matching.is_empty()));
     a11y_on(pane.cx);
-    let button = |cx: &mut VisualTestContext| a11y_rect(cx, None, "Clear search").expect("the notice has a button").1;
+    let button = |cx: &mut VisualTestContext| a11y_rect(cx, None, "Clear search").expect("the notice has a button");
     let home = button(pane.cx);
-    assert!(home > 220., "the button is below the window ({home})");
-    // The last lines of the window: what is under the toolbar, the search and the branches is the notice.
-    let (x, y) = (200., 212.);
-    pane.cx.simulate_event(wheel(x, y, -10.));
-    assert_eq!((button(pane.cx) - home, pane.dock_scroll()), (-10., (0., 0.)), "the notice moves, the dock does not");
-    pane.cx.simulate_event(wheel(x, y, -5000.));
-    pane.cx.simulate_event(wheel(x, y, -10.));
-    let end = button(pane.cx);
-    assert_eq!(pane.dock_scroll(), (0., 0.), "to its end, alone");
-    pause(pane.cx);
-    pane.cx.simulate_event(wheel(x, y, -10.));
-    assert_eq!((button(pane.cx), pane.dock_scroll()), (end - 10., (0., -10.)), "then the dock, with the notice in it");
+    let view = pane.cx.debug_bounds("inspector").expect("the inspector");
+    assert!(home.3 <= f32::from(view.bottom()), "the button {home:?} is in {view:?}");
+    pane.cx.simulate_event(wheel(200., 112., -10.));
+    assert_eq!((button(pane.cx).1, pane.dock_scroll()), (home.1 - 10., (0., -10.)), "the dock, with the notice in it");
 }
 
 /// Stepping through the commits with the keys keeps the selected one in view.
@@ -167,10 +157,10 @@ fn the_arrow_keys_scroll_the_selected_commit_into_view(cx: &mut TestAppContext) 
     assert!(shown(15), "fifteen down: the commit is in view");
 }
 
-/// Somebody commits while the history is read: the new commits come in above, what is in view stays, the branch list that
-/// is open stays open, and the selected commit (out of view) stays selected. At its top the history shows what is new.
+/// Somebody commits while the history is read: the new commits come in above, what is in view stays, the menu has the new
+/// branches, and the selected commit (out of view) stays selected. At its top the history shows what is new.
 #[gpui::test]
-fn a_commit_does_not_move_the_history_or_close_the_branches(cx: &mut TestAppContext) {
+fn a_commit_does_not_move_the_history(cx: &mut TestAppContext) {
     let newer = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let count = newer.clone();
     let (store, stage) = project_with(cx, move |request| match request {
@@ -217,15 +207,10 @@ fn a_commit_does_not_move_the_history_or_close_the_branches(cx: &mut TestAppCont
     }
     let reading = seen(pane.cx);
     assert!(list.logical_scroll_top().item_ix > 5);
-    let branches = diff.read_with(pane.cx, |d, _| d.branch_select.clone());
-    a11y_on(pane.cx);
-    let open = |cx: &mut VisualTestContext| a11y_rect(cx, Some(gpui::Role::ListBox), "Select").is_some();
-    pane.cx.update(|window, cx| window.focus(&branches.focus_handle(cx), cx));
-    pane.cx.simulate_keystrokes("down");
-    refresh(pane.cx);
-    assert!(open(pane.cx), "the branches are listed");
+    let listed = |cx: &mut VisualTestContext, name: &str| cx.update(|_, cx| DiffWidget::controls(&diff, cx).choice(&format!("diff-branch:{name}")).is_some());
+    assert!(listed(pane.cx, "agent/20") && !listed(pane.cx, "agent/22"));
     land(pane.cx, 3);
     assert_eq!(seen(pane.cx), reading, "what was in view is in view");
-    assert!(open(pane.cx), "and the branches are still listed");
+    assert!(listed(pane.cx, "agent/22"), "the new branches are in the menu");
     assert_eq!(diff.read_with(pane.cx, |d, _| d.selected_changeset()), selected);
 }

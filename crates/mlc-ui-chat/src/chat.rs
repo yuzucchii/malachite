@@ -68,6 +68,8 @@ mod sent_files;
 mod select_tests;
 // Selecting text across rows.
 mod select;
+mod notify;
+pub use notify::{AWAY_SELECTOR, Away, DELIVERY_SELECTOR, Reached, Recipient};
 // Status and the Chat / Trajectory toggle, shown in the dock's tab strip.
 mod toolbar;
 // The activity view of the Trajectory tab.
@@ -83,7 +85,7 @@ pub use attachments::{
 pub use lightbox::{LIGHTBOX_IMAGE_SELECTOR, LIGHTBOX_SELECTOR};
 pub use media::{MediaBackend, MediaMeta, MediaProbe, MetaState, RichBody, install_media_backend, media_backend};
 pub use composer::{
-    AttachmentState, CommandOutcome, CommandStatus, LocalSource, MAX_MENTION_SUGGESTIONS, Notice, PASTE_INLINE_MAX, PendingAttachment, PromptChoice,
+    AttachmentState, CommandOutcome, CommandStatus, EDITING_CANCEL_SELECTOR, EDITING_SELECTOR, LocalSource, MAX_MENTION_SUGGESTIONS, Notice, PASTE_INLINE_MAX, PendingAttachment, PromptChoice,
     RoomRef, SkillSuggestion, Suggestions, THUMBNAIL_SELECTOR,
 };
 pub use decisions::{
@@ -156,6 +158,8 @@ pub struct ChatWidget {
     trajectory: Vec<TrajectoryEntry>,
     list: ListState,
     traj_list: ListState,
+    /// The wheel's button, which scrolls the transcript or the activity toward the pointer.
+    autoscroll: mlc_ui_kit::AutoScroll,
     /// `RoomHistory::revision` the rows were built from (`None` = not built).
     synced_room_rev: Option<Option<u64>>,
     /// `StoreState::meta_revision` last rendered (title, agent, permissions).
@@ -169,6 +173,8 @@ pub struct ChatWidget {
     streaming_reasoning: HashMap<MessageId, Vec<usize>>,
     /// Permission requests with a resolution in flight.
     resolving: HashSet<PermissionId>,
+    /// Whom a routing rule handed the messages sent from here, which their text does not say (`chat/notify.rs`).
+    routed: HashMap<MessageId, Vec<AgentId>>,
     /// Plan, question and skill-grant cards: what is typed into them, answers in flight (`chat/decisions.rs`).
     cards: decisions::CardUi,
     /// The card of the running workflow: what is folded, its clock, a cancel in flight (`chat/workflow_card.rs`).
@@ -286,12 +292,14 @@ impl ChatWidget {
             trajectory: Vec::new(),
             list,
             traj_list,
+            autoscroll: Default::default(),
             synced_room_rev: None,
             synced_meta: None,
             md_cache: HashMap::new(),
             open_parts: HashSet::new(),
             streaming_reasoning: HashMap::new(),
             resolving: HashSet::new(),
+            routed: HashMap::new(),
             cards: Default::default(),
             workflow: Default::default(),
             composer,
@@ -939,8 +947,10 @@ impl ChatWidget {
             _ => 0.,
         };
         let (workflow, workflow_floor) = self.render_workflow(column_width, pane_height, cx).unzip();
-        let floor = floor.max(workflow_floor.unwrap_or(0.));
-        (floor > 0.).then(|| (column().w_full().items_center().children(cards).children(loose).children(workflow).children(merge), floor))
+        // The steps of an agent are looked at on purpose, and need the height.
+        let (away, away_floor) = if self.tab == ChatTab::Chat { self.render_away(column_width, cx) } else { None }.unzip();
+        let floor = floor.max(workflow_floor.unwrap_or(0.)).max(away_floor.unwrap_or(0.));
+        (floor > 0.).then(|| (column().w_full().items_center().children(cards).children(loose).children(workflow).children(merge).children(away), floor))
     }
 
     /// The whole widget for a pane of `size`, the size this frame draws it in.
@@ -985,6 +995,26 @@ impl ChatWidget {
                 }
             }
         };
+        let autoscroll = self.room.map(|room| {
+            let (chat, tab) = (cx.entity().downgrade(), self.tab);
+            self.autoscroll.layer(
+                move |by, _, cx| {
+                    chat.update(cx, |this, cx| {
+                        if this.room != Some(room) || this.tab != tab {
+                            return false;
+                        }
+                        match tab {
+                            ChatTab::Chat => this.scroll_transcript(by, cx),
+                            ChatTab::Trajectory => mlc_ui_kit::select::scroll_list(&this.traj_list, by),
+                        };
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                },
+                cx,
+            )
+        });
         let jump = (transcript && !self.following_tail).then(|| self.render_jump_to_latest(cx));
         let waiting = self.render_waiting(column_width, size.height, cx);
         let place = composer::Pane {
@@ -1062,6 +1092,7 @@ impl ChatWidget {
                             .w_full()
                             .max_w(column_width)
                             .child(body)
+                            .children(autoscroll)
                             .children(jump),
                     )
                     .children(waiting.map(|(parts, _)| {

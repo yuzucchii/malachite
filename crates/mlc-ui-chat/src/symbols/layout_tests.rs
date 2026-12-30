@@ -16,7 +16,6 @@ const HEIGHTS: [f32; 9] = [900., 700., 500., 470., 450., 400., 300., 230., 200.]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Look {
     Results,
-    Filters,
     /// The definition of the selected symbol.
     Details,
     /// The same with one file kept.
@@ -25,7 +24,7 @@ enum Look {
     Nothing,
 }
 
-const LOOKS: [Look; 5] = [Look::Results, Look::Filters, Look::Details, Look::File, Look::Nothing];
+const LOOKS: [Look; 4] = [Look::Results, Look::Details, Look::File, Look::Nothing];
 
 /// The search on the staged index, in a pane of 1000 by 700.
 fn mount(cx: &mut TestAppContext, look: Look) -> (Rig<'_>, WeakEntity<SymbolSearchWidget>) {
@@ -42,7 +41,6 @@ fn mount(cx: &mut TestAppContext, look: Look) -> (Rig<'_>, WeakEntity<SymbolSear
 fn show(rig: &mut Rig, symbols: &WeakEntity<SymbolSearchWidget>, look: Look) {
     symbols
         .update(rig.cx, |s, cx| {
-            s.filters_open = look == Look::Filters;
             s.details_open = matches!(look, Look::Details | Look::File);
             if look == Look::File {
                 s.file = Some("src/file_0.rs".into());
@@ -54,7 +52,7 @@ fn show(rig: &mut Rig, symbols: &WeakEntity<SymbolSearchWidget>, look: Look) {
 }
 
 /// The parts that are drawn, top to bottom.
-fn parts(rig: &mut Rig) -> Vec<Region> { rig.regions(&["sym-toolbar", "sym-body", "sym-details"]) }
+fn parts(rig: &mut Rig) -> Vec<Region> { rig.regions(&["sym-search", "sym-body", "sym-details"]) }
 
 #[gpui::test]
 fn the_parts_of_the_symbols_stay_apart_and_in_the_pane_at_every_size(cx: &mut TestAppContext) {
@@ -92,7 +90,7 @@ fn the_parts_of_the_symbols_stay_apart_and_in_the_pane_at_every_size(cx: &mut Te
     found.assert_clean("the symbols, settled");
 }
 
-/// A pane that gets low drops the project's line and closes the definition, which would take the place of the list: in the
+/// A pane that gets low closes the definition, which would take the place of the list: in the
 /// first frame.
 #[gpui::test]
 fn the_first_frame_of_a_new_height_is_already_right(cx: &mut TestAppContext) {
@@ -141,4 +139,39 @@ fn a_pane_that_gets_low_shows_the_list_and_not_the_definition(cx: &mut TestAppCo
     assert!(rig.region("sym-details").is_some(), "a resize that stays low leaves it open");
     rig.resize(700., 700.);
     assert_eq!(count.get(), 0, "a resize is no reason to draw once more");
+}
+
+/// The kinds, the file and the order are in the menu of the pane header, which says what is left out.
+#[gpui::test]
+fn the_header_has_every_control(cx: &mut TestAppContext) {
+    index(cx);
+    let (mut rig, symbols) = mount(cx, Look::Results);
+    let symbols = symbols.upgrade().unwrap();
+    let controls = |rig: &mut Rig| {
+        refresh(rig.cx);
+        let controls = rig.cx.update(|_, cx| SymbolSearchWidget::controls(&symbols, cx));
+        assert_eq!(controls.problems(), Vec::<String>::new());
+        controls
+    };
+    let press = |rig: &mut Rig, id: &str| {
+        let run = controls(rig).run(id).unwrap_or_else(|| panic!("no `{id}`"));
+        rig.cx.update(|window, cx| run(window, cx));
+    };
+    for (id, label) in &FILTERS[1..] {
+        press(&mut rig, &format!("sym-kind:{id}"));
+        let shown = controls(&mut rig);
+        assert!(shown.context.as_ref().unwrap().contains(label), "{:?}", shown.context);
+    }
+    press(&mut rig, "sym-kind:all");
+    for (id, _) in ORDERS.iter().rev() {
+        press(&mut rig, &format!("sym-order:{id}"));
+        assert_eq!(symbols.read_with(rig.cx, |s, _| s.order), *id);
+    }
+    let file = symbols.read_with(rig.cx, |s, _| s.selected_hit().unwrap().path.clone());
+    for kept in [Some(file.as_str()), None] {
+        press(&mut rig, "sym-file");
+        assert_eq!(symbols.read_with(rig.cx, |s, _| s.file().map(str::to_owned)).as_deref(), kept);
+        assert_eq!(controls(&mut rig).context.unwrap().contains(file_parts(&file).0), kept.is_some());
+    }
+    press(&mut rig, "sym-refresh");
 }

@@ -63,7 +63,9 @@ impl SymbolSearchWidget {
             .font_weight(FontWeight::MEDIUM)
             .text_color(if selected { color } else { c.text_muted })
             .child(model::symbol_kind_label(hit.kind));
+        let group = SharedString::from(format!("sym-row-{ix}"));
         let item = row()
+            .group(group.clone())
             .debug_selector(move || format!("{HIT_SELECTOR}-{ix}"))
             .id(ElementId::named_usize("sym", ix))
             .role(gpui::Role::Button)
@@ -71,8 +73,8 @@ impl SymbolSearchWidget {
             .tooltip(Tooltip::text(label))
             .w_full()
             .h(px(HIT_HEIGHT - 4.))
-            .pl(px(8.))
-            .pr(px(5.))
+            .pl(px(10.))
+            .pr(px(8.))
             .gap(px(10.))
             .rounded(t.metrics.radius_sm)
             .cursor_pointer()
@@ -82,20 +84,17 @@ impl SymbolSearchWidget {
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.details_open = this.selected != Some(ix) || !this.details_open;
                 this.selected = Some(ix);
-                this.filters_open = false;
                 w.focus(&this.input.focus_handle(cx), cx);
                 cx.notify();
             }))
             .child(kind)
             .child(column().flex_1().gap(px(4.)).line_height(t.metrics.text_base + px(5.)).child(title).child(location_row))
-            .when(selected && !self.details_open, |d| {
-                d.child(IconButton::new(ElementId::named_usize("sym-copy", ix), icons::COPY).tooltip("Copy file and line").on_click(
-                    move |_, _, cx| {
-                        cx.stop_propagation();
-                        cx.write_to_clipboard(ClipboardItem::new_string(location.clone()));
-                    },
-                ))
-            });
+            .child(mlc_ui_kit::panel::row_actions(group, false).child(
+                IconButton::new(ElementId::named_usize("sym-copy", ix), icons::COPY).tooltip("Copy file and line").on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(location.clone()));
+                }),
+            ));
         div().pl(px(8.)).pr(px(mlc_ui_kit::panel::INSET)).py(px(2.)).h(px(HIT_HEIGHT)).child(item).into_any_element()
     }
 
@@ -105,9 +104,8 @@ impl SymbolSearchWidget {
         let t = cx.theme();
         let c = &t.colors;
         let signature = if hit.signature.is_empty() { hit.name.clone() } else { hit.signature.clone() };
-        let file = hit.path.clone();
-        let path = format!("{}:{}", file, hit.line);
-        let pinned = self.file.is_some();
+        let path = format!("{}:{}", hit.path, hit.line);
+        // "Only in this file" is in the menu of the header, the signature's copy in the right-click menu of the code.
         let controls = row()
             .flex_none()
             .gap(px(2.))
@@ -124,16 +122,6 @@ impl SymbolSearchWidget {
                     .disabled(ix + 1 == self.visible.len())
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(1, cx))),
             )
-            .child(
-                IconButton::new("sym-pin", icons::PIN)
-                    .selected(pinned)
-                    .tooltip(if pinned { "Show all files" } else { "Show only this file" })
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_file(if pinned { None } else { Some(file.clone()) }, cx))),
-            )
-            .child(IconButton::new("sym-signature", icons::COPY).tooltip("Copy signature").on_click({
-                let sig = signature.clone();
-                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(sig.clone()))
-            }))
             .child(
                 IconButton::new("sym-back", icons::CLOSE).tooltip(format!("Back to symbols · {}", keys::label("escape"))).on_click(cx.listener(
                     |this, _, w, cx| {
@@ -167,6 +155,7 @@ impl SymbolSearchWidget {
             )
             .child(
                 row()
+                    .debug_selector(|| "sym-place".into())
                     .flex_none()
                     .gap(px(5.))
                     .child(glyph(icons::FILE, c.text_muted))

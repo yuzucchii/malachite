@@ -337,11 +337,11 @@ pub fn badge_label(n: usize) -> Option<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PermissionGroup {
     pub request: PermissionRequest,
-    /// Other pending requests of the same agent and signature that were folded into this one.
+    /// Other pending requests for the same thing that were folded into this one.
     pub repeats: usize,
 }
 
-/// Fold pending requests with the same `(agent, signature)` into the oldest one. The daemon joins repeats itself (one
+/// Fold pending requests that ask for the same (`PermissionRequest::ask`) into the oldest one. The daemon joins repeats itself (one
 /// card per key); this keeps the transcript clean for cards stored before that, and for a signature-less request it
 /// never merges anything. Resolved requests are untouched. Order: oldest first.
 pub fn dedupe_permissions(mut requests: Vec<PermissionRequest>) -> Vec<PermissionGroup> {
@@ -349,7 +349,7 @@ pub fn dedupe_permissions(mut requests: Vec<PermissionRequest>) -> Vec<Permissio
     let mut out: Vec<PermissionGroup> = Vec::new();
     for r in requests {
         let foldable = r.resolution == PermissionResolution::Pending && !r.signature.trim().is_empty();
-        if foldable && let Some(g) = out.iter_mut().find(|g| g.request.resolution == PermissionResolution::Pending && g.request.agent == r.agent && g.request.signature == r.signature) {
+        if foldable && let Some(g) = out.iter_mut().find(|g| g.request.resolution == PermissionResolution::Pending && g.request.ask() == r.ask()) {
             g.repeats += 1;
             continue;
         }
@@ -358,7 +358,7 @@ pub fn dedupe_permissions(mut requests: Vec<PermissionRequest>) -> Vec<Permissio
     out
 }
 
-/// Is `request` a pending repeat of an older pending request of the same agent and signature? (The transcript then
+/// Is `request` a pending repeat of an older pending request for the same thing? (The transcript then
 /// shows a one-line stub instead of a second card for the same thing.)
 pub fn is_pending_twin<'a>(request: &PermissionRequest, all: impl IntoIterator<Item = &'a PermissionRequest>) -> bool {
     request.resolution == PermissionResolution::Pending
@@ -366,8 +366,7 @@ pub fn is_pending_twin<'a>(request: &PermissionRequest, all: impl IntoIterator<I
         && all.into_iter().any(|o| {
             o.id != request.id
                 && o.resolution == PermissionResolution::Pending
-                && o.agent == request.agent
-                && o.signature == request.signature
+                && o.ask() == request.ask()
                 && (o.created_ms, o.id) < (request.created_ms, request.id)
         })
 }
@@ -723,6 +722,11 @@ mod tests {
         assert!(is_pending_twin(&new, &all));
         assert!(!is_pending_twin(&old, &all), "the oldest keeps its card");
         assert!(!is_pending_twin(&other, &all));
+        // The daemon has a card for each command: one without an answer would hold its agent for ever.
+        let mut another = perm("curl x", a, 30, PermissionResolution::Pending);
+        another.subject = PermissionSubject::Command { command: "curl x --data @notes".into(), cwd: "/w".into() };
+        assert!(!is_pending_twin(&another, [&old, &another]));
+        assert_eq!(dedupe_permissions(vec![old.clone(), another]).len(), 2);
         let resolved = perm("curl x", a, 1, PermissionResolution::Denied { reason: None });
         assert!(!is_pending_twin(&new, [&new, &resolved]), "a resolved request is not a card to join");
         let unsigned = perm("", a, 30, PermissionResolution::Pending);

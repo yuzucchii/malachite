@@ -577,6 +577,72 @@ fn finish_streaming_messages_marks_failed() {
     assert!(s.streaming_messages().unwrap().is_empty());
 }
 
+/// The parts saved while a message streams are in every read of it, survive a crash and end in the message.
+#[test]
+fn saved_parts_belong_to_the_message() {
+    let (dir, s) = tmp_store();
+    let f = fixture(&s);
+    let room = Room::channel(f.text.id);
+    let text = |t: &str| Part::Text { text: t.into() };
+    let mut a = message(f.cat.id, room, "a");
+    a.status = MessageStatus::Streaming;
+    let mut b = message(f.cat.id, room, "b");
+    b.status = MessageStatus::Streaming;
+    let done = message(f.cat.id, room, "done");
+    for m in [&mut a, &mut b] {
+        m.place.seq = s.insert_message(m).unwrap();
+    }
+    s.insert_message(&done).unwrap();
+
+    s.save_parts(&[(a.id, vec![(0, &text("a, longer")), (1, &text("second"))]), (b.id, vec![(1, &text("b too"))])]).unwrap();
+    s.save_parts(&[(a.id, vec![(1, &text("second, longer")), (2, &text("third"))])]).unwrap();
+    a.parts = vec![text("a, longer"), text("second, longer"), text("third")];
+    b.parts.push(text("b too"));
+    assert_eq!(s.get_message(a.id).unwrap().unwrap(), a);
+    assert_eq!(s.streaming_messages().unwrap(), [a.clone(), b.clone()]);
+    assert_eq!(s.history(room, None, 10).unwrap()[..2], [a.clone(), b.clone()]);
+    assert_eq!(s.history(room, Some(done.id), 10).unwrap(), [a.clone(), b.clone()]);
+    assert_eq!(s.room_page(room, None, 10).unwrap().messages[..2], [a.clone(), b.clone()]);
+    assert_eq!(s.room_page(room, None, 1).unwrap().reaching_in, [a.clone(), b.clone()]);
+    assert_eq!(s.messages_through(room, Some(b.id)).unwrap().0, [a.clone(), b.clone()]);
+
+    // Only of what streams, all or none.
+    assert!(s.save_parts(&[(a.id, vec![(0, &text("no"))]), (done.id, vec![(0, &text("no"))])]).unwrap_err().is_not_found());
+    assert!(s.save_parts(&[(MessageId::new(), vec![(0, &text("no"))])]).unwrap_err().is_not_found());
+    assert_eq!(s.get_message(a.id).unwrap().unwrap(), a);
+
+    // A change of the whole message takes them in, and more can follow.
+    a = s.update_message(a.id, |m| m.parts.push(text("fourth"))).unwrap();
+    assert_eq!(a.parts.len(), 4);
+    s.save_parts(&[(a.id, vec![(4, &text("fifth"))])]).unwrap();
+    a.parts.push(text("fifth"));
+
+    // A crash: the next start ends what streamed, with all that was saved.
+    drop(s);
+    let s = Store::open(dir.path().join("malachite.db")).unwrap();
+    let st = MessageStatus::Failed { error: "daemon restarted".into() };
+    (a.status, b.status) = (st.clone(), st.clone());
+    assert_eq!(s.finish_streaming_messages(&st).unwrap(), [a.clone(), b.clone()]);
+    assert_eq!(s.get_message(a.id).unwrap().unwrap(), a);
+    assert_eq!(s.get_message(b.id).unwrap().unwrap(), b);
+
+    // Deleted with their message, by itself and with its room.
+    for whole_room in [false, true] {
+        let mut c = message(f.cat.id, room, "c");
+        c.status = MessageStatus::Streaming;
+        s.insert_message(&c).unwrap();
+        s.save_parts(&[(c.id, vec![(1, &text("more"))])]).unwrap();
+        if whole_room {
+            s.delete_room_messages(room).unwrap();
+        } else {
+            s.delete_message(c.id).unwrap();
+        }
+        s.insert_message(&c).unwrap();
+        assert_eq!(s.get_message(c.id).unwrap().unwrap().parts, c.parts, "nothing of the deleted one");
+        s.delete_message(c.id).unwrap();
+    }
+}
+
 // ───────────────────────────── agents ──────────────────────────────────────
 
 #[test]

@@ -64,6 +64,9 @@ pub enum ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+/// What one read takes from the connection at most.
+const READ_BUFFER: usize = 64 * 1024;
+
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Response, RpcError>>>>>;
 
 #[derive(Clone)]
@@ -152,7 +155,7 @@ impl Client {
     }
 
     pub async fn from_io_as(
-        mut rd: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        rd: impl tokio::io::AsyncRead + Unpin + Send + 'static,
         mut wr: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
         client_name: &str,
         build: Option<BuildInfo>,
@@ -172,7 +175,9 @@ impl Client {
             }
         });
 
-        // reader task
+        // reader task. Buffered: a frame is two reads (its length, then it), and on Windows, where mlcd is behind a
+        // pipe, each read is a trip through the thread pool. While an agent writes there is a frame per word.
+        let mut rd = tokio::io::BufReader::with_capacity(READ_BUFFER, rd);
         let pending_r = pending.clone();
         let ev_tx_r = ev_tx.clone();
         let closed_r = closed_tx.clone();
@@ -337,6 +342,55 @@ mod tests {
         assert!(!client.is_connected());
         let r = tokio::time::timeout(Duration::from_secs(5), client.call(Request::ListCategories)).await;
         assert!(matches!(r, Ok(Err(ClientError::Closed))), "{r:?}");
+    }
+
+    /// The connection, counting the reads that brought something.
+    struct Counted<R>(R, Arc<AtomicU64>);
+
+    impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counted<R> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let r = std::pin::Pin::new(&mut self.0).poll_read(cx, buf);
+            if r.is_ready() {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+            r
+        }
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_events_takes_few_reads() {
+        const EVENTS: usize = 1000;
+        let (a, b) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut rd, mut wr) = b.into_split();
+            let Ok(Some(hello)) = wire::read_frame::<_, ClientFrame>(&mut rd).await else { panic!("no hello") };
+            let hi = Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "test".into(), build: None };
+            wire::write_frame(&mut wr, &ServerFrame::Response { id: hello.id, result: Ok(hi) }).await.unwrap();
+            // Asked for once the receiver is there.
+            let Ok(Some(go)) = wire::read_frame::<_, ClientFrame>(&mut rd).await else { panic!("no request") };
+            let mut burst = Vec::new();
+            for i in 0..EVENTS {
+                burst.extend(wire::encode(&ServerFrame::Event { event: Event::SettingChanged { key: format!("k{i}") } }).unwrap());
+            }
+            burst.extend(wire::encode(&ServerFrame::Response { id: go.id, result: Ok(Response::Ok) }).unwrap());
+            tokio::io::AsyncWriteExt::write_all(&mut wr, &burst).await.unwrap();
+        });
+        let reads = Arc::new(AtomicU64::new(0));
+        let (rd, wr) = a.into_split();
+        let client = Client::from_io_as(Counted(rd, reads.clone()), wr, "test", None).await.unwrap();
+        let mut events = client.events();
+        client.call_ok(Request::ListCategories).await.unwrap();
+        for i in 0..EVENTS {
+            assert!(matches!(events.recv().await.unwrap(), Event::SettingChanged { key } if key == format!("k{i}")));
+        }
+        server.await.unwrap();
+        let n = reads.load(Ordering::Relaxed);
+        println!("PERF {EVENTS} events: reads={n}");
+        assert!(n < EVENTS as u64 / 10, "{n} reads");
     }
 
     #[tokio::test]

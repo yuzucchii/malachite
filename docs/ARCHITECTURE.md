@@ -70,7 +70,7 @@ sub-zero switches `releases/current` and restarts things:
 ```
  feed (https:// or file:///) ──► mlcd update service ─┐                    ┌─► mlcd (restart, health check)
                               ──► mlc update ─────────┴─► releases/<id> ─►│ subzero: ActivateRelease / RollbackRelease
- GUI: Updates & About, banner, chip ◄── Event::UpdateChanged             └─► malachite-ui (UI policy: default vs custom)
+ GUI: Settings, banner, status chip ◄── Event::UpdateChanged             └─► malachite-ui (UI policy: default vs custom)
 ```
 
 ### Process supervision (sub-zero)
@@ -432,11 +432,16 @@ hidden, lent, reached) and get a `Command` back.
   `env` and `own_dirs` are what the command starts with and may write to beside the workdir; the daemon fills them from
   the same functions that start it (`env.rs`: `exec_ctx`, and `session_ctx` for what Claude Code runs itself).
   * **Blocked commands (Deny, can't be approved; docs/specs/autonomy.md §4):** one table, `mlc_protocol::locks::
-    DEFAULT_LOCKS`, shared with `mlc-skills`. Each group has an "Instead" line: `rm unlink rmdir shred srm`, `kill
-    killall pkill xkill`, `sudo su doas`, `shutdown reboot halt poweroff`, `dd fdisk diskutil mkfs* newfs*`, `launchctl
-    crontab`, `csrutil nvram spctl tccutil security pfctl` are **critical** (never unblockable; only their text
-    changes); `mount umount`, `osascript`, `defaults`, `chflags chown`, `systemsetup networksetup scutil` can be
-    unblocked. `find -delete` uses the `rm` row's text; piping into a shell (`curl … | sh`) and credential paths are
+    DEFAULT_LOCKS`, shared with `mlc-skills`. Each of the 33 groups has a title and an "Instead" line (all names:
+    autonomy.md §4.2; (L) = built on Linux only).
+    **Critical**, never unblockable, only their text changes: deleting files, stopping processes, admin rights,
+    restarting, disks and partitions, encryption and backups, how it starts, timetables and services, Mac security,
+    users and passwords, attack tools, mining, services and timetables of Linux, sandboxes (L), admin rights of Linux,
+    firewall and protection (L), keyring (L), kernel (L), Windows programs (L). Can be unblocked: mounting, disk
+    images and drives, controlling other apps, Mac settings, owner of files, system and network settings, watching the
+    computer, tunnels to the internet, software of the system, message bus (L), settings of the desktop (L), settings
+    of the system (L), mouse, keys and screen (L), attributes of files (L).
+    `find -delete` uses the `rm` row's text; piping into a shell (`curl … | sh`) and credential paths are
     denied with their own Instead line. The agent sees one line, `locks::deny_line`: "`rm` is blocked here. Instead:
     Use delete_file: it removes the file and can be undone." (the Claude Code route renames tools with
     `for_claude_code` to `mcp__malachite__*`). `policy.toml` adds `[[block]] match = "git push --force*" instead =
@@ -811,7 +816,8 @@ The modules, by what they are about. Each begins with a description of itself.
   and loaded at the start. A question that was open when mlcd stopped is answered "expired" at the next start; the agent asks
   again when it goes on.
 * **One gate for every question** (`gate.rs`, `Core::request_permission`; docs/specs/skills.md §7). The same question of the same
-  agent joins the card that is already there. What the owner denied is remembered for 30 minutes and answered without a card;
+  agent joins the card that is already there. The same means the exact command, or the tool with its input: another command of
+  that signature gets a card of its own, and only a yes for longer than once answers both. What the owner denied is remembered for 30 minutes and answered without a card;
   the third repeat stops the turn. A question that waits longer than `approvals.detach_after` (2 minutes) answers the tool
   with `HELD: …` and the card stays: when the owner answers, the agent is told, and a yes gives it a ticket for one use within
   an hour.
@@ -1486,7 +1492,8 @@ The crates and what is in them:
   `x-logo`) and `Slider` is the new control behind the compaction setting; `mlc-ui-state` has `providers.rs`
   (`ProvidersState`, the key, catalog, fire, rehire and summarize actions, all quiet: refusals come back as text for
   the control to show) and `agent_settings.rs` (global compaction settings), and the mock serves a believable catalog;
-  `mlc-ui-app` has the Settings pages "API keys & search" (cmd-5) and "Agents & context" (cmd-6); `mlc-ui-chat` has the
+  `mlc-ui-app` has the Settings pages Providers (cmd-2, `app/providers.rs`: what is connected, and a dropdown for the
+  others) and Context (cmd-5); `mlc-ui-chat` has the
   model picker driven by `ModelInfo::caps`, `/compact`, the summary notice and the inspector's Performance block;
   `mlc-ui-nav` has the shared model and tuning form of the spawn and edit dialogs, children under parents, the Fire
   dialog and the Fired filter.
@@ -1507,9 +1514,9 @@ The crates and what is in them:
     place (Resume now / Cancel, or Raise cap… / Cancel with a small editor).
   * nav: the dialogs' Capabilities block (follows "May spawn agents" before saving), an agent card's badge line, and
     held agents shown as Waiting in the sidebar, the agents list and forum posts.
-  * app: Settings → Models (cmd-7: helpers, PDF text, web search, every model's badges) and Settings → Usage (Limits;
+  * app: Settings → Models (cmd-4: helpers, PDF text, web search, every model's badges) and Settings → Usage (Limits;
     Cost & caps), the status bar's usage item.
-* **Disk space** (Settings → Storage, cmd-9): `storage.rs` in the state crate (`AppStore::storage`, `refresh_storage`,
+* **Disk space** (Settings → Storage, cmd-8): `storage.rs` in the state crate (`AppStore::storage`, `refresh_storage`,
   `storage_shares`, `plan_cleaning`, `clean_storage`, `set_auto_clean`) asks only once a page asks, because asking makes
   mlcd count; then `StorageChanged` keeps it current, and an answer overtaken by an event is dropped. The page is
   `mlc-ui-app/src/app/settings/storage.rs`: the disk as one bar to scale, recommendations, one row per type or project,
@@ -1560,7 +1567,7 @@ The crates and what is in them:
   `scroller` an inner scroll container that follows a drag. Text to read outside of these: `select::words(id, text)` or
   `Label::selectable(id)`, not a bare string. cmd-C and cmd-A mean the text if the owner was there last, else the input
   with the focus (`select::leave`). Tests point at words with `select::probe`.
-* **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`, `toolbar`). `WidgetRegistry` Global maps a
+* **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `controls`, `save_state`, `toolbar`). `WidgetRegistry` Global maps a
   kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`, a tab glyph (`set_icon`) and
   `KindTraits` (`min_size`, `tool`, `frameless`, `hidden_from_launcher`, `keywords`; `register_with` /
   `set_traits`), so the dock names no kinds; undeclared kinds get 200×160 and the layout glyph. `Dock` entity:
@@ -1569,10 +1576,11 @@ The crates and what is in them:
   rebuilt through the registry when shown, every structural change ends in `commit`, and shown widgets render via
   `AnyView::cached`. It draws card panes (none for frameless kinds), hover dividers, a tab
   strip with insertion markers that becomes a heading for one tab and a "Switch view" popup when compact, the
-  active widget's `Widget::toolbar` beside its tab, "No views open" panes, and edge drop overlays. The strip has no
-  split or close-pane buttons; the actions and bindings stay. Keyboard: Left/Right/Home/End, Delete,
-  Enter; middle-click closes; a secondary click (ctrl-click on macOS) shows the tab and emits
-  `DockEvent::TabMenu { tab, position }` (the app owns the menu). Drag: `WidgetDrag::Tab` moves tabs within the
+  active widget's `Widget::controls` in the same row (its context beside the title, at most two buttons, and the one menu
+  behind "⋯"; docs/specs/widgets.md §1.1), a `Widget::toolbar` for the few that draw their own, "No views open" panes, and
+  edge drop overlays. The strip has no split or close-pane buttons; the actions and bindings stay. Keyboard:
+  Left/Right/Home/End, Delete, Enter; middle-click closes; a secondary click (ctrl-click on macOS) or Shift+F10 shows the
+  tab and opens the same menu as "⋯" (`dock/pane_menu.rs`). Drag: `WidgetDrag::Tab` moves tabs within the
   strip, between panes or onto an edge; `WidgetDrag::View { snapshot, title, row }` lets other widgets drag a
   destination in (a matching tab is focused or moved, else one is opened; `matches_target`). Sizing: per-kind
   minimums (plus `min_pane_size`, growing with text size) count inactive tabs and dividers, dividers stop at them,
@@ -1636,11 +1644,15 @@ The crates and what is in them:
 * **mlc-ui-nav**: `SidebarWidget` (kind `sidebar`, label "Projects", frameless): collapsible project headers with a
   + menu, `#` channels (or the icon and color a person gave them), forums with nested posts and relative times, agent presence
   dots plus state, and an attention highlight for pending approvals. Search, filters (All / Pinned / Live / Attention /
-  Unread), sort (manual / name / newest), pins and drag reorder are saved with the widget; a new sidebar collapses every
+  Unread), sort (manual / name / newest), pins and drag reorder are saved with the widget. None of the lists has a bar of its
+  own: search, filters and sort are in the pane header (`Widget::controls`), and the search field is over the list only while
+  somebody searches. A new sidebar collapses every
   project but the first once; new posts lead a manually ordered forum, and unread or waiting posts never hide behind "Show
   N more". No account row: sign-in lives in Settings, the connection in the status bar. `ForumWidget` (post cards, search,
   views All / Unread / Review / Unassigned, sort active / newest / title, "New post"), `AgentsWidget` (scope, search,
-  filter, sort; an inspector with model, account, permission mode, tokens and pending requests; Stop in the expanded row)
+  filter, sort, list / grid / cards; a row says name, room and state, a click opens the room, at most two buttons come with
+  the pointer or the keyboard cursor and the rest is in its context menu; "Details" on its left opens an inspector with
+  model, account, permission mode and tokens; pending requests are always shown)
   and `CommandPalette` (⌘K overlay, or docked as kind `palette`): fuzzy jump to rooms and agents, create commands and
   panels, with scopes `#` rooms, `@` agents, `>` commands, `!` needs you. Panel commands are offered only for registered
   kinds or the app's `ExternalPanels` (opening one emits `OpenPanel`), and show the live binding of the app's
@@ -1661,7 +1673,7 @@ The crates and what is in them:
 * **mlc-ui-chat**: `ChatWidget` (kind `chat`): no header; a centered prose column (`prose_measure`) with a
   virtualized transcript (author, time, markdown text, collapsible reasoning, compact tool frames, "Context
   injected · N tokens", commit rows, permission cards with Allow once / Allow always / Deny, a red "This turn failed"
-  status, and a streaming indicator; human prompts are right-aligned bubbles with "Add to draft" and "Copy message")
+  status, and a streaming indicator; human prompts are right-aligned bubbles with the pencil (`chat/composer/edit.rs`: it edits the last message, and copies the text of an earlier one into the draft), "Copy message" and, under them, whom they reached (`chat/notify.rs`))
   and a "Jump to latest" pill derived after layout. Its `Widget::toolbar` in the tab strip shows the topic
   (tooltip "{topic} · {agent} on branch {branch}"), the agent's status and the Chat / Trajectory toggle, and
   re-renders only when its key changes. Trajectory = the activity view: filter chips (All / Tools / Commits /
@@ -1707,7 +1719,7 @@ The crates and what is in them:
   and Copy).
   `GalleryWidget` (kind `gallery`, `gallery/`, project-scoped, DECISIONS 274): a live grid of the project's images
   from the ui-state feed, newest first, tab "Gallery · N new", filters by verdict and agent (and an owner filter for
-  "Show images" on an agent); thumbnails decoded in the background, 384 px, 48 MB budget; a viewer with fit / 100 %,
+  "Show images" on an agent) in the menu of its header; thumbnails decoded in the background, 384 px, 48 MB budget; a viewer with fit / 100 %,
   checkerboard / black / white backdrop (`B`), the badge, the prompt caption, arrows, `A` approve and `R` reject with
   a note, "Send N approvals", "Open in <room>". Saved state `{category, backdrop, status}`.
   Layout and scrolling: the chat, the inspectors and the gallery build their page in a container query (`responsive`), so the
@@ -1724,16 +1736,17 @@ The crates and what is in them:
     box until it is at its end, then the widget. All properties: `crates/mlc-ui-kdl/src/lib.rs`.
   * A parse error keeps the last good version and shows the error inline.
   * The root `widget` node's `icon=` (the tab glyph) is a unicode glyph, or a Phosphor code point.
-* **mlc-ui-system**: `ProcessesWidget` (`processes`), `DaemonsWidget` (`daemons`), and the "Apply new UI" overlay card.
+* **mlc-ui-system**: `ProcessesWidget` (`processes`), `DaemonsWidget` (`daemons`), and the "Apply new UI" overlay card. The
+  counts are in the pane header, "Refresh" and closing all groups in its menu; a row shows its kill button under the pointer.
   Both kinds declare glyphs and traits (tools, 320×280 / 300×240). The processes table drops
-  lifetime, then state, memory and CPU when the pane is narrow (row tooltips keep every field). The overlay card
+  lifetime, then state, memory and CPU when the pane is narrow (row tooltips keep every field), and its meter when it is low. The overlay card
   sits 12 px above the status bar (`status_bar_height`), with no frost behind it.
 * **Updates in the GUI** (docs/specs/updates.md §9). `mlc-ui-state`: `compat.rs` (the daemon's `BuildInfo` from
   `Hello`, `compat_banner` → `Banner`, capability gating from `caps`; only a daemon that sent no `BuildInfo` is
   probed) and `updates.rs` (`StoreState::update`, the releases and notices sub-zero reports, `update_*` actions,
   `can_update`, `daemon_is_stale`); the mock has a fake update service (`mock/updates.rs`). `mlc-ui-app`:
-  `app/compat_banner.rs` (a row under the titlebar), `app/updates.rs` (status-bar chip and Settings → Updates &
-  About, cmd-4), `AppStore::restart_daemon` and `restart_ui`.
+  `app/compat_banner.rs` (a row under the titlebar), `app/updates.rs` (status-bar chip and Settings → Updates,
+  cmd-9), `app/about.rs` (Settings → About: what runs, "Copy details" for a bug report, the data folder, credits), `AppStore::restart_daemon` and `restart_ui`.
 * **mlc-ui-app** (`malachite` launcher, `malachite-ui` GUI): `malachite-ui --mock` (or `MLC_UI_MOCK=1`) runs on the
   showcase seed, `--mock --empty` on no projects (`mlc_ui_app::mock_source(empty)`); `malachite --mock` runs the
   GUI in-process without sub-zero. `init` wires theme, kit, workspace, `AppStore`, nav, chat, system, the app kinds,
@@ -1758,9 +1771,9 @@ The crates and what is in them:
     group; `ControlMenu` handles editor, tab and code menus; keyboard menus open at the focus.
     "Clone project…" / "Fork project with history…" ask for a folder.
   * Appearance (`ui.appearance`: zoom, contrast, reduce transparency) is applied with `Theme::desktop_for`,
-    `ReduceEffects` and the window background. Settings (Usage, Providers & subscriptions, API keys &
-    search, Models, Layout & appearance, Updates & About, Agents & context, Permissions, Storage; ⌘1–⌘9 in the order of the
-    list; `Page::named` opens one by slug or name; in a dialog narrower than about 1,520 px the tabs not shown keep only their
+    `ReduceEffects` and the window background. Settings (Usage, Providers, Models, Context, Permissions,
+    MCP servers, Appearance, Storage, Updates, About; ⌘1–⌘9 without ⌘3, and MCP servers and About have no digit;
+    `Page::named` opens one by slug, name or a name it had before; in a dialog narrower than about 1,520 px the tabs not shown keep only their
     icon) is the only sign-in surface (OpenAI in the browser, API keys for providers without one, Claude Code external)
     and follows 106. The account book (`app::accounts`) feeds `prefs.model_accounts`.
   * Status bar: connection, usage of the active chat (with `usage.v1`: a hold, else the binding window with a small
@@ -1778,6 +1791,8 @@ The crates and what is in them:
     `bashrc.sh`, which says in the window title where the shell is and whether it runs something (DECISIONS 460–463).
   * App kinds: `files` (explorer over `ListFiles` / `ReadFile` / `Outline` and a quiet `Grep`, `main` or a branch;
     "Open in terminal", copy contents up to 8 MiB), `terminal`, `skills` (an agent's shelf, drawn by `mlc_ui_kit::shelf`),
-    `orchestration` (delegates only through the delivery queue), `approvals` and `outbox` (cross-project inboxes). Default layout
+    `orchestration` (delegates only through the delivery queue), `approvals` and `outbox` (cross-project inboxes). None has a
+    bar of its own: `Widget::controls` puts the project and the filter, at most two buttons and one menu in the pane header
+    (`mlc-ui-workspace/src/controls.rs`), and a search field is in the body only while somebody searches. Default layout
     `Sidebar | Chat | Tabs[Agents, Diff, Symbols, Files, Orchestration]`, persisted under setting `ui.layout`; unknown
     kinds in a saved layout are dropped.

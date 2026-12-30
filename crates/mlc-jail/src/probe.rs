@@ -292,6 +292,19 @@ mod tests {
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What the program of `jail` printed. Other tests open and close sockets at the same time: see [`crate::never_started`].
+    fn printed(jail: &Jail, program: &str, args: &[&OsStr]) -> String {
+        for _ in 1..crate::TRIES {
+            let mut cmd = jail.command(program).unwrap();
+            cmd.args(args);
+            let out = output(cmd).unwrap();
+            if !crate::never_started(&String::from_utf8_lossy(&out.stderr)) {
+                return String::from_utf8_lossy(&out.stdout).into_owned();
+            }
+        }
+        panic!("the sandbox never started");
+    }
+
     fn examined(network: bool, without: &[Rule]) -> Vec<String> {
         let _one = alone();
         let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
@@ -354,9 +367,8 @@ mod tests {
         let _one = alone();
         let list = |without: &[Rule]| {
             let jail = Jail { without: without.to_vec(), ..Jail::default() };
-            let mut cmd = jail.command("/bin/ls").unwrap();
-            cmd.arg("-A").args(&drives);
-            String::from_utf8_lossy(&output(cmd).unwrap().stdout).into_owned()
+            let args: Vec<&OsStr> = std::iter::once(OsStr::new("-A")).chain(drives.iter().map(|d| d.as_os_str())).collect();
+            printed(&jail, "/bin/ls", &args)
         };
         // On Docker Desktop, whose shared folders have the same type, this one may be empty.
         let here = drives[0].join(format!("mlc-try-{}", std::process::id()));
@@ -387,11 +399,7 @@ mod tests {
     #[test]
     fn a_reader_of_untrusted_files_starts_nothing() {
         let _one = alone();
-        let run = |fork| {
-            let mut cmd = Jail { fork, ..Jail::default() }.command("/bin/sh").unwrap();
-            cmd.args(["-c", "/bin/echo started; true"]);
-            String::from_utf8_lossy(&output(cmd).unwrap().stdout).into_owned()
-        };
+        let run = |fork| printed(&Jail { fork, ..Jail::default() }, "/bin/sh", &["-c", "/bin/echo started; true"].map(OsStr::new));
         assert_eq!(run(true), "started\n");
         assert_eq!(run(false), "");
     }

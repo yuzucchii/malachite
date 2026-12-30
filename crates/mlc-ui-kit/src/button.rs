@@ -34,7 +34,7 @@ pub enum ButtonSize {
 }
 
 impl ButtonSize {
-    fn height(self) -> Pixels {
+    pub fn height(self) -> Pixels {
         match self {
             ButtonSize::Xs => px(26.),
             ButtonSize::Sm => px(30.),

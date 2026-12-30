@@ -300,6 +300,7 @@ impl Dock {
             }
         });
         w.focus(&focus, cx);
+        self.pane_menu = None;
         self.add_menu = Some(Launcher {
             switcher,
             matches: (0..rows.len()).collect(),

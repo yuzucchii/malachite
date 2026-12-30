@@ -51,12 +51,13 @@ pub fn content_row(child: impl IntoElement) -> gpui::Div {
     div().w_full().min_w_0().py(px(3.)).child(child)
 }
 
-/// Who speaks, and since when. `continued`: a turn that began further up and goes on here, below what others said since.
+/// Who speaks, to whom when it is for the agent of another room (`to`), and since when. `continued`: a turn that began further up and goes on here, below what others said since.
 pub fn header(
     name: &str,
     author: Author,
     created_ms: Millis,
     model_name: Option<String>,
+    to: Option<String>,
     continued: bool,
     actions: Option<AnyElement>,
     cx: &App,
@@ -88,6 +89,7 @@ pub fn header(
                 .size(t.metrics.prose_size())
                 .bold(),
         )
+        .when_some(to, |d, to| d.child(div().flex_none().debug_selector(|| HANDED_SELECTOR.into()).child(Chip::new(format!("to {to}")).icon(icons::OUTBOX))))
         .when_some(model_name, |d, name| {
             d.child(
                 div()
@@ -112,14 +114,18 @@ pub fn header(
         .into_any_element()
 }
 
-/// A person's message: a right-aligned bubble. While the full-width row is
-/// hovered, `reuse` ("Add to draft") and the "Copy message" button (`copy` =
+/// On the header of a message one agent wrote for another.
+pub const HANDED_SELECTOR: &str = "chat-handed";
+
+/// A person's message: a right-aligned bubble, with whom it reached under it (`reached`). While the full-width row is
+/// hovered, `reuse` (the pencil) and the "Copy message" button (`copy` =
 /// `(button id, raw text)`; none when the text is empty) show beside it.
 pub fn prompt(
     id: ElementId,
     doc: Arc<MarkdownDoc>,
     reuse: IconButton,
     copy: Option<(ElementId, SharedString)>,
+    reached: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
     let t = cx.theme();
@@ -135,14 +141,15 @@ pub fn prompt(
         .when_some(copy, |d, (copy_id, raw)| {
             d.child(CopyButton::new(copy_id, raw).tooltip("Copy message").debug_name(MESSAGE_COPY_SELECTOR))
         });
-    div()
+    let bubble = div()
         .id(ElementId::NamedChild(Arc::new(id.clone()), "row".into()))
         .group(TEXT_ROW_GROUP)
         .flex()
         .justify_end()
         .items_end()
         .gap(px(6.))
-        .py(px(8.))
+        .pt(px(8.))
+        .pb(px(if reached.is_some() { 4. } else { 8. }))
         .w_full()
         .min_w_0()
         .child(actions)
@@ -156,8 +163,8 @@ pub fn prompt(
                 .rounded(t.metrics.radius_lg)
                 .text_color(t.colors.text)
                 .child(Markdown::from_doc(id, doc).text_size(t.metrics.prose_size())),
-        )
-        .into_any_element()
+        );
+    div().w_full().min_w_0().child(bubble).children(reached.map(|r| div().w_full().pb(px(4.)).child(r))).into_any_element()
 }
 
 /// Markdown text. `copy` = `(button id, raw text)`: a "Copy message" button
@@ -291,6 +298,24 @@ pub fn tool_label(name: &str) -> &str {
         "show_version" => "Show version",
         "resolve_conflict" => "Settle conflict",
         "finish_merge" => "Finish merge",
+        "assign_task" => "Task for",
+        "nudge_agent" | "ask_child" => "Message to",
+        "goal_set" => "Goal for",
+        "goal_clear" => "End the goal of",
+        "nudge_set" => "Check-ins for",
+        "nudge_off" => "Stop check-ins for",
+        "watch_add" => "Watch",
+        "watch_rm" => "Stop watching",
+        "watch_list" => "Goals and check-ins",
+        "agent_on" => "Bring online",
+        "agent_status" => "Who does what",
+        "list_children" => "Its agents",
+        "spawn_agent" => "New agent",
+        "fire_child" => "Let go",
+        "finish_task" => "Finish task",
+        "schedule_add" => "Schedule",
+        "schedule_list" => "Schedules",
+        "schedule_remove" => "Remove schedule",
         _ => name,
     }
 }
@@ -303,6 +328,13 @@ pub fn tool_icon(name: &str) -> &'static str {
         "read_file" | "Read" => icons::FILE,
         "bash" | "Bash" | "shell" | "exec_command" | "run_tests" => icons::TERMINAL,
         "merge_branch" | "merge_conflicts" | "show_version" | "resolve_conflict" | "finish_merge" => icons::BRANCH,
+        "assign_task" | "nudge_agent" | "ask_child" => icons::OUTBOX,
+        "goal_set" | "goal_clear" | "nudge_set" | "nudge_off" | "watch_add" | "watch_rm" | "watch_list" => icons::BELL,
+        "agent_on" | "agent_status" | "list_children" => icons::ROBOT,
+        "spawn_agent" => icons::SPAWN,
+        "fire_child" => icons::FIRE_AGENT,
+        "finish_task" => icons::CHECK,
+        "schedule_add" | "schedule_list" | "schedule_remove" => icons::CLOCK,
         _ => icons::TOOL,
     }
 }
@@ -908,7 +940,7 @@ pub fn permission_card(
             .child(glyph(icon).text_color(c.text_faint))
             .child(div().flex_1().min_w_0().truncate().child(text))
     };
-    let subject: AnyElement = match &request.subject {
+    let subject: AnyElement = match &request.subject.shown() {
         PermissionSubject::Command { command, cwd } => div()
             .flex()
             .flex_col()

@@ -387,7 +387,7 @@ fn duplicating_a_hidden_tab_does_not_build_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn secondary_click_on_a_tab_shows_it_and_asks_for_the_tab_menu(cx: &mut TestAppContext) {
+fn secondary_click_on_a_tab_shows_it_and_opens_the_panes_menu(cx: &mut TestAppContext) {
     let (_probe, dock, vcx) = setup(cx, LayoutSnapshot::new(TreeSnapshot::Tabs { widgets: vec![counted("a", 0), counted("b", 0)], active: 1 }));
     open(&dock, vcx, "c");
     let ids = tab_ids(&dock, vcx);
@@ -402,7 +402,8 @@ fn secondary_click_on_a_tab_shows_it_and_asks_for_the_tab_menu(cx: &mut TestAppC
     let (events, _sub) = record_events(&dock, vcx);
     vcx.simulate_mouse_down(tab.center(), MouseButton::Right, Modifiers::none());
     vcx.run_until_parked();
-    assert_eq!(*events.borrow(), vec![DockEvent::LayoutChanged, DockEvent::TabMenu { tab: ids[0], position: tab.center() }]);
+    assert_eq!(*events.borrow(), vec![DockEvent::LayoutChanged]);
+    assert!(vcx.update(|_, cx| dock.read(cx).pane_menu_pane()).is_some());
     assert_eq!(tabs(&dock, vcx), vec![("a #0".into(), true), ("b #0".into(), false)]);
     vcx.simulate_mouse_up(tab.center(), MouseButton::Right, Modifiers::none());
 }

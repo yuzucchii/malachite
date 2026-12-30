@@ -106,8 +106,8 @@ Blocks that wrap still have one element per line.
 ## 5. What could still be faster
 
 * A streamed piece still builds the list of all rows again (cheap at 2000 messages, it grows with the room).
-* Every connection's task copies every event, also those it is not subscribed to (`Core::bus` is a `broadcast::Sender<Event>`; an `Arc<Event>` would
-  avoid it).
+* A connection's task copies every event from its first `Subscribe` on, also those of rooms it does not watch (`Core::bus` is a
+  `broadcast::Sender<Event>`; an `Arc<Event>` would avoid it). The daemon's own listeners use `Core::signals` and copy no words.
 * The update service resolves its settings from the store on every 5 s tick.
 
 ## 6. The release build on Windows (2026-12-23)

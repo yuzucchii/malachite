@@ -1545,7 +1545,7 @@ mod tests {
         eff.capabilities = Some(resolve(&mock, &mlc_protocol::ModelCaps { tools: Some(true), ..Default::default() }, &HarnessServices::default()));
         assert_eq!(
             not_offered(&eff, "web_search", &tools),
-            "Not run: `web_search` is not offered to you. Nobody here searches the web for you; say so if it matters (the owner can change it: Add a Brave Search or Firecrawl key in Settings → Keys)."
+            "Not run: `web_search` is not offered to you. Nobody here searches the web for you; say so if it matters (the owner can change it: Add a Brave Search or Firecrawl key in Settings → Providers)."
         );
         let mut caps = eff.capabilities.clone().unwrap();
         for item in caps.items.iter_mut().filter(|i| i.cap == Capability::WebSearch) {

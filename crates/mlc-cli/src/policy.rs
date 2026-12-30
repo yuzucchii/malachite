@@ -143,7 +143,7 @@ pub fn unblock(v: &PolicyView, name: &str) -> Result<Change> {
             bail!("`{name}` is already unblocked.");
         }
         unblocked.push(l.name().to_string());
-        let said = if l.names.len() > 1 { format!("Agents may run {} again.", l.names.join(", ")) } else { format!("Agents may run `{name}` again.") };
+        let said = if l.names.len() > 1 { format!("Agents may run {} again.", some_of(l.names)) } else { format!("Agents may run `{name}` again.") };
         return Ok(Change { blocks, unblocked, row: Some(l.name().to_string()), said });
     }
     let before = blocks.len();
@@ -195,7 +195,16 @@ pub fn reset(v: &PolicyView, name: &str) -> Result<Change> {
     Ok(Change { blocks, unblocked, row: None, said: format!("Removed your block of `{name}`.") })
 }
 
-/// One row: `rm, unlink, rmdir, shred, srm  blocked · critical` and its "Instead:" line.
+/// The first commands of a group, and how many more it has.
+fn some_of(names: &[&str]) -> String {
+    match names.len() {
+        0..=4 => names.join(", "),
+        n => format!("{} and {} more", names[..3].join(", "), n - 3),
+    }
+}
+
+/// One row: `Deleting files  blocked · critical`, its commands and its "Instead:" line. A block of the owner's, and a row of
+/// an mlcd without titles, has its commands in the first line.
 pub fn render_row(r: &LockRow) -> String {
     let mut state = vec![if r.unblocked { green("unblocked") } else { red("blocked") }];
     if r.critical {
@@ -207,7 +216,11 @@ pub fn render_row(r: &LockRow) -> String {
         state.push("your text".into());
     }
     let instead = if r.instead.trim().is_empty() { dim("Instead: (nothing; agents are only told it is blocked)") } else { format!("Instead: {}", r.instead.trim()) };
-    format!("{}  {}\n    {instead}\n", bold(&r.names.join(", ")), state.join(" · "))
+    let (names, state) = (r.names.join(", "), state.join(" · "));
+    if r.title.is_empty() {
+        return format!("{}  {state}\n    {instead}\n", bold(&names));
+    }
+    format!("{}  {state}\n    {names}\n    {instead}\n", bold(&r.title))
 }
 
 /// `mlc policy blocks`.
@@ -485,6 +498,7 @@ mod tests {
         let mut locks: Vec<LockRow> = locks::DEFAULT_LOCKS
             .iter()
             .map(|l| LockRow {
+                title: l.title.to_string(),
                 names: l.names.iter().map(|n| n.to_string()).collect(),
                 critical: l.critical,
                 instead: blocks.iter().find(|b| b.pattern == l.name()).map(|b| b.instead.clone()).unwrap_or_else(|| l.instead.to_string()),
@@ -494,6 +508,7 @@ mod tests {
             })
             .collect();
         locks.extend(blocks.iter().filter(|b| locks::default_lock(&b.pattern).is_none()).map(|b| LockRow {
+            title: String::new(),
             names: vec![b.pattern.clone()],
             critical: false,
             instead: b.instead.clone(),
@@ -511,9 +526,9 @@ mod tests {
         let v = view(vec![b("git push --force*", "Push normally; ask the owner to rewrite history."), b("rm", "Use delete_file. Never empty folders by hand.")], vec!["osascript"]);
         let s = render_blocks(&v);
         assert!(s.starts_with("Commands agents can't run, and what they are told to do instead. Critical ones can't be unblocked.\n\n"), "{s}");
-        assert!(s.contains("rm, unlink, rmdir, shred, srm  blocked · critical · your text\n    Instead: Use delete_file. Never empty folders by hand.\n"), "{s}");
-        assert!(s.contains("kill, killall, pkill, xkill  blocked · critical\n    Instead: You can't signal processes."), "{s}");
-        assert!(s.contains("osascript  unblocked\n    Instead: Controlling other apps is off."), "{s}");
+        assert!(s.contains("Deleting files  blocked · critical · your text\n    rm, unlink, rmdir, shred, srm, ") && s.contains("\n    Instead: Use delete_file. Never empty folders by hand.\n"), "{s}");
+        assert!(s.contains("Stopping processes  blocked · critical\n    kill, killall, pkill, xkill") && s.contains("\n    Instead: You can't signal processes."), "{s}");
+        assert!(s.contains("Controlling other apps  unblocked\n    osascript") && s.contains("\n    Instead: Controlling other apps is off."), "{s}");
         assert!(s.contains("git push --force*  blocked · yours\n    Instead: Push normally; ask the owner to rewrite history.\n"), "{s}");
         assert!(s.contains("\nAdvanced rules (edit /data/policy.toml):\n  Ask before `docker *` (containers)\n"), "{s}");
         assert_eq!(s.matches("    Instead: ").count(), v.locks.len());
@@ -535,7 +550,7 @@ mod tests {
         let ch = unblock(&v, "defaults").unwrap();
         assert_eq!(ch.unblocked, vec!["defaults".to_string()]);
         let ch = unblock(&v, "umount").unwrap();
-        assert_eq!((ch.unblocked, ch.said.as_str()), (vec!["mount".to_string()], "Agents may run mount, umount again."));
+        assert_eq!((ch.unblocked, ch.said.as_str()), (vec!["mount".to_string()], "Agents may run mount, umount, mount_* and 4 more again."));
         assert!(unblock(&v, "cargo").unwrap_err().to_string().contains("isn't blocked"));
         // Blocking an unblocked default blocks it again.
         let v2 = view(vec![], vec!["osascript"]);

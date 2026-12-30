@@ -205,7 +205,7 @@ impl Set {
 /// The parts of the page, top to bottom, and what the one with the waiting things holds (it scrolls).
 const SECTIONS: [&str; 4] = [TRANSCRIPT, "chat-waiting", "chat-notes", "chat-composer"];
 const TRANSCRIPT: &str = "chat-transcript";
-const WAITING: [&str; 3] = [PENDING_CARDS_SELECTOR, "chat-loose", MERGE_SELECTOR];
+const WAITING: [&str; 4] = [PENDING_CARDS_SELECTOR, "chat-loose", MERGE_SELECTOR, AWAY_SELECTOR];
 /// The controls under the text, left to right.
 const CONTROLS: [&str; 9] = ["chat-attach", "prompt-button", "chat-mode", "chat-tokens", "chat-offline", "chat-effort", "chat-effort-chip", "model-picker", "chat-send"];
 /// What the model button holds, left to right.
@@ -568,7 +568,8 @@ fn what_gives_way_can_be_scrolled_to(cx: &mut TestAppContext) {
     let loose = rig.region("chat-loose").unwrap();
     assert!(loose.bottom() > waiting.bottom() + 20., "{} does not fit {}", loose.describe(), waiting.describe());
     flick(&mut rig, "chat-waiting", -5000.);
-    let end = rig.region("chat-loose").unwrap();
+    // The seeded project has agents that wait in other rooms: their line is the last.
+    let end = rig.region(AWAY_SELECTOR).unwrap();
     assert!((end.bottom() - waiting.bottom()).abs() <= TOL, "{} ends where {} does", end.describe(), waiting.describe());
     // Back up to the third bar.
     let review = leak(review_selector("plan"));

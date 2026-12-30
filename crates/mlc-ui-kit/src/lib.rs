@@ -25,6 +25,7 @@
 //!   [`ListScrollExt`], [`ScrollGuard`], [`ScrollProbe`]: arbitrated scroll containers. They are the leaf crate
 //!   `mlc-ui-scroll` (the dock uses it too), re-exported here as [`scroll`]. Never `overflow_y_scroll()` and friends,
 //!   never a bare `uniform_list` / `list`.
+//!   [`AutoScroll`]: a press on the wheel scrolls toward the pointer, as in a browser.
 //! * Layout: [`layout`] (`row`, `column`, `section`: the flex constructors every view shares) and
 //!   [`layout::responsive`], the only sanctioned way to switch a layout by the size it is given.
 //! * For tests (feature `test-support`, a dev-dependency's): `sweep`, which resizes a view through many sizes and checks
@@ -34,6 +35,7 @@
 //! [`icons`]). They render only where the font is loaded (`mlc_ui_theme::init`) and the
 //! render root carries the Phosphor fallback (`Theme::ui_font()`).
 
+pub mod autoscroll; pub use autoscroll::AutoScroll;
 pub mod buffer;
 pub mod button;
 pub mod checker; pub use checker::{Backdrop, Checkerboard};

@@ -7,7 +7,7 @@
 //!   reads and writes it itself (the store keeps only the vision and audio helpers) and asks for the services again
 //!   after a write, so "Automatic: …" names the model the daemon uses.
 //! * **Web search**: which search provider agents without their own search use, or that a key is missing, with a
-//!   button to the API keys page.
+//!   button to the Providers page.
 //! * **Every model**: the store's models, favorites first, with the picker's capability filters, a search and one
 //!   compact badge per capability in fixed columns (the legend says what the three looks mean). Rows are virtualised.
 //!
@@ -36,7 +36,7 @@ use mlc_ui_state::{AppStore, CapChip, CapFilter, CapabilitySettings, StoreEvent,
 use mlc_ui_theme::ActiveTheme as _;
 
 use super::super::MalachiteRoot;
-use super::{Act, Page, ROW_INSET, SECTION_GAP, Settings, glyph, line, page_heading, page_scroll, stack, table};
+use super::{Act, Page, ROW_INSET, SECTION_GAP, SECTION_INNER, Settings, glyph, line, page_heading, page_scroll, stack, table};
 
 /// A model row of the table.
 const ROW: f32 = 46.;
@@ -240,8 +240,8 @@ pub(super) struct Models {
 
 /// What the page asks of the dialog.
 pub(super) enum ModelsEvent {
-    /// Show Settings → API keys.
-    OpenKeys,
+    /// Show Settings → Providers.
+    OpenProviders,
 }
 
 /// Settings → Models.
@@ -298,7 +298,7 @@ impl MalachiteRoot {
         let store = self.store.clone();
         let page = cx.new(|cx| ModelsPage::new(store, w, cx));
         let events = cx.subscribe_in(&page, w, |root, _, ev: &ModelsEvent, w, cx| match ev {
-            ModelsEvent::OpenKeys => root.settings_action(Act::Page(Page::Keys), w, cx),
+            ModelsEvent::OpenProviders => root.settings_action(Act::Page(Page::Providers), w, cx),
         });
         if let Some(d) = self.settings.as_mut() {
             d.models = Some(Models { page, _events: events });
@@ -819,7 +819,7 @@ impl ModelsPage {
         let services = s.harness_services()?;
         match choice {
             HelperChoice::Auto if self.auto_pick_of(h, cx).is_none() && !self.auto_pending_of(h, cx) => {
-                Some(format!("No model you can use now can {} itself. Add a key for one under API keys, or choose Off.", h.can()))
+                Some(format!("No model you can use now can {} itself. Add a key for one under Providers, or choose Off.", h.can()))
             }
             HelperChoice::Model(m) if h.in_use(services).is_none() => {
                 Some(format!("{} cannot be used now: sign in or add a key for {}.", helper_name(&s.models, m), provider_label(&m.provider)))
@@ -1020,8 +1020,8 @@ impl ModelsPage {
         let services = s.harness_services();
         let estimated = s.capabilities_estimated();
         let (icon, tone, text, button) = match services.map(|h| h.web_search.as_deref().map(str::trim).filter(|n| !n.is_empty())) {
-            None => (ic::WEB, c.text_muted, "Checking which web search agents use…".to_string(), "API keys"),
-            Some(Some(name)) => (ic::WEB, c.text, format!("Agents without their own web search use {name}."), "API keys"),
+            None => (ic::WEB, c.text_muted, "Checking which web search agents use…".to_string(), "Providers"),
+            Some(Some(name)) => (ic::WEB, c.text, format!("Agents without their own web search use {name}."), "Providers"),
             Some(None) => (ic::WARNING, c.warning, "No search key: add a Brave Search or Firecrawl key.".to_string(), "Add a key"),
         };
         let mut detail = match services {
@@ -1056,8 +1056,8 @@ impl ModelsPage {
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
                         .icon(ic::KEY)
-                        .tooltip("Open API keys")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ModelsEvent::OpenKeys))),
+                        .tooltip("Open Providers")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ModelsEvent::OpenProviders))),
                 ),
             );
         table(c).child(card)
@@ -1304,7 +1304,7 @@ fn section(title: &'static str, content: impl IntoElement, cx: &App) -> Div {
     let t = cx.theme();
     stack()
         .flex_none()
-        .gap(px(8.))
+        .gap(px(SECTION_INNER))
         .child(line().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(title))
         .child(content)
 }

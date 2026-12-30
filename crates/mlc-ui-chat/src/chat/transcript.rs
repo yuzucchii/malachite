@@ -98,8 +98,9 @@ impl ChatWidget {
                 } else {
                     None
                 };
+                let to = super::notify::addressed_to(store, room, author);
                 let actions = hit.map(|id| self.message_actions(room, id, n, cx));
-                parts::header(&name, author, created_ms, model, n > 0, actions, cx)
+                parts::header(&name, author, created_ms, model, to, n > 0, actions, cx)
             }
             RowKind::Status { msg_ix, status } => {
                 let s = self.store.read(cx);
@@ -182,23 +183,15 @@ impl ChatWidget {
                 if human {
                     let reuse = IconButton::new(part_id("reuse", msg_id, part_ix), icons::PENCIL)
                         .color(cx.theme().colors.text_faint)
-                        .tooltip("Add to draft")
+                        .tooltip(if super::composer::is_last(s, room, msg_id) { "Edit message" } else { "Use the text again" })
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            let Some(message) = this.store.read(cx).message(room, msg_id).map(Message::text) else {
-                                return;
-                            };
-                            this.composer.update(cx, |input, cx| {
-                                let end = input.text().len();
-                                let prefix = if end == 0 || input.text().ends_with('\n') {
-                                    ""
-                                } else {
-                                    "\n\n"
-                                };
-                                input.replace_range(end..end, &format!("{prefix}{message}"), cx);
-                            });
+                            this.reuse_message(room, msg_id, cx);
                             w.focus(&this.composer.focus_handle(cx), cx);
                         }));
-                    return parts::prompt(part_id("prompt", msg_id, part_ix), doc, reuse, copy, cx);
+                    // Under the end of the message, not under each of its pieces.
+                    let ends = slice.end.is_none() && !m.parts[part_ix + 1..].iter().any(|p| matches!(p, Part::Text { .. }));
+                    let reached = if ends { self.render_recipients(msg_id, cx) } else { None };
+                    return parts::prompt(part_id("prompt", msg_id, part_ix), doc, reuse, copy, reached, cx);
                 }
                 parts::text(part_id("md", msg_id, text_ix), doc, copy, cx)
             }

@@ -6,7 +6,7 @@
 
 | Wanted | Today |
 |---|---|
-| Providers: state, key, address | Settings → Providers & subscriptions, API keys & search; `mlc providers ls` |
+| Providers: state, key, address | Settings → Providers; `mlc providers ls` |
 | Models: window, abilities, price | Settings → Models; `mlc models --detail` |
 | Usage and costs | Settings → Usage, `mlc usage`: windows of subscriptions, dollars and a cap per agent on API keys (`usage.md`) |
 | Souls | one text per agent (`mlc agent spawn --soul`, `mlc agent set --soul`); no record with a name, versions or an author |

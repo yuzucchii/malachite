@@ -2,8 +2,17 @@
 //! [`PaneHeaderPrefs`] in the person's order) whose controls collapse by priority, so that nothing ever
 //! overlaps or is clipped at any pane width.
 //!
+//! ```text
+//! ⠿ icon Title ⌄  context                 [action] [action]  ⋯   ⛶ ✕
+//! ```
+//!
+//! What the widget puts there is its [`crate::WidgetControls`]: the quiet context beside the title, at most two buttons, and
+//! the one menu behind "⋯" (`pane_menu.rs`). (A widget may still draw a `toolbar` of its own there.) The context gives way
+//! before the title does.
+//!
 //! **Collapse order** (first to go first): the four direction arrows together (as before they also go
-//! when the pane is narrower than [`ARROWS_MIN_PANE`] or while a drag is out), the widget's own tools,
+//! when the pane is narrower than [`ARROWS_MIN_PANE`] or while a drag is out), the widget's own toolbar, its two buttons
+//! (they become the first entries of the menu), "⋯" if the widget has nothing in the menu (else it never goes),
 //! the drag grip, the "Open view" caret, then the fullscreen button. The tab strip or title always
 //! keeps at least [`TITLE_FLOOR`] px (and [`TITLE_MIN`] px as long as anything but the fullscreen and
 //! close buttons is left to give up); the close button is never dropped for width, with one exception:
@@ -12,7 +21,7 @@
 //! click, Delete on a tab and the shortcut.
 //!
 //! The decision is made in [`HeaderRow::prepaint`], when the row's final width is known, from the
-//! controls' real widths (the widget's toolbar is whatever size the widget made it): no frame is ever
+//! controls' real widths (a widget's toolbar is whatever size the widget made it): no frame is ever
 //! drawn with a stale plan, and the pure rule ([`plan`]) is unit-tested.
 
 use gpui::{
@@ -20,6 +29,7 @@ use gpui::{
 };
 
 use super::arrange_ui::{ARROW_SIZE, ARROWS_MIN_PANE};
+use super::pane_menu::Placed;
 use super::*;
 use crate::dock::header_prefs::{HeaderButton, PaneHeaderPrefs};
 
@@ -45,6 +55,10 @@ pub(super) enum Slot {
     /// The tab strip or the title, with the empty part of the header: takes what the controls leave.
     Title,
     Button(HeaderButton),
+    /// The widget's two buttons, at the place of [`HeaderButton::WidgetTools`].
+    Actions,
+    /// The "⋯" button after them. `keep`: the widget has something in the menu, so the button never goes.
+    More { keep: bool },
 }
 
 /// The groups the collapse works on, in the order they go.
@@ -52,16 +66,20 @@ pub(super) enum Slot {
 enum Class {
     Arrows,
     Tools,
+    Actions,
+    More,
     Grip,
     OpenView,
     Fullscreen,
 }
 
-/// The group a slot belongs to: `None` for the title and the close button, which [`plan`] never drops.
+/// The group a slot belongs to: `None` for the title, the close button and a "⋯" that is needed, which [`plan`] never drops.
 fn class_of(slot: Slot) -> Option<Class> {
     match slot {
         Slot::Grip => Some(Class::Grip),
-        Slot::Title => None,
+        Slot::Title | Slot::More { keep: true } => None,
+        Slot::More { keep: false } => Some(Class::More),
+        Slot::Actions => Some(Class::Actions),
         Slot::Button(b) if b.is_arrow() => Some(Class::Arrows),
         Slot::Button(HeaderButton::WidgetTools) => Some(Class::Tools),
         Slot::Button(HeaderButton::OpenView) => Some(Class::OpenView),
@@ -88,7 +106,7 @@ pub(super) fn plan(items: &[(Slot, f32)], width: f32, arrows_allowed: bool) -> V
             }
         }
     };
-    for class in [Class::Arrows, Class::Tools, Class::Grip, Class::OpenView] {
+    for class in [Class::Arrows, Class::Tools, Class::Actions, Class::More, Class::Grip, Class::OpenView] {
         if left(&shown) >= TITLE_MIN {
             return shown;
         }
@@ -116,15 +134,12 @@ fn plan_maximized(items: &[(Slot, f32)], width: f32, arrows_allowed: bool) -> Ve
 
 /// The row: laid out by hand when its width is known. Items are in display order.
 pub(super) struct HeaderRow {
+    pane: PaneId,
+    /// Where it writes what the pane's menu needs to know (see [`Placed`]).
+    placed: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, Placed>>>,
     items: Vec<(Slot, AnyElement)>,
     arrows_allowed: bool,
     maximized: bool,
-}
-
-impl HeaderRow {
-    pub(super) fn new(items: Vec<(Slot, AnyElement)>, arrows_allowed: bool, maximized: bool) -> Self {
-        Self { items, arrows_allowed, maximized }
-    }
 }
 
 impl Element for HeaderRow {
@@ -178,6 +193,8 @@ impl Element for HeaderRow {
         let width = f32::from(bounds.size.width);
         let plan = if self.maximized { plan_maximized } else { plan };
         let shown = plan(&spec, width, self.arrows_allowed);
+        let buttons = spec.iter().zip(&shown).any(|((slot, _), on)| *on && *slot == Slot::Actions);
+        self.placed.borrow_mut().insert(self.pane.0, Placed { buttons, more: None });
         let taken: f32 = spec.iter().zip(&shown).filter(|((slot, _), on)| **on && *slot != Slot::Title).map(|((_, w), _)| *w).sum();
         let title = (width - ROW_PAD.0 - ROW_PAD.1 - taken).max(0.);
         let mut x = bounds.origin.x + px(ROW_PAD.0);
@@ -289,18 +306,12 @@ impl Dock {
         cx.notify();
     }
 
-    /// Secondary click on a header away from a tab: the tab menu of the pane's view (the app adds
-    /// "Customize header…" to it); an empty pane has no view to ask about, so it opens the editor.
+    /// Secondary click on a header away from a tab: the pane's menu; an empty pane has none, so it opens the editor.
     fn header_menu(&mut self, pane: PaneId, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        match self.layout.pane(pane).map(|p| (p.active, p.active_item().map(Tab::id))) {
-            Some((ix, Some(tab))) => {
-                self.activate_at(pane, ix, window, cx);
-                cx.emit(DockEvent::TabMenu { tab, position });
-            }
-            Some((_, None)) => {
-                self.open_header_editor(pane, window, cx);
-            }
-            None => {}
+        let Some(ix) = self.layout.pane(pane).map(|p| p.active) else { return };
+        self.activate_at(pane, ix, window, cx);
+        if !self.open_pane_menu(pane, Some(position), window, cx) {
+            self.open_header_editor(pane, window, cx);
         }
     }
 
@@ -334,6 +345,8 @@ impl Dock {
         let heading = compact || pane.items.len() == 1;
         let strip_mode = !compact && pane.items.len() >= 2;
         let close_shown = prefs.is_visible(HeaderButton::Close);
+        let controls = pane.active_item().map(|tab| tab.controls(cx)).unwrap_or_default();
+        let has_menu = !controls.actions.is_empty() || controls.menu.iter().any(|g| !g.items.is_empty());
 
         // A row of tabs that does not fit pans, also with a vertical wheel (`wheel_pans`), as people expect of one.
         let mut tabs_row = div()
@@ -376,6 +389,21 @@ impl Dock {
             .h_full()
             .min_w(px(2.))
             .overflow_hidden()
+            .flex()
+            .items_center()
+            .children(controls.context.clone().map(|context| {
+                let tip = context.clone();
+                div()
+                    .id(("pane-context", pane_id.0))
+                    .debug_selector(move || format!("dock-context:{}", pane_id.0))
+                    .min_w_0()
+                    .px(px(6.))
+                    .truncate()
+                    .text_size(t.metrics.text_sm)
+                    .text_color(c.text_muted)
+                    .tooltip(move |_, cx| cx.new(|_| DockTip(tip.clone())).into())
+                    .child(context)
+            }))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
                 if ev.click_count() >= 2 && this.header.double_click_fullscreen {
                     this.toggle_maximize(pane_id, cx);
@@ -391,6 +419,10 @@ impl Dock {
         let arrows_allowed = !cx.has_active_drag();
         let header_close = pane.active_item().filter(|tab| heading && tab.closable(cx));
         for (button, visible) in prefs.right() {
+            // The menu stays when the person hides the widget's buttons: they are in it then.
+            if button == HeaderButton::WidgetTools && !visible && has_menu {
+                items.push((Slot::More { keep: true }, self.more_button(pane_id, t, cx)));
+            }
             // A pane that fills the dock always shows the way back, whatever was hidden: it may have been
             // entered with the shortcut, the palette or a double-click.
             if !visible && !(button == HeaderButton::Fullscreen && maximized) {
@@ -407,6 +439,12 @@ impl Dock {
                     // Fetched from the live widget every frame: the dock never keeps it.
                     if let Some(tools) = pane.active_item().and_then(|tab| tab.toolbar(cx)) {
                         items.push((slot, control(tools).debug_selector(move || format!("dock-tools:{}", pane_id.0)).into_any_element()));
+                    }
+                    if !controls.actions.is_empty() {
+                        items.push((Slot::Actions, self.action_buttons(pane_id, &controls.actions, t)));
+                    }
+                    if !pane.items.is_empty() {
+                        items.push((Slot::More { keep: has_menu }, self.more_button(pane_id, t, cx)));
                     }
                 }
                 HeaderButton::OpenView if strip_mode => {
@@ -425,6 +463,7 @@ impl Dock {
             }
         }
 
+        let pane_menu_here = self.pane_menu.as_ref().is_some_and(|m| m.pane == pane_id);
         let editor_here = self.header_editor.as_ref().is_some_and(|e| e.pane == pane_id);
         let header_bounds = self.header_bounds.clone();
         let header_hover = c.hover.opacity(0.5);
@@ -454,7 +493,7 @@ impl Dock {
                 let ghost = self.ghost_constructor(pane_id, title.clone(), icon, true, cx);
                 d.on_drag(WidgetDrag::Pane { dock: dock_id, pane: pane_id, title }, ghost)
             })
-            .child(HeaderRow::new(items, arrows_allowed, maximized))
+            .child(HeaderRow { pane: pane_id, placed: self.placed.clone(), items, arrows_allowed, maximized })
             .child(
                 gpui::canvas(
                     move |bounds, _, _| {
@@ -466,6 +505,7 @@ impl Dock {
                 .size_full(),
             )
             .when(menu_open, |d| d.child(self.render_add_menu(pane_id, t, window, cx)))
+            .when(pane_menu_here, |d| d.child(self.pane_menu_layer(cx)))
             .when(editor_here, |d| d.child(self.render_header_editor(pane_id, t, window, cx)))
     }
 
@@ -601,6 +641,28 @@ mod tests {
         items.push((Slot::Button(HeaderButton::Fullscreen), FULLSCREEN_SLOT));
         items.push((Slot::Button(HeaderButton::Close), 32.));
         items
+    }
+
+    /// A widget with two buttons and, when `keep`, something in its menu.
+    fn with_controls(keep: bool) -> Vec<(Slot, f32)> {
+        let mut items = everything(0.);
+        items.insert(7, (Slot::Actions, 64.));
+        items.insert(8, (Slot::More { keep }, 32.));
+        items
+    }
+
+    #[test]
+    fn the_buttons_go_into_the_menu_and_the_menu_stays() {
+        let items = with_controls(true);
+        // 12 + 64 + 32 + 44 + 32 + 32 + 16 + 96 = 328 without the arrows.
+        assert!(shown(&items, 328., Slot::Actions) && !shown(&items, 327., Slot::Actions));
+        assert!(shown(&items, 327., Slot::Grip), "the buttons go before the grip");
+        for w in 0..1000 {
+            assert!(shown(&items, w as f32, Slot::More { keep: true }), "⋯ at {w}");
+        }
+        // With nothing of the widget in it, it gives way like the rest: a secondary click opens the same menu.
+        let items = with_controls(false);
+        assert!(shown(&items, 264., Slot::More { keep: false }) && !shown(&items, 263., Slot::More { keep: false }));
     }
 
     fn names(items: &[(Slot, f32)], shown: &[bool]) -> Vec<String> {

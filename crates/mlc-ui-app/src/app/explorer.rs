@@ -4,6 +4,10 @@
 //! search (`Grep`, on `main`), a highlighted preview with the file's outline,
 //! and commands into the symbols / diff widgets and the terminal widget.
 //!
+//! The pane header has the project and branch, the search, a previewed file's outline and the one menu
+//! ([`Explorer::groups`]); the panel's own menu (Shift+F10 without a row) is the same one. In the body there is a search
+//! field only while somebody searches, and over a preview the way back and the file's path.
+//!
 //! Data comes from `AppStore::list_files` / `read_file` / `outline` and a quiet
 //! `Grep`: errors show inline, an mlcd without `ListFiles` / `ReadFile` /
 //! `Outline` gets a one-line note instead of the raw error (`StoreState::can`).
@@ -22,22 +26,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnchoredPositionMode, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    AnyElement, App, Bounds, ClipboardItem, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
     ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, Window, anchored, deferred, div, point, prelude::*, px, uniform_list,
+    Subscription, Task, UniformListScrollHandle, Window, div, point, prelude::*, px, uniform_list,
 };
 use mlc_protocol::files::{FileContents, FileEntry, MAX_READ_FILE_LIMIT};
 use mlc_protocol::{CategoryId, ChangesetId, GrepHit, Request, Response, SymbolHit, SymbolKind};
 use mlc_ui_chat::{DiffWidget, SymbolSearchWidget, effective_category};
 use mlc_ui_kit::scroll::keep_top_row;
 use mlc_ui_kit::{
-    Button, ButtonSize, CopyButton, IconButton, InputEvent, ListScrollbar, Menu, Select, SelectEvent, SelectOption, TextInput,
-    UniformListScrollExt as _, icons as ic,
+    Button, ButtonSize, IconButton, InputEvent, ListScrollbar, Menu, TextInput, UniformListScrollExt as _, icons as ic, panel,
 };
 use mlc_ui_kit::select::{SelectText, ground, unit};
 use mlc_ui_state::{AppStore, ManageAction, Surface, is_unsupported, show_menu};
 use mlc_ui_theme::{ActiveTheme as _, Control, keys};
-use mlc_ui_workspace::{AnyWidget, Widget, WidgetRegistry};
+use mlc_ui_workspace::{AnyWidget, MenuChoice, MenuGroup, Widget, WidgetAction, WidgetControls, WidgetRegistry};
 use serde_json::{Value, json};
 
 use super::MalachiteRoot;
@@ -171,8 +174,8 @@ pub(super) struct Explorer {
     /// The panel's content, captured while it lays out: where a keyboard-opened
     /// menu goes when no row is selected.
     panel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    branches: Entity<Select>,
-    branch_count: usize,
+    /// What the menu offers: `main`, then the others by name.
+    branches: Vec<String>,
     list_task: Option<Task<()>>,
     branches_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -181,7 +184,6 @@ pub(super) struct Explorer {
 impl Explorer {
     fn new(store: Entity<AppStore>, state: Value, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| TextInput::single_line(cx).field("Find project files").placeholder("Find files").bordered(false).clear_on_submit(false));
-        let branches = cx.new(|cx| Select::new(vec![SelectOption::new(MAIN, MAIN)], cx).selected_index(Some(0)).width(px(128.)));
         let subscriptions = vec![
             cx.observe(&store, |this, _, cx| this.sync(cx)),
             cx.subscribe(&search, |this, _, ev: &InputEvent, cx| match ev {
@@ -191,10 +193,6 @@ impl Explorer {
                     _ if this.contents => this.schedule_grep(Duration::ZERO, cx),
                     _ => {}
                 },
-            }),
-            cx.subscribe(&branches, |this, _, ev: &SelectEvent, cx| {
-                let SelectEvent::Changed(_, value) = ev;
-                this.set_branch((value.as_ref() != MAIN).then(|| value.to_string()), cx);
             }),
         ];
         let mut this = Explorer {
@@ -220,8 +218,7 @@ impl Explorer {
             notice: None,
             menu: None,
             panel_bounds: Rc::default(),
-            branches,
-            branch_count: 1,
+            branches: vec![MAIN.to_owned()],
             list_task: None,
             branches_task: None,
             _subscriptions: subscriptions,
@@ -285,7 +282,7 @@ impl Explorer {
         self.grep = Grep::default();
         self.rows.clear();
         self.cursor = None;
-        self.branch_count = 1;
+        self.branches = vec![MAIN.to_owned()];
         self.search.update(cx, |s, cx| s.clear(cx));
         self.load_files(cx);
         self.load_branches(cx);
@@ -338,7 +335,7 @@ impl Explorer {
         self.rebuild(cx);
     }
 
-    /// The branch picker's choices (quiet: an mlcd without branches keeps `main`).
+    /// The branches the menu offers (quiet: an mlcd without branches keeps `main`).
     fn load_branches(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.category() else { return };
         let call = self.store.read(cx).source().call(Request::Branches { category: id });
@@ -353,16 +350,10 @@ impl Explorer {
                     _ => Vec::new(),
                 };
                 names.sort();
-                this.branch_count = names.len() + 1;
                 if this.branch.as_ref().is_some_and(|b| !names.contains(b)) {
                     this.set_branch(None, cx);
                 }
-                let options = std::iter::once(MAIN.to_owned()).chain(names).map(|n| SelectOption::new(n.clone(), n)).collect();
-                let selected = this.branch.clone().unwrap_or_else(|| MAIN.to_owned());
-                this.branches.update(cx, |select, cx| {
-                    select.set_options(options, cx);
-                    select.set_selected_value(&selected, cx);
-                });
+                this.branches = std::iter::once(MAIN.to_owned()).chain(names).collect();
                 this.branches_task = None;
                 cx.notify();
             });
@@ -587,6 +578,49 @@ impl Explorer {
         }
     }
 
+    /// Open the search field over the list (a preview goes) and put the keys in it.
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = true;
+        self.menu = None;
+        self.preview = None;
+        window.focus(&self.search.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = false;
+        self.search.update(cx, |s, cx| s.clear(cx));
+        window.focus(&self.search.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Search in the text of the files instead of in their names.
+    fn set_contents(&mut self, contents: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.contents = contents;
+        self.search.update(cx, |s, cx| s.set_placeholder(if contents { "Find text" } else { "Find files" }, cx));
+        self.grep = Grep::default();
+        self.filter(cx);
+        if contents {
+            self.schedule_grep(Duration::ZERO, cx);
+        }
+        window.focus(&self.search.focus_handle(cx), cx);
+    }
+
+    fn set_hidden(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.show_hidden = show;
+        self.rebuild(cx);
+        cx.notify();
+    }
+
+    /// Every folder open, or none; a search ends, so that the tree is there.
+    fn expand_all(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.expanded = if open { tree::all_folders(&self.files) } else { HashSet::new() };
+        self.searching = false;
+        self.search.update(cx, |s, cx| s.set_text("", cx));
+        self.rebuild(cx);
+        cx.notify();
+    }
+
     fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview = None;
         window.focus(&self.search.focus_handle(cx), cx);
@@ -689,10 +723,7 @@ impl Explorer {
         {
             self.open(index, cx);
         } else if m.secondary(cx) && !m.alt && !m.shift && key == "f" {
-            self.searching = true;
-            self.menu = None;
-            self.preview = None;
-            w.focus(&self.search.focus_handle(cx), cx);
+            self.open_search(w, cx);
         } else if context_key(ev)
             && self.project.is_some()
             && (self.menu.is_some() || self.preview.is_some() || !self.rows.is_empty() || !self.searching)
@@ -832,6 +863,43 @@ impl Widget for Explorer {
     }
 
     fn focus_handle(&self, cx: &App) -> Option<FocusHandle> { Some(self.search.focus_handle(cx)) }
+
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let Some((_, project)) = &me.project else { return WidgetControls::default() };
+        let mut context: Vec<&str> = Vec::new();
+        // The title has a pinned project's name.
+        if me.pinned.is_none() {
+            context.push(project);
+        }
+        context.extend(me.branch.as_deref());
+        if !me.show_hidden {
+            context.push("no dotfiles");
+        }
+        let mut actions = vec![
+            WidgetAction::new("show-search", ic::SEARCH, "Search files", WidgetControls::on(this, |this, w, cx| {
+                if this.searching && this.preview.is_none() { this.close_search(w, cx) } else { this.open_search(w, cx) }
+            }))
+            .keys(keys::label("secondary-f"))
+            .selected(me.searching && me.preview.is_none()),
+        ];
+        if let Some(preview) = &me.preview {
+            let supported = me.store.read(cx).can(ManageAction::Outline);
+            let label = if !supported {
+                NO_OUTLINE
+            } else if me.branch.is_some() {
+                "Outline (only on main)"
+            } else {
+                "Outline"
+            };
+            actions.push(
+                WidgetAction::new("file-outline", ic::SYMBOL, label, WidgetControls::on(this, |this, _, cx| this.toggle_outline(cx)))
+                    .selected(preview.outline.is_some())
+                    .disabled(me.branch.is_some() || !supported),
+            );
+        }
+        WidgetControls { context: (!context.is_empty()).then(|| context.join(" · ").into()), actions, menu: me.groups(this) }
+    }
 }
 
 fn glyph(icon: &'static str, size: f32) -> gpui::Div { div().flex_none().font_family(ic::FONT).text_size(px(size)).child(icon) }
@@ -863,6 +931,58 @@ fn symbol_kind(kind: SymbolKind) -> &'static str {
 }
 
 impl Explorer {
+    /// The one menu of the widget: what is shown, the branch, and what acts on the previewed file or the tree.
+    fn groups(&self, this: &Entity<Self>) -> Vec<MenuGroup> {
+        let Some(id) = self.category() else { return Vec::new() };
+        let mut groups = vec![MenuGroup::new(
+            "Show",
+            vec![MenuChoice::choose("show-dotfiles", "Dotfiles", self.show_hidden, WidgetControls::on(this, |this, _, cx| this.set_hidden(!this.show_hidden, cx)))],
+        )];
+        if self.branches.len() > 1 {
+            let shown = self.branch.as_deref().unwrap_or(MAIN);
+            let choice = |name: &String| {
+                let branch = (name != MAIN).then(|| name.clone());
+                MenuChoice::choose(
+                    format!("file-branch:{name}"),
+                    name.clone(),
+                    name == shown,
+                    WidgetControls::on(this, move |this, _, cx| this.set_branch(branch.clone(), cx)),
+                )
+            };
+            groups.push(MenuGroup::new("Branch", self.branches.iter().map(choice).collect()));
+        }
+        let mut acts = Vec::new();
+        let subject = self.preview.as_ref().map(|p| (p.path.clone(), true));
+        if let Some(preview) = &self.preview {
+            let (path, read, symbols) = (preview.path.clone(), preview.path.clone(), preview.path.clone());
+            acts.extend([
+                MenuChoice::act("copy-path", ic::COPY, "Copy relative path", move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())))
+                    .keys(keys::label("secondary-alt-c")),
+                MenuChoice::act("copy-contents", ic::DOCUMENT, "Copy contents", WidgetControls::on(this, move |this, _, cx| this.copy_contents(read.clone(), cx))),
+                MenuChoice::act("show-symbols", ic::SYMBOL, "Show symbols", move |w, cx| show_symbols(id, symbols.clone(), w, cx)),
+            ]);
+        } else {
+            acts.extend([
+                MenuChoice::act("collapse-all", ic::COLLAPSE_ALL, "Collapse all", WidgetControls::on(this, |this, _, cx| this.expand_all(false, cx))),
+                MenuChoice::act("expand-all", ic::EXPAND_ALL, "Expand all", WidgetControls::on(this, |this, _, cx| this.expand_all(true, cx))),
+            ]);
+        }
+        acts.push(MenuChoice::act("reload-files", ic::REFRESH, "Reload files", WidgetControls::on(this, |this, _, cx| {
+            this.load_files(cx);
+            this.load_branches(cx);
+            this.load_preview(cx);
+            cx.notify();
+        })));
+        let branch = self.branch.clone();
+        acts.push(MenuChoice::act("show-changes", ic::DIFF, "Show changes", move |w, cx| show_changes(id, branch.clone(), w, cx)));
+        acts.push(match self.terminal_folder(subject.as_ref()) {
+            Some(folder) => MenuChoice::act("open-in-terminal", ic::TERMINAL, "Open in terminal", move |w, cx| open_terminal(id, folder.clone(), w, cx)),
+            None => MenuChoice::act("open-in-terminal", ic::TERMINAL, "Open in terminal (main only)", |_, _| {}).disabled(true),
+        });
+        groups.push(MenuGroup::new("", acts));
+        groups
+    }
+
     fn row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
         let c = &t.colors;
@@ -961,6 +1081,25 @@ impl Explorer {
             cx.notify();
         };
         let mut menu = Menu::new("file-menu").min_width(px(220.)).on_dismiss(cx.listener(move |this, _, _, cx| close(this, cx)));
+        if target == MenuTarget::Panel {
+            // The header's menu, for the keys.
+            for group in self.groups(&cx.entity()) {
+                menu = if group.title.is_empty() { menu.separator() } else { menu.header(group.title) };
+                for item in group.items {
+                    if item.disabled {
+                        menu = menu.disabled_item(item.label);
+                        continue;
+                    }
+                    let icon = if item.chosen == Some(true) { Some(ic::CHECK) } else { item.icon };
+                    let (this, run) = (cx.weak_entity(), item.run);
+                    menu = menu.item_with(Some(icon.unwrap_or(" ").into()), item.label, item.keys, move |_, w, cx| {
+                        let _ = this.update(cx, close);
+                        run(w, cx);
+                    });
+                }
+            }
+            return panel::over(menu, pos);
+        }
         let id = self.category();
         let copy_key = Some(SharedString::from(keys::label("secondary-alt-c")));
         // (path, is a file) of what the menu is about.
@@ -1022,57 +1161,6 @@ impl Explorer {
                     }),
                 );
             }
-        } else {
-            menu = menu
-                .item_with(
-                    Some(ic::COLLAPSE_ALL.into()),
-                    "Collapse all",
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.expanded.clear();
-                        this.searching = false;
-                        this.search.update(cx, |s, cx| s.set_text("", cx));
-                        this.menu = None;
-                        this.rebuild(cx);
-                        cx.notify();
-                    }),
-                )
-                .item_with(
-                    Some(ic::EXPAND_ALL.into()),
-                    "Expand all",
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.expanded = tree::all_folders(&this.files);
-                        this.searching = false;
-                        this.search.update(cx, |s, cx| s.set_text("", cx));
-                        this.menu = None;
-                        this.rebuild(cx);
-                        cx.notify();
-                    }),
-                )
-                .item_with(
-                    Some(ic::FILE.into()),
-                    if self.show_hidden { "Hide dotfiles" } else { "Show dotfiles" },
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.show_hidden = !this.show_hidden;
-                        this.menu = None;
-                        this.rebuild(cx);
-                        cx.notify();
-                    }),
-                )
-                .item_with(
-                    Some(ic::REFRESH.into()),
-                    "Reload files",
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        this.load_files(cx);
-                        this.load_branches(cx);
-                        cx.notify();
-                    }),
-                )
-                .separator();
         }
         if let Some(id) = id {
             let branch = self.branch.clone();
@@ -1098,11 +1186,9 @@ impl Explorer {
                 None => menu.disabled_item("Open in terminal (main only)"),
             };
         }
-        div().absolute().child(mlc_ui_theme::backdrop(7, None)).child(
-            deferred(anchored().position_mode(AnchoredPositionMode::Window).position(pos).snap_to_window_with_margin(px(10.)).child(menu))
-                .priority(8),
-        )
+        panel::over(menu, pos)
     }
+
 
     fn code_row(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
         let Some(preview) = &self.preview else { return div().into_any_element() };
@@ -1173,8 +1259,6 @@ impl Explorer {
         let path = preview.path.clone();
         let hover = c.hover;
         let selected = c.selected;
-        let on_branch = self.branch.is_some();
-        let outline_supported = self.store.read(cx).can(ManageAction::Outline);
         let copy_key = keys::label("secondary-alt-c");
         let header = div()
             .flex()
@@ -1208,37 +1292,18 @@ impl Explorer {
                     .on_click({
                         let path = path.clone();
                         move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
-                    }),
-            )
-            .child(
-                tool(
-                    "file-outline",
-                    ic::SYMBOL,
-                    if !outline_supported {
-                        NO_OUTLINE
-                    } else if on_branch {
-                        "Outline covers main"
-                    } else {
-                        "Outline"
-                    },
-                )
-                .selected(preview.outline.is_some())
-                .disabled(on_branch || !outline_supported)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_outline(cx))),
-            )
-            .when_some(match &preview.body {
-                Body::Text(code) => Some(code.source.clone()),
-                _ => None,
-            }, |d, text| d.child(CopyButton::new("copy-file-contents", text).tooltip("Copy file contents")))
-            .child(tool("file-actions", ic::MORE, "File actions").on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                this.menu = Some((ev.position(), MenuTarget::Preview));
-                cx.notify();
-            })));
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.menu = Some((ev.position, MenuTarget::Preview));
+                            cx.notify();
+                        }),
+                    ),
+            );
         let note = |text: String| div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_muted).child(text);
         let mut notes = Vec::new();
-        if let Some(branch) = &self.branch {
-            notes.push(note(format!("On branch {branch}")));
-        }
         if let Body::Text(code) = &preview.body
             && code.truncated
         {
@@ -1246,9 +1311,16 @@ impl Explorer {
         }
         let notice = self.notice_row(cx);
         let message = |text: String, color| div().p(px(20.)).text_center().text_color(color).child(text);
+        let retry = |id: &'static str| Button::subtle(id, "Try again").size(ButtonSize::Sm);
         let body: AnyElement = match (&preview.outline, &preview.body) {
             (Some(Outline::Loading), _) => message("Loading the outline…".into(), c.text_muted).into_any_element(),
-            (Some(Outline::Failed(e)), _) => message(e.clone(), c.text_muted).into_any_element(),
+            (Some(Outline::Failed(e)), _) => panel::empty(ic::SYMBOL, "The outline could not be read", e.clone(), cx)
+                .child(retry("retry-outline").on_click(cx.listener(|this, _, _, cx| {
+                    // Off and on again.
+                    this.toggle_outline(cx);
+                    this.toggle_outline(cx);
+                })))
+                .into_any_element(),
             (Some(Outline::Ready(symbols)), _) if symbols.is_empty() => message("No symbols in this file.".into(), c.text_muted).into_any_element(),
             (Some(Outline::Ready(symbols)), _) => div()
                 .flex_1()
@@ -1261,8 +1333,13 @@ impl Explorer {
                 )
                 .into_any_element(),
             (None, Body::Loading) => message("Loading…".into(), c.text_muted).into_any_element(),
-            (None, Body::Failed(e)) => div().p(px(20.)).text_center().text_color(c.danger).child(mlc_ui_kit::select::words("file-error", e.clone())).into_any_element(),
-            (None, Body::Binary(size)) => message(format!("Binary file ({size} bytes)."), c.text_muted).into_any_element(),
+            (None, Body::Failed(e)) => panel::empty(ic::WARNING, "The file could not be read", "", cx)
+                .child(div().max_w_full().text_color(c.danger).child(mlc_ui_kit::select::words("file-error", e.clone())))
+                .child(retry("retry-file").on_click(cx.listener(|this, _, _, cx| this.load_preview(cx))))
+                .into_any_element(),
+            (None, Body::Binary(size)) => {
+                panel::empty(ic::FILE, "Not a text file", format!("{size} bytes. Open its folder in the terminal to work with it."), cx).into_any_element()
+            }
             (None, Body::Text(code)) => {
                 let menu = Control::Code(code.source.clone(), false);
                 div()
@@ -1309,14 +1386,14 @@ impl Render for Explorer {
             })
             .id("file-explorer")
             .capture_key_down(cx.listener(Self::key));
-        let Some((_, project)) = &self.project else {
-            return root
-                .track_focus(&self.search.focus_handle(cx))
-                .items_center()
-                .justify_center()
-                .text_color(c.text_muted)
-                .child("Select a project to browse files.");
-        };
+        if self.project.is_none() {
+            return root.track_focus(&self.search.focus_handle(cx)).child(panel::empty(
+                ic::FOLDER_OPEN,
+                "No project selected",
+                "Choose a project in the sidebar to browse its files.",
+                cx,
+            ));
+        }
         if let Some(preview) = &self.preview {
             return root
                 .track_focus(&self.search.focus_handle(cx))
@@ -1324,103 +1401,73 @@ impl Render for Explorer {
                 .when_some(self.menu, |d, (pos, target)| d.child(self.menu(pos, target, cx)));
         }
         let root = if !self.searching {
-            root.track_focus(&self.search.focus_handle(cx)).child(
-                mlc_ui_kit::panel::context(project.clone(), cx)
-                    .when(self.branch_count > 1, |d| d.child(div().flex_none().child(self.branches.clone())))
-                    .child(tool("show-search", ic::SEARCH, format!("Search files · {}", keys::label("secondary-f"))).on_click(cx.listener(
-                        |this, _, w, cx| {
-                            this.searching = true;
-                            w.focus(&this.search.focus_handle(cx), cx);
-                            cx.notify();
-                        },
-                    )))
-                    .child(tool("file-options", ic::MORE, "File options").on_click(cx.listener(|this, ev: &ClickEvent, w, cx| {
-                        w.focus(&this.search.focus_handle(cx), cx);
-                        this.menu = Some((ev.position(), MenuTarget::Panel));
-                        cx.notify();
-                    }))),
-            )
+            root.track_focus(&self.search.focus_handle(cx))
         } else {
+            let scope = |id: &'static str, label: &'static str, tip: &'static str, contents: bool| {
+                Button::ghost(id, label)
+                    .size(ButtonSize::Sm)
+                    .selected(self.contents == contents)
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _, w, cx| this.set_contents(contents, w, cx)))
+            };
             root.child(
-                mlc_ui_kit::panel::search(&self.search, w, cx)
+                panel::search(&self.search, w, cx)
+                    .debug_selector(|| "file-search".into())
                     .flex_none()
+                    .child(scope("file-scope-names", "Names", "Find files by name", false))
+                    .child(scope("file-scope-text", "Text", "Find text in the files", true))
                     .child(
-                        Button::subtle("file-scope", if self.contents { "Contents" } else { "Names" })
-                            .size(ButtonSize::Sm)
-                            .tooltip(if self.contents { "Search by name" } else { "Search file contents" })
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.contents = !this.contents;
-                                let contents = this.contents;
-                                this.search.update(cx, |s, cx| s.set_placeholder(if contents { "Find text" } else { "Find files" }, cx));
-                                this.grep = Grep::default();
-                                this.filter(cx);
-                                if this.contents {
-                                    this.schedule_grep(Duration::ZERO, cx);
-                                }
-                                w.focus(&this.search.focus_handle(cx), cx);
-                            })),
-                    )
-                    .child(tool("hide-search", ic::CLOSE, format!("Close search · {}", keys::label("escape"))).on_click(cx.listener(
-                        |this, _, w, cx| {
-                            this.searching = false;
-                            this.search.update(cx, |s, cx| s.clear(cx));
-                            w.focus(&this.search.focus_handle(cx), cx);
-                            cx.notify();
-                        },
-                    ))),
+                        tool("hide-search", ic::CLOSE, format!("Close search · {}", keys::label("escape")))
+                            .on_click(cx.listener(|this, _, w, cx| this.close_search(w, cx))),
+                    ),
             )
             .when(self.contents && self.branch.is_some(), |d| {
-                d.child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_muted).child("Contents search covers main."))
+                d.child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_muted).child("Text is searched on main, not on this branch."))
             })
         };
         let root = root.children(self.notice_row(cx));
         let query = self.search.read(cx).text().trim().to_owned();
         let supported = self.store.read(cx).can(ManageAction::ListFiles);
-        let message: Option<(SharedString, bool)> = if !supported {
-            Some((NO_LIST_FILES.into(), false))
+        let button = |id: &'static str, label: &'static str| Button::subtle(id, label).size(ButtonSize::Sm);
+        let waiting = |text: &'static str| div().p(px(20.)).text_center().text_color(c.text_muted).child(text);
+        let failed = |e: &str| div().max_w_full().text_color(c.danger).child(mlc_ui_kit::select::words("files-error", e.to_owned()));
+        let message = if !supported {
+            Some(panel::empty(ic::FOLDER_OPEN, "Files are not available", NO_LIST_FILES, cx))
         } else if let Listing::Failed(e) = &self.listing {
-            Some((format!("Could not list files: {e}").into(), true))
-        } else if self.rows.is_empty() {
-            Some((
-                if matches!(self.listing, Listing::Loading | Listing::Idle) && self.files.is_empty() {
-                    "Loading files…".into()
-                } else if self.files.is_empty() {
-                    "This project has no files.".into()
-                } else if query.is_empty() {
-                    "Every file here is hidden. Show dotfiles from the options menu.".into()
-                } else if !self.contents {
-                    "No matching files. Try part of the name.".into()
-                } else if self.grep.loading {
-                    "Searching…".into()
-                } else if let Some(e) = &self.grep.error {
-                    format!("Search failed: {e}").into()
-                } else {
-                    "No matching lines. Try a shorter phrase.".into()
+            Some(panel::empty(ic::WARNING, "The files could not be listed", "", cx).child(failed(e)).child(button("retry-files", "Try again").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.load_files(cx);
+                    cx.notify();
                 },
-                false,
-            ))
-        } else {
+            ))))
+        } else if !self.rows.is_empty() {
             None
-        };
-        root.when_some(message, |d, (text, failed)| {
-            d.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(10.))
-                    .p(px(20.))
-                    .text_center()
-                    .text_color(if failed { c.danger } else { c.text_muted })
-                    .child(text)
-                    .when(failed, |d| {
-                        d.child(Button::subtle("retry-files", "Try again").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
-                            this.load_files(cx);
-                            cx.notify();
-                        })))
-                    }),
+        } else if matches!(self.listing, Listing::Loading | Listing::Idle) && self.files.is_empty() {
+            Some(waiting("Loading files…"))
+        } else if self.files.is_empty() {
+            Some(panel::empty(ic::FOLDER_OPEN, "No files yet", "The files of this project show up here once somebody adds one.", cx))
+        } else if query.is_empty() {
+            Some(
+                panel::empty(ic::FOLDER_OPEN, "Only dotfiles here", "They are hidden now.", cx)
+                    .child(button("show-hidden", "Show dotfiles").on_click(cx.listener(|this, _, _, cx| this.set_hidden(true, cx)))),
             )
-        })
+        } else if !self.contents {
+            Some(
+                panel::empty(ic::SEARCH, "No file has this name", "Try part of the name, or look for the words in the files.", cx)
+                    .child(button("search-text", "Search in the text").on_click(cx.listener(|this, _, w, cx| this.set_contents(true, w, cx)))),
+            )
+        } else if self.grep.loading {
+            Some(waiting("Searching…"))
+        } else if let Some(e) = &self.grep.error {
+            Some(
+                panel::empty(ic::WARNING, "The search did not work", "", cx)
+                    .child(failed(e))
+                    .child(button("retry-search", "Try again").on_click(cx.listener(|this, _, _, cx| this.schedule_grep(Duration::ZERO, cx)))),
+            )
+        } else {
+            Some(panel::empty(ic::SEARCH, "No line has this text", "Try a shorter phrase.", cx))
+        };
+        root.children(message)
         .when(!self.rows.is_empty() && supported, |d| {
             d.child(
                 div().flex().flex_1().min_h_0().mx(px(-6.)).child(

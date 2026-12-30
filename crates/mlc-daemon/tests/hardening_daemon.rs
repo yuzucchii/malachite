@@ -60,6 +60,25 @@ async fn spawn(c: &Client, cat: CategoryId, spec: AgentSpec) -> Result<AgentInfo
     }
 }
 
+/// Conversations and the socket are for the person who runs mlcd, whatever the folder allowed before.
+#[tokio::test]
+async fn other_users_of_the_computer_see_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = isolate(None);
+    let dir = tempfile::Builder::new().prefix("d").tempdir_in(root).unwrap().keep();
+    let data = dir.join("h");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = DaemonConfig::with_data_dir(&data);
+    cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
+    (cfg.index_watch, cfg.sandbox, cfg.subzero, cfg.chordinator) = (false, false, false, false);
+    cfg.claude_binary = Some(dir.join("no-claude-here"));
+    let d = Daemon::start(cfg).await.expect("daemon starts");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&data), mode(d.socket_path())), (0o700, 0o600));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn an_unreadable_model_list_gives_the_catalogs_best_model_or_a_refusal_never_default() {
     // `deepseek` is a catalog provider with models of its own; `together` is an aggregator: the catalog knows no

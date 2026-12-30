@@ -270,7 +270,8 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// refuses a file over `mlc_protocol::media::HARD_MAX_BYTES` before reading it; reading still goes through
     /// [`Self::fs_read`].
     async fn fs_size(&self, _ctx: &AgentCtx, path: &Path) -> Option<u64> { fs::size(path).await }
-    async fn fs_write(&self, _ctx: &AgentCtx, path: &Path, data: &[u8]) -> Result<()> { fs::write(path, data).await }
+    /// `path` is the place that was judged, without links in it ([`fs::real_path`]): one that is there now is not followed.
+    async fn fs_write(&self, _ctx: &AgentCtx, path: &Path, data: &[u8]) -> Result<()> { fs::write_exact(path, data).await }
     async fn fs_list(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<DirEntry>> { fs::list(path).await }
 
     // ── policy & permissions ──
@@ -677,8 +678,9 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// Shelf entries for the Claude Code route's change detection (a load changes the prompt).
     async fn loaded_skills(&self, _ctx: &AgentCtx) -> Vec<SkillEntry> { Vec::new() }
 
-    /// Before a permission card is shown: is this signature denied or already pending? (Anti-loop, section 7.)
-    async fn peek_permission(&self, _ctx: &AgentCtx, _signature: &str) -> PermissionPeek { PermissionPeek::Fresh }
+    /// Before a permission card is shown: is this signature denied, or exactly this (`subject`) already pending? (Anti-loop,
+    /// section 7.)
+    async fn peek_permission(&self, _ctx: &AgentCtx, _signature: &str, _subject: &PermissionSubject) -> PermissionPeek { PermissionPeek::Fresh }
 
     /// `send_files`: copy files and folders into the inbox of another agent of the project and tell it. Answers the line
     /// for the sender's chat in `ToolReply::parts`.
@@ -947,26 +949,105 @@ pub mod fs {
         }
     }
 
-    #[cfg(unix)]
-    fn nofollow(o: &mut std::fs::OpenOptions) {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
+    /// Open `real`, a path without links ([`real_path`]), and fail where a link has taken the place of one of its folders or of
+    /// the file since: what was judged is what is opened. A new file needs its folders ([`make_parents`]).
+    pub fn open_exact(real: &Path, write: bool) -> std::io::Result<std::fs::File> {
+        // (Not to wait for the other end of a pipe that has the name of a file.)
+        let flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | if write { libc::O_WRONLY | libc::O_CREAT } else { libc::O_RDONLY };
+        let file = open_at(real, flags)?;
+        // Cut only now that it is known to be a file.
+        if write && file.metadata()?.is_file() {
+            file.set_len(0)?;
+        }
+        Ok(file)
     }
-    #[cfg(not(unix))]
-    fn nofollow(_: &mut std::fs::OpenOptions) {}
+
+    #[cfg(target_os = "macos")]
+    fn open_at(real: &Path, flags: libc::c_int) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        /// `<sys/fcntl.h>`: no link anywhere in the path.
+        const O_NOFOLLOW_ANY: libc::c_int = 0x2000_0000;
+        let write = flags & libc::O_WRONLY != 0;
+        std::fs::OpenOptions::new().read(!write).write(write).create(write).truncate(false).custom_flags((flags & (libc::O_CLOEXEC | libc::O_NONBLOCK)) | O_NOFOLLOW_ANY).open(real)
+    }
+
+    /// Folder by folder: Linux has no such flag that every kernel and container knows.
+    #[cfg(not(target_os = "macos"))]
+    fn open_at(real: &Path, flags: libc::c_int) -> std::io::Result<std::fs::File> {
+        let (dir, name) = parent_at(real, false)?;
+        at(&dir, &name, flags)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn at(dir: &std::fs::File, name: &std::ffi::OsStr, flags: libc::c_int) -> std::io::Result<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        // SAFETY: `dir` is open and `name` ends with a zero byte; the descriptor that comes back belongs to nobody else.
+        unsafe {
+            match libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o666 as libc::c_uint) {
+                -1 => Err(std::io::Error::last_os_error()),
+                fd => Ok(std::fs::File::from_raw_fd(fd)),
+            }
+        }
+    }
+
+    /// The open folder `real` lies in, and its name there. `make`: a folder that is missing is made.
+    #[cfg(not(target_os = "macos"))]
+    fn parent_at(real: &Path, make: bool) -> std::io::Result<(std::fs::File, OsString)> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        const FOLDER: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not the full path of a file");
+        let mut names: Vec<&std::ffi::OsStr> = Vec::new();
+        for c in real.components() {
+            match c {
+                Component::RootDir => {}
+                Component::Normal(n) => names.push(n),
+                _ => return Err(invalid()),
+            }
+        }
+        let last = names.pop().filter(|_| real.is_absolute()).ok_or_else(invalid)?.to_os_string();
+        let mut dir = std::fs::OpenOptions::new().read(true).custom_flags(FOLDER).open("/")?;
+        for name in names {
+            dir = match at(&dir, name, FOLDER) {
+                Err(e) if make && e.kind() == std::io::ErrorKind::NotFound => {
+                    let c = std::ffi::CString::new(name.as_bytes())?;
+                    // SAFETY: as in `at`. That another made it in the meantime is as good; the next line looks at what is there.
+                    unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o777) };
+                    at(&dir, name, FOLDER)?
+                }
+                other => other?,
+            };
+        }
+        Ok((dir, last))
+    }
+
+    /// Make the folders `real` lies in, through no link.
+    fn make_parents(real: &Path) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        return real.parent().map_or(Ok(()), std::fs::create_dir_all);
+        #[cfg(not(target_os = "macos"))]
+        parent_at(real, true).map(drop)
+    }
 
     /// Read the file `path` resolves to.
-    pub async fn read(path: &Path) -> Result<Vec<u8>> {
+    pub async fn read(path: &Path) -> Result<Vec<u8>> { read_exact(path, real_path(path)).await }
+
+    /// Read the file at `real`, which `path` was found to lead to; an error when a link took its place since.
+    pub async fn read_exact(path: &Path, real: PathBuf) -> Result<Vec<u8>> {
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             use std::io::Read;
-            let real = real_path(&path);
-            let mut o = std::fs::OpenOptions::new();
-            o.read(true);
-            nofollow(&mut o);
-            let mut f = o.open(&real).with_context(|| format!("read {}", path.display()))?;
-            if f.metadata()?.is_dir() {
+            let mut f = open_exact(&real, false).with_context(|| format!("read {}", path.display()))?;
+            let kind = f.metadata()?.file_type();
+            if kind.is_dir() {
                 bail!("read {}: is a directory", path.display());
+            }
+            // A pipe or a device (`/dev/zero`) has no end.
+            if !kind.is_file() {
+                bail!("read {}: is not a regular file", path.display());
             }
             let mut buf = Vec::new();
             f.read_to_end(&mut buf).with_context(|| format!("read {}", path.display()))?;
@@ -981,26 +1062,22 @@ pub mod fs {
         tokio::task::spawn_blocking(move || std::fs::metadata(real_path(&path)).ok().filter(|m| m.is_file()).map(|m| m.len())).await.ok().flatten()
     }
 
-    /// Write (create or truncate) the file `path` resolves to, creating parent
-    /// dirs first. Fails instead of following a symlink swapped in between
-    /// resolution and open.
-    pub async fn write(path: &Path, data: &[u8]) -> Result<()> {
-        let path = path.to_path_buf();
+    /// Write (create or truncate) the file `path` resolves to, creating parent dirs first.
+    pub async fn write(path: &Path, data: &[u8]) -> Result<()> { write_exact(&real_path(path), data).await }
+
+    /// Write (create or truncate) the file at `real`, a path without links, creating parent dirs first. Fails instead of
+    /// following a symlink that was swapped in since the path was resolved and judged.
+    pub async fn write_exact(real: &Path, data: &[u8]) -> Result<()> {
+        let real = real.to_path_buf();
         let data = data.to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
             use std::io::Write;
-            let real = real_path(&path);
-            if let Some(parent) = real.parent() {
-                std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+            make_parents(&real).with_context(|| format!("create the folder of {}", real.display()))?;
+            let mut f = open_exact(&real, true).with_context(|| format!("write {}", real.display()))?;
+            if !f.metadata()?.is_file() {
+                bail!("write {}: is not a regular file", real.display());
             }
-            if real_path(&path) != real {
-                bail!("write {}: the path changed while it was being written (symlink race)", path.display());
-            }
-            let mut o = std::fs::OpenOptions::new();
-            o.write(true).create(true).truncate(true);
-            nofollow(&mut o);
-            let mut f = o.open(&real).with_context(|| format!("write {}", path.display()))?;
-            f.write_all(&data).with_context(|| format!("write {}", path.display()))?;
+            f.write_all(&data).with_context(|| format!("write {}", real.display()))?;
             Ok(())
         })
         .await?
@@ -1036,6 +1113,47 @@ mod tests {
         let names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
         assert_eq!(names, [("a", true), ("z.txt", false)]);
         assert!(super::fs::read(&dir.path().join("missing")).await.is_err());
+    }
+
+    /// A folder that is swapped for a link after the path was judged leads nowhere.
+    #[tokio::test]
+    async fn a_link_swapped_in_after_the_check_is_not_followed() {
+        use super::fs::{read_exact, real_path, write_exact};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (work, out) = (base.join("work"), base.join("out"));
+        std::fs::create_dir_all(work.join("a/b")).unwrap();
+        std::fs::create_dir_all(out.join("b")).unwrap();
+        std::fs::write(work.join("a/b/f"), "mine").unwrap();
+        std::fs::write(out.join("b/f"), "theirs").unwrap();
+        let (judged, new) = (real_path(&work.join("a/b/f")), real_path(&work.join("a/c/d/new")));
+        // What a program of the agent does while the person looks at the card.
+        std::fs::rename(work.join("a"), work.join("old")).unwrap();
+        std::os::unix::fs::symlink(&out, work.join("a")).unwrap();
+        assert!(write_exact(&judged, b"x").await.is_err());
+        assert!(read_exact(&judged, judged.clone()).await.is_err());
+        assert!(write_exact(&new, b"x").await.is_err());
+        assert_eq!(std::fs::read_to_string(out.join("b/f")).unwrap(), "theirs");
+        assert!(!out.join("c").exists(), "no folder is made there either");
+        // The file itself, swapped.
+        let one = work.join("one");
+        std::os::unix::fs::symlink(out.join("b/f"), &one).unwrap();
+        assert!(write_exact(&one, b"x").await.is_err());
+        assert_eq!(std::fs::read_to_string(out.join("b/f")).unwrap(), "theirs");
+    }
+
+    /// The daemon reads for the agent: something without an end would fill its memory, or never answer.
+    #[tokio::test]
+    async fn only_regular_files_are_read_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        for p in [pipe.as_path(), std::path::Path::new("/dev/zero")] {
+            let read = tokio::time::timeout(std::time::Duration::from_secs(5), super::fs::read(p)).await.expect("it waits for the other end");
+            assert!(read.unwrap_err().to_string().contains("not a regular file"), "{p:?}");
+        }
+        let write = tokio::time::timeout(std::time::Duration::from_secs(5), super::fs::write(&pipe, b"x")).await.expect("it waits for the other end");
+        assert!(write.is_err());
     }
 
     #[tokio::test]

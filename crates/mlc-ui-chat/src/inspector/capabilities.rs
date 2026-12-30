@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn fixes_point_at_their_settings_page() {
-        assert_eq!(fix_page(fixes::SEARCH_KEY).as_deref(), Some("Keys"));
+        assert_eq!(fix_page(fixes::SEARCH_KEY).as_deref(), Some("Providers"));
         assert_eq!(fix_page(fixes::VISION_HELPER).as_deref(), Some("Models"));
         assert_eq!(fix_page(fixes::AUDIO_HELPER).as_deref(), Some("Models"));
         assert_eq!(fix_page(fixes::FILE_TEXT).as_deref(), Some("Models"));

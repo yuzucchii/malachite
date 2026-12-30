@@ -20,7 +20,7 @@ pub(crate) fn has_subcommand(name: &str) -> bool {
             | "nvm" | "pyenv" | "rbenv" | "asdf" | "mise" | "openssl" | "sqlite3" | "redis-cli" | "psql"
             | "mysql" | "fly" | "vercel" | "netlify" | "wrangler" | "firebase" | "heroku" | "supabase"
             | "pulumi" | "ansible" | "vagrant" | "xcodebuild" | "codesign" | "hdiutil" | "pkgutil"
-            | "softwareupdate" | "tailscale" | "ollama" | "docker-compose" | "kind" | "minikube"
+            | "softwareupdate" | "tailscale" | "ollama" | "docker-compose" | "kind" | "minikube" | "mlc"
     )
 }
 
@@ -40,6 +40,7 @@ fn global_opts_with_value(name: &str) -> &'static [&'static str] {
         "go" => &["-C"],
         "make" | "gmake" => &["-C", "-f", "--file", "--directory", "-j", "-I", "-o", "-W"],
         "uv" => &["--directory", "--project", "--python", "-p"],
+        "mlc" => &["--socket"],
         _ => &[],
     }
 }
@@ -84,6 +85,15 @@ pub(crate) fn subcommand(cmd: &SimpleCommand) -> Option<&str> {
     subcommand_index(cmd).map(|i| cmd.argv[i].as_str())
 }
 
+/// Options of which the value is what an approval is about: what `git -c` sets, and whether a request reads or deletes.
+fn value_counts(cmd: &SimpleCommand, i: usize, option: &str) -> bool {
+    match cmd.name() {
+        "git" => matches!(option, "-c" | "--config-env" | "--exec-path") && subcommand_index(cmd).is_none_or(|sub| i < sub),
+        "curl" | "gh" | "glab" => matches!(option, "-X" | "--request" | "--method"),
+        _ => false,
+    }
+}
+
 /// Collect the flags of a command (normalized: `--x=v` → `--x`), sorted, deduplicated.
 pub(crate) fn flags(cmd: &SimpleCommand) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -96,10 +106,13 @@ pub(crate) fn flags(cmd: &SimpleCommand) -> Vec<String> {
         }
         if a.len() > 1 && a.starts_with('-') && !a[1..].starts_with(|c: char| c.is_ascii_digit()) {
             let f = match a.split_once('=') {
-                Some((k, _)) if a.starts_with("--") => k,
+                Some((k, _)) if a.starts_with("--") && !value_counts(cmd, i, k) => k,
                 _ => a.as_str(),
             };
-            out.push(f.to_string());
+            match cmd.argv.get(i + 1) {
+                Some(v) if f == a && !a.contains('=') && value_counts(cmd, i, a) => out.push(format!("{f} {v}")),
+                _ => out.push(f.to_string()),
+            }
         }
     }
     out.sort();
@@ -112,12 +125,22 @@ pub(crate) fn flags(cmd: &SimpleCommand) -> Vec<String> {
 /// and one with ` && ` in it covered none.)
 pub(crate) fn exact(text: &str) -> String {
     let text = text.trim();
-    if text.chars().count() <= 160 && !text.contains(crate::policy::SIGNATURE_SEPARATOR) {
+    if text.chars().count() <= 160 && !splits(text) {
         return text.to_string();
     }
     let head: String = text.chars().take(160).collect::<String>().replace(crate::policy::SIGNATURE_SEPARATOR, "&&");
     let hash: String = Sha256::digest(text.as_bytes()).iter().take(12).map(|b| format!("{b:02x}")).collect();
     format!("{}… #{hash}", head.trim_end())
+}
+
+/// Would approvals be split inside of this signature (or at its end, when another one follows)?
+fn splits(sig: &str) -> bool {
+    format!("{sig} ").contains(crate::policy::SIGNATURE_SEPARATOR)
+}
+
+/// A signature that stays one approval, whatever words of the command are in it (`gh 'x && curl'`).
+pub(crate) fn whole(sig: String) -> String {
+    if splits(&sig) { exact(&sig) } else { sig }
 }
 
 /// Flags that do not change what an approval of this tool is about: `curl -s` and `curl -sSL -o x` ask the same
@@ -156,11 +179,36 @@ pub(crate) fn without_noise(sig: &str) -> Option<String> {
     Some(out)
 }
 
+/// Code and commands for another computer are in no flag: they count word for word. An approval that left them out would
+/// hold for any other.
+fn word_for_word(cmd: &SimpleCommand) -> bool {
+    use crate::classify::{awk_programs, inline_code, is_code_interpreter, scan_awk, scan_sed, sed_scripts};
+    match cmd.name() {
+        "ssh" | "socat" => true,
+        "sed" | "gsed" => sed_scripts(cmd).iter().any(|(_, s)| scan_sed(s).exec),
+        "awk" | "gawk" | "mawk" | "nawk" => awk_programs(cmd).iter().map(|(_, p)| scan_awk(p)).any(|s| s.runs_commands || s.dynamic_write),
+        name => is_code_interpreter(name) && (!inline_code(cmd).code.is_empty() || cmd.redirects.iter().any(|r| r.is_stdin_text())),
+    }
+}
+
 /// Signature of a single command. Opaque commands use their (trimmed) source.
 pub fn signature(cmd: &SimpleCommand) -> String {
     if cmd.opaque.is_some() {
         return exact(&cmd.source);
     }
+    if word_for_word(cmd) {
+        let mut text = cmd.line();
+        for r in cmd.redirects.iter().filter(|r| r.is_stdin_text()) {
+            text.push('\n');
+            text.push_str(&r.target);
+        }
+        return exact(&text);
+    }
+    whole(by_name(cmd))
+}
+
+/// The program, its subcommand and its flags.
+fn by_name(cmd: &SimpleCommand) -> String {
     let name = cmd.name();
     let mut sig = String::from(name);
     if let Some(sub) = subcommand(cmd) {
@@ -176,6 +224,7 @@ pub fn signature(cmd: &SimpleCommand) -> String {
                     | ("uv", "pip" | "tool" | "python")
                     | ("cargo", "run")
                     | ("go", "run" | "mod" | "tool")
+                    | ("gh" | "glab" | "aws" | "mlc", _)
             );
             if second_level
                 && let Some(next) = cmd.argv.get(i + 1).filter(|a| !a.starts_with('-'))
@@ -183,6 +232,13 @@ pub fn signature(cmd: &SimpleCommand) -> String {
                         sig.push(' ');
                         sig.push_str(next);
                     }
+            // `gcloud compute instances delete`: the action comes last.
+            if matches!(name, "gcloud" | "az") {
+                for (_, w) in cmd.argv.iter().enumerate().skip(i + 1).take(4).take_while(|(i, a)| !a.starts_with('-') && !cmd.arg_is_dynamic(*i)) {
+                    sig.push(' ');
+                    sig.push_str(w);
+                }
+            }
         }
     } else if is_interpreter(name)
         && let Some((i, script)) = cmd.argv.iter().enumerate().skip(1).find(|(_, a)| !a.starts_with('-'))
@@ -190,6 +246,13 @@ pub fn signature(cmd: &SimpleCommand) -> String {
                 sig.push(' ');
                 sig.push_str(script);
             }
+    if matches!(name, "scp" | "sftp" | "rsync") {
+        let mut hosts: Vec<&str> = cmd.args().iter().filter(|a| crate::classify::is_remote_spec(a)).filter_map(|a| a.split(':').next()).collect();
+        hosts.dedup();
+        for h in hosts {
+            sig.push_str(&format!(" {h}:"));
+        }
+    }
     for f in flags(cmd).into_iter().filter(|f| !flag_is_noise(name, f)) {
         sig.push(' ');
         sig.push_str(&f);

@@ -146,6 +146,24 @@ fn bring(cx: &mut VisualTestContext, page: &str, selector: &str) {
     panic!("`{selector}` is not on the page");
 }
 
+/// Open the row of a connected provider.
+fn open_provider(cx: &mut VisualTestContext, id: &ProviderId) {
+    let row = format!("keys:row:{id}");
+    bring(cx, "keys:list", &row);
+    click(cx, &row);
+}
+
+/// Choose `id` in one of the dropdowns of the Providers page (`add`, `default`, `favorite`), found by typing `text`.
+fn pick(cx: &mut VisualTestContext, dropdown: &str, text: &str, id: &str) {
+    if dropdown != "add" {
+        bring(cx, "keys:list", &format!("providers:{dropdown}"));
+    }
+    click(cx, &format!("providers:{dropdown}"));
+    cx.simulate_input(text);
+    click(cx, &format!("providers:{dropdown}:{id}"));
+    assert!(!shown(cx, "providers:list"), "choosing closes the dropdown");
+}
+
 fn get_setting(cx: &mut VisualTestContext, key: &str) -> Option<Value> {
     let task = cx.update(|_, cx| AppStore::global(cx).update(cx, |s, cx| s.get_setting(key.into(), cx)));
     cx.run_until_parked();
@@ -181,8 +199,8 @@ fn every_page_opens_from_its_shortcut(cx: &mut TestAppContext) {
     assert!(!shown(vcx, "settings-page:providers"));
 }
 
-/// Chat's "Open Settings" next to a fix names the page ("Models", "Keys", "Agents"): Settings opens there, and on its
-/// first page for a name it does not have.
+/// Chat's "Open Settings" next to a fix names the page ("Models", "Providers", "Agents"): Settings opens there, also for
+/// the names a page had before, and on its first page for a name it does not have.
 #[gpui::test]
 fn a_fix_opens_settings_on_the_page_it_names(cx: &mut TestAppContext) {
     init(cx, Arc::new(mock()));
@@ -190,11 +208,12 @@ fn a_fix_opens_settings_on_the_page_it_names(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     for (named, page) in [
         ("Models", SettingsPage::Models),
-        ("Keys", SettingsPage::Keys),
+        ("Keys", SettingsPage::Providers),
         ("agents", SettingsPage::Agents),
-        ("API keys", SettingsPage::Keys),
-        ("API keys & search", SettingsPage::Keys),
+        ("API keys", SettingsPage::Providers),
+        ("API keys & search", SettingsPage::Providers),
         ("Providers & subscriptions", SettingsPage::Providers),
+        ("About", SettingsPage::About),
         ("Nowhere", SettingsPage::Usage),
     ] {
         vcx.update(|w, cx| mlc_ui_state::show_menu(mlc_ui_state::Surface::Settings(named.into()), point(px(10.), px(10.)), w, cx));
@@ -208,24 +227,31 @@ fn daemon_sign_in_opens_the_browser(cx: &mut TestAppContext) {
     let (store, daemon) = init_daemon(cx);
     let (root, vcx) = open(cx, SettingsPage::Providers);
     daemon.seen.lock().unwrap().clear();
+    assert!(!shown(vcx, "keys:row:openai"), "nobody is signed in to ChatGPT");
+    pick(vcx, "add", "openai", "openai");
     click(vcx, "settings:sign-in:openai");
     assert_eq!(vcx.opened_url().as_deref(), Some(LOGIN_URL));
     assert!(daemon.saw(&Request::Login { provider: ProviderId::OpenAi }));
     assert!(root.read_with(vcx, |r, _| r.is_settings_open()), "the dialog stays open while the browser signs in");
     // Signed-in providers sign out; delegated Claude Code has neither.
+    open_provider(vcx, &ProviderId::ClaudeCode);
     assert!(!shown(vcx, "settings:sign-in:claude-code") && !shown(vcx, "settings:sign-out:claude-code"));
     assert!(store.read_with(vcx, |s, _| s.auth_for(&ProviderId::OpenAi).is_some_and(|a| a.state == AuthState::SignedOut)));
 }
 
 #[gpui::test]
-fn api_key_providers_point_at_the_keys_page_instead_of_signing_in(cx: &mut TestAppContext) {
+fn api_key_providers_have_a_key_field_and_no_sign_in(cx: &mut TestAppContext) {
     let (_store, _daemon) = init_daemon(cx);
     let (_root, vcx) = open(cx, SettingsPage::Providers);
-    assert!(!shown(vcx, "settings:sign-in:xai"), "xAI has no browser sign-in");
-    assert!(!shown(vcx, "settings:sign-out:xai"));
-    assert!(shown(vcx, "settings:api-key-line:xai"));
-    click(vcx, "settings:api-key-line:xai");
-    assert!(shown(vcx, "settings-page:keys"));
+    let xai = ProviderId::Xai.to_string();
+    if shown(vcx, &format!("keys:row:{xai}")) {
+        open_provider(vcx, &ProviderId::Xai);
+    } else {
+        pick(vcx, "add", "xai", &xai);
+    }
+    assert!(shown(vcx, &format!("keys:key-input:{xai}")));
+    assert!(!shown(vcx, &format!("settings:sign-in:{xai}")), "xAI has no browser sign-in");
+    assert!(!shown(vcx, &format!("settings:sign-out:{xai}")));
 }
 
 #[gpui::test]
@@ -233,6 +259,7 @@ fn mock_sign_in_is_simulated(cx: &mut TestAppContext) {
     let mock = Recorder::new("mock");
     init(cx, mock.clone());
     let (_root, vcx) = open(cx, SettingsPage::Providers);
+    open_provider(vcx, &ProviderId::OpenAi);
     click(vcx, "settings:sign-in:openai");
     assert!(mock.saw(&Request::Login { provider: ProviderId::OpenAi }));
     assert_eq!(vcx.opened_url(), None, "the preview does not open a browser");
@@ -242,18 +269,19 @@ fn mock_sign_in_is_simulated(cx: &mut TestAppContext) {
 fn default_provider_and_favorites_persist(cx: &mut TestAppContext) {
     let (store, _daemon) = init_daemon(cx);
     let (_root, vcx) = open(cx, SettingsPage::Providers);
-    click(vcx, "settings:default:openai");
-    assert_eq!(store.read_with(vcx, |s, _| s.prefs.preferred_provider.clone()), Some(ProviderId::OpenAi));
-    assert_eq!(get_setting(vcx, PREFERRED_PROVIDER_SETTING), Some(json!(ProviderId::OpenAi)));
+    let or = ProviderId::OpenRouter;
+    pick(vcx, "default", "openrouter", &or.to_string());
+    assert_eq!(store.read_with(vcx, |s, _| s.prefs.preferred_provider.clone()), Some(or.clone()));
+    assert_eq!(get_setting(vcx, PREFERRED_PROVIDER_SETTING), Some(json!(or)));
+    scroll(vcx, "keys:list", 9000.);
+    assert!(shown(vcx, &format!("providers:is-default:{or}")), "its row says so");
 
     let model = store.read_with(vcx, |s, _| s.models.iter().find(|m| m.provider == ProviderId::OpenAi).unwrap().id.clone());
     assert!(!shown(vcx, &format!("settings:favorite:{model}")), "no chip before it is chosen");
-    // The select offers the provider's models in the store's order.
-    click(vcx, "settings:favorite-add:openai");
-    vcx.simulate_keystrokes("home enter");
-    vcx.run_until_parked();
+    pick(vcx, "favorite", &model, &model);
     assert_eq!(store.read_with(vcx, |s, _| s.prefs.favorite_models.clone()), vec![model.clone()]);
     assert_eq!(get_setting(vcx, FAVORITE_MODELS_SETTING), Some(json!([model])));
+    bring(vcx, "keys:list", &format!("settings:favorite:{model}"));
     click(vcx, &format!("settings:favorite:{model}"));
     assert!(store.read_with(vcx, |s, _| s.prefs.favorite_models.is_empty()));
 }
@@ -262,10 +290,10 @@ fn default_provider_and_favorites_persist(cx: &mut TestAppContext) {
 fn mock_only_items_stay_off_the_daemon(cx: &mut TestAppContext) {
     let (store, _daemon) = init_daemon(cx);
     let (root, vcx) = open(cx, SettingsPage::Providers);
+    open_provider(vcx, &ProviderId::ClaudeCode);
     for selector in ["settings:add-plan:openai", "settings:add-plan:claude-code", "settings:follow-chat", "settings:quota:0"] {
         assert!(!shown(vcx, selector), "{selector} is mock-only");
     }
-    assert!(shown(vcx, "settings:default:openai"));
     root.update_in(vcx, |r, w, cx| r.open_settings(SettingsPage::Usage, w, cx));
     assert!(shown(vcx, "settings-page:usage"));
     for selector in ["settings:metric:cost", "settings:metric:limits"] {
@@ -281,6 +309,7 @@ fn mock_only_items_stay_off_the_daemon(cx: &mut TestAppContext) {
 fn mock_shows_the_preview(cx: &mut TestAppContext) {
     let store = init(cx, Arc::new(mock()));
     let (root, vcx) = open(cx, SettingsPage::Providers);
+    open_provider(vcx, &ProviderId::OpenAi);
     for selector in ["settings:add-plan:openai", "settings:follow-chat", "settings:quota:0"] {
         assert!(shown(vcx, selector), "{selector}");
     }
@@ -328,14 +357,45 @@ fn appearance_controls_apply_and_keep_the_dialog_open(cx: &mut TestAppContext) {
     assert_eq!(root.read_with(vcx, |r, _| r.appearance().contrast), !before);
     assert!(root.read_with(vcx, |r, _| r.is_settings_open()));
 
-    bring(vcx, "settings-page:layout", "settings:licenses");
-    click(vcx, "settings:licenses");
-    assert!(shown(vcx, "settings:license-texts"));
-
     // Layout commands close the dialog.
     bring(vcx, "settings-page:layout", "settings:layout:0");
     click(vcx, "settings:layout:0");
     assert!(!root.read_with(vcx, |r, _| r.is_settings_open()));
+}
+
+/// About is the last page. What it copies for a bug report names versions and the kind of computer, nothing else.
+#[gpui::test]
+fn about_opens_from_its_tab_and_copies_details_without_secrets(cx: &mut TestAppContext) {
+    let (store, _daemon) = init_daemon(cx);
+    let (root, vcx) = open(cx, SettingsPage::Updates);
+    assert!(!shown(vcx, "about:copy"), "Updates and About are two pages");
+    click(vcx, "settings-tab:about");
+    assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(SettingsPage::About));
+    assert!(shown(vcx, "settings-page:about") && shown(vcx, "about:fact"));
+
+    click(vcx, "about:copy");
+    let text = vcx.read_from_clipboard().and_then(|c| c.text()).expect("the details");
+    let lines: Vec<&str> = text.lines().map(|l| l.split([' ', ':']).next().unwrap()).collect();
+    assert_eq!(lines, ["Malachite", "mlcd", "sub-zero", "Compatibility", "Release", "System"], "{text}");
+    assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+    // No agent, project, account, folder or piece of a key.
+    let (names, hints) = store.read_with(vcx, |s, _| {
+        let agents = s.agents.values().map(|a| a.spec.name.clone());
+        let projects = s.categories.iter().map(|c| c.name.clone());
+        let hints = s.providers.list.iter().flat_map(|p| p.keys.slots.iter().map(|k| k.hint.trim_start_matches('…').to_string())).filter(|h| !h.is_empty());
+        (agents.chain(projects).filter(|n| !n.eq_ignore_ascii_case("malachite")).collect::<Vec<_>>(), hints.collect::<Vec<_>>())
+    });
+    assert!(!names.is_empty() && !hints.is_empty());
+    for private in names.iter().chain(&hints).map(String::as_str).chain(["you@example.com", "/Users/", "\\Users\\", "/home/"]) {
+        assert!(!text.contains(private), "`{private}` is in the details:\n{text}");
+    }
+
+    // The mark answers a click with another line; the fonts' licenses open here.
+    click(vcx, "about:mark");
+    assert!(shown(vcx, "about:fact"));
+    bring(vcx, "settings-page:about", "settings:licenses");
+    click(vcx, "settings:licenses");
+    assert!(shown(vcx, "settings:license-texts"));
 }
 
 #[gpui::test]

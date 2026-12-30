@@ -423,7 +423,7 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         if crate::adk::is_adk(&provider) {
             bail!("provider `{provider}` cannot run yet: {}", crate::adk::note(core));
         }
-        bail!("provider `{provider}` has no usable API key: add one under Settings > API keys, or pick another provider");
+        bail!("provider `{provider}` has no usable API key: add one under Settings > Providers, or pick another provider");
     }
     let same_provider = provider == parent.spec.provider;
     let model = if same_provider && wanted == parent.spec.model { wanted } else { resolve_model(core, &provider, &wanted).await? };
@@ -1947,7 +1947,7 @@ pub(crate) fn watch(core: &Arc<Core>) {
         return;
     }
     all.push(Arc::downgrade(core));
-    let rx = core.bus.subscribe();
+    let rx = core.signals.subscribe();
     runtime.spawn(watcher(Arc::downgrade(core), rx));
 }
 

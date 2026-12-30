@@ -245,7 +245,7 @@ async fn build(
     let copied = copies.len() as u32;
     // Already stored: announced only (one transaction instead of one per message).
     for m in &copies {
-        let _ = core.bus.send(Event::MessageCreated(m.clone()));
+        core.send(Event::MessageCreated(m.clone()));
     }
 
     // ── 5. context for external-loop copies, and the notice ──

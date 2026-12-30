@@ -162,7 +162,7 @@ async fn begin(core: &Arc<Core>, live: &Live, task: &str, run: &Run) -> Begun {
     });
     let out = Arc::new(Mutex::new(None));
     let (slot, core2, id, name) = (out.clone(), core.clone(), live.id.clone(), task.to_string());
-    let mut events = core.bus.subscribe();
+    let mut events = core.signals.subscribe();
     let job = tokio::spawn(async move {
         let started = Instant::now();
         let req = ExecRequest { command, cwd: ctx.workdir.clone(), timeout: core2.cfg.swarm.check };

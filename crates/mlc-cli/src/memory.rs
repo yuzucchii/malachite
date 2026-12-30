@@ -3,7 +3,7 @@
 //! a search covers one project and the global tier.
 
 use crate::commands::{Ctx, read_stdin};
-use crate::format::{Names, ago, truncate};
+use crate::format::{Names, ago, readable, truncate};
 use crate::room::{Directory, resolve_category, unexpected};
 use crate::style::*;
 use crate::{out, out_json};
@@ -286,7 +286,7 @@ pub fn render_results(r: &MemorySearchResult, names: &Names, now: Millis) -> Str
                 if flags.is_empty() { String::new() } else { format!("  {}", flags.join(" ")) }
             ));
             if !h.snippet.is_empty() {
-                s.push_str(&format!("    {}\n", truncate(&h.snippet, 200)));
+                s.push_str(&format!("    {}\n", truncate(&readable(&h.snippet), 200)));
             }
             s.push_str(&format!(
                 "    {}\n",

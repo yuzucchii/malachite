@@ -1,6 +1,6 @@
 //! # mlc-ui-workspace — widget framework
 //!
-//! * [`Widget`] trait (`kind`, `title`, `save_state`, `toolbar`, …) and its type-erased handle
+//! * [`Widget`] trait (`kind`, `title`, `save_state`, `controls`, …) and its type-erased handle
 //!   [`AnyWidget`].
 //! * [`WidgetRegistry`] Global: kind → factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`.
 //!   Unknown kinds become a [`PlaceholderWidget`] that keeps kind + state. Each kind can declare
@@ -8,9 +8,10 @@
 //!   tab glyph, so the dock never hard-codes kind names.
 //! * [`Dock`] entity rendering a layout tree (`Split` with draggable dividers, `Tabs` with a
 //!   tab strip that collapses into a view switcher; drag tabs between panes, within the strip
-//!   or onto pane edges to split), driven by [`dock`] actions. The active widget's
-//!   [`Widget::toolbar`] sits beside its tab; a secondary click on a tab emits
-//!   [`DockEvent::TabMenu`] for the app's tab menu.
+//!   or onto pane edges to split), driven by [`dock`] actions. The one row of the header has all of
+//!   the active widget's [`WidgetControls`] ([`Widget::controls`]): a quiet context beside the title, up to two buttons, and one
+//!   menu behind "⋯", which a secondary click on the header or a tab opens too. (A widget with controls of another sort can
+//!   still give a [`Widget::toolbar`].)
 //! * View launcher (Cmd+T, `actions::OpenWidgetPicker`): open or focus a view by kind, drill down
 //!   into its instances and the app's [`WidgetTargets`] (pinned scopes, "Follow selection"), plus
 //!   app-supplied [`LauncherCommands`]. It is modal, like the view switcher and the header editor: what a popup of the
@@ -39,8 +40,8 @@
 //!   grab area, keyboard resizing and double-click equalize.
 //! * The pane header is customizable ([`PaneHeaderPrefs`]: which buttons, in which order, what a
 //!   double click does; `Dock::set_header_prefs`, the "Customize header" editor and
-//!   [`DockEvent::HeaderPrefsChanged`]) and collapses by priority (arrows, widget tools, grip, open
-//!   view, fullscreen) so no control ever overlaps another or leaves the header at any width.
+//!   [`DockEvent::HeaderPrefsChanged`]) and collapses by priority (arrows, the widget's toolbar, its
+//!   buttons, which go into the "⋯" menu, grip, open view, fullscreen) so no control ever overlaps another or leaves the header at any width.
 //! * [`layout`]: the pure tree logic (no GPUI), unit-tested.
 //!
 //! ```ignore
@@ -56,6 +57,7 @@
 //! cx.subscribe(&dock, |dock, ev: &DockEvent, cx| if let DockEvent::LayoutChanged = ev { /* persist */ });
 //! ```
 
+mod controls;
 pub mod dock;
 pub mod layout;
 mod sizing;
@@ -73,6 +75,7 @@ pub use dock::{
 pub use layout::{
     Axis, Direction, Layout, Node, PaneId, PlacementStyle, Pull, SplitId, SplitNode, TabsNode, TreeSnapshot,
 };
+pub use controls::{MenuChoice, MenuGroup, Run, WidgetAction, WidgetControls};
 pub use tab::{Tab, TabId, TabMeta};
 pub use widget::{
     AnyWidget, KindTraits, PlaceholderWidget, Widget, WidgetFactory, WidgetKindInfo, WidgetRegistry, register_widget,

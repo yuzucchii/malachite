@@ -1734,6 +1734,13 @@ async fn cmd_perm(ctx: &Ctx, c: &Client, cmd: PermCmd) -> Result<i32> {
                 &["ID", "AGENT", "WANTS TO", "WHY", "STATE", "ASKED"],
                 &rows,
             ));
+            for p in perms.iter().filter(|p| p.resolution == PermissionResolution::Pending) {
+                let full = subject_in_full(&p.subject);
+                if !full.is_empty() {
+                    outln(&format!("\n{} in full:", dim(&format!("perm_{}", p.id))));
+                    full.iter().for_each(|l| outln(&format!("  │ {l}")));
+                }
+            }
             if !all {
                 outln(&dim(
                     "answer with `mlc perm allow <id> [--always]` or `mlc perm deny <id>`",

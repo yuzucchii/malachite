@@ -93,7 +93,11 @@ pub(crate) async fn accept_loop(core: Arc<Core>, listener: UnixListener) {
     loop {
         tokio::select! {
             r = listener.accept() => match r {
-                Ok((stream, _)) => { tokio::spawn(connection(core.clone(), stream)); }
+                Ok((stream, _)) => match stream.peer_cred() {
+                    Ok(peer) if is_owner(peer.uid()) => { tokio::spawn(connection(core.clone(), stream)); }
+                    Ok(peer) => tracing::warn!("a program of another user (uid {}) was turned away", peer.uid()),
+                    Err(e) => tracing::warn!("a client was turned away: who runs it is not known ({e})"),
+                },
                 Err(e) => {
                     tracing::warn!("accept: {e}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -102,6 +106,13 @@ pub(crate) async fn accept_loop(core: Arc<Core>, listener: UnixListener) {
             _ = async { let _ = shutdown.wait_for(|v| *v).await; } => break,
         }
     }
+}
+
+/// Only the person mlcd runs for may ask it anything, and the administrator, who can do as they like anyway. The socket's
+/// file is closed to others too; this also holds when somebody opened it up.
+fn is_owner(uid: u32) -> bool {
+    // SAFETY: it only answers a number.
+    uid == 0 || uid == unsafe { libc::geteuid() }
 }
 
 async fn connection(core: Arc<Core>, stream: UnixStream) {
@@ -116,29 +127,8 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
         }
     });
 
-    let mut bus_rx = core.bus.subscribe();
-    let ev_subs = subs.clone();
-    let ev_tx = tx.clone();
-    let events = tokio::spawn(async move {
-        loop {
-            match bus_rx.recv().await {
-                Ok(event) => {
-                    if !ev_subs.lock().wants(&event) {
-                        continue;
-                    }
-                    if ev_tx.send(ServerFrame::Event { event }).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    if ev_subs.lock().any() && ev_tx.send(ServerFrame::Event { event: Event::Lagged { skipped } }).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    // On the bus from its first `Subscribe` on. Claude Code's tools ask over a connection each and never subscribe.
+    let mut events: Option<AbortHandle> = None;
 
     let mut hello = false;
     let mut inflight: Vec<AbortHandle> = Vec::new();
@@ -190,6 +180,7 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
             _ if !hello => Some(Err(RpcError::bad_request("the first request on a connection must be Hello"))),
             Request::Subscribe { category } => {
                 subs.lock().subscribe(*category);
+                events.get_or_insert_with(|| tokio::spawn(forward(core.bus.subscribe(), subs.clone(), tx.clone())).abort_handle());
                 Some(Ok(Response::Ok))
             }
             Request::Unsubscribe { category } => {
@@ -227,9 +218,26 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
     for h in inflight {
         h.abort();
     }
-    events.abort();
+    if let Some(events) = events {
+        events.abort();
+    }
     drop(tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+}
+
+/// The events a connection wants, from the bus to its writer.
+async fn forward(mut bus: broadcast::Receiver<Event>, subs: Arc<Mutex<Subs>>, tx: mpsc::Sender<ServerFrame>) {
+    loop {
+        let event = match bus.recv().await {
+            Ok(event) if subs.lock().wants(&event) => event,
+            Err(broadcast::error::RecvError::Lagged(skipped)) if subs.lock().any() => Event::Lagged { skipped },
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        if tx.send(ServerFrame::Event { event }).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Most bytes / frames gathered into one socket write. A streaming turn queues hundreds of tiny delta frames
@@ -321,6 +329,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_owner_connects() {
+        // SAFETY: it only answers a number.
+        let me = unsafe { libc::geteuid() };
+        assert!(is_owner(me) && is_owner(0));
+        assert!(!is_owner(me + 1) && !is_owner(65534));
+    }
+
+    #[test]
     fn subscription_filter() {
         let a = CategoryId::new();
         let b = CategoryId::new();
@@ -398,6 +414,86 @@ mod tests {
         s.unsubscribe(Some(category));
         s.subscribe(Some(CategoryId::new()));
         assert!(!s.wants(&ev));
+    }
+
+    async fn say(s: &mut UnixStream, id: u64, request: Request) -> Response {
+        wire::write_frame(s, &ClientFrame { id, request }).await.unwrap();
+        loop {
+            match wire::read_frame(s).await.unwrap().unwrap() {
+                ServerFrame::Response { id: of, result } if of == id => return result.unwrap(),
+                _ => {}
+            }
+        }
+    }
+
+    /// Every receiver of `bus` is a copy of each word and a task to wake (docs/perf.md): only who shows words has one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_word_goes_only_to_the_clients_that_watch() {
+        const WORDS: usize = 500;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::DaemonConfig::with_data_dir(dir.path().join("data"));
+        cfg.socket = dir.path().join("mlcd.sock");
+        cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
+        cfg.index_watch = false;
+        cfg.allow_network = false;
+        cfg.subzero = false;
+        cfg.claude_binary = Some(dir.path().join("no-claude-here"));
+        let daemon = crate::Daemon::start(cfg).await.unwrap();
+        let core = daemon.core.clone();
+        assert_eq!(core.bus.receiver_count(), 0, "a listener of the daemon itself is on `signals`");
+
+        // What Claude Code's tools talk through: it asks and never subscribes.
+        let hello = || Request::Hello { protocol_version: PROTOCOL_VERSION, client: "bridge".into(), build: None };
+        let mut bridge = UnixStream::connect(daemon.socket_path()).await.unwrap();
+        say(&mut bridge, 1, hello()).await;
+        assert_eq!(core.bus.receiver_count(), 0);
+
+        let mut app = UnixStream::connect(daemon.socket_path()).await.unwrap();
+        say(&mut app, 1, hello()).await;
+        say(&mut app, 2, Request::Subscribe { category: None }).await;
+        say(&mut app, 3, Request::Subscribe { category: Some(CategoryId::new()) }).await;
+        assert_eq!(core.bus.receiver_count(), 1, "once, however often it subscribes");
+
+        // The app gets every word; the daemon's own listeners hear that somebody writes, and how it ends.
+        let mut own = core.signals.subscribe();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let category = match daemon.request(Request::CreateCategory { name: "p".into(), root }).await.unwrap() {
+            Response::Category(c) => c.id,
+            other => panic!("{other:?}"),
+        };
+        let channel = match daemon.request(Request::ListChannels { category }).await.unwrap() {
+            Response::Channels(c) => c[0].id,
+            other => panic!("{other:?}"),
+        };
+        let (id, room) = (MessageId::new(), Room::channel(channel));
+        let parts = vec![Part::Text { text: String::new() }];
+        let m = Message { id, category, room, author: Author::System, created_ms: 1, parts, status: MessageStatus::Streaming, place: Default::default() };
+        core.publish(Event::MessageCreated(m));
+        let begun = std::time::Instant::now();
+        for _ in 0..WORDS {
+            core.publish(Event::MessageDelta { id, category, room, delta: PartDelta::Text { index: 0, text: "w ".into() } });
+        }
+        core.publish(Event::MessageFinished { id, category, room, status: MessageStatus::Complete });
+        let most = 1 + begun.elapsed().as_millis() / 250;
+        let mut words = 0;
+        while let Some(ServerFrame::Event { event }) = wire::read_frame(&mut app).await.unwrap() {
+            match event {
+                Event::MessageDelta { id: of, .. } if of == id => words += 1,
+                Event::MessageFinished { id: of, .. } if of == id => break,
+                _ => {}
+            }
+        }
+        assert_eq!(words, WORDS);
+        let (mut heard, mut ended) = (0, false);
+        while let Ok(ev) = own.try_recv() {
+            heard += u128::from(matches!(&ev, Event::MessageDelta { id: of, .. } if *of == id));
+            ended |= matches!(&ev, Event::MessageFinished { id: of, .. } if *of == id);
+        }
+        println!("PERF {WORDS} words: the app gets {words}, a listener of the daemon {heard}");
+        assert!(ended && (1..=most).contains(&heard), "{heard} of at most {most}");
+        daemon.request_shutdown();
+        daemon.wait().await;
     }
 
     use std::pin::Pin;

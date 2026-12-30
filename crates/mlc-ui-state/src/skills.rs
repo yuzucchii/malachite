@@ -289,7 +289,7 @@ impl StoreState {
     /// asked again by one agent is one card in the chat (the gate joins it), so it counts once here too.
     pub fn pending_attention_count(&self, category: Option<CategoryId>) -> usize {
         let mut seen = std::collections::HashSet::new();
-        let asks = self.pending_permissions(category).into_iter().filter(|p| seen.insert((p.agent, p.signature.clone()))).count();
+        let asks = self.pending_permissions(category).into_iter().filter(|p| seen.insert(p.ask())).count();
         asks + self.pending_decisions(category).len()
     }
 
@@ -475,15 +475,36 @@ impl AppStore {
         })
     }
 
-    /// Fetch the shelves of every agent we know (on connect). Quiet.
+    /// Fetch the shelves of every agent we know (on connect), applied together: the views wake once, not once per
+    /// agent. Quiet.
     pub(crate) fn refresh_all_shelves(&mut self, cx: &mut Context<Self>) {
         if !self.state.skills_available() {
             return;
         }
-        let agents: Vec<AgentId> = self.state.agents.keys().copied().collect();
-        for agent in agents {
-            self.refresh_skills(agent, cx).detach();
-        }
+        let asked = futures::future::join_all(self.state.agents.keys().map(|&agent| {
+            let shelf = self.source.call(Request::SkillList { agent });
+            async move { (agent, shelf.await) }
+        }));
+        cx.spawn(async move |this, cx| {
+            let shelves = asked.await;
+            let _ = this.update(cx, |s, cx| {
+                let before = s.state.revision;
+                for (agent, shelf) in shelves {
+                    match shelf {
+                        // Removed while the answers were on their way: its shelf went with it.
+                        Ok(Response::Skills(list)) if s.state.agents.contains_key(&agent) => {
+                            s.state.set_shelf(agent, list);
+                        }
+                        Err(e) if is_unsupported(&e) => s.state.mark_skills_unsupported(),
+                        _ => {}
+                    }
+                }
+                if s.state.revision != before {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Fetch every card (quiet).

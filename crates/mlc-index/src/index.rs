@@ -341,7 +341,10 @@ impl CodeIndex {
     /// paths are removed; new files are added if they are not hidden or ignored by the
     /// root `.gitignore`/`.ignore`. Used by the watcher; a full [`refresh`](Self::refresh)
     /// remains the source of truth.
-    pub fn refresh_paths<P: AsRef<Path>>(&self, paths: &[P]) -> Result<RefreshReport> {
+    pub fn refresh_paths<P: AsRef<Path>>(&self, paths: &[P]) -> Result<RefreshReport> { self.update_paths(paths, true) }
+
+    /// [`CodeIndex::refresh_paths`]; without `save` the caller saves later ([`CodeIndex::save`]).
+    pub(crate) fn update_paths<P: AsRef<Path>>(&self, paths: &[P], save: bool) -> Result<RefreshReport> {
         let _guard = self.inner.refresh_lock.lock();
         let t0 = Instant::now();
         let old = self.data();
@@ -439,7 +442,7 @@ impl CodeIndex {
         let data = Arc::new(IndexData::new(files, old.started_ns, now_ms()));
         report.stats = data.stats();
         *self.inner.data.write() = data.clone();
-        if let Err(e) = self.save_data(&data) {
+        if save && let Err(e) = self.save_data(&data) {
             tracing::warn!("mlc-index: failed to save snapshot: {e}");
         }
         report.elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -448,6 +451,7 @@ impl CodeIndex {
 
     /// Write the current state to `index_dir/snapshot.bin` (atomic replace).
     pub fn save(&self) -> Result<()> {
+        let _guard = self.inner.refresh_lock.lock();
         let data = self.data();
         self.save_data(&data)
     }

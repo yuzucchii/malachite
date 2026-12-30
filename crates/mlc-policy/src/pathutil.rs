@@ -179,6 +179,8 @@ pub const HOME_SECRETS: &[&str] = &[
     "Library/Keychains",
     ".netrc",
     ".git-credentials",
+    ".config/git/credentials",
+    ".subversion/auth",
     ".config/gh",
     ".config/hub",
     ".config/glab-cli",
@@ -220,6 +222,7 @@ pub const HOME_SECRETS: &[&str] = &[
     ".claude.json",
     ".claude/.credentials.json",
     ".codex/auth.json",
+    ".local/share/opencode/auth.json",
     ".config/claude",
     "Library/Application Support/Claude",
     // zsh startup files: owners export API keys there (agents were seen grepping keys out of `~/.zshrc`). The

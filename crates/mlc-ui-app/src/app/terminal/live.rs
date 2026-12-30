@@ -16,7 +16,7 @@ use super::*;
 
 /// A project only passed by, on the way to another one, starts no shell.
 const PASSING: Duration = Duration::from_millis(250);
-/// A program's title in the toolbar.
+/// A program's title in the header.
 const TITLE_CHARS: usize = 60;
 
 /// What the pointer is moving with its button down.
@@ -279,7 +279,7 @@ impl Terminal {
         true
     }
 
-    /// The toolbar's copy: the selection, else everything there is.
+    /// The copy button: the selection, else everything there is.
     pub(super) fn copy_output(&mut self, cx: &mut Context<Self>) {
         if !self.copy_selection(cx)
             && let Some(live) = self.active.and_then(|id| self.shells.get(&id)).and_then(|s| s.live.as_ref())

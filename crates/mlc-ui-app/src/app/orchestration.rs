@@ -7,6 +7,9 @@
 //! `crate::init`). Dock traits (340×320, tool, keywords) and the tab icon
 //! (`PROCESS_TREE`) live in `app::APP_KINDS`.
 //!
+//! The pane header says the project and the task chat, and has "New agent" and "Open the chat". The widget is a form: who,
+//! which chat, how and what.
+//!
 //! Saved state: `{"category": "<id>"}` pins a project ("Orchestrate agents"
 //! menu row, `WidgetTargets`); without it the widget follows the current
 //! project. Unsent drafts (text, recipients, mode) are kept per project while
@@ -28,11 +31,12 @@ use gpui::{
 use mlc_protocol::{AgentId, AgentInfo, CategoryId, Lifecycle, Room};
 use mlc_ui_kit::{
     Button, ButtonSize, IconButton, InputEvent, ScrollExt as _, Select, SelectEvent, SelectOption, TabItem, Tabs, TabsVariant, TextInput, Tooltip, icons,
+    panel,
 };
 use mlc_ui_nav::{AgentActivity, DialogRequest, agent_label_long, open_dialog};
 use mlc_ui_state::{AppStore, QueueMode, QueueSnapshot, StoreEvent, StoreState, Surface, show_menu};
 use mlc_ui_theme::{ActiveTheme as _, keys};
-use mlc_ui_workspace::{AnyWidget, Widget, WidgetRegistry};
+use mlc_ui_workspace::{AnyWidget, Widget, WidgetAction, WidgetControls, WidgetRegistry};
 use serde_json::{Value, json};
 
 /// Register the `orchestration` widget kind.
@@ -292,7 +296,9 @@ impl Orchestration {
         let (hover, accent) = (c.hover, c.focus);
         // The toggle's bounds (this frame's): Shift+F10 opens the agent menu under it.
         let anchor: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
+        let group = key("row");
         row()
+            .group(group.clone())
             .py(px(2.))
             .on_children_prepainted({
                 let anchor = anchor.clone();
@@ -308,7 +314,8 @@ impl Orchestration {
                     .flex_1()
                     .min_w_0()
                     .gap(px(10.))
-                    .p(px(8.))
+                    .px(px(10.))
+                    .py(px(8.))
                     .rounded(t.metrics.radius)
                     .border_1()
                     .border_color(gpui::transparent_black())
@@ -323,14 +330,21 @@ impl Orchestration {
                         cx.stop_propagation();
                         show_menu(Surface::Agent(id), ev.position, w, cx);
                     })
-                    .on_key_down(move |ev, w, cx| {
-                        if super::chrome::context_key(ev) {
+                    .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, w, cx| {
+                        let m = ev.keystroke.modifiers;
+                        if let (true, false, "up" | "down") = (m.alt, m.shift || m.control || m.platform, ev.keystroke.key.as_str())
+                            && this.plan.routing()
+                        {
+                            cx.stop_propagation();
+                            this.plan.shift(id, if ev.keystroke.key == "up" { -1 } else { 1 });
+                            cx.notify();
+                        } else if super::chrome::context_key(ev) {
                             cx.stop_propagation();
                             // Under the focused row (like the nav lists), not at the pointer.
                             let position = anchor.get().map_or_else(|| w.viewport_size().center(), |row| point(row.left() + px(28.), row.bottom()));
                             show_menu(Surface::Agent(id), position, w, cx);
                         }
-                    })
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.plan.toggle(id);
                         this.error = None;
@@ -357,19 +371,20 @@ impl Orchestration {
                     ),
             )
             .when_some(pos.filter(|_| self.plan.routing()), |el, index| {
-                el.children(
-                    [(-1, icons::UP, "earlier", index == 0), (1, icons::DOWN, "later", index + 1 == self.plan.targets.len())]
-                        .into_iter()
-                        .filter(|(_, _, _, edge)| !*edge)
-                        .map(|(delta, glyph, direction, _)| {
-                            IconButton::new(key(direction), glyph).size(ButtonSize::Sm).tooltip(format!("Move {name} {direction}")).on_click(
-                                cx.listener(move |this, _, _, cx| {
+                el.child(panel::row_actions(group, false).children(
+                    [(-1, icons::UP, "earlier", "alt-up", index == 0), (1, icons::DOWN, "later", "alt-down", index + 1 == self.plan.targets.len())].map(
+                        |(delta, glyph, direction, keys, edge)| {
+                            IconButton::new(key(direction), glyph)
+                                .size(ButtonSize::Sm)
+                                .disabled(edge)
+                                .tooltip(format!("Move {name} {direction} · {}", keys::label(keys)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.plan.shift(id, delta);
                                     cx.notify();
-                                }),
-                            )
-                        }),
-                )
+                                }))
+                        },
+                    ),
+                ))
             })
             // Asking, failed or on hold: its chat says what it needs (an approval, an error, Resume now).
             .when(matches!(activity, AgentActivity::Waiting | AgentActivity::Error), |d| {
@@ -485,6 +500,25 @@ impl Widget for Orchestration {
         let available = self.store.read(cx).agents.values().any(|a| a.category == id);
         (available || !prompt.text().is_empty()).then(|| prompt.focus_handle(cx))
     }
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let s = me.store.read(cx);
+        let Some(project) = me.active.and_then(|id| s.category(id)) else { return WidgetControls::default() };
+        let id = project.id;
+        let chat = me.plan.origin.map(|room| s.room_title(room));
+        let project = me.pinned.is_none().then(|| project.name.clone());
+        let context = project.into_iter().chain(chat.clone()).collect::<Vec<_>>().join(" · ");
+        let mut actions = vec![
+            WidgetAction::new("route-add", icons::PLUS, "New agent", move |_, cx| {
+                open_dialog(DialogRequest::SpawnAgent { category: Some(id), forum: None }, cx)
+            })
+            .keys(keys::label("secondary-n")),
+        ];
+        if let (Some(room), Some(chat)) = (me.plan.origin.filter(|room| Some(*room) != s.selected_room), chat) {
+            actions.push(WidgetAction::new("route-origin", icons::EXTERNAL, format!("Open {chat}"), WidgetControls::on(this, move |this, _, cx| this.open(room, cx))));
+        }
+        WidgetControls { context: (!context.is_empty()).then(|| context.into()), actions, menu: Vec::new() }
+    }
 }
 
 impl Render for Orchestration {
@@ -494,7 +528,16 @@ impl Render for Orchestration {
         let s = self.store.read(cx);
         let root = mlc_ui_kit::panel::body(cx).scroll_y("orchestration").role(Role::Group).aria_label("Agent orchestration");
         let Some(project) = self.active.and_then(|id| s.category(id)) else {
-            return root.child(if self.pinned.is_some() { "Pinned project unavailable" } else { "Open a project to coordinate agents." });
+            return root.child(if self.pinned.is_some() {
+                panel::empty(icons::PROCESS_TREE, "This project is not here", "It was removed, or its Malachite is not connected. Close this view, or choose another project.", cx)
+            } else {
+                panel::empty(icons::PROCESS_TREE, "No project yet", "Here you give one task to several agents of a project.", cx).child(
+                    Button::primary("route-project", "Add a project")
+                        .size(ButtonSize::Sm)
+                        .icon(icons::PLUS)
+                        .on_click(|_, _, cx| open_dialog(DialogRequest::NewCategory, cx)),
+                )
+            });
         };
         let id = project.id;
         let agents = self.plan.recipients(s, id);
@@ -504,28 +547,6 @@ impl Render for Orchestration {
         let queue = origin.map(|r| s.queue(r)).unwrap_or_default();
         let caption = |label: String| div().flex_none().text_size(t.metrics.text_sm).text_color(c.text_muted).child(label);
         let room_picker = self.rooms.len() > 1 || (origin.is_none() && !self.rooms.is_empty());
-        let title = match origin.filter(|_| !room_picker) {
-            Some(room) => format!("{} · {}", project.name, s.room_title(room)),
-            None => project.name.clone(),
-        };
-        let header = mlc_ui_kit::panel::context(title, cx)
-            .when(room_picker, |d| {
-                d.h((t.metrics.text_base * 1.45).round() + px(20.)).child(div().w(gpui::relative(0.5)).min_w_0().child(self.origin.clone()))
-            })
-            .when_some(origin.filter(|room| Some(*room) != s.selected_room), |d, room| {
-                d.child(
-                    IconButton::new("route-origin", icons::EXTERNAL)
-                        .size(ButtonSize::Sm)
-                        .tooltip(format!("Open {}", s.room_title(room)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open(room, cx))),
-                )
-            })
-            .child(
-                IconButton::new("route-add", icons::PLUS)
-                    .tooltip(format!("New agent · {}", keys::label("secondary-n")))
-                    .size(ButtonSize::Sm)
-                    .on_click(move |_, _, cx| open_dialog(DialogRequest::SpawnAgent { category: Some(id), forum: None }, cx)),
-            );
         let show_prompt = !agents.is_empty() || !self.prompt.read(cx).text().is_empty();
         let send_label = if queue.paused {
             "Add to queue".to_owned()
@@ -536,14 +557,26 @@ impl Render for Orchestration {
         } else {
             format!("Send to {count}")
         };
-        root.child(header)
-            .child(
-                column()
-                    .flex_none()
-                    .when(agents.is_empty(), |d| d.child(caption("Create an agent to get started.".into())))
-                    .when(!agents.is_empty() && count == 0, |d| d.child(caption("Select an agent to send a task.".into())))
-                    .children(agents.into_iter().map(|a| self.agent_row(a, cx))),
+        root.when(agents.is_empty(), |d| {
+            d.child(
+                panel::empty(icons::AGENT, "No agents in this project", "Here you give one task to several agents, all at once or one after the other.", cx).child(
+                    Button::primary("route-first-agent", "New agent")
+                        .size(ButtonSize::Sm)
+                        .icon(icons::PLUS)
+                        .on_click(move |_, _, cx| open_dialog(DialogRequest::SpawnAgent { category: Some(id), forum: None }, cx)),
+                ),
             )
+        })
+            .when(!agents.is_empty(), |d| {
+                d.child(
+                    column()
+                        .flex_none()
+                        // The rows' text and hover stand 10 px in: out here they line up with the rest.
+                        .mx(px(-10.))
+                        .when(count == 0, |d| d.child(caption("Choose who gets the task.".into()).px(px(10.)).pb(px(4.))))
+                        .children(agents.into_iter().map(|a| self.agent_row(a, cx))),
+                )
+            })
             .when(count > 1, |d| {
                 d.child(
                     Tabs::new("delivery-mode")
@@ -564,6 +597,15 @@ impl Render for Orchestration {
                     column()
                         .flex_none()
                         .gap(px(10.))
+                        .when(room_picker, |d| {
+                            d.child(
+                                row()
+                                    .gap(px(10.))
+                                    .debug_selector(|| "route-room".into())
+                                    .child(caption("Task chat".into()))
+                                    .child(div().flex_1().min_w_0().child(self.origin.clone())),
+                            )
+                        })
                         .child(self.prompt.clone())
                         .when_some(self.error.clone(), |d, error| {
                             d.child(div().id("route-error").role(Role::Alert).text_color(c.danger).text_size(t.metrics.text_sm).child(mlc_ui_kit::select::words("text", error)))
@@ -684,6 +726,32 @@ mod tests {
             widget.update(vcx, |w, cx| w.send(cx));
             assert_eq!(widget.read_with(vcx, |w, _| w.error.clone()).as_deref(), Some("Choose agents from this project."));
         }
+    }
+
+    /// What was in the bar is in the header, which says the project and the task chat; the chat is chosen in the form.
+    #[gpui::test]
+    fn the_header_has_every_control(cx: &mut TestAppContext) {
+        let (store, _mock) = mock_store(cx);
+        let atlas = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Atlas").unwrap().room);
+        store.update(cx, |s, cx| s.select_room(Some(atlas), cx));
+        cx.run_until_parked();
+        let (widget, vcx) = cx.add_window_view(|_, cx| Orchestration::new(json!({}), cx));
+        vcx.run_until_parked();
+        let controls = vcx.update(|_, cx| Orchestration::controls(&widget, cx));
+        assert_eq!(controls.problems(), Vec::<String>::new());
+        let title = store.read_with(vcx, |s, _| s.room_title(atlas));
+        assert_eq!(controls.context, Some(format!("malachite · {title}").into()));
+        assert!(controls.run("route-add").is_some() && controls.run("route-origin").is_none(), "its chat is the one that is open");
+        assert!(vcx.debug_bounds("route-room").is_some());
+        // Another chat is open: this one is a click away.
+        let other = store.read_with(vcx, |s, _| s.rooms_of(s.agent_in_room(atlas).unwrap().category).into_iter().find(|r| *r != atlas).unwrap());
+        let origin = widget.read_with(vcx, |w, _| w.plan.origin);
+        store.update(vcx, |s, cx| s.select_room(Some(other), cx));
+        vcx.run_until_parked();
+        assert_eq!(widget.read_with(vcx, |w, _| w.plan.origin), origin);
+        let open = vcx.update(|_, cx| Orchestration::controls(&widget, cx)).run("route-origin").expect("a way to the chat");
+        vcx.update(|window, cx| open(window, cx));
+        assert_eq!(store.read_with(vcx, |s, _| s.selected_room), Some(atlas));
     }
 
     /// An agent on hold says what it waits for, with the Waiting dot, and offers its chat (where Resume now is).

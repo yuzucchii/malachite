@@ -1,6 +1,7 @@
 //! The pane header: its buttons as preferences set them (default, customized, fullscreen), the
 //! fullscreen button, the double-click option, the secondary click and the header editor, and the
-//! collapse at every width (no control ever overlaps another or leaves the header).
+//! collapse at every width (no control ever overlaps another or leaves the header), and what a widget puts there: its
+//! context, its two buttons and the one menu behind "⋯".
 
 mod support;
 
@@ -12,8 +13,8 @@ use gpui::{
     Render, SharedString, Styled as _, Window, div, point, px,
 };
 use mlc_ui_workspace::{
-    AnyWidget, Axis, DockEvent, HeaderButton, KindTraits, LayoutSnapshot, PaneHeaderPrefs, PlacementStyle, TreeSnapshot, Widget,
-    WidgetRegistry,
+    AnyWidget, Axis, DockEvent, HeaderButton, KindTraits, LayoutSnapshot, MenuChoice, MenuGroup, PaneHeaderPrefs, PlacementStyle,
+    TreeSnapshot, Widget, WidgetAction, WidgetControls, WidgetRegistry,
 };
 use serde_json::json;
 use support::{Fixture, cmd, setup, snap};
@@ -147,6 +148,217 @@ fn register_tooled(f: &mut Fixture, tools: f32) {
             move |_, _, cx| AnyWidget::new(cx.new(|cx| Tooled { bar: cx.new(|_| Bar(tools)) })),
         );
     });
+}
+
+// ── a widget with controls ──────────────────────────────────────────────────────────────────────
+
+type Log = Rc<RefCell<Vec<String>>>;
+
+/// Three actions (one more than there are buttons), a "View" of two, and `many` entries more.
+struct Listed {
+    context: &'static str,
+    grid: bool,
+    many: usize,
+    log: Log,
+}
+
+impl Widget for Listed {
+    fn kind(&self) -> SharedString {
+        "listed".into()
+    }
+    fn title(&self, _: &App) -> SharedString {
+        "Listed".into()
+    }
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let say = |what: &'static str| {
+            let log = me.log.clone();
+            move |_: &mut Window, _: &mut App| log.borrow_mut().push(what.to_string())
+        };
+        let view = |grid: bool| {
+            let this = this.clone();
+            move |_: &mut Window, cx: &mut App| {
+                this.update(cx, |me, cx| {
+                    me.grid = grid;
+                    cx.notify();
+                })
+            }
+        };
+        WidgetControls {
+            context: Some(me.context.into()),
+            actions: vec![
+                WidgetAction::new("w-search", "s", "Search", say("search")).keys("Ctrl+F"),
+                WidgetAction::new("w-new", "n", "New agent", say("new")),
+                WidgetAction::new("w-third", "t", "Third", say("third")),
+            ],
+            menu: vec![
+                MenuGroup::new("View", vec![MenuChoice::choose("w-list", "List", !me.grid, view(false)), MenuChoice::choose("w-grid", "Grid", me.grid, view(true))]),
+                MenuGroup::new("", (0..me.many).map(|i| MenuChoice::act(format!("w-more-{i}"), "m", format!("Entry {i}"), |_, _| {})).collect()),
+            ],
+        }
+    }
+}
+
+impl Render for Listed {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full()
+    }
+}
+
+/// A dock with one [`Listed`]; returns what its entries did.
+fn listed<'a>(cx: &'a mut gpui::TestAppContext, context: &'static str, many: usize, width: f32) -> (Fixture<'a>, u64, Log) {
+    let mut f = setup(cx, &kinds(), LayoutSnapshot::default(), width, 600.);
+    let log = Log::default();
+    let sink = log.clone();
+    f.vcx.update(|_, cx| {
+        cx.default_global::<WidgetRegistry>().register_with(
+            "listed",
+            "Listed",
+            KindTraits { min_size: Some((100., 100.)), ..Default::default() },
+            move |_, _, cx| {
+                let log = sink.clone();
+                AnyWidget::new(cx.new(|_| Listed { context, grid: false, many, log }))
+            },
+        );
+    });
+    f.update(|d, w, cx| {
+        d.open_kind("listed", serde_json::Value::Null, None, w, cx);
+    });
+    let p = pane(&mut f, 0);
+    (f, p, log)
+}
+
+fn menu_open(f: &mut Fixture) -> bool {
+    let known = f.read(|d, _| d.pane_menu_pane()).is_some();
+    assert_eq!(known, drawn(f, "pane-menu"), "what is open is drawn");
+    known
+}
+
+#[gpui::test]
+fn a_widgets_controls_are_in_the_one_row(cx: &mut gpui::TestAppContext) {
+    let (mut f, p, log) = listed(cx, "malachite · Live", 0, 900.);
+    let bar = bounds(&mut f, format!("dock-bar:{p}")).unwrap();
+    let order = ["dock-tab:Listed".to_string(), format!("dock-context:{p}"), "w-search".into(), "w-new".into(), format!("dock-more:{p}"), format!("dock-fullscreen:{p}")];
+    let all: Vec<_> = order.iter().map(|s| bounds(&mut f, s.clone()).unwrap_or_else(|| panic!("{s} is not drawn"))).collect();
+    assert!(all.windows(2).all(|w| w[0].right() <= w[1].left() + px(0.51)), "{all:?}");
+    assert!(all.iter().all(|b| b.top() >= bar.top() && b.bottom() <= bar.bottom()), "{all:?} in {bar:?}");
+    assert!(!drawn(&mut f, "w-third"), "two buttons, no more");
+    click(&mut f, "w-new");
+    assert_eq!(*log.borrow(), ["new"]);
+    assert!(!menu_open(&mut f));
+}
+
+#[gpui::test]
+fn the_menu_has_everything_in_one_level_and_the_pane_at_the_end(cx: &mut gpui::TestAppContext) {
+    let (mut f, p, log) = listed(cx, "malachite", 0, 900.);
+    click(&mut f, format!("dock-more:{p}"));
+    assert!(menu_open(&mut f));
+    let order = ["w-third", "w-list", "w-grid", "pane-menu-fullscreen", "pane-menu-duplicate", "pane-menu-beside", "pane-menu-header", "pane-menu-close"];
+    let tops: Vec<f32> = order.iter().map(|s| f32::from(bounds(&mut f, *s).unwrap_or_else(|| panic!("{s} is not in the menu")).top())).collect();
+    assert!(tops.windows(2).all(|w| w[0] < w[1]), "{order:?} {tops:?}");
+    // Under its button, the right edges in line.
+    let (button, menu) = (bounds(&mut f, format!("dock-more:{p}")).unwrap(), bounds(&mut f, "pane-menu").unwrap());
+    assert!(menu.top() >= button.bottom() && (menu.right() - button.right()).abs() < px(1.), "{menu:?} under {button:?}");
+    // Every entry acts and closes the menu: none opens another one.
+    click(&mut f, "w-third");
+    assert_eq!(*log.borrow(), ["third"]);
+    assert!(!menu_open(&mut f));
+    click(&mut f, format!("dock-more:{p}"));
+    click(&mut f, "w-grid");
+    assert!(!menu_open(&mut f));
+    // The editor of the header is not a menu, and it takes the place of this one.
+    click(&mut f, format!("dock-more:{p}"));
+    click(&mut f, "pane-menu-header");
+    assert!(!menu_open(&mut f) && drawn(&mut f, "dock-header-editor"));
+    f.keys("escape");
+    click(&mut f, format!("dock-more:{p}"));
+    click(&mut f, "pane-menu-close");
+    assert!(f.tab_ids().is_empty());
+}
+
+#[gpui::test]
+fn in_a_narrow_header_the_buttons_are_the_first_entries_and_the_menu_stays(cx: &mut gpui::TestAppContext) {
+    let (mut f, p, log) = listed(cx, "a long context that has no room here at all", 0, 900.);
+    let natural = bounds(&mut f, "dock-tab:Listed").unwrap().size.width;
+    for width in (140..=900).rev().step_by(4) {
+        set_width(&mut f, width as f32);
+        let shown = assert_clean(&mut f, p, &format!("{width} px"));
+        assert!(shown.contains(&"more".to_string()), "⋯ at {width} px");
+        assert_eq!(drawn(&mut f, "w-search"), drawn(&mut f, "w-new"), "the buttons go together ({width} px)");
+        // The context gives way before the title does.
+        let title = bounds(&mut f, "dock-tab:Listed").unwrap();
+        if drawn(&mut f, "w-search") {
+            assert!(title.size.width >= natural - px(1.), "{width} px: the title is squeezed to {title:?}");
+        }
+    }
+    assert!(!drawn(&mut f, "w-search"));
+    click(&mut f, format!("dock-more:{p}"));
+    let tops: Vec<f32> = ["w-search", "w-new", "w-third", "w-list"].iter().map(|s| f32::from(bounds(&mut f, *s).expect("in the menu").top())).collect();
+    assert!(tops.windows(2).all(|w| w[0] < w[1]), "{tops:?}");
+    click(&mut f, "w-search");
+    assert_eq!(*log.borrow(), ["search"]);
+}
+
+#[gpui::test]
+fn hidden_widget_buttons_are_still_in_the_menu(cx: &mut gpui::TestAppContext) {
+    let (mut f, p, _log) = listed(cx, "malachite", 0, 900.);
+    let mut hidden = PaneHeaderPrefs::default();
+    hidden.set_visible(HeaderButton::WidgetTools, false);
+    set_prefs(&mut f, hidden);
+    assert!(!drawn(&mut f, "w-search"));
+    click(&mut f, format!("dock-more:{p}"));
+    assert!(drawn(&mut f, "w-search") && drawn(&mut f, "w-new"));
+}
+
+#[gpui::test]
+fn the_menu_works_from_the_keyboard(cx: &mut gpui::TestAppContext) {
+    let (mut f, p, log) = listed(cx, "malachite", 0, 900.);
+    click(&mut f, format!("dock-more:{p}"));
+    // Third, List, Grid.
+    f.keys("down down down enter");
+    assert!(!menu_open(&mut f));
+    click(&mut f, format!("dock-more:{p}"));
+    f.keys("down enter");
+    assert_eq!(*log.borrow(), ["third"]);
+    // Escape and the close shortcut close the menu, not the view.
+    for keys in ["escape".to_string(), cmd("w")] {
+        click(&mut f, format!("dock-more:{p}"));
+        assert!(menu_open(&mut f));
+        f.keys(&keys);
+        assert!(!menu_open(&mut f), "{keys}");
+        assert_eq!(f.tab_ids().len(), 1, "{keys}: the view stays");
+    }
+    // The last entry is above the first.
+    click(&mut f, format!("dock-more:{p}"));
+    f.keys("up enter");
+    assert!(f.tab_ids().is_empty(), "Close view");
+}
+
+#[gpui::test]
+fn a_long_menu_scrolls_inside_the_window(cx: &mut gpui::TestAppContext) {
+    let (mut f, p, _log) = listed(cx, "malachite", 80, 900.);
+    let window = f.vcx.update(|w, _| w.viewport_size());
+    click(&mut f, format!("dock-more:{p}"));
+    let menu = bounds(&mut f, "pane-menu").unwrap();
+    assert!(menu.top() >= px(0.) && menu.bottom() <= window.height && menu.right() <= window.width, "{menu:?} in {window:?}");
+    let close = bounds(&mut f, "pane-menu-close");
+    assert!(close.is_none_or(|b| b.top() >= menu.bottom()), "the end is not in sight yet");
+    f.keys("end");
+    let close = bounds(&mut f, "pane-menu-close").expect("scrolled to");
+    assert!(close.top() >= menu.top() && close.bottom() <= menu.bottom(), "{close:?} in {menu:?}");
+}
+
+#[gpui::test]
+fn a_hidden_tab_has_no_controls(cx: &mut gpui::TestAppContext) {
+    let (mut f, p, _log) = listed(cx, "malachite", 0, 900.);
+    f.update(|d, w, cx| {
+        d.open_kind("counted", json!({"label": "c"}), Some(d.active_pane()), w, cx);
+    });
+    assert_eq!(f.pane_ids().len(), 1);
+    assert!(!drawn(&mut f, "w-search") && !drawn(&mut f, format!("dock-context:{p}")));
+    assert!(drawn(&mut f, format!("dock-more:{p}")), "the pane's own entries");
+    click(&mut f, format!("dock-more:{p}"));
+    assert!(!drawn(&mut f, "w-third") && drawn(&mut f, "pane-menu-close-group"));
 }
 
 // ── what a header shows ────────────────────────────────────────────────────────────────────────
@@ -436,16 +648,20 @@ fn a_double_click_on_the_header_no_longer_fills_the_dock_unless_asked(cx: &mut g
 // ── secondary click and the editor ─────────────────────────────────────────────────────────────
 
 #[gpui::test]
-fn a_secondary_click_on_the_header_asks_for_the_views_menu(cx: &mut gpui::TestAppContext) {
+fn a_secondary_click_on_the_header_opens_the_panes_menu(cx: &mut gpui::TestAppContext) {
     let mut f = setup(cx, &kinds(), one_pane(&["a", "b"]), 900., 600.);
     let p = pane(&mut f, 0);
-    let (seen, _sub) = events(&mut f);
+    click(&mut f, format!("dock-more:{p}"));
+    let entries = ["fullscreen", "duplicate", "beside", "header", "close", "close-group"].map(|e| format!("pane-menu-{e}"));
+    assert!(entries.iter().all(|e| drawn(&mut f, e.clone())), "what ⋯ opens");
+    f.keys("escape");
     let at = centre(&mut f, format!("dock-header:{p}"));
     f.vcx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     f.vcx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     f.vcx.run_until_parked();
-    let tab = f.read(|d, _| d.active_tab()).unwrap();
-    assert!(seen.borrow().contains(&DockEvent::TabMenu { tab, position: at }), "{:?}", seen.borrow());
+    assert!(entries.iter().all(|e| drawn(&mut f, e.clone())), "the same");
+    let menu = bounds(&mut f, "pane-menu").unwrap();
+    assert!((menu.left() - at.x).abs() < px(1.) && (menu.top() - at.y).abs() < px(1.), "at the pointer: {menu:?}");
 
     // An empty pane has no view to ask about: the editor opens.
     let mut empty = setup(cx, &kinds(), LayoutSnapshot::default(), 900., 600.);
@@ -570,12 +786,12 @@ fn a_hidden_close_button_leaves_the_menu_middle_click_and_the_shortcut(cx: &mut 
     set_prefs(&mut f, hidden);
     let p = pane(&mut f, 0);
     assert!(!drawn(&mut f, format!("dock-close:{p}")));
-    // The tab menu is still asked for.
-    let (seen, _sub) = events(&mut f);
+    // The menu still has it.
     let tab = centre(&mut f, "dock-tab:a #0");
     f.vcx.simulate_mouse_down(tab, MouseButton::Right, Modifiers::none());
     f.vcx.run_until_parked();
-    assert!(seen.borrow().iter().any(|e| matches!(e, DockEvent::TabMenu { .. })));
+    assert!(drawn(&mut f, "pane-menu-close"));
+    f.keys("escape");
     // Middle click and the keyboard close.
     let tab = centre(&mut f, "dock-tab:a #0");
     f.vcx.simulate_mouse_down(tab, MouseButton::Middle, Modifiers::none());
@@ -587,7 +803,7 @@ fn a_hidden_close_button_leaves_the_menu_middle_click_and_the_shortcut(cx: &mut 
 
 // ── every width ────────────────────────────────────────────────────────────────────────────────
 
-const CONTROLS: [&str; 5] = ["grip", "tools", "open", "fullscreen", "close"];
+const CONTROLS: [&str; 6] = ["grip", "tools", "more", "open", "fullscreen", "close"];
 
 /// Every control of the header drawn right now, as `(name, bounds)`, with the header's own bounds first.
 fn controls(f: &mut Fixture, p: u64) -> (Bounds<Pixels>, Vec<(String, Bounds<Pixels>)>) {
@@ -801,7 +1017,7 @@ fn the_active_tab_of_a_long_strip_is_scrolled_into_view(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
-fn shift_f10_on_the_focused_tab_asks_for_its_menu_under_the_header(cx: &mut gpui::TestAppContext) {
+fn shift_f10_on_the_focused_tab_opens_the_menu_under_the_header(cx: &mut gpui::TestAppContext) {
     let mut f = setup(cx, &kinds(), one_pane(&["a", "b"]), 900., 600.);
     let p = pane(&mut f, 0);
     // Focus the active chip with a press that ends elsewhere (no click), then the menu key.
@@ -811,14 +1027,8 @@ fn shift_f10_on_the_focused_tab_asks_for_its_menu_under_the_header(cx: &mut gpui
     f.vcx.simulate_mouse_move(point(px(500.), px(400.)), MouseButton::Left, none);
     f.vcx.simulate_mouse_up(point(px(500.), px(400.)), MouseButton::Left, none);
     f.vcx.run_until_parked();
-    let (seen, _sub) = events(&mut f);
     press(&mut f, "shift-f10");
     let bar = bounds(&mut f, format!("dock-bar:{p}")).unwrap();
-    let tab = f.read(|d, _| d.active_tab()).unwrap();
-    let position = seen.borrow().iter().find_map(|e| match e {
-        DockEvent::TabMenu { tab: t, position } if *t == tab => Some(*position),
-        _ => None,
-    });
-    let position = position.expect("the keyboard asked for the tab menu");
+    let position = bounds(&mut f, "pane-menu").expect("the keyboard opened the menu").origin;
     assert!(position.y >= bar.bottom() && position.x >= bar.left() && position.x <= bar.right(), "{position:?} is not under the header {bar:?}");
 }

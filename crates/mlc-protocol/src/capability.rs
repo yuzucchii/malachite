@@ -533,7 +533,7 @@ impl Resolution {
     }
 
     /// One line for people: "Native (Read)", "Provided by Malachite: web_search (Brave Search)",
-    /// "Unavailable: Add a Brave Search or Firecrawl key in Settings → Keys".
+    /// "Unavailable: Add a Brave Search or Firecrawl key in Settings → Providers".
     pub fn summary(&self) -> String {
         match self {
             Resolution::Native { via: None } => "Native".into(),
@@ -586,7 +586,7 @@ pub mod fixes {
     pub const AUDIO_HELPER: &str = "Choose an audio helper in Settings → Models";
     pub const IMAGE_MODEL_KEY: &str = "Add a key for an image model";
     pub const ALLOW_SPAWNING: &str = "Allow spawning in Settings → Agents";
-    pub const SEARCH_KEY: &str = "Add a Brave Search or Firecrawl key in Settings → Keys";
+    pub const SEARCH_KEY: &str = "Add a Brave Search or Firecrawl key in Settings → Providers";
 }
 
 /// Who does the work of a file read through `read_file` without a helper model.

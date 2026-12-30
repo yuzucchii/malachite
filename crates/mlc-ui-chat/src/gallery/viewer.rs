@@ -199,7 +199,6 @@ impl GalleryWidget {
         };
         let t = cx.theme();
         let c = &t.colors;
-        let backdrop = self.backdrop;
         let short = size.height < px(SHORT) + (t.metrics.text_base - px(14.)).max(px(0.)) * 15.;
         let line = small_line(cx);
 
@@ -233,28 +232,10 @@ impl GalleryWidget {
                     .min_w(px(120.))
                     .flex()
                     .flex_col()
-                    .child(Label::new(format!("{}   {}", describe(&item.attachment, facts.map(|f| f.0)), match pos {
-                        Some(p) => format!("{}/{count}", p + 1),
-                        None => format!("–/{count}"),
-                    }))
-                    .small()
-                    .truncate())
+                    .child(Label::new(describe(&item.attachment, facts.map(|f| f.0))).small().truncate())
                     .child(Label::faint(format!("{author} · {}", rooms.first().map(|r| r.1.as_str()).unwrap_or(""))).small().truncate()),
             )
-            .children(alpha_badge)
-            .child(Button::ghost("gallery-fit", "Fit").size(ButtonSize::Xs).selected(!actual).tooltip("Fit the pane (0)").on_click(cx.listener(|this, _, _, cx| {
-                this.set_actual(false, cx);
-            })))
-            .child(Button::ghost("gallery-100", "100%").size(ButtonSize::Xs).selected(actual).tooltip("Actual size (1)").on_click(cx.listener(|this, _, _, cx| {
-                this.set_actual(true, cx);
-            })))
-            .children(Backdrop::ALL.into_iter().map(|b| {
-                Button::ghost(("gallery-backdrop", b as usize), b.label())
-                    .size(ButtonSize::Xs)
-                    .selected(backdrop == b)
-                    .tooltip("Backdrop behind the image (B)")
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_backdrop(b, cx)))
-            }));
+            .children(alpha_badge);
 
         // Its first row (two lines of text) always shows.
         let bar = div()
@@ -476,7 +457,7 @@ impl GalleryWidget {
                 .items_center()
                 .justify_center()
                 .child(match shown.failed {
-                    Some(e) => Label::new(format!("Could not open this image: {e}")).color(LabelColor::Danger).selectable("gallery-image-error").into_any_element(),
+                    Some(e) => Label::new(format!("This image could not be opened: {e}. Step to the next one, or press Esc for the grid.")).color(LabelColor::Danger).selectable("gallery-image-error").into_any_element(),
                     None => Spinner::new("gallery-viewer-spin").label("Loading…").into_any_element(),
                 })
                 .into_any_element(),

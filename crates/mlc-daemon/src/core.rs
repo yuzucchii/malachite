@@ -12,7 +12,7 @@ use mlc_protocol::*;
 use mlc_store::Store;
 use mlc_vcs::{Repo, VcsError, WorkspaceHandle};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,8 +25,30 @@ pub(crate) type RpcResult<T> = Result<T, RpcError>;
 /// checkpointed to the store periodically.
 struct LiveMsg {
     msg: Message,
-    dirty: bool,
+    /// Its parts that are not stored yet, or not as they are now (their place in the message).
+    changed: BTreeSet<usize>,
+    /// How it is stored now.
+    stored: Stored,
+    /// When a word of it last went to [`Core::signals`].
+    told: Option<Instant>,
 }
+
+/// How a running message stands in the store.
+#[derive(Clone, Copy, PartialEq)]
+enum Stored {
+    Whole,
+    /// Written whole, and what came since by parts (`Store::save_parts`).
+    ByParts,
+    /// The last write failed: the next one writes it whole.
+    Behind,
+}
+
+impl LiveMsg {
+    fn new(msg: Message) -> Self { Self { msg, changed: BTreeSet::new(), stored: Stored::Whole, told: None } }
+}
+
+/// How often the daemon's own listeners hear that a message goes on.
+const SIGN_OF_LIFE: Duration = Duration::from_millis(250);
 
 /// Per-category runtime: VCS repo + code index (+ fs watcher).
 pub(crate) struct CatRt {
@@ -70,7 +92,11 @@ pub(crate) struct Core {
     pub policy: Policy,
     pub auth: AuthManager,
     pub backends: RwLock<HashMap<ProviderId, Backend>>,
+    /// Every event, for the clients. A receiver costs a copy and a task to wake for each word an agent writes.
     pub bus: broadcast::Sender<Event>,
+    /// The same events in the same order for the daemon's own listeners, but not every word: of a message that streams
+    /// they hear at most one [`Event::MessageDelta`] per [`SIGN_OF_LIFE`]: that somebody writes there, not what.
+    pub signals: broadcast::Sender<Event>,
     live: Mutex<HashMap<MessageId, LiveMsg>>,
     pub cats: RwLock<HashMap<CategoryId, Arc<CatRt>>>,
     pub agents: RwLock<HashMap<AgentId, Arc<AgentRt>>>,
@@ -147,6 +173,7 @@ impl Core {
 
     pub fn new(mut cfg: DaemonConfig, store: Store, policy: Policy, auth: AuthManager, backends: HashMap<ProviderId, Backend>) -> Self {
         let (bus, _) = broadcast::channel(cfg.bus_capacity.max(16));
+        let (signals, _) = broadcast::channel(cfg.bus_capacity.max(16));
         let (shutdown_tx, _) = watch::channel(false);
         // Everything that asks for it further down then knows that there is no other way on Linux.
         cfg.sandbox |= cfg!(target_os = "linux");
@@ -159,6 +186,7 @@ impl Core {
             auth,
             backends: RwLock::new(backends),
             bus,
+            signals,
             live: Mutex::new(HashMap::new()),
             cats: RwLock::new(HashMap::new()),
             agents: RwLock::new(HashMap::new()),
@@ -214,6 +242,7 @@ impl Core {
         // Held from the change of a message until its events are on the bus: they reach every client in the order they
         // were applied here, and no delta or page of the room gets between a message and the cuts that belong to it.
         let mut order = None;
+        let mut signal = true;
         let (mut before, mut after) = (Vec::new(), Vec::new());
         let mut place = None;
         match &ev {
@@ -252,7 +281,7 @@ impl Core {
                     }
                     place = Some(kept.place.clone());
                     if m.status == MessageStatus::Streaming {
-                        live.insert(m.id, LiveMsg { msg: kept, dirty: false });
+                        live.insert(m.id, LiveMsg::new(kept));
                     }
                 }
                 if let Some(t) = m.room.thread
@@ -264,18 +293,34 @@ impl Core {
             Event::MessageDelta { id, delta, .. } => {
                 let live = order.insert(self.live.lock());
                 if let Some(l) = live.get_mut(id) {
+                    signal = l.told.is_none_or(|t| t.elapsed() >= SIGN_OF_LIFE);
+                    if signal {
+                        l.told = Some(Instant::now());
+                    }
                     let parts = l.msg.parts.len();
                     match blank_reasoning_delta(delta) {
                         // Only the part's slot is kept (later deltas address parts by index).
                         Some(blank) => l.msg.apply(&blank),
                         None => l.msg.apply(delta),
                     }
-                    l.dirty |= !matches!(delta, PartDelta::Reasoning { .. }) || l.msg.parts.len() != parts;
+                    match delta {
+                        _ if l.msg.parts.len() != parts => {
+                            l.changed.insert(parts);
+                        }
+                        PartDelta::Text { index, .. } | PartDelta::Replace { index, .. } => {
+                            l.changed.insert(*index);
+                        }
+                        PartDelta::Reasoning { .. } | PartDelta::Push { .. } => {}
+                    }
                     // What a tool did cannot wait for the next checkpoint: after a crash the agent would do it again.
                     if matches!(delta, PartDelta::Push { part: Part::ToolResult { .. } }) {
-                        match self.store.upsert_message(&l.msg) {
-                            Ok(_) => l.dirty = false,
-                            Err(e) => tracing::warn!("store message {id:?} after a tool: {e}"),
+                        let changed = l.changed.clone();
+                        if let Err(e) = save_changed(&self.store, &mut [l]) {
+                            tracing::warn!("store message {id:?} after a tool: {e}");
+                            // The checkpoint tries again.
+                            if let Some(l) = live.get_mut(id) {
+                                l.changed = changed;
+                            }
                         }
                     }
                 }
@@ -362,9 +407,21 @@ impl Core {
             m.place = p;
         }
         for e in before.into_iter().chain([ev]).chain(after).chain(follow_up) {
-            let _ = self.bus.send(e);
+            if signal {
+                self.send(e);
+            } else {
+                let _ = self.bus.send(e);
+            }
         }
         drop(order);
+    }
+
+    /// Announce what is already stored, or needs no storing: to the clients and to the daemon's own listeners.
+    pub(crate) fn send(&self, ev: Event) {
+        if self.signals.receiver_count() > 0 {
+            let _ = self.signals.send(ev.clone());
+        }
+        let _ = self.bus.send(ev);
     }
 
     /// The bookkeeping of an agent (`AgentMeta`: spend, statistics, a hold) changed: tell the clients. Its record is not
@@ -379,7 +436,7 @@ impl Core {
                 return;
             }
             sent = Some(info.state.clone());
-            let _ = self.bus.send(Event::AgentUpserted(info));
+            self.send(Event::AgentUpserted(info));
         }
     }
 
@@ -398,32 +455,41 @@ impl Core {
 
     /// Whether a streaming message has changed since the last checkpoint: a cheap check (one short lock, no
     /// clone) so the periodic checkpoint can skip its blocking-pool hop while the daemon is idle.
-    fn has_dirty_live(&self) -> bool { self.live.lock().values().any(|l| l.dirty) }
+    fn has_dirty_live(&self) -> bool { self.live.lock().values().any(|l| !l.changed.is_empty()) }
 
     /// The periodic checkpoint: only hops to the blocking pool when something is dirty (an idle daemon did a
-    /// thread hand-off every tick for nothing). `lib.rs` calls this instead of `checkpoint_live` (contract request).
+    /// thread hand-off every tick for nothing).
     pub async fn checkpoint_if_dirty(self: &Arc<Self>) {
         if self.has_dirty_live() {
             let core = self.clone();
-            let _ = tokio::task::spawn_blocking(move || core.checkpoint_live()).await;
+            let _ = tokio::task::spawn_blocking(move || core.checkpoint_parts()).await;
         }
     }
 
-    /// Flush dirty streaming messages to the store (blocking).
+    /// Store what changed of the streaming messages (blocking).
+    fn checkpoint_parts(&self) {
+        let mut live = self.live.lock();
+        let mut dirty: Vec<&mut LiveMsg> = live.values_mut().filter(|l| !l.changed.is_empty()).collect();
+        if let Err(e) = save_changed(&self.store, &mut dirty) {
+            tracing::warn!("checkpoint {} streaming messages: {e}", dirty.len());
+        }
+    }
+
+    /// Store the streaming messages whole (blocking), when the daemon stops: whatever build opens the store next finds
+    /// all of them in their place.
     pub fn checkpoint_live(&self) {
         let mut live = self.live.lock();
-        let dirty: Vec<Message> = live
-            .values_mut()
-            .filter(|l| l.dirty)
-            .map(|l| {
-                l.dirty = false;
-                l.msg.clone()
-            })
-            .collect();
-        if !dirty.is_empty()
-            && let Err(e) = self.store.upsert_messages(&dirty)
-        {
-            tracing::warn!("checkpoint {} streaming messages: {e}", dirty.len());
+        let mut open: Vec<&mut LiveMsg> = live.values_mut().filter(|l| !l.changed.is_empty() || l.stored != Stored::Whole).collect();
+        let whole: Vec<Message> = open.iter().map(|l| l.msg.clone()).collect();
+        if whole.is_empty() {
+            return;
+        }
+        match self.store.upsert_messages(&whole) {
+            Ok(()) => open.iter_mut().for_each(|l| {
+                l.changed.clear();
+                l.stored = Stored::Whole;
+            }),
+            Err(e) => tracing::warn!("store {} streaming messages: {e}", whole.len()),
         }
     }
 
@@ -646,9 +712,33 @@ fn take_places(live: &mut HashMap<MessageId, LiveMsg>, turns: Vec<Message>) {
     for t in turns {
         if let Some(l) = live.get_mut(&t.id) {
             l.msg.place = t.place;
-            l.dirty = false;
+            l.changed.clear();
+            l.stored = Stored::Whole;
         }
     }
+}
+
+/// Store the parts of `msgs` that changed. Only those: a turn of hundreds of calls written from its beginning at each of
+/// them is megabytes per call, and every other agent waits meanwhile (this runs under the lock of the messages).
+/// After an error nothing counts as changed (a room that is gone is not tried for ever), and the next change stores the
+/// whole message.
+fn save_changed(store: &Store, msgs: &mut [&mut LiveMsg]) -> Result<(), mlc_store::StoreError> {
+    let (whole, parts): (Vec<&LiveMsg>, Vec<&LiveMsg>) = msgs.iter().map(|l| &**l).partition(|l| l.stored == Stored::Behind);
+    let parts: Vec<_> = parts.iter().map(|l| (l.msg.id, l.changed.iter().filter_map(|i| Some((*i, l.msg.parts.get(*i)?))).collect())).collect();
+    let whole: Vec<Message> = whole.iter().map(|l| l.msg.clone()).collect();
+    let mut saved = if parts.is_empty() { Ok(()) } else { store.save_parts(&parts) };
+    if !whole.is_empty() {
+        saved = saved.and(store.upsert_messages(&whole));
+    }
+    for l in msgs {
+        l.changed.clear();
+        l.stored = match (&saved, l.stored) {
+            (Err(_), _) => Stored::Behind,
+            (Ok(()), Stored::Behind) => Stored::Whole,
+            (Ok(()), _) => Stored::ByParts,
+        };
+    }
+    saved
 }
 
 fn cut_events(category: CategoryId, room: Room, moved: Vec<Moved>) -> Vec<Event> {
@@ -970,6 +1060,71 @@ mod tests {
         core.store.insert_category(&category).unwrap();
         core.store.insert_channel(&ch).unwrap();
         (core, category.id, Room::channel(ch.id))
+    }
+
+    /// The parts of a running message are saved one by one. The store has the message as it is: at once after a tool, at
+    /// the next checkpoint else.
+    #[test]
+    fn a_running_message_is_stored_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, category, room) = room_of(dir.path());
+        let id = MessageId::new();
+        let m = Message { id, category, room, author: Author::System, created_ms: 1, parts: vec![], status: MessageStatus::Streaming, place: Default::default() };
+        core.publish(Event::MessageCreated(m));
+        let part = |delta| core.publish(Event::MessageDelta { id, category, room, delta });
+        let text = |t: &str| Part::Text { text: t.into() };
+        let result = |n: usize| Part::ToolResult { call_id: format!("c{n}"), output: "done".into(), is_error: false };
+        let stored = || core.store.get_message(id).unwrap().unwrap();
+        let running = || core.live_message(id).unwrap();
+
+        part(PartDelta::Reasoning { index: 0, text: "hm".into() });
+        part(PartDelta::Text { index: 1, text: "I ".into() });
+        part(PartDelta::Text { index: 1, text: "look".into() });
+        part(PartDelta::Push { part: result(1) });
+        assert_eq!(stored(), running(), "a tool ran");
+        part(PartDelta::Text { index: 3, text: "Now".into() });
+        assert_eq!(stored().parts.len(), 3, "words wait for the checkpoint");
+        assert!(core.has_dirty_live());
+        core.checkpoint_parts();
+        assert!(!core.has_dirty_live());
+        assert_eq!(stored(), running());
+        part(PartDelta::Replace { index: 1, part: text("I looked") });
+        part(PartDelta::Text { index: 3, text: " this".into() });
+        part(PartDelta::Push { part: result(2) });
+        assert_eq!(stored(), running());
+        assert_eq!(stored().parts[1..], [text("I looked"), result(1), text("Now this"), result(2)]);
+
+        // Somebody writes in the room: the turn moves, and is stored whole.
+        let post = Message { id: MessageId::new(), category, room, author: Author::Human, created_ms: 2, parts: vec![text("and?")], status: MessageStatus::Complete, place: Default::default() };
+        part(PartDelta::Text { index: 5, text: "So".into() });
+        core.publish(Event::MessageCreated(post));
+        part(PartDelta::Push { part: result(3) });
+        assert_eq!(stored(), running());
+
+        // mlcd stops here: the next one, of whatever build, finds all of it.
+        part(PartDelta::Text { index: 7, text: "bye".into() });
+        core.checkpoint_live();
+        assert_eq!(stored(), running());
+        assert!(core.live.lock().values().all(|l| l.stored == super::Stored::Whole));
+
+        let mut end = running();
+        core.publish(Event::MessageFinished { id, category, room, status: MessageStatus::Complete });
+        end.status = MessageStatus::Complete;
+        super::scrub_reasoning(&mut end);
+        assert_eq!(stored(), end);
+
+        // Its row went away under it (its project was deleted): said once, not tried at every checkpoint.
+        let id = MessageId::new();
+        let m = Message { id, category, room, author: Author::System, created_ms: 1, parts: vec![], status: MessageStatus::Streaming, place: Default::default() };
+        core.publish(Event::MessageCreated(m));
+        core.store.delete_message(id).unwrap();
+        core.publish(Event::MessageDelta { id, category, room, delta: PartDelta::Text { index: 0, text: "a".into() } });
+        core.checkpoint_parts();
+        assert!(!core.has_dirty_live());
+        // The next change stores all of it again.
+        core.publish(Event::MessageDelta { id, category, room, delta: PartDelta::Text { index: 0, text: "b".into() } });
+        core.checkpoint_parts();
+        assert_eq!(core.store.get_message(id).unwrap().unwrap().parts, [text("ab")]);
     }
 
     /// A turn that ends between two running ones moves both (docs/specs/live-turn.md §3): what clients hear, what is stored

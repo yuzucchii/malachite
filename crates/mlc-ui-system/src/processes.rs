@@ -1,12 +1,14 @@
 //! `ProcessesWidget` (`"processes"`): every process sub-zero supervises.
 //!
-//! * Header: count + a [`BudgetMeter`] (CPU cores, RAM, GPU memory budget),
-//!   rendered as a cached sub-view so per-second ticks never re-render it.
+//! * The pane header says how many there are; its menu refreshes, and opens or closes all groups.
+//! * A [`BudgetMeter`] (CPU cores, RAM, GPU memory budget), rendered as a
+//!   cached sub-view so per-second ticks never re-render it.
 //! * "Needs you": unbounded / overdue / flagged processes with Extend 10m,
 //!   Acknowledge, Kill and Make daemon… (inline name editor).
 //! * Then every process grouped by owner (agent names come from the store)
 //!   in a virtualized `uniform_list`: argv, lifetime, time left / elapsed,
-//!   memory, CPU, state, and a kill button. Owner groups collapse.
+//!   memory, CPU, state, and a kill button while the pointer is on the row; the
+//!   right-click menu has the rest. Owner groups collapse.
 //!
 //! Rows are rebuilt only when the sub-zero slice (or an agent name) changed,
 //! and the widget re-renders on a clock tick only when a visible time value
@@ -28,20 +30,20 @@ use crate::format::{
 use crate::glyph;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, ClipboardItem, Context, Div, Entity, EntityId, FocusHandle, FontWeight, Hsla, Pixels, Point, ScrollHandle,
-    SharedString, Size, Stateful, StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, container_query, div,
+    AnyElement, AnyView, App, ClipboardItem, Context, Div, Entity, EntityId, FocusHandle, FontWeight, Hsla, MouseButton, Pixels, Point,
+    ScrollHandle, SharedString, Size, Stateful, StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, container_query, div,
     px, relative, uniform_list,
 };
 use mlc_protocol::subzero::{BudgetUsage, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState};
 use mlc_protocol::{AgentId, now_ms};
 use mlc_ui_kit::panel::{self, GAP, INSET};
 use mlc_ui_kit::{
-    Button, ButtonSize, ButtonVariant, IconButton, InputEvent, Label, ListScrollbar, ScrollArea, ScrollExt, TextInput, Tooltip,
+    Button, ButtonSize, ButtonVariant, IconButton, InputEvent, Label, ListScrollbar, Menu, ScrollArea, ScrollExt, TextInput, Tooltip,
     UniformListScrollExt, icons,
 };
 use mlc_ui_state::{AppStore, AttentionReason, StoreState, SubzeroLink};
 use mlc_ui_theme::{ActiveTheme, Theme, color_for};
-use mlc_ui_workspace::Widget;
+use mlc_ui_workspace::{MenuChoice, MenuGroup, Widget, WidgetControls};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -389,6 +391,8 @@ pub struct ProcessesWidget {
     built_from: (u64, u64),
     epoch: u64,
     promote: Option<PromoteEditor>,
+    /// The right-click menu of a row, and where it is.
+    menu: Option<(ProcKey, Point<Pixels>)>,
     scroll: UniformListScrollHandle,
     /// Of the "Needs you" cards. Both live here so that the widget keeps its place when the dock draws it somewhere else
     /// in the tree (when it fills the dock, and back).
@@ -426,6 +430,7 @@ impl ProcessesWidget {
             built_from: (u64::MAX, 0),
             epoch: 0,
             promote: None,
+            menu: None,
             scroll: UniformListScrollHandle::new(),
             attention_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -488,6 +493,65 @@ impl ProcessesWidget {
             self.collapsed.insert(tag);
         }
         self.sync(true, cx);
+    }
+
+    fn collapse_all(&mut self, collapse: bool, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        if collapse {
+            let owners = self.rows.iter().filter_map(|r| if let ProcRow::Owner { owner, .. } = r { Some(owner.tag()) } else { None });
+            self.collapsed.extend(owners);
+        }
+        self.sync(true, cx);
+    }
+
+    fn open_menu(&mut self, key: ProcKey, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = Some((key, pos));
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The right-click menu of a process (gone with it): what its "Needs you" card has, for every row.
+    fn row_menu(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (key, pos) = self.menu?;
+        let command = format_argv(&self.store.read(cx).subzero.proc(key)?.argv, usize::MAX);
+        let flagged = self.attention.iter().any(|a| a.proc.key == key);
+        let act = |f: fn(&mut Self, ProcKey, &mut Window, &mut Context<Self>)| {
+            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
+                this.close_menu(cx);
+                f(this, key, window, cx);
+            })
+        };
+        let copy = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+            this.close_menu(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+        });
+        let mut menu = Menu::new("sz-row-menu")
+            .min_width(px(200.))
+            .on_dismiss(cx.listener(|this, _, _, cx| this.close_menu(cx)))
+            .item_with(Some(icons::COPY.into()), "Copy command", None, copy)
+            .item_with(
+                Some(icons::CLOCK.into()),
+                "Extend 10 minutes",
+                None,
+                act(|this, key, _, cx| this.store.update(cx, |s, cx| s.sz_extend(key, EXTEND_BY, cx)).detach()),
+            );
+        if flagged {
+            menu = menu
+                .item_with(
+                    Some(icons::CHECK.into()),
+                    "Let it run",
+                    None,
+                    act(|this, key, _, cx| this.store.update(cx, |s, cx| s.sz_ack(key, cx)).detach()),
+                )
+                .item_with(Some(icons::DAEMON.into()), "Make daemon…", None, act(|this, key, window, cx| this.begin_promote(key, window, cx)));
+        }
+        let kill = act(|this, key, _, cx| this.store.update(cx, |s, cx| s.sz_kill(key, cx)).detach());
+        Some(panel::over(menu.separator().danger_item("Kill", kill), pos))
     }
 
     /// Open the inline "Make daemon…" editor for `key`.
@@ -591,7 +655,7 @@ impl ProcessesWidget {
                         }),
                 )
                 .child(
-                    Button::subtle("sz-retry", "Retry")
+                    Button::subtle("sz-retry", "Try again")
                         .icon(icons::REFRESH)
                         .size(ButtonSize::Sm)
                         .on_click(move |_, _, cx| store.update(cx, |s, cx| s.refresh_subzero(cx)).detach()),
@@ -813,28 +877,14 @@ impl ProcessesWidget {
             .child(div().debug_selector(|| "sz-col-kill".into()).flex_none().w(cols.w(W_KILL)))
     }
 
-    fn render_empty(t: &Theme) -> AnyElement {
-        let c = &t.colors;
+    fn render_empty(cx: &App) -> AnyElement {
+        let detail = "What Malachite and its agents start shows up here until it ends, with what it uses and a way to stop it.";
         div()
             .debug_selector(|| "sz-empty".into())
-            .flex()
-            .flex_col()
             .flex_shrink(1.)
             .min_h_0()
             .overflow_hidden()
-            .items_center()
-            .gap(px(8.))
-            .py(px(32.))
-            .px(px(INSET))
-            .child(glyph(icons::PROCESSES, px(20.)).text_color(c.text_muted))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("No supervised processes"))
-            .child(
-                div()
-                    .text_center()
-                    .text_size(t.metrics.text_sm)
-                    .text_color(c.text_muted)
-                    .child("Everything Malachite starts shows up here until it ends."),
-            )
+            .child(panel::empty(icons::PROCESSES, "Nothing is running", detail, cx))
             .into_any_element()
     }
 }
@@ -934,6 +984,8 @@ fn render_rows(
                     let (time, tone, _) = time_column(p, now);
                     let key = p.key;
                     let store = store.clone();
+                    let this = this.clone();
+                    let group = SharedString::from(format!("sz-proc-{ix}"));
                     let argv = format_argv(&p.argv, ARGV_CHARS);
                     let unbounded = p.lifetime == LifetimeKind::Unbounded;
                     let details = format!(
@@ -950,6 +1002,11 @@ fn render_rows(
                             div()
                                 .id(key_id("sz-row", key))
                                 .debug_selector(move || format!("sz-rowbox-{ix}"))
+                                .group(group.clone())
+                                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.update(cx, |w, cx| w.open_menu(key, ev.position, cx));
+                                })
                                 .flex()
                                 .flex_1()
                                 .min_w_0()
@@ -998,11 +1055,13 @@ fn render_rows(
                                 })
                                 .child(
                                     div().debug_selector(move || format!("sz-cell-{ix}-kill")).flex_none().w(cols.w(W_KILL)).child(
-                                        IconButton::new(key_id("sz-kill", key), icons::STOP)
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ButtonSize::Xs)
-                                            .tooltip("Kill (TERM, then KILL)")
-                                            .on_click(move |_, _, cx| store.update(cx, |s, cx| s.sz_kill(key, cx)).detach()),
+                                        panel::row_actions(group, false).child(
+                                            IconButton::new(key_id("sz-kill", key), icons::STOP)
+                                                .variant(ButtonVariant::Ghost)
+                                                .size(ButtonSize::Xs)
+                                                .tooltip("Kill it (it may save first; then it is stopped)")
+                                                .on_click(move |_, _, cx| store.update(cx, |s, cx| s.sz_kill(key, cx)).detach()),
+                                        ),
                                     ),
                                 ),
                         )
@@ -1013,10 +1072,10 @@ fn render_rows(
         .collect()
 }
 
-/// Below this pane height the budget meter makes room for the table (the summary line stays):
-/// 116 (summary and meter) + 96 (the "Needs you" title and the top of its first card) + 88 (the
-/// table's header and two rows) = 300.
-const COMPACT_BELOW: f32 = 300.;
+/// Below this pane height the budget meter makes room for the table:
+/// 78 (the meter) + 96 (the "Needs you" title and the top of its first card) + 88 (the
+/// table's header and two rows) = 262.
+const COMPACT_BELOW: f32 = 262.;
 /// "Needs you" keeps at least its title line however short the pane is (it scrolls).
 const ATTENTION_MIN: f32 = 32.;
 /// From this pane height the table keeps room for two rows, below it for one.
@@ -1030,7 +1089,6 @@ struct Page {
     /// Processes in the table (owner headers not counted).
     total: usize,
     now: u64,
-    summary: String,
     store: Entity<AppStore>,
     this: WeakEntity<ProcessesWidget>,
     meter: Entity<BudgetMeter>,
@@ -1040,6 +1098,7 @@ struct Page {
     focus: FocusHandle,
     banner: Option<AnyElement>,
     attention: Option<ScrollArea>,
+    menu: Option<Div>,
     /// The theme `render` used (the same frame builds the page).
     theme: Theme,
 }
@@ -1061,31 +1120,27 @@ impl Page {
         let compact = height < COMPACT_BELOW;
         let cols = Columns::fit(width, f32::from(t.metrics.text_xs));
 
-        let store = self.store.clone();
-        let refresh = IconButton::new("sz-refresh", icons::REFRESH)
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Sm)
-            .tooltip("Refresh from sub-zero")
-            .on_click(move |_, _, cx| store.update(cx, |s, cx| s.refresh_subzero(cx)).detach());
         let meter = AnyView::from(self.meter).cached(StyleRefinement::default().w_full().h(px(METER_HEIGHT)));
-        let header = div()
-            .debug_selector(|| "sz-header".into())
-            .flex()
-            .flex_none()
-            .flex_col()
-            .gap(px(GAP))
-            .px(px(INSET))
-            .pt(px(4.))
-            .pb(px(GAP))
-            .child(panel::context(self.summary, cx).debug_selector(|| "sz-summary".into()).child(refresh))
-            .when(!compact, |d| d.child(div().debug_selector(|| "sz-meter".into()).flex_none().child(meter)))
-            .children(self.banner);
+        // What stays above the scrollers, if there is something.
+        let top = (!compact || self.banner.is_some()).then(|| {
+            div()
+                .debug_selector(|| "sz-top".into())
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(px(GAP))
+                .px(px(INSET))
+                .pt(px(8.))
+                .pb(px(GAP))
+                .when(!compact, |d| d.child(div().debug_selector(|| "sz-meter".into()).flex_none().child(meter)))
+                .children(self.banner)
+        });
 
         // A flex_none section here would starve the table below it (tests/layout.rs).
         let attention = self.attention.map(|section| section.flex_shrink(1.).min_h(px(ATTENTION_MIN)).max_h(relative(0.5)));
 
         let body = if self.total == 0 {
-            ProcessesWidget::render_empty(&t)
+            ProcessesWidget::render_empty(cx)
         } else {
             let rows_kept = if height >= TWO_ROWS_FROM { 2. } else { 1. };
             let table_min = colhead_height(&t) + row_height(&t) * rows_kept;
@@ -1121,9 +1176,10 @@ impl Page {
             .text_color(c.text)
             .font_family(t.fonts.ui.clone())
             .text_size(t.metrics.text_base)
-            .child(header)
+            .children(top)
             .children(attention)
             .child(body)
+            .children(self.menu)
     }
 }
 
@@ -1132,15 +1188,10 @@ impl Render for ProcessesWidget {
         let t = cx.theme().clone();
         let now = now_ms();
         let total: usize = self.rows.iter().map(|r| if let ProcRow::Owner { procs, .. } = r { *procs } else { 0 }).sum();
-        let summary = match total {
-            0 => "Nothing supervised".to_string(),
-            n => format!("{n} supervised"),
-        };
         let page = Page {
             rows: self.rows.clone(),
             total,
             now,
-            summary,
             store: self.store.clone(),
             this: cx.entity().downgrade(),
             meter: self.meter.clone(),
@@ -1149,6 +1200,7 @@ impl Render for ProcessesWidget {
             focus: self.focus.clone(),
             banner: self.render_banner(&t),
             attention: self.render_attention(&t, now, cx),
+            menu: self.row_menu(cx),
             theme: t,
         };
         // The box this widget is given is known only after layout. Measuring it there and
@@ -1170,6 +1222,31 @@ impl Widget for ProcessesWidget {
     fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::PROCESSES.into()) }
     fn save_state(&self, _cx: &App) -> Value { json!({ "collapsed": self.collapsed.iter().collect::<Vec<_>>() }) }
     fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> { Some(self.focus.clone()) }
+
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let (mut total, mut groups) = (0, 0);
+        for row in me.rows.iter() {
+            if let ProcRow::Owner { procs, .. } = row {
+                (total, groups) = (total + procs, groups + 1);
+            }
+        }
+        let collapsed = me.rows.iter().filter(|r| matches!(r, ProcRow::Owner { collapsed: true, .. })).count();
+        let context = match total {
+            0 => "Nothing is running".to_owned(),
+            n => format!("{n} running"),
+        };
+        let all = |id: &'static str, icon: &'static str, label: &'static str, collapse: bool| {
+            MenuChoice::act(id, icon, label, WidgetControls::on(this, move |this, _, cx| this.collapse_all(collapse, cx)))
+        };
+        let refresh = WidgetControls::on(this, |this, _, cx| this.store.update(cx, |s, cx| s.refresh_subzero(cx)).detach());
+        let acts = vec![
+            all("sz-expand-all", icons::EXPAND_ALL, "Open all groups", false).disabled(collapsed == 0),
+            all("sz-collapse-all", icons::COLLAPSE_ALL, "Close all groups", true).disabled(collapsed == groups),
+            MenuChoice::act("sz-refresh", icons::REFRESH, "Refresh", refresh),
+        ];
+        WidgetControls { context: Some(context.into()), actions: Vec::new(), menu: vec![MenuGroup::new("", acts)] }
+    }
 }
 
 /// Agents that own at least one supervised process (for menus / tests).

@@ -240,8 +240,9 @@ fn diff_history_keys_search_step_and_close(cx: &mut TestAppContext) {
     let index = |vcx: &mut VisualTestContext| diff.read_with(vcx, |d, _| log.iter().position(|(id, _)| Some(*id) == d.selected_changeset()));
     assert_eq!(index(vcx), Some(0), "the newest commit is shown first");
 
-    // A click in the inspector gives it the keys.
-    vcx.simulate_click(point(px(320.), px(480.)), Modifiers::default());
+    // A click on a file (the first is under the commit's row) gives the inspector the keys; one on code only selects.
+    let commit = vcx.debug_bounds("diff-current").expect("the selected commit");
+    vcx.simulate_click(point(px(320.), commit.bottom() + px(20.)), Modifiers::default());
     vcx.simulate_keystrokes("secondary-f");
     assert!(diff.read_with(vcx, |d, _| d.history_open()));
     vcx.simulate_input("--json");

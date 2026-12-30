@@ -36,6 +36,7 @@ pub mod rules;
 pub mod sandbox;
 mod shquote;
 mod signature;
+mod starts;
 mod vars;
 pub mod skill_scan;
 pub mod git_clone;

@@ -6,7 +6,8 @@
 //!   from history ([`AppStore::load_media`]).
 //! * The tab says how many images arrived since the owner last looked ("Gallery · 3 new"); clicking into the
 //!   gallery counts as looking. Tiles that were new keep a dot until opened.
-//! * Filters: Pending / Approved / Rejected, and one agent.
+//! * The menu of the pane header has the filters (Pending / Approved / Rejected, and one agent) and, in the viewer, the size and
+//!   the backdrop. The header says which filter is on.
 //! * Clicking a tile (or Enter) opens the viewer in the pane: fit or 100%, a checkerboard, black or white
 //!   backdrop (`B` cycles), a "Transparent" or "Opaque" badge from a scan of the alpha channel (done off the main
 //!   thread when the image is decoded), the prompt, ← → to step, `A` approve, `R` reject with an optional note,
@@ -33,9 +34,10 @@ use mlc_ui_kit::layout::responsive;
 use mlc_ui_kit::{Backdrop, InputEvent, TextInput, icons};
 use mlc_ui_state::{AppStore, MediaItem, StoreEvent, Verdict};
 use mlc_ui_theme::ActiveTheme;
-use mlc_ui_workspace::{KindTraits, Widget};
+use mlc_ui_workspace::{KindTraits, Widget, WidgetControls};
 use serde_json::{Value, json};
 
+mod controls;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
@@ -60,6 +62,7 @@ pub const ALPHA_SELECTOR: &str = "gallery-alpha";
 pub const APPROVE_SELECTOR: &str = "gallery-approve";
 pub const REJECT_SELECTOR: &str = "gallery-reject";
 pub const REJECT_SEND_SELECTOR: &str = "gallery-reject-send";
+/// The button in the pane header ([`mlc_ui_workspace::WidgetControls`]).
 pub const SEND_APPROVALS_SELECTOR: &str = "gallery-send-approvals";
 pub const OPEN_ROOM_SELECTOR: &str = "gallery-open-room";
 pub const NEXT_SELECTOR: &str = "gallery-next";
@@ -627,9 +630,9 @@ impl GalleryWidget {
     // ───────────────────────────── drawing ─────────────────────────────
 
     /// The grid or the viewer in a pane of `size`, the size it has in the frame being drawn.
-    fn page(&mut self, size: Size<Pixels>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn page(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         self.columns = columns_for(f32::from(size.width));
-        if self.viewer.is_some() { self.render_viewer(size, cx) } else { self.render_grid(size, window, cx) }
+        if self.viewer.is_some() { self.render_viewer(size, cx) } else { self.render_grid(size, cx) }
     }
 }
 
@@ -677,7 +680,7 @@ impl Render for GalleryWidget {
             .font_family(t.fonts.ui.clone())
             .text_color(t.colors.text)
             .text_size(t.metrics.text_base)
-            .child(responsive(move |size, window, cx| view.update(cx, |this, cx| this.page(size, window, cx))))
+            .child(responsive(move |size, _, cx| view.update(cx, |this, cx| this.page(size, cx))))
     }
 }
 
@@ -718,6 +721,8 @@ impl Widget for GalleryWidget {
     }
 
     fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> { Some(self.focus.clone()) }
+
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls { controls::of(this, cx) }
 }
 
 /// What a tile or the viewer says about an image's attachment: `name · 1024×1024 · 1.2 MB`.

@@ -46,6 +46,7 @@ fn rows(s: &Stored) -> Vec<LockRow> {
     let mut rows: Vec<LockRow> = DEFAULT_LOCKS
         .iter()
         .map(|l| LockRow {
+            title: l.title.to_string(),
             names: l.names.iter().map(|n| n.to_string()).collect(),
             critical: l.critical,
             instead: text(l.name()).unwrap_or_else(|| l.instead.to_string()),
@@ -55,6 +56,7 @@ fn rows(s: &Stored) -> Vec<LockRow> {
         })
         .collect();
     rows.extend(s.blocks.iter().filter(|b| !locks::is_default_locked(b.pattern.trim()) || b.pattern.contains(' ')).map(|b| LockRow {
+        title: String::new(),
         names: vec![b.pattern.trim().to_string()],
         critical: false,
         instead: b.instead.clone(),

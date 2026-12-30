@@ -3,7 +3,7 @@
 //! live preview strip the Settings page shares. Every edit applies to all headers at once and is
 //! announced as [`DockEvent::HeaderPrefsChanged`] so the app saves it.
 //!
-//! It opens from the pane menu's "Customize header…" row ([`Dock::open_header_editor`]) and from a
+//! It opens from the pane menu's "Header buttons…" row ([`Dock::open_header_editor`]) and from a
 //! secondary click on the header of an empty pane. Escape, a click outside and moving focus elsewhere
 //! close it; focus goes back to where it was.
 
@@ -106,6 +106,7 @@ impl Dock {
         }
         // One popover at a time.
         self.drop_launcher(window, cx);
+        self.pane_menu = None;
         let return_focus = self.header_editor.take().and_then(|e| e.return_focus).or_else(|| window.focused(cx));
         let focus = cx.focus_handle();
         // Focus moved on (a click in a view, a shortcut): the popover has done its job.

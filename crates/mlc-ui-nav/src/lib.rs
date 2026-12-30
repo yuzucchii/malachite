@@ -46,7 +46,7 @@ mod time;
 mod tree;
 
 pub use agents::{
-    AgentScope, AgentsWidget, FireAgentRequested, FireDialog, activity_rank, agents_for_panel, fire_button, fired_note, permission_summary,
+    AgentScope, AgentsWidget, FireAgentRequested, FireDialog, activity_rank, agents_for_panel, fired_note, permission_summary,
     rehire,
 };
 pub use build_space::BuildSpace;

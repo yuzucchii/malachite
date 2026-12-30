@@ -15,7 +15,7 @@ use mlc_protocol::attachment::{AttachmentKind, MAX_BYTES_SETTING};
 use mlc_protocol::subzero::SzRequest;
 use mlc_protocol::*;
 use mlc_ui_chat::ChatWidget;
-use mlc_ui_chat::chat::{AttachmentState, CommandStatus, Suggestions};
+use mlc_ui_chat::chat::{AWAY_SELECTOR, AttachmentState, CommandStatus, DELIVERY_SELECTOR, EDITING_SELECTOR, Reached, Suggestions};
 use mlc_ui_state::{AppStore, BoxFuture, CommandReply, ConnectionState, DataSource, MockOptions, MockSource, PostNotice, SourceEvent};
 
 /// The mock, recording every request (`AgentOn` is forwarded without its delivery).
@@ -361,6 +361,135 @@ fn large_pastes_keep_their_name(cx: &mut TestAppContext) {
     let [Request::AddAttachment { category, source: attachment::AttachmentSource::Path { path } }] = &sent[..] else { panic!("{sent:?}") };
     assert_eq!((*category, path.file_name().and_then(|n| n.to_str())), (cat, Some("pasted.png")));
     assert!(!path.exists() && !path.parent().unwrap().exists(), "staging removed: {}", path.display());
+}
+
+/// The pencil on the last message changes it: its text takes the draft's place once, and what is sent replaces it.
+#[gpui::test]
+fn the_pencil_edits_the_last_message(cx: &mut TestAppContext) {
+    let (store, rec) = setup(cx, |_| {});
+    let (_, room) = general(&store, cx);
+    let atlas = agent_id(&store, cx, "Atlas");
+    turn_off(&rec, cx, &store, atlas);
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+    vcx.run_until_parked();
+    let texts = |vcx: &mut VisualTestContext| store.read_with(vcx, |s, _| s.messages(room).iter().map(Message::text).collect::<Vec<_>>());
+    let last = |vcx: &mut VisualTestContext| store.read_with(vcx, |s, _| s.messages(room).last().unwrap().id);
+
+    type_text(&chat, vcx, "fix the lgin");
+    assert!(send(&chat, vcx));
+    let first = last(vcx);
+    let before = texts(vcx);
+
+    // Pressed twice: the text is there once.
+    type_text(&chat, vcx, "a draft");
+    for _ in 0..2 {
+        chat.update(vcx, |c, cx| c.reuse_message(room, first, cx));
+    }
+    assert_eq!(composer_text(&chat, vcx), "fix the lgin");
+    assert_eq!(chat.read_with(vcx, |c, _| c.editing()), Some(first));
+    draw(vcx, &chat);
+    assert!(vcx.debug_bounds(EDITING_SELECTOR).is_some());
+
+    // Cancel: the draft comes back and nothing was sent.
+    chat.update(vcx, |c, cx| assert!(c.cancel_edit(cx)));
+    assert_eq!(composer_text(&chat, vcx), "a draft");
+    assert_eq!(texts(vcx), before);
+
+    // Send the change: one message, the new one, and the draft again.
+    chat.update(vcx, |c, cx| c.reuse_message(room, first, cx));
+    type_text(&chat, vcx, "fix the login");
+    rec.take();
+    assert!(send(&chat, vcx));
+    assert!(rec.take().contains(&Request::DeleteMessage { id: first }));
+    let mut after = before.clone();
+    *after.last_mut().unwrap() = "fix the login".into();
+    assert_eq!(texts(vcx), after);
+    assert_eq!(composer_text(&chat, vcx), "a draft");
+    assert_eq!(chat.read_with(vcx, |c, _| c.editing()), None);
+
+    // Another message came after it: the pencil copies the text, and only once.
+    let second = last(vcx);
+    type_text(&chat, vcx, "and the tests");
+    assert!(send(&chat, vcx));
+    type_text(&chat, vcx, "again:");
+    for _ in 0..2 {
+        chat.update(vcx, |c, cx| c.reuse_message(room, second, cx));
+    }
+    assert_eq!(composer_text(&chat, vcx), "again:\n\nfix the login");
+    assert_eq!(chat.read_with(vcx, |c, _| c.editing()), None);
+}
+
+/// Going to another room ends the edit; the draft from before stays with the room.
+#[gpui::test]
+fn an_edit_stays_in_its_room(cx: &mut TestAppContext) {
+    let (store, rec) = setup(cx, |_| {});
+    let (cat, room) = general(&store, cx);
+    let atlas = agent_id(&store, cx, "Atlas");
+    turn_off(&rec, cx, &store, atlas);
+    let sibling = store.read_with(cx, |s, _| s.channels_of(cat).iter().map(|c| Room::channel(c.id)).find(|r| *r != room).unwrap());
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+    vcx.run_until_parked();
+    type_text(&chat, vcx, "hello");
+    assert!(send(&chat, vcx));
+    let id = store.read_with(vcx, |s, _| s.messages(room).last().unwrap().id);
+    type_text(&chat, vcx, "a draft");
+    chat.update(vcx, |c, cx| c.reuse_message(room, id, cx));
+    chat.update(vcx, |c, cx| c.set_pinned_room(Some(sibling), cx));
+    vcx.run_until_parked();
+    assert_eq!((composer_text(&chat, vcx).as_str(), chat.read_with(vcx, |c, _| c.editing())), ("", None));
+    chat.update(vcx, |c, cx| c.set_pinned_room(Some(room), cx));
+    vcx.run_until_parked();
+    assert_eq!(composer_text(&chat, vcx), "a draft");
+}
+
+/// Under a message: whom it went to and how far they are. Above the box: who waits for the owner in another room.
+#[gpui::test]
+fn a_message_says_whom_it_reached_and_a_room_says_who_waits_elsewhere(cx: &mut TestAppContext) {
+    let (store, rec) = setup(cx, |_| {});
+    let (cat, room) = general(&store, cx);
+    let atlas = agent_id(&store, cx, "Atlas");
+    turn_off(&rec, cx, &store, atlas);
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+    vcx.run_until_parked();
+    type_text(&chat, vcx, "@atlas please look");
+    assert!(send(&chat, vcx));
+    let id = store.read_with(vcx, |s, _| s.messages(room).last().unwrap().id);
+    let reached = |vcx: &mut VisualTestContext| vcx.update(|_, cx| chat.read(cx).message_recipients(id, cx).into_iter().map(|r| (r.name, r.reached)).collect::<Vec<_>>());
+    assert_eq!(reached(vcx), [("@atlas".to_string(), Reached::Offline)]);
+    draw(vcx, &chat);
+    assert!(vcx.debug_bounds(DELIVERY_SELECTOR).is_some());
+
+    // Another agent of the project asks for something in its own room.
+    let other = store.read_with(vcx, |s, _| s.agents.values().find(|a| a.category == cat && a.room != room).cloned().expect("an agent elsewhere"));
+    let before = vcx.update(|_, cx| chat.read(cx).waiting_elsewhere(cx).len());
+    let request = PermissionRequest {
+        id: PermissionId::new(),
+        agent: other.id,
+        category: cat,
+        subject: PermissionSubject::Tool { name: "WebFetch".into(), input: serde_json::json!({"url": "https://example.com"}) },
+        reason: String::new(),
+        signature: "WebFetch".into(),
+        resolution: PermissionResolution::Pending,
+        created_ms: 1,
+        deadline_ms: None,
+        decided_by_timeout: false,
+        recommended: None,
+    };
+    rec.mock.emit(Event::PermissionRequested(request.clone()));
+    vcx.run_until_parked();
+    let waits = vcx.update(|_, cx| chat.read(cx).waiting_elsewhere(cx));
+    assert!(waits.iter().any(|w| w.room == other.room) && waits.len() <= before + 1, "{waits:?}");
+    draw(vcx, &chat);
+    assert!(vcx.debug_bounds(AWAY_SELECTOR).is_some());
+
+    // In the agent's own room its card says it.
+    chat.update(vcx, |c, cx| c.set_pinned_room(Some(other.room), cx));
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| chat.read(cx).waiting_elsewhere(cx)).iter().any(|w| w.room == other.room));
+    chat.update(vcx, |c, cx| c.set_pinned_room(Some(room), cx));
+    rec.mock.emit(Event::PermissionResolved(PermissionRequest { resolution: PermissionResolution::Allowed { scope: PermissionScope::Once }, ..request }));
+    vcx.run_until_parked();
+    assert_eq!(vcx.update(|_, cx| chat.read(cx).waiting_elsewhere(cx).len()), before);
 }
 
 /// What the composer says about a room stays with that room; chips stay

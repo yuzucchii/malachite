@@ -57,7 +57,7 @@ impl ChatWidget {
     }
 
     /// Scrolls for a drag past the edge, as the wheel would. Returns whether it moved.
-    fn scroll_transcript(&mut self, by: Pixels, cx: &mut Context<Self>) -> bool {
+    pub(super) fn scroll_transcript(&mut self, by: Pixels, cx: &mut Context<Self>) -> bool {
         let moved = scroll_list(&self.list, by);
         if by < px(0.) && self.list.logical_scroll_top().item_ix == 0 {
             self.load_older(cx);

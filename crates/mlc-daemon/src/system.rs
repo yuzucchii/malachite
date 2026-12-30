@@ -260,7 +260,7 @@ pub(crate) fn materialize_widgets(repo: &Repo, dir: &Path) -> anyhow::Result<Wid
 /// when the category is deleted.
 pub(crate) fn start_widget_sync(core: &Arc<Core>, category: CategoryId) {
     let weak: Weak<Core> = Arc::downgrade(core);
-    let mut rx = core.bus.subscribe();
+    let mut rx = core.signals.subscribe();
     let mut shutdown = core.shutdown_tx.subscribe();
     let dir = widgets_dir(&core.cfg);
     tokio::spawn(async move {

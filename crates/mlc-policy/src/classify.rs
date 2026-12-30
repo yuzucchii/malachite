@@ -33,7 +33,7 @@ fn is_shell(name: &str) -> bool {
     SHELLS.contains(&name)
 }
 
-fn is_code_interpreter(name: &str) -> bool {
+pub(crate) fn is_code_interpreter(name: &str) -> bool {
     matches!(name, "node" | "nodejs" | "ruby" | "perl" | "php" | "lua" | "luajit" | "deno" | "bun")
         || is_python(name)
 }
@@ -113,7 +113,8 @@ pub(crate) fn is_known(name: &str) -> bool {
             name,
             "setsid" | "stdbuf" | "caffeinate" | "busybox" | "toybox" | "chronic" | "unbuffer" | "rlwrap"
                 | "open" | "automator" | "shortcuts" | "lsregister" | "qlmanage" | "say" | "mlc" | "gem" | "twine"
-                | "gln" | "gcp" | "ginstall" | "bsdtar" | "gtar" | "gsplit" | "chgrp"
+                | "gln" | "gcp" | "ginstall" | "bsdtar" | "gtar" | "gsplit" | "chgrp" | "genv" | "gxargs" | "gfind" | "gnice"
+                | "gnohup" | "gtime" | "gstdbuf"
         )
 }
 
@@ -124,6 +125,15 @@ fn is_network_tool(name: &str) -> bool {
         "curl" | "wget" | "http" | "https" | "xh" | "ssh" | "scp" | "sftp" | "rsync" | "nc" | "ncat" | "netcat"
             | "telnet" | "ftp" | "socat" | "aria2c" | "gh" | "glab" | "delegate"
     )
+}
+
+/// Is there an option that begins with `p`? GNU tools take a long one shortened, too: `--compress-prog`.
+fn has_option(args: &[String], p: &str) -> bool {
+    let shortened = |a: &str| {
+        let k = a.split_once('=').map_or(a, |(k, _)| k);
+        k.len() > 2 && k.starts_with("--") && p.starts_with(k)
+    };
+    args.iter().any(|a| a.starts_with(p) || shortened(a))
 }
 
 /// Classify one command (ignoring write targets, which are checked separately).
@@ -143,7 +153,7 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
     }
     let args = cmd.args();
     let has = |f: &str| args.iter().any(|a| a == f);
-    let has_prefix = |p: &str| args.iter().any(|a| a.starts_with(p));
+    let has_prefix = |p: &str| has_option(args, p);
     let has_short = |c: char| {
         args.iter()
             .take_while(|a| *a != "--")
@@ -160,7 +170,7 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
         }
 
     match name {
-        "find" => {
+        "find" | "gfind" => {
             if has("-delete") {
                 return Class::Locked(mlc_protocol::locks::deny_line("find -delete", &rules.find_delete_instead()));
             }
@@ -191,11 +201,19 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
             if has("-f") || has_prefix("--file") || has_prefix("-f") || has("-E") || has_prefix("--exec") {
                 return Class::Ask("awk program read from a file cannot be inspected".into());
             }
+            if has_prefix("-W") {
+                return Class::Ask("awk option `-W` may run a program that cannot be inspected".into());
+            }
             if has_prefix("-l") || has_prefix("--load") || has("-i") && !awk_inplace(cmd) || has_prefix("--include") && !awk_inplace(cmd) {
                 return Class::Ask("awk loads an extension or include file".into());
             }
-            let Some((_, program)) = awk_program(cmd) else { return Class::ReadOnly };
-            let scan = scan_awk(&program);
+            let programs = awk_programs(cmd);
+            let scan = programs.iter().map(|(_, p)| scan_awk(p)).fold(AwkScan::default(), |mut all, s| {
+                all.runs_commands |= s.runs_commands;
+                all.dynamic_write |= s.dynamic_write;
+                all.writes.extend(s.writes);
+                all
+            });
             if scan.runs_commands {
                 return Class::Ask("awk program runs shell commands".into());
             }
@@ -210,11 +228,10 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
         "tar" | "bsdtar" | "gtar" => {
             let first = args.first().map(String::as_str).unwrap_or("");
             let cluster_has = |c: char| (!first.starts_with("--") && first.contains(c)) || has_short(c);
-            if args.iter().any(|a| {
-                ["--use-compress-program", "--to-command", "--checkpoint-action", "--info-script", "--new-volume-script", "--rsh-command", "--rmt-command"]
-                    .iter()
-                    .any(|o| a.starts_with(o))
-            }) || has("-I") || has("-F") || !grouped(cmd, 'I', TAR_VALUES).is_empty()
+            if ["--use-compress-program", "--to-command", "--checkpoint-action", "--info-script", "--new-volume-script", "--rsh-command", "--rmt-command"]
+                .iter()
+                .any(|o| has_prefix(o))
+                || has("-I") || has("-F") || !grouped(cmd, 'I', TAR_VALUES).is_empty()
             {
                 return Class::Ask("tar option runs an external program".into());
             }
@@ -388,7 +405,7 @@ fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
     None
 }
 
-fn is_remote_spec(a: &str) -> bool {
+pub(crate) fn is_remote_spec(a: &str) -> bool {
     // host:path or user@host:path (but not C:\ or ./a:b)
     match a.find(':') {
         Some(i) => {
@@ -475,49 +492,117 @@ fn classify_shell(cmd: &SimpleCommand) -> Class {
 /// What an agent is told instead of running code from a pipe.
 const PIPE_INSTEAD: &str = " Instead: save the script to a file in your workspace, read it, then run that file.";
 
+/// What an interpreter is started with, as far as its options tell.
+#[derive(Default)]
+pub(crate) struct Inline {
+    /// The code in its arguments (`-c CODE`, `-pe CODE`, `--eval=CODE`), and whether that is certain.
+    pub code: Vec<(String, bool)>,
+    /// The place of its script, or of `-`.
+    script: Option<usize>,
+    module: bool,
+}
+
+pub(crate) fn inline_code(cmd: &SimpleCommand) -> Inline {
+    let name = cmd.name();
+    // Short options with code, those with a value that may stand in the next word, and those that only take the rest of theirs.
+    let (code, next, rest) = match name {
+        _ if is_python(name) => ("c", "WXm", ""),
+        "node" | "nodejs" | "bun" => ("ep", "rC", ""),
+        "perl" => ("eE", "I", "iMmxFDCV"),
+        "ruby" => ("eE", "IrC", "ixFKWT"),
+        "php" => ("rBRE", "dcFfSt", ""),
+        "lua" | "luajit" => ("e", "l", ""),
+        _ => ("", "", ""),
+    };
+    let long_next = ["--require", "--import", "--loader", "--experimental-loader", "--conditions", "--env-file", "--preload", "--cwd", "--config"];
+    let mut out = Inline::default();
+    let mut i = 1;
+    while i < cmd.argv.len() {
+        let a = cmd.argv[i].as_str();
+        let certain = |i: usize| !cmd.arg_is_dynamic(i);
+        if let Some(long) = a.strip_prefix("--").filter(|l| !l.is_empty()) {
+            let (k, v) = long.split_once('=').map_or((long, None), |(k, v)| (k, Some(v)));
+            let evaluates = match name {
+                "node" | "nodejs" | "bun" => matches!(k, "eval" | "print"),
+                "php" => matches!(k, "run" | "process-begin" | "process-code" | "process-end"),
+                _ => false,
+            };
+            if evaluates {
+                out.code.push(match v {
+                    Some(v) => (v.to_string(), certain(i)),
+                    None => (cmd.argv.get(i + 1).cloned().unwrap_or_default(), certain(i + 1)),
+                });
+            }
+            if k == "module" && is_python(name) {
+                out.module = true;
+                return out;
+            }
+            i += if v.is_none() && (evaluates || long_next.contains(&a)) { 2 } else { 1 };
+            continue;
+        }
+        if a == "--" {
+            out.script = (i + 1 < cmd.argv.len()).then_some(i + 1);
+            return out;
+        }
+        let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            if name == "deno" && a == "eval" {
+                let code = (i + 1..cmd.argv.len()).find(|&j| !cmd.argv[j].starts_with('-'));
+                out.code.extend(code.map(|j| (cmd.argv[j].clone(), certain(j))));
+            }
+            out.script = Some(i);
+            return out;
+        };
+        i += 1;
+        for (at, c) in flags.char_indices() {
+            let value = &flags[at + c.len_utf8()..];
+            if code.contains(c) {
+                // Behind `-p` of node more flags may stand: `-pe CODE`.
+                if value.is_empty() || matches!(name, "node" | "nodejs" | "bun") && value.chars().all(|c| code.contains(c)) {
+                    out.code.push((cmd.argv.get(i).cloned().unwrap_or_default(), certain(i)));
+                    i += 1;
+                } else {
+                    out.code.push((value.to_string(), certain(i - 1)));
+                }
+                break;
+            }
+            if c == 'm' && is_python(name) {
+                out.module = true;
+                break;
+            }
+            if next.contains(c) {
+                i += value.is_empty() as usize;
+                break;
+            }
+            if rest.contains(c) {
+                break;
+            }
+        }
+        if is_python(name) && (out.module || !out.code.is_empty()) {
+            return out; // the rest are its arguments
+        }
+    }
+    out
+}
+
 /// Inline code (`python -c`, `node -e`) gets a quick scan; code read from a pipe is denied.
 fn classify_interpreter(cmd: &SimpleCommand) -> Option<Class> {
     let name = cmd.name();
-    let code_flags: &[&str] = if is_python(name) {
-        &["-c"]
-    } else {
-        match name {
-            "node" | "nodejs" | "bun" => &["-e", "-p", "--eval", "--print"],
-            "ruby" | "perl" => &["-e", "-E"],
-            "php" => &["-r"],
-            "deno" => &["eval"],
-            "lua" | "luajit" => &["-e"],
-            _ => &[],
+    let inline = inline_code(cmd);
+    if !inline.code.is_empty() {
+        if inline.code.iter().any(|(_, certain)| !certain) {
+            return Some(Class::Strict(format!("`{name}` runs inline code that cannot be resolved statically")));
         }
-    };
-    let args = cmd.args();
-    // Inline code?
-    for (i, a) in args.iter().enumerate() {
-        let a = a.as_str();
-        let is_code_flag = code_flags.contains(&a)
-            || (is_python(name) && a.starts_with('-') && !a.starts_with("--") && a.ends_with('c') && a.len() <= 4)
-            || ((name == "perl" || name == "ruby") && a.starts_with('-') && !a.starts_with("--") && (a.ends_with('e') || a.ends_with('E')));
-        if is_code_flag {
-            let code = args.get(i + 1).map(String::as_str).unwrap_or("");
-            if cmd.arg_is_dynamic(i + 2) {
-                return Some(Class::Strict(format!("`{name}` runs inline code that cannot be resolved statically")));
-            }
-            if let Some(api) = dangerous_api(code) {
-                return Some(Class::Ask(format!("inline `{name}` code uses `{api}`")));
-            }
-            return None;
+        return inline.code.iter().find_map(|(c, _)| dangerous_api(c)).map(|api| Class::Ask(format!("inline `{name}` code uses `{api}`")));
+    }
+    if inline.module {
+        return None;
+    }
+    if let Some(i) = inline.script {
+        let a = cmd.argv[i].as_str();
+        if cmd.arg_is_dynamic(i) && a.starts_with("<(") {
+            return Some(Class::Deny(format!("`{name}` would run code from a process substitution")));
         }
-        if a == "-m" || a == "--module" {
-            return None;
-        }
-        if !a.starts_with('-') {
-            // a script file
-            if cmd.arg_is_dynamic(i + 1) && a.starts_with("<(") {
-                return Some(Class::Deny(format!("`{name}` would run code from a process substitution")));
-            }
-            if a == "-" || a == "/dev/stdin" {
-                break;
-            }
+        if a != "-" && !is_stdin_file(a) {
             return None;
         }
     }
@@ -565,7 +650,7 @@ fn classify_git(cmd: &SimpleCommand) -> Class {
     let sub = cmd.argv[si].as_str();
     let rest = &cmd.argv[si + 1..];
     let has = |f: &str| rest.iter().any(|a| a == f);
-    let has_prefix = |p: &str| rest.iter().any(|a| a.starts_with(p));
+    let has_prefix = |p: &str| has_option(rest, p);
     let has_short = |c: char| rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(c));
     let positional: Vec<&String> = rest.iter().filter(|a| !a.starts_with('-')).collect();
     let destructive = |what: &str| Class::Ask(format!("destructive git operation: `git {what}`"));
@@ -767,28 +852,8 @@ fn classify_package_manager(cmd: &SimpleCommand) -> Option<Class> {
 
 /// The sed scripts of a command: `-e X`, `--expression=X`, else the first positional.
 pub(crate) fn sed_scripts(cmd: &SimpleCommand) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let argv = &cmd.argv;
-    let mut i = 1;
-    while i < argv.len() {
-        let a = argv[i].as_str();
-        if a == "--" {
-            break;
-        }
-        if a == "-e" || a == "--expression" {
-            if let Some(v) = argv.get(i + 1) {
-                out.push((i + 1, v.clone()));
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(v) = a.strip_prefix("--expression=") {
-            out.push((i, v.to_string()));
-        } else if a.starts_with("-e") && !a.starts_with("--") && a.len() > 2 {
-            out.push((i, a[2..].to_string()));
-        }
-        i += 1;
-    }
+    // `-e X`, `-eX`, `-ne X`, `--expression=X`
+    let mut out = option_places(cmd, 'e', "--expression", "fil");
     if out.is_empty()
         && let Some((i, p)) = positionals(cmd, &["-e", "-f", "--expression", "--file", "-l", "-i"]).into_iter().next()
     {
@@ -918,8 +983,47 @@ fn awk_inplace(cmd: &SimpleCommand) -> bool {
     })
 }
 
+/// The value of every `-o V`, `-oV`, `-ao V`, `--long V` and `--long=V` (also shortened), with the place it stands at.
+/// `takes_value`: the other short options that take one.
+fn option_places(cmd: &SimpleCommand, short: char, long: &str, takes_value: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < cmd.argv.len() {
+        let a = cmd.argv[i].as_str();
+        if a == "--" {
+            break;
+        }
+        let mut found = None;
+        if a.starts_with("--") {
+            let (k, v) = a.split_once('=').map_or((a, None), |(k, v)| (k, Some(v)));
+            if k.len() > 2 && long.starts_with(k) {
+                found = Some(v.unwrap_or(""));
+            }
+        } else if let Some(flags) = a.strip_prefix('-') {
+            let stop = flags.char_indices().find(|(_, c)| *c == short || takes_value.contains(*c));
+            found = stop.filter(|(_, c)| *c == short).map(|(at, c)| &flags[at + c.len_utf8()..]);
+        }
+        match found {
+            Some("") => {
+                i += 1;
+                out.extend(cmd.argv.get(i).map(|v| (i, v.clone())));
+            }
+            Some(v) => out.push((i, v.to_string())),
+            None => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The awk program texts: gawk's `-e X` and `--source=X`, or else the first operand.
+pub(crate) fn awk_programs(cmd: &SimpleCommand) -> Vec<(usize, String)> {
+    let given = option_places(cmd, 'e', "--source", "vFfilEW");
+    if given.is_empty() { awk_program(cmd).into_iter().collect() } else { given }
+}
+
 /// The awk program text (first operand after options taking values).
-pub(crate) fn awk_program(cmd: &SimpleCommand) -> Option<(usize, String)> {
+fn awk_program(cmd: &SimpleCommand) -> Option<(usize, String)> {
     positionals(cmd, &["-v", "-F", "-f", "-i", "--include", "-l", "--load", "--assign", "--field-separator"])
         .into_iter()
         .next()
@@ -1137,9 +1241,13 @@ fn option_values(cmd: &SimpleCommand, short: &[&str], long: &[&str]) -> Vec<Targ
             i += 2;
             continue;
         }
-        for l in long {
-            if let Some(v) = a.strip_prefix(&format!("{l}=")) {
-                out.push(Target { path: v.to_string(), dynamic: cmd.arg_is_dynamic(i) });
+        // GNU tools take a long option shortened, too: `--outp=x`.
+        let (k, v) = a.split_once('=').map_or((a, None), |(k, v)| (k, Some(v)));
+        if k.len() > 2 && k.starts_with("--") && long.iter().any(|l| l.starts_with(k)) {
+            match (v, cmd.argv.get(i + 1)) {
+                (Some(v), _) => out.push(Target { path: v.to_string(), dynamic: cmd.arg_is_dynamic(i) }),
+                (None, Some(v)) => out.push(Target { path: v.clone(), dynamic: cmd.arg_is_dynamic(i + 1) }),
+                _ => {}
             }
         }
         for s in short {
@@ -1262,10 +1370,10 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
         "tee" | "truncate" | "mkfifo" | "sponge" => out.extend(pos_targets(&["-s", "--size", "-r", "--reference", "-m"], false)),
         "chmod" | "chgrp" => out.extend(pos_targets(&["--reference"], true)),
         "awk" | "gawk" | "mawk" | "nawk" => {
-            if let Some((i, program)) = awk_program(cmd) {
+            for (n, (i, program)) in awk_programs(cmd).into_iter().enumerate() {
                 let dynamic = cmd.arg_is_dynamic(i);
                 out.extend(scan_awk(&program).writes.into_iter().map(|w| Target { path: w, dynamic }));
-                if awk_inplace(cmd) {
+                if n == 0 && awk_inplace(cmd) {
                     out.extend(positionals(cmd, &["-v", "-F", "-f", "-i", "--include", "-l", "--load"]).into_iter().skip(1)
                         .map(|(i, p)| Target { path: p.to_string(), dynamic: cmd.arg_is_dynamic(i) }));
                 }
@@ -1293,8 +1401,10 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
             }
             let in_place = cmd.args().iter().any(|a| a.starts_with("-i") || a.starts_with("--in-place") || (a.starts_with('-') && !a.starts_with("--") && a.contains('i')));
             if in_place {
-                let explicit_script = cmd.args().iter().any(|a| a == "-e" || a == "-f" || a.starts_with("--expression") || a.starts_with("--file"));
+                let given = option_places(cmd, 'e', "--expression", "fil");
+                let explicit_script = !given.is_empty() || cmd.args().iter().any(|a| a == "-f") || has_option(cmd.args(), "--file");
                 let mut p: Vec<(usize, &str)> = positionals(cmd, &["-e", "-f", "--expression", "--file", "-l"]);
+                p.retain(|(i, _)| !given.iter().any(|(g, _)| g == i));
                 // macOS `sed -i '' …`: the empty suffix is a separate word.
                 if let Some(idx) = cmd.argv.iter().position(|a| a == "-i")
                     && let Some(next) = cmd.argv.get(idx + 1)
@@ -1363,7 +1473,9 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
                 out.push(t);
             }
         }
-        "find" => {
+        "strace" | "ltrace" => out.extend(option_values(cmd, &["-o"], &["--output"])),
+        "script" => out.extend(pos_targets(&["-c", "--command", "-E", "-m", "-B", "-I", "-O", "-T", "-t"], false).into_iter().take(1)),
+        "find" | "gfind" => {
             out.extend(option_values(cmd, &["-fprint", "-fprint0", "-fls"], &[]));
             let argv = &cmd.argv;
             if let Some(i) = argv.iter().position(|a| a == "-fprintf")
@@ -1381,14 +1493,16 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
                     if a == "--" {
                         break;
                     }
-                    if a == "--output" || a == "--output-directory" || (a == "-o" && argv[si] == "format-patch") {
+                    let (k, v) = a.split_once('=').map_or((a, None), |(k, v)| (k, Some(v)));
+                    let output = k.len() > 3 && ("--output".starts_with(k) || "--output-directory".starts_with(k)); // may be shortened
+                    if output && v.is_none() || (a == "-o" && argv[si] == "format-patch") {
                         if let Some(v) = argv.get(j + 1) {
                             out.push(Target { path: v.clone(), dynamic: cmd.arg_is_dynamic(j + 1) });
                         }
                         j += 2;
                         continue;
                     }
-                    if let Some(v) = a.strip_prefix("--output=").or_else(|| a.strip_prefix("--output-directory=")) {
+                    if let Some(v) = v.filter(|_| output) {
                         out.push(Target { path: v.to_string(), dynamic: cmd.arg_is_dynamic(j) });
                     }
                     j += 1;
@@ -1467,5 +1581,14 @@ mod tests {
             assert!(is_hard_locked(n), "{n}");
         }
         assert!(!is_hard_locked("cargo"));
+    }
+
+    /// A blocked name is refused before the lists of tools are looked at: one that is in both would take a tool away.
+    #[test]
+    fn no_blocked_command_is_a_tool_agents_use() {
+        for n in mlc_protocol::locks::DEFAULT_LOCKS.iter().flat_map(|l| l.names) {
+            let n = n.trim_end_matches('*');
+            assert!(!is_read_only_tool(n) && !is_dev_tool(n) && !is_network_tool(n) && !is_python(n), "{n}");
+        }
     }
 }

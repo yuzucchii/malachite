@@ -19,7 +19,7 @@ use mlc_ui_kit::{Badge, Button, InputEvent, ListRow, Menu, TextInput, Tooltip, U
 use mlc_ui_state::{AppStore, StoreState};
 use mlc_ui_state::{Surface, show_menu};
 use mlc_ui_theme::ActiveTheme;
-use mlc_ui_workspace::{Widget, WidgetDrag, WidgetSnapshot};
+use mlc_ui_workspace::{MenuChoice, MenuGroup, Widget, WidgetAction, WidgetControls, WidgetDrag, WidgetSnapshot};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -77,16 +77,19 @@ fn action(
         .child(glyph(icon, size))
 }
 
+/// The menu of a project's "+".
 struct OpenMenu {
-    category: Option<CategoryId>,
+    category: CategoryId,
     position: Point<Pixels>,
 }
 
 pub use mlc_ui_kit::ListScrollbar as ProjectScrollbar;
 const GUTTER: f32 = mlc_ui_kit::panel::INSET;
 const ACTION_SIZE: f32 = 26.;
-const CHANNEL_INSET: f32 = 24.;
-const THREAD_INSET: f32 = 44.;
+/// Between the edge of a row, which its hover fills, and what is in it.
+const ROW_INSET: f32 = 6.;
+const CHANNEL_INSET: f32 = 24. + ROW_INSET;
+const THREAD_INSET: f32 = 44. + ROW_INSET;
 
 /// Whether a tree this wide leaves out the relative times (larger text needs more room).
 fn compact_tree(width: Pixels, base: Pixels) -> bool {
@@ -342,6 +345,8 @@ pub struct SidebarWidget {
     opts: TreeOptions,
     pinned: HashSet<CategoryId>,
     search: Entity<TextInput>,
+    /// The field is over the tree.
+    searching: bool,
     search_cursor: Option<CategoryId>,
     sort: ProjectSort,
     filter: ProjectFilter,
@@ -425,6 +430,7 @@ impl SidebarWidget {
         let overlay = overlay_entity(cx);
         let me = cx.entity_id();
         let query = state.get("query").and_then(Value::as_str).unwrap_or_default().to_string();
+        let searching = !query.trim().is_empty();
         let search = cx.new(|cx| {
             TextInput::single_line(cx)
                 .field("Search projects by name or path")
@@ -461,6 +467,7 @@ impl SidebarWidget {
             opts: tree_options_from_state(&state),
             pinned: ids(&state, "pinned_projects"),
             search,
+            searching,
             search_cursor: None,
             sort: match state.get("sort").and_then(Value::as_str) {
                 Some("name") => ProjectSort::Name,
@@ -658,7 +665,7 @@ impl SidebarWidget {
 
     fn open_menu(&mut self, category: CategoryId, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.menu = Some(OpenMenu {
-            category: Some(category),
+            category,
             position,
         });
         cx.notify();
@@ -678,44 +685,82 @@ impl SidebarWidget {
 
     // ───────────────────────────── rendering ─────────────────────────────
 
-    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme();
-        let active = self.filter != ProjectFilter::All || self.sort != ProjectSort::Manual;
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .flex_none()
-            .px(px(GUTTER))
-            .pb(px(mlc_ui_kit::panel::GAP))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(crate::palette::list_nav::search(&self.search, window, cx)),
-            )
-            .child(
-                action(
-                    "nav-options",
-                    icons::PROJECT_OPTIONS,
-                    "Project actions, sorting and filters",
-                    cx,
-                )
-                .when(active, |d| d.text_color(t.colors.text).bg(t.colors.accent_subtle))
-                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                    this.menu = Some(OpenMenu {
-                        category: None,
-                        position: ev.position(),
-                    });
-                    cx.notify();
-                })),
-            )
-            .child(
-                action("quick-project", icons::ADD_FOLDER, format!("Add project · {}", keys::label("secondary-shift-n")), cx).on_click(|_, _, cx| {
-                    cx.stop_propagation();
-                    open_dialog(DialogRequest::NewCategory, cx)
-                }),
-            )
+    fn toggle_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.searching {
+            return self.close_search(w, cx);
+        }
+        self.searching = true;
+        self.search.focus_handle(cx).focus(w, cx);
+        cx.notify();
+    }
+
+    fn close_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.searching = false;
+        self.search_cursor = None;
+        self.search.update(cx, |i, cx| i.set_text("", cx));
+        self.focus.focus(w, cx);
+        cx.notify();
+    }
+
+    /// Fold every project, or open them all again.
+    fn fold_all(&mut self, folded: bool, cx: &mut Context<Self>) {
+        let ids: Vec<_> = self.projects(cx).into_iter().map(|cat| cat.id).collect();
+        for id in ids {
+            if folded {
+                self.opts.collapsed_categories.insert(id);
+            } else {
+                self.opts.collapsed_categories.remove(&id);
+            }
+        }
+        self.scroll_to_top(cx);
+    }
+
+    /// What the pane header says and offers.
+    fn header(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        if me.store.read(cx).categories.is_empty() {
+            return WidgetControls::default();
+        }
+        let (label, key) = if me.searching { ("Close search", "escape") } else { ("Search projects", "secondary-f") };
+        let actions = vec![
+            WidgetAction::new("nav-search", icons::SEARCH, label, WidgetControls::on(this, |t, w, cx| t.toggle_search(w, cx)))
+                .keys(keys::label(key))
+                .selected(me.searching),
+            WidgetAction::new("quick-project", icons::ADD_FOLDER, "Add project", |_, cx| open_dialog(DialogRequest::NewCategory, cx))
+                .keys(keys::label("secondary-shift-n")),
+        ];
+        let filters = ProjectFilter::ALL.map(|filter| {
+            let run = WidgetControls::on(this, move |t, _, cx| {
+                t.filter = filter;
+                t.scroll_to_top(cx);
+            });
+            MenuChoice::choose(format!("nav-show-{}", filter.key()), filter.label(), me.filter == filter, run)
+        });
+        let sorts = [
+            (ProjectSort::Manual, "manual", "Manual order"),
+            (ProjectSort::Name, "name", "Name"),
+            (ProjectSort::Newest, "newest", "Newest first"),
+        ]
+        .map(|(sort, key, label)| {
+            let run = WidgetControls::on(this, move |t, _, cx| {
+                t.sort = sort;
+                t.scroll_to_top(cx);
+            });
+            MenuChoice::choose(format!("nav-sort-{key}"), label, me.sort == sort, run)
+        });
+        let mut acts = Vec::new();
+        if let Some(tree) = me.tree.as_ref().filter(|tree| tree.count > 0) {
+            let folded = tree.folded;
+            let (icon, label) = if folded { (icons::EXPAND_ALL, "Expand projects") } else { (icons::COLLAPSE_ALL, "Collapse projects") };
+            acts.push(MenuChoice::act("nav-fold-all", icon, label, WidgetControls::on(this, move |t, _, cx| t.fold_all(!folded, cx))));
+        }
+        acts.push(MenuChoice::act("nav-new-agent", icons::SPARK, "New agent…", WidgetControls::on(this, |t, _, cx| t.new_agent(cx))).keys(keys::label("secondary-n")));
+        acts.push(MenuChoice::act("nav-jump", icons::SEARCH, "Jump to…", |_, cx| toggle_palette(cx)).keys(keys::label("secondary-k")));
+        WidgetControls {
+            context: (me.filter != ProjectFilter::All).then(|| me.filter.label().into()),
+            actions,
+            menu: vec![MenuGroup::new("Show", filters.into()), MenuGroup::new("Sort by", sorts.into()), MenuGroup::new("", acts)],
+        }
     }
 
     fn room_end(key: &str, flags: &RoomFlags, time: Option<String>, compact: bool, cx: &App) -> Option<AnyElement> {
@@ -954,6 +999,7 @@ impl SidebarWidget {
                     .items_center()
                     .gap(px(4.))
                     .h(t.metrics.row_height)
+                    .pl(px(ROW_INSET))
                     .pr(px(4.))
                     .rounded(t.metrics.radius_sm)
                     .cursor_pointer()
@@ -1206,85 +1252,12 @@ impl SidebarWidget {
         }
     }
 
-    fn project_options(&self, mut menu: Menu, cx: &mut Context<Self>) -> Menu {
-        let count = self.tree.as_ref().map_or(0, |tree| tree.count);
-        let folded = self.tree.as_ref().is_some_and(|tree| tree.folded);
-        menu = menu
-            .header(format!("{count} {}", if count == 1 { "project" } else { "projects" }))
-            .item_with(
-                Some(icons::SPARK.into()),
-                "New agent…",
-                Some(keys::label("secondary-n").into()),
-                cx.listener(|this, _, _, cx| {
-                    this.close_menu(cx);
-                    this.new_agent(cx);
-                }),
-            )
-            .item_with(
-                Some(icons::SEARCH.into()),
-                "Jump to…",
-                Some(keys::label("secondary-k").into()),
-                cx.listener(|this, _, _, cx| {
-                    this.close_menu(cx);
-                    toggle_palette(cx);
-                }),
-            );
-        if count > 0 {
-            menu = menu.item_with(
-                Some(if folded { icons::EXPAND_ALL } else { icons::COLLAPSE_ALL }.into()),
-                if folded { "Expand projects" } else { "Collapse projects" },
-                None,
-                cx.listener(move |this, _, _, cx| {
-                    this.close_menu(cx);
-                    for cat in this.projects(cx) {
-                        if folded {
-                            this.opts.collapsed_categories.remove(&cat.id);
-                        } else {
-                            this.opts.collapsed_categories.insert(cat.id);
-                        }
-                    }
-                    this.scroll_to_top(cx);
-                }),
-            );
-        }
-        menu = menu.separator().header("Sort projects");
-        for (sort, label) in [
-            (ProjectSort::Manual, "Manual order"),
-            (ProjectSort::Name, "Name · A–Z"),
-            (ProjectSort::Newest, "Newest first"),
-        ] {
-            menu = menu.item_with(
-                None,
-                label,
-                (self.sort == sort).then(|| icons::CHECK.into()),
-                cx.listener(move |this, _, _, cx| {
-                    this.sort = sort;
-                    this.close_menu(cx);
-                    this.scroll_to_top(cx);
-                }),
-            );
-        }
-        menu = menu.separator().header("Show");
-        for filter in ProjectFilter::ALL {
-            menu = menu.item_with(
-                None,
-                filter.label(),
-                (self.filter == filter).then(|| icons::CHECK.into()),
-                cx.listener(move |this, _, _, cx| {
-                    this.filter = filter;
-                    this.close_menu(cx);
-                    this.scroll_to_top(cx);
-                }),
-            );
-        }
-        menu
-    }
-
     fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
         let close = cx.listener(|this, _: &(), _, cx| this.close_menu(cx));
         let m = Menu::new("nav-context-menu").min_width(px(200.));
-        let m = if let Some(cat) = menu.category {
+        let cat = menu.category;
+        let m = {
             let name = self.store.read(cx).category(cat).map(|c| c.name.clone()).unwrap_or_default();
             m.header(name)
                 .item_with(
@@ -1349,8 +1322,6 @@ impl SidebarWidget {
                         open_dialog(DialogRequest::DeleteCategory(cat), cx);
                     }),
                 )
-        } else {
-            self.project_options(m, cx)
         };
         Some(popup_menu(menu.position, px(8.), m.on_dismiss(close)))
     }
@@ -1471,9 +1442,11 @@ impl Render for SidebarWidget {
                     && !key.modifiers.shift
                     && !key.modifiers.alt
                 {
+                    this.searching = true;
                     w.focus(&this.search.focus_handle(cx), cx);
                     this.search.update(cx, |i, cx| i.select_all_text(cx));
                     cx.stop_propagation();
+                    cx.notify();
                 } else if this.tree.as_ref().is_some_and(|tree| tree.count > 0)
                     && !this.search.read(cx).is_focused(w)
                     && !key.modifiers.control
@@ -1504,11 +1477,9 @@ impl Render for SidebarWidget {
                 } else if key.key == "escape" && !this.search.read(cx).is_empty() {
                     this.search.update(cx, |i, cx| i.set_text("", cx));
                     cx.stop_propagation();
-                } else if key.key == "escape" && this.search.read(cx).is_focused(w) {
-                    this.search_cursor = None;
-                    this.focus.focus(w, cx);
+                } else if key.key == "escape" && this.searching {
+                    this.close_search(w, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .size_full()
@@ -1518,29 +1489,9 @@ impl Render for SidebarWidget {
             .font_family(t.fonts.ui.clone())
             .text_size(t.metrics.text_base)
             .pt(px(4.))
-            .when(has_categories, |d| d.child(self.render_header(window, cx)))
-            .when(self.filter != ProjectFilter::All, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .mx(px(GUTTER))
-                        .mb(px(8.))
-                        .pl(px(8.))
-                        .rounded(px(6.))
-                        .bg(t.colors.accent_subtle)
-                        .text_color(t.colors.accent)
-                        .text_size(t.metrics.text_sm)
-                        .child(div().flex_1().min_w_0().truncate().child(self.filter.label()))
-                        .child(
-                            action("nav-clear-filter", icons::CLOSE, "Show all projects", cx).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.filter = ProjectFilter::All;
-                                    this.scroll_to_top(cx);
-                                },
-                            )),
-                        ),
-                )
+            .when(has_categories && self.searching, |d| {
+                let field = crate::palette::list_nav::search(&self.search, window, cx);
+                d.child(div().flex_none().px(px(GUTTER)).pb(px(mlc_ui_kit::panel::GAP)).child(field))
             })
             .child(
                 div()
@@ -1587,6 +1538,7 @@ impl Render for SidebarWidget {
                                 .child(Button::subtle("nav-reset", "Clear search and filters").on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.filter = ProjectFilter::All;
+                                        this.searching = false;
                                         this.search.update(cx, |i, cx| i.set_text("", cx));
                                         this.scroll_to_top(cx);
                                     },
@@ -1627,6 +1579,9 @@ impl Widget for SidebarWidget {
     }
     fn icon(&self, _cx: &App) -> Option<SharedString> {
         Some(icons::SIDEBAR.into())
+    }
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        Self::header(this, cx)
     }
     fn save_state(&self, cx: &App) -> Value {
         // Saved order of deleted projects, rooms and posts is not written back.

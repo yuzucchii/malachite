@@ -449,11 +449,12 @@ Changing any `updates.*` setting publishes a new status.
   or the daemon is stale, with the action that fixes it ("mlcd is older than this app. Restart it" →
   `SzRequest::RestartDaemon`; "A newer app is needed" → `SzRequest::RestartUi`, which re-runs the §10.2 policy and
   records no acceptance of a build; "Open Updates"); a status-bar chip ("Updating…", "Update ready", "Update
-  available", "mlcd needs restart"); Settings → *Updates & About* (`Page::Updates`, cmd-4: versions of UI, mlcd and
-  sub-zero and whether they fit, the active release and its signature state *signed by key abcd… / local dev build*,
-  the feed and last check, release notes (cut at 16 000 characters, links only if `https`), [Check now] [Download]
-  [Apply now / when idle] [Roll back] [Cancel], download progress, how the last activation ended, which UI is current
-  and whether a custom one is behind); notices for `ReleaseRolledBack` and `UiFellBack`; feature gating from `caps`
+  available", "mlcd needs restart"); Settings → *Updates* (`Page::Updates`, cmd-9: the version installed, the active
+  release and its signature state *signed by key abcd… / local dev build*, the feed and last check, "Restart mlcd" while
+  mlcd is stale or does not fit, release notes (cut at 16 000 characters, links only if `https`), [Check now] [Download]
+  [Apply now / when idle] [Roll back] [Cancel], download progress, how the last activation ended) and
+  Settings → *About* (`Page::About`: the versions of UI, mlcd and sub-zero, how long they run and whether they fit, which
+  UI is current and whether a custom one is behind, "Copy details" with versions and the kind of computer only); notices for `ReleaseRolledBack` and `UiFellBack`; feature gating from `caps`
   (§3.4). Roll back asks first. It all works on the mock (`malachite --mock`), whose fake release walks through
   Check → Download → Apply → Roll back (`mock.dev_build` and `mock.trusted_keys` settings show the other states).
 * **CLI** (`mlc-cli` `version.rs`, `update.rs`): `mlc version [--json]` (this mlc, mlcd and sub-zero, and whether they
@@ -506,7 +507,7 @@ on `RestartUi`. A UI whose build did not change is not restarted by an activatio
 ### 10.3 Overlap
 
 There is exactly one UI binary running. The default and the custom UI never run side by side, so they cannot
-overlap; "which one" is decided by §10.2 and shown (`Updates & About`: *Default UI 0.3* / *Custom UI based on 0.2,
+overlap; "which one" is decided by §10.2 and shown (Settings → *About*: *Default UI 0.3* / *Custom UI based on 0.2,
 behind*).
 
 ### 10.4 Merging a new default into a customised Rust UI (planned, no code yet)

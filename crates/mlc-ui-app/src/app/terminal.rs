@@ -19,7 +19,7 @@
 //! Lifetime: the kind is `keep_alive`, so the dock keeps a hidden terminal tab's widget (and
 //! the commands it runs); the widget is released when its tab closes or the layout is replaced,
 //! and that ends its sessions. What is saved with the layout is in [`state`]; the tab-strip
-//! controls are in [`toolbar`].
+//! controls are in [`controls`].
 //!
 //! Entry points (wired from `app.rs`):
 //! * [`register`] / [`kind_traits`] — the widget kind.
@@ -28,6 +28,7 @@
 //!   `None` keeps the current session; it focuses the command input.
 //! * [`Terminal::shutdown`] — `MalachiteRoot::shutdown` (app quit) calls it.
 //! * `MalachiteRoot::{open_terminal, new_terminal, toggle_terminal}` below.
+mod controls;
 mod host;
 mod live;
 mod palette;
@@ -37,7 +38,6 @@ mod select;
 mod session;
 mod shell;
 mod state;
-mod toolbar;
 mod wire;
 
 use std::collections::HashMap;
@@ -47,17 +47,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt as _;
 use gpui::{
-    AnyElement, AnyView, App, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, ListHorizontalSizingBehavior, NoAction, Role, SharedString, Subscription,
+    AnyElement, App, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, ListHorizontalSizingBehavior, NoAction, Role, SharedString, Subscription,
     Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use mlc_protocol::files::FileEntry;
 use mlc_protocol::subzero::{LifetimeKind, ProcInfo, ProcOwner, ProcState, SzRequest, SzResponse, tag_env_here};
 use mlc_protocol::{CategoryId, ChangesetId, Request, Response};
 use mlc_ui_chat::effective_category;
-use mlc_ui_kit::{ButtonSize, InputEvent, TextInput, UniformListScrollExt as _, icons};
+use mlc_ui_kit::{ButtonSize, InputEvent, TextInput, UniformListScrollExt as _, icons, panel};
 use mlc_ui_state::{AppStore, DataSource, StoreState};
 use mlc_ui_theme::{ActiveTheme as _, keys};
-use mlc_ui_workspace::{AnyWidget, Direction, KindTraits, PaneId, TabId, Widget, WidgetRegistry};
+use mlc_ui_workspace::{AnyWidget, Direction, KindTraits, PaneId, TabId, Widget, WidgetControls, WidgetRegistry};
 use serde_json::{Value, json};
 
 use super::{MalachiteRoot, ToggleTerminal};
@@ -151,8 +151,7 @@ pub(super) struct Terminal {
     /// Saved sessions of projects not visited yet; each is used when its session is created
     /// and kept in the saved state until then.
     saved: Vec<state::Saved>,
-    /// Tab-strip controls (stop, copy, clear, end session, folder).
-    toolbar: Entity<toolbar::TerminalToolbar>,
+
     /// The shown project.
     active: Option<CategoryId>,
     /// A folder opened from a pinned files widget can belong to another
@@ -206,15 +205,13 @@ impl Terminal {
             cx.on_release(|this, cx| this.end_all(cx)),
         ];
         let restored = state::parse(saved, matches!(mode, Mode::Process { .. }));
-        let owner = cx.entity();
-        let toolbar = cx.new(|cx| toolbar::TerminalToolbar::new(&owner, cx));
+
         let mut terminal = Terminal {
             store,
             mode,
             pinned: restored.pinned,
             recent: Vec::new(),
             saved: restored.sessions,
-            toolbar,
             active: None,
             target: None,
             project: String::new(),
@@ -786,8 +783,7 @@ impl Focusable for Terminal {
 impl Widget for Terminal {
     fn kind(&self) -> SharedString { KIND.into() }
 
-    /// `Terminal`, with the project's name when pinned. The folder is in the toolbar, which is
-    /// reactive (the dock reads titles only when it renders).
+    /// `Terminal`, with the project's name when pinned. The folder is beside it, in the controls.
     fn title(&self, cx: &App) -> SharedString {
         match self.pinned.and_then(|id| self.store.read(cx).category(id)) {
             Some(project) => format!("Terminal · {}", project.name).into(),
@@ -801,7 +797,7 @@ impl Widget for Terminal {
 
     fn focus_handle(&self, cx: &App) -> Option<FocusHandle> { Some(self.target(cx)) }
 
-    fn toolbar(&self) -> Option<AnyView> { Some(self.toolbar.clone().into()) }
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls { controls::of(this, cx) }
 }
 
 impl Render for Terminal {
@@ -816,7 +812,7 @@ impl Render for Terminal {
         }
         let shell = self.active.and_then(|id| self.shells.get(&id));
         let running = shell.is_some_and(Shell::running);
-        let panel = div()
+        let body = div()
             .id("terminal-panel")
             .role(Role::Group)
             .aria_label("Terminal")
@@ -831,7 +827,7 @@ impl Render for Terminal {
             .font_family(t.fonts.ui.clone())
             .on_click(cx.listener(|this, _, window, cx| window.focus(&this.target(cx), cx)));
         let live = matches!(self.mode, Mode::Process { .. });
-        let panel = if live { panel } else { panel.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+        let body = if live { body } else { body.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 let m = ev.keystroke.modifiers;
                 let ctrl_only = m.control && !m.shift && !m.alt && !m.platform;
@@ -858,22 +854,17 @@ impl Render for Terminal {
         };
         let Some(shell) = shell else {
             // The input is not mounted: keep Escape and focus reachable through its handle.
-            return panel.track_focus(&self.target(cx)).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .h(px(40.))
-                    .text_color(c.text_muted)
-                    .child("The terminal needs a project.")
-                    .child(mlc_ui_kit::Button::subtle("terminal-add-project", "Add project").size(ButtonSize::Sm).on_click(|_, _, cx| {
+            return body.track_focus(&self.target(cx)).child(
+                panel::empty(icons::TERMINAL, "No project yet", "The terminal opens in the folder of a project.", cx).child(
+                    mlc_ui_kit::Button::primary("terminal-add-project", "Add a project").icon(icons::PLUS).size(ButtonSize::Sm).on_click(|_, _, cx| {
                         cx.stop_propagation();
                         mlc_ui_nav::open_dialog(mlc_ui_nav::DialogRequest::NewCategory, cx)
-                    })),
+                    }),
+                ),
             );
         };
         if live {
-            return panel
+            return body
                 .key_context(SCREEN_CONTEXT)
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_down(ev, cx)))
@@ -885,9 +876,9 @@ impl Render for Terminal {
                         })),
                     ))
                 }))
-                .when_some(shell.ended.clone().or(shell.notice.clone()), |panel, text| {
+                .when_some(shell.ended.clone().or(shell.notice.clone()), |body, text| {
                     let over = shell.ended.is_some();
-                    panel.child(
+                    body.child(
                         div()
                             .flex()
                             .flex_none()
@@ -927,7 +918,7 @@ impl Render for Terminal {
             .border_color(c.border)
             .child(div().font_family(icons::FONT).text_color(if running { c.text_faint } else { c.accent }).child(icons::CHEVRON_RIGHT))
             .child(div().flex_1().min_w_0().child(self.input.clone()));
-        panel.child(output).child(command)
+        body.child(output).child(command)
     }
 }
 

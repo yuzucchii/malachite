@@ -323,9 +323,10 @@ fn approvals_wait_a_reject_goes_at_once_with_its_note_and_open_in_room_selects_t
     vcx.run_until_parked();
     assert_eq!(rec.posts().len(), posts_before, "an approval waits");
 
-    // "Send 1 approval" (in the grid's bar).
+    // "Send 1 approval" (in the pane header).
     vcx.simulate_keystrokes("escape");
-    click(vcx, SEND_APPROVALS_SELECTOR);
+    let send = vcx.update(|_, cx| GalleryWidget::controls(&g, cx)).run(SEND_APPROVALS_SELECTOR).expect("an approval waits");
+    vcx.update(|window, cx| send(window, cx));
     pump_until(vcx, |_| rec.posts().len() > posts_before);
     let (room, text, attachments) = rec.posts().pop().unwrap();
     assert_eq!(room, atlas.room);

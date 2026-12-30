@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 /// One default blocked group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lock {
+    /// What the group is about, in two or three words: the heading of its row.
+    pub title: &'static str,
     /// Program names (argv0's file name). A name ending in `*` is a prefix (`mkfs*`).
     pub names: &'static [&'static str],
     /// Can never be unblocked (deletes data outside the VCS, kills processes, raises privileges, touches disks or boot,
@@ -51,11 +53,28 @@ const POWER: &str = "Never needed. If you think the computer needs a restart, te
 const DISK: &str = "Disk tools are off limits. Use normal file tools inside your workspace; ask the owner for disk work.";
 const PERSIST: &str =
     "To run something on a timetable, ask @chordinator for a schedule in plain English (\"every weekday at 9:30\"). Background services: ask the owner.";
-const SECURITY: &str = "Mac security settings and the keychain are off limits. For an API key, ask the owner to add it in Settings → Keys.";
+const SECURITY: &str = "Mac security settings and the keychain are off limits. For an API key, ask the owner to add it in Settings → Providers.";
 const OSASCRIPT: &str = "Controlling other apps is off. Ask the owner, or use a tool Malachite gives you (browser, simulator).";
 const DEFAULTS: &str = "Don't change Mac settings. Put settings in the project's own config files, or ask the owner.";
 const OWNERSHIP: &str = "Not needed: every file in your working copy is already yours.";
 const SYSTEM: &str = "System and network settings are off limits; ask the owner.";
+const ACCOUNTS: &str = "Users, groups and passwords of this computer are off limits; ask the owner.";
+const STARTUP: &str = "How the computer starts is off limits. Tell the owner what you need.";
+const ENCRYPTION: &str = "Disk encryption and backups are off limits; ask the owner.";
+const IMAGES: &str = "Disk images and drives are the owner's to open. Ask the owner, giving the exact command and why.";
+const WATCHING: &str = "Reading the network traffic, screen, keys or memory of this computer is off. Take pictures of an app with the tools Malachite gives you (browser, simulator).";
+const ATTACK: &str = "Tools for breaking in, guessing passwords or scanning other computers are off limits. Test your own code with its test suite; ask the owner for a security check.";
+const MINING: &str = "Mining is never part of the work.";
+const TUNNEL: &str = "Opening this computer to the internet is off. Run the server on localhost and look at it with the browser tool; ask the owner if someone else must reach it.";
+const PACKAGES: &str = "Don't install software for the whole computer. Use the project's own package manager (npm, cargo, uv, …), or ask the owner to install it.";
+#[cfg(target_os = "linux")]
+const FIREWALL: &str = "The firewall and the protection of this computer are off limits; ask the owner.";
+#[cfg(target_os = "linux")]
+const KEYRING: &str = "The keyring is off limits. For an API key, ask the owner to add it in Settings → Providers.";
+#[cfg(target_os = "linux")]
+const KERNEL: &str = "The kernel and its modules are off limits; ask the owner.";
+#[cfg(target_os = "linux")]
+const DESKTOP: &str = "Don't change the settings of the desktop. Put settings in the project's own config files, or ask the owner.";
 #[cfg(target_os = "linux")]
 const ENCLOSED: &str = "Your commands already run in a sandbox of their own, and it holds no second one. Run the program directly.";
 #[cfg(target_os = "linux")]
@@ -63,33 +82,320 @@ const BUS: &str = "Talking to other programs over the message bus is off. Ask th
 #[cfg(target_os = "linux")]
 const WINDOWS: &str = "Windows programs can't be started from here. Use the Linux version of the tool, or ask the owner.";
 
-/// The default blocked commands (autonomy.md §4.2). The same set as the old `is_hard_locked` lists.
+/// The default blocked commands (autonomy.md §4.2). The first name of a group stands for it in `policy.toml` and must not change.
+///
+/// Left out on purpose, because they have a use in a project or are the name of many a folder and of the owner's own programs
+/// (`cp app/route …`, `./service`): `init`, `service`, `route`, `format`, `profiles`, `installer`, `skill`, `john`, `ip`,
+/// `codesign`, `xattr`, `gdb`, `strace`, `podman`. Those are asked about like every unknown command.
 pub const DEFAULT_LOCKS: &[Lock] = &[
-    Lock { names: &["rm", "unlink", "rmdir", "shred", "srm"], critical: true, instead: DELETE },
-    Lock { names: &["kill", "killall", "pkill", "xkill"], critical: true, instead: KILL },
-    Lock { names: &["sudo", "su", "doas"], critical: true, instead: ADMIN },
-    Lock { names: &["shutdown", "reboot", "halt", "poweroff"], critical: true, instead: POWER },
-    Lock { names: &["dd", "fdisk", "diskutil", "mkfs*", "newfs*"], critical: true, instead: DISK },
-    Lock { names: &["mount", "umount"], critical: false, instead: DISK },
-    Lock { names: &["launchctl", "crontab"], critical: true, instead: PERSIST },
-    Lock { names: &["csrutil", "nvram", "spctl", "tccutil", "security", "pfctl"], critical: true, instead: SECURITY },
-    Lock { names: &["osascript"], critical: false, instead: OSASCRIPT },
-    Lock { names: &["defaults"], critical: false, instead: DEFAULTS },
-    Lock { names: &["chflags", "chown"], critical: false, instead: OWNERSHIP },
-    Lock { names: &["systemsetup", "networksetup", "scutil"], critical: false, instead: SYSTEM },
-    // What hands work to another process, or makes a sandbox of its own, on Linux.
+    Lock {
+        title: "Deleting files",
+        names: &[
+            "rm", "unlink", "rmdir", "shred", "srm", "wipe", "nwipe", "sfill", "sswap", "sdmem", "grm", "gunlink", "grmdir", "gshred",
+        ],
+        critical: true,
+        instead: DELETE,
+    },
+    Lock {
+        title: "Stopping processes",
+        names: &[
+            "kill", "killall", "pkill", "xkill", "killall5", "tkill", "snice", "fuser", "gkill",
+        ],
+        critical: true,
+        instead: KILL,
+    },
+    Lock {
+        title: "Admin rights",
+        names: &[
+            "sudo", "su", "doas", "sudoedit", "visudo", "sudo-rs", "su-rs", "ksu", "calife", "gosu", "su-exec", "setpriv", "capsh",
+            "runuser", "newgrp", "gksu", "gksudo", "kdesu", "kdesudo", "beesu",
+        ],
+        critical: true,
+        instead: ADMIN,
+    },
+    Lock {
+        title: "Restarting",
+        names: &[
+            "shutdown", "reboot", "halt", "poweroff", "telinit", "pmset", "rtcwake", "kexec",
+        ],
+        critical: true,
+        instead: POWER,
+    },
+    Lock {
+        title: "Disks and partitions",
+        names: &[
+            "dd", "fdisk", "diskutil", "mkfs*", "newfs*", "gdd", "dcfldd", "dc3dd", "ddrescue", "dd_rescue", "parted", "gparted",
+            "partprobe", "partx", "sfdisk", "cfdisk", "gdisk", "sgdisk", "cgdisk", "pdisk", "gpt", "wipefs", "blkdiscard", "badblocks",
+            "mke2fs", "mkdosfs", "mkntfs", "mkswap", "swapon", "swapoff", "losetup", "dmsetup", "lvm", "lvcreate", "lvremove", "lvresize",
+            "lvreduce", "lvextend", "lvchange", "lvconvert", "lvrename", "vgcreate", "vgremove", "vgreduce", "vgextend", "vgchange",
+            "vgrename", "pvcreate", "pvremove", "pvmove", "pvresize", "pvchange", "mdadm", "zpool", "zfs", "btrfs", "bcachefs", "fsck*",
+            "e2fsck", "xfs_*", "tune2fs", "resize2fs", "debugfs", "e2image", "e2label", "ntfsfix", "ntfsresize", "ntfsclone", "fatlabel",
+            "hdparm", "sdparm", "nvme", "fstrim", "testdisk", "photorec", "flashrom", "fwupdmgr", "fwupdtool", "asr",
+        ],
+        critical: true,
+        instead: DISK,
+    },
+    Lock {
+        title: "Mounting",
+        names: &[
+            "mount", "umount", "mount_*", "fusermount", "fusermount3", "sshfs", "mknod",
+        ],
+        critical: false,
+        instead: DISK,
+    },
+    Lock {
+        title: "Disk images and drives",
+        names: &[
+            "hdiutil", "eject", "udisksctl",
+        ],
+        critical: false,
+        instead: IMAGES,
+    },
+    Lock {
+        title: "Encryption and backups",
+        names: &[
+            "fdesetup", "cryptsetup", "veritysetup", "integritysetup", "tmutil", "timeshift",
+        ],
+        critical: true,
+        instead: ENCRYPTION,
+    },
+    Lock {
+        title: "How it starts",
+        names: &[
+            "bless", "efibootmgr", "bootctl", "grub-install", "grub2-install", "grub-mkconfig", "grub2-mkconfig", "update-grub", "mokutil",
+            "sbctl", "dracut", "mkinitcpio", "update-initramfs", "lilo", "syslinux", "extlinux", "startosinstall", "softwareupdate",
+        ],
+        critical: true,
+        instead: STARTUP,
+    },
+    Lock {
+        title: "Timetables and services",
+        names: &[
+            "launchctl", "crontab", "anacron", "fcrontab", "sfltool", "supervisorctl", "supervisord", "start-stop-daemon",
+        ],
+        critical: true,
+        instead: PERSIST,
+    },
+    Lock {
+        title: "Mac security",
+        names: &[
+            "csrutil", "nvram", "spctl", "tccutil", "security", "pfctl", "socketfilterfw", "systemextensionsctl", "kextload", "kextunload",
+            "kextutil", "kmutil", "kextcache", "authopen", "devtoolssecurity",
+        ],
+        critical: true,
+        instead: SECURITY,
+    },
+    Lock {
+        title: "Users and passwords",
+        names: &[
+            "passwd", "chpasswd", "gpasswd", "useradd", "userdel", "usermod", "adduser", "deluser", "groupadd", "groupdel", "groupmod",
+            "addgroup", "delgroup", "vipw", "vigr", "chsh", "chfn", "chage", "newusers", "pwconv", "pwunconv", "dscl", "sysadminctl",
+            "dseditgroup", "dsenableroot", "dsconfigad", "dsconfigldap", "dsimport", "pwpolicy", "odutil",
+        ],
+        critical: true,
+        instead: ACCOUNTS,
+    },
+    Lock {
+        title: "Controlling other apps",
+        names: &[
+            "osascript", "osacompile", "cliclick",
+        ],
+        critical: false,
+        instead: OSASCRIPT,
+    },
+    Lock {
+        title: "Mac settings",
+        names: &[
+            "defaults",
+        ],
+        critical: false,
+        instead: DEFAULTS,
+    },
+    Lock {
+        title: "Owner of files",
+        names: &[
+            "chflags", "chown", "gchown", "setfacl",
+        ],
+        critical: false,
+        instead: OWNERSHIP,
+    },
+    Lock {
+        title: "System and network settings",
+        names: &[
+            "systemsetup", "networksetup", "scutil", "scselect", "languagesetup", "cupsctl", "lpadmin", "airport", "nmcli", "nmtui",
+            "wpa_cli", "wg", "wg-quick", "openvpn", "tailscale", "zerotier-cli",
+        ],
+        critical: false,
+        instead: SYSTEM,
+    },
+    Lock {
+        title: "Watching the computer",
+        names: &[
+            "screencapture", "tcpdump", "tshark", "dumpcap", "tcpflow", "ngrep", "dtruss", "gcore", "scanmem", "logkeys",
+        ],
+        critical: false,
+        instead: WATCHING,
+    },
+    Lock {
+        title: "Attack tools",
+        names: &[
+            "nmap", "zenmap", "masscan", "zmap", "rustscan", "hping3", "arpspoof", "dnsspoof", "macchanger", "ettercap", "bettercap",
+            "aircrack-ng", "airmon-ng", "airodump-ng", "aireplay-ng", "reaver", "wifite", "hydra", "medusa", "ncrack", "patator", "hashcat",
+            "unshadow", "sqlmap", "commix", "nikto", "wpscan", "gobuster", "dirbuster", "msfconsole", "msfvenom", "msfdb", "msfrpcd",
+            "evil-winrm", "crackmapexec", "netexec", "mimikatz", "lazagne", "linpeas", "linpeas.sh", "pspy", "pspy64", "slowloris",
+            "slowhttptest", "goldeneye", "setoolkit", "beef-xss", "weevely", "pwncat", "pwncat-cs", "sliver-server", "sliver-client",
+        ],
+        critical: true,
+        instead: ATTACK,
+    },
+    Lock {
+        title: "Mining",
+        names: &[
+            "xmrig", "xmr-stak", "minerd", "cpuminer", "cpuminer-multi", "cgminer", "bfgminer", "ethminer", "nbminer", "t-rex",
+            "phoenixminer", "lolminer",
+        ],
+        critical: true,
+        instead: MINING,
+    },
+    Lock {
+        title: "Tunnels to the internet",
+        names: &[
+            "ngrok", "cloudflared", "frpc", "frps", "chisel", "ligolo-ng", "tmate", "sshuttle", "localtunnel", "iodine", "dnscat2",
+            "ssh-copy-id",
+        ],
+        critical: false,
+        instead: TUNNEL,
+    },
+    Lock {
+        title: "Software of the system",
+        names: &[
+            "apt", "apt-get", "aptitude", "dpkg", "dnf", "yum", "rpm", "zypper", "pacman", "yay", "paru", "apk", "emerge", "xbps-install",
+            "eopkg", "snap", "flatpak", "nix-env", "mas",
+        ],
+        critical: false,
+        instead: PACKAGES,
+    },
     #[cfg(target_os = "linux")]
-    Lock { names: &["systemctl", "systemd-run", "loginctl", "machinectl", "at", "batch"], critical: true, instead: PERSIST },
+    Lock {
+        title: "Services and timetables of Linux",
+        names: &[
+            "systemctl", "systemd-run", "loginctl", "machinectl", "at", "batch", "atrm", "atd", "crond", "rc-service", "rc-update",
+            "chkconfig", "update-rc.d", "invoke-rc.d", "initctl", "runsv", "runsvdir", "s6-svc", "s6-svscan", "systemd-tmpfiles",
+            "systemd-sysusers", "portablectl",
+        ],
+        critical: true,
+        instead: PERSIST,
+    },
     #[cfg(target_os = "linux")]
-    Lock { names: &["nsenter", "unshare", "bwrap", "chroot"], critical: true, instead: ENCLOSED },
+    Lock {
+        title: "Sandboxes",
+        names: &[
+            "nsenter", "unshare", "bwrap", "chroot", "firejail", "systemd-nspawn", "lxc", "lxc-start", "lxc-attach", "lxd", "incus", "ctr",
+            "runc", "crun", "crictl", "nerdctl", "pivot_root", "switch_root", "proot", "fakechroot", "arch-chroot", "debootstrap",
+            "schroot", "gchroot",
+        ],
+        critical: true,
+        instead: ENCLOSED,
+    },
     #[cfg(target_os = "linux")]
-    Lock { names: &["pkexec", "run0", "setcap"], critical: true, instead: ADMIN },
+    Lock {
+        title: "Admin rights of Linux",
+        names: &[
+            "pkexec", "run0", "setcap", "pam_tally2", "faillock", "pam-auth-update", "authselect", "authconfig", "homectl",
+        ],
+        critical: true,
+        instead: ADMIN,
+    },
     #[cfg(target_os = "linux")]
-    Lock { names: &["busctl", "dbus-send", "gdbus"], critical: false, instead: BUS },
+    Lock {
+        title: "Firewall and protection",
+        names: &[
+            "nft", "iptables*", "ip6tables*", "ufw", "firewall-cmd", "ebtables*", "arptables*", "ipset", "setenforce", "semanage",
+            "semodule", "setsebool", "restorecon", "chcon", "load_policy", "aa-disable", "aa-complain", "aa-teardown", "aa-exec",
+            "aa-remove-unknown", "apparmor_parser", "auditctl", "augenrules", "fail2ban-client", "usbguard",
+        ],
+        critical: true,
+        instead: FIREWALL,
+    },
     #[cfg(target_os = "linux")]
-    Lock { names: &["chattr"], critical: false, instead: OWNERSHIP },
+    Lock {
+        title: "Keyring",
+        names: &[
+            "secret-tool", "keyctl", "gnome-keyring-daemon", "kwallet-query", "kwalletcli",
+        ],
+        critical: true,
+        instead: KEYRING,
+    },
     #[cfg(target_os = "linux")]
-    Lock { names: &["wsl.exe", "cmd.exe", "powershell.exe", "pwsh.exe"], critical: true, instead: WINDOWS },
+    Lock {
+        title: "Kernel",
+        names: &[
+            "insmod", "modprobe", "rmmod", "depmod", "kmod", "dkms", "bpftool", "bpftrace", "stap", "kpatch",
+        ],
+        critical: true,
+        instead: KERNEL,
+    },
+    #[cfg(target_os = "linux")]
+    Lock {
+        title: "Message bus",
+        names: &[
+            "busctl", "dbus-send", "gdbus", "qdbus", "qdbus6", "dbus-launch", "dbus-run-session",
+        ],
+        critical: false,
+        instead: BUS,
+    },
+    #[cfg(target_os = "linux")]
+    Lock {
+        title: "Settings of the desktop",
+        names: &[
+            "gsettings", "dconf", "xfconf-query", "kwriteconfig5", "kwriteconfig6", "gconftool-2", "update-alternatives",
+        ],
+        critical: false,
+        instead: DESKTOP,
+    },
+    #[cfg(target_os = "linux")]
+    Lock {
+        title: "Settings of the system",
+        names: &[
+            "hostnamectl", "timedatectl", "localectl", "resolvectl", "hwclock", "ntpdate", "netplan", "ifup", "ifdown", "iwconfig", "iw",
+            "brctl", "ethtool", "tc", "dhclient", "dhcpcd", "ldconfig",
+        ],
+        critical: false,
+        instead: SYSTEM,
+    },
+    #[cfg(target_os = "linux")]
+    Lock {
+        title: "Mouse, keys and screen",
+        names: &[
+            "xdotool", "ydotool", "wtype", "xte", "xinput", "evtest", "grim", "scrot", "slurp", "wf-recorder",
+        ],
+        critical: false,
+        instead: WATCHING,
+    },
+    #[cfg(target_os = "linux")]
+    Lock {
+        title: "Attributes of files",
+        names: &[
+            "chattr",
+        ],
+        critical: false,
+        instead: OWNERSHIP,
+    },
+    #[cfg(target_os = "linux")]
+    Lock {
+        title: "Windows programs",
+        names: &[
+            "wsl.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "wslg.exe", "wslconfig.exe", "wt.exe", "reg.exe", "regedit.exe", "sc.exe",
+            "schtasks.exe", "taskkill.exe", "wmic.exe", "net.exe", "net1.exe", "netsh.exe", "bcdedit.exe", "bootrec.exe", "diskpart.exe",
+            "format.com", "vssadmin.exe", "wbadmin.exe", "cipher.exe", "takeown.exe", "icacls.exe", "cacls.exe", "attrib.exe",
+            "rundll32.exe", "regsvr32.exe", "mshta.exe", "cscript.exe", "wscript.exe", "msiexec.exe", "certutil.exe", "bitsadmin.exe",
+            "explorer.exe", "shutdown.exe", "runas.exe", "fsutil.exe", "manage-bde.exe", "wevtutil.exe", "auditpol.exe", "secedit.exe",
+            "installutil.exe", "msbuild.exe", "pnputil.exe", "dism.exe", "cmdkey.exe", "vaultcmd.exe", "rasdial.exe", "mstsc.exe",
+            "control.exe",
+        ],
+        critical: true,
+        instead: WINDOWS,
+    },
 ];
 
 /// The default group that covers `program`, if any.
@@ -97,6 +403,10 @@ pub fn default_lock(program: &str) -> Option<&'static Lock> { DEFAULT_LOCKS.iter
 
 /// Is `program` blocked by default (before the owner's changes)? The old `is_hard_locked` / `is_hard_locked_name`.
 pub fn is_default_locked(program: &str) -> bool { default_lock(program).is_some() }
+
+/// Is `program` one of the blocked tools that install software for the whole computer (`apt`, `snap`)? Agents never run
+/// them, but a skill that names one is no attack.
+pub fn installs(program: &str) -> bool { default_lock(program).is_some_and(|l| l.instead == PACKAGES) }
 
 /// Is `program` a critical default (never unblockable)?
 pub fn is_critical(program: &str) -> bool { default_lock(program).is_some_and(|l| l.critical) }
@@ -153,6 +463,9 @@ pub struct Block {
 /// One row of the blocked-commands table (`GetPolicy`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockRow {
+    /// What a default group is about ("Deleting files"). Empty for the owner's own blocks, and from an older mlcd.
+    #[serde(default)]
+    pub title: String,
     /// The commands of the row (a default group's names, or the owner's one pattern).
     pub names: Vec<String>,
     pub critical: bool,
@@ -215,6 +528,11 @@ pub fn cant_unblock(program: &str) -> String {
         Some(DISK) => "disk tools can't be undone",
         Some(PERSIST) => "nothing may outlive Malachite",
         Some(SECURITY) => "security settings must stay as they are",
+        Some(ACCOUNTS) => "users and passwords are the owner's",
+        Some(STARTUP) => "the computer must keep starting",
+        Some(ENCRYPTION) => "encrypted disks and backups can't be brought back",
+        Some(ATTACK) => "agents don't attack anything",
+        Some(MINING) => "it only uses up the computer",
         _ => "it is a critical command",
     };
     format!("`{name}` can't be unblocked ({why}); you can change what agents are told instead.")
@@ -239,11 +557,40 @@ mod tests {
         assert!(is_default_locked("mkfs.ext4") && is_default_locked("newfs_hfs") && is_default_locked("/bin/rm"));
         assert!(is_default_locked("/bin/RM") && is_default_locked("Kill") && is_default_locked("MKFS.ext4") && is_critical("SUDO"));
         assert!(!is_default_locked("ls") && !is_default_locked("rmate") && !is_default_locked("git"));
-        let count: usize = DEFAULT_LOCKS.iter().map(|l| l.names.len()).sum();
-        #[cfg(not(target_os = "linux"))]
-        assert_eq!(count, OLD.len() + 2, "the old list plus mkfs* and newfs*");
-        #[cfg(target_os = "linux")]
-        assert_eq!(count, OLD.len() + 2 + LINUX.len(), "the old list plus mkfs* and newfs*, and those of Linux");
+        // What was critical stays so, and what the owner could allow can still be allowed.
+        let open = ["osascript", "defaults", "chflags", "chown", "mount", "umount", "systemsetup", "networksetup", "scutil"];
+        for n in OLD {
+            assert_eq!(is_critical(n), !open.contains(n), "{n}");
+        }
+    }
+
+    /// The first group that covers a name decides, so a second one with it would never be used.
+    #[test]
+    fn no_name_is_listed_twice() {
+        for (i, l) in DEFAULT_LOCKS.iter().enumerate() {
+            assert!(!l.title.is_empty() && !l.names[0].ends_with('*'), "{:?}", l.names);
+            for n in l.names {
+                let bare = n.trim_end_matches('*');
+                assert_eq!(bare, bare.to_ascii_lowercase(), "names are compared in lower case");
+                assert_eq!(DEFAULT_LOCKS.iter().position(|l| l.covers(bare)), Some(i), "{n}");
+                assert_eq!(l.names.iter().filter(|m| *m == n).count(), 1, "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn dangerous_tools_of_every_kind_are_blocked() {
+        for n in [
+            "visudo", "gosu", "parted", "wipefs", "lvremove", "zpool", "fsck.ext4", "xfs_repair", "cryptsetup", "tmutil", "efibootmgr", "userdel", "chpasswd",
+            "dscl", "kextload", "nmap", "sqlmap", "msfconsole", "xmrig", "ngrok", "apt-get", "screencapture", "hdiutil", "DevToolsSecurity",
+        ] {
+            assert!(is_default_locked(n), "{n}");
+        }
+        assert!(installs("apt") && !installs("rm") && !installs("ls"));
+        // Of use in a project, or the name of a folder or of a program of the owner.
+        for n in ["init", "service", "route", "format", "profiles", "installer", "skill", "ip", "codesign", "xattr", "gdb", "brew", "docker", "podman", "tmux"] {
+            assert!(!is_default_locked(n), "{n}");
+        }
     }
 
     #[cfg(target_os = "linux")]

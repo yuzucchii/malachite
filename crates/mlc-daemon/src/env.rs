@@ -182,17 +182,18 @@ impl AgentEnv for DaemonEnv {
 
     // The daemon is not sandboxed, so every file op re-checks the
     // symlink-resolved path (a link in the workdir may point anywhere) and the
-    // `mlc_agent::fs` helpers open exactly that resolved path with O_NOFOLLOW.
+    // `mlc_agent::fs` helpers open exactly that resolved path, through no link.
 
     async fn fs_read(&self, ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> {
-        if self.core.is_secret(path) {
+        crate::builds::reach(&self.core, ctx, path).await?;
+        let real = mlc_agent::fs::real_path(path);
+        if self.core.is_secret(path) || self.core.is_secret(&real) {
             bail!("reading {} is not allowed (credential location)", path.display());
         }
-        if on_closed_drive(&self.core, ctx, path) {
+        if on_closed_drive(&self.core, ctx, path) || on_closed_drive(&self.core, ctx, &real) {
             bail!("reading {} is not allowed ({CLOSED_DRIVE})", path.display());
         }
-        crate::builds::reach(&self.core, ctx, path).await?;
-        mlc_agent::fs::read(path).await
+        mlc_agent::fs::read_exact(path, real).await
     }
 
     async fn fs_size(&self, ctx: &AgentCtx, path: &Path) -> Option<u64> {
@@ -203,13 +204,15 @@ impl AgentEnv for DaemonEnv {
 
     async fn fs_write(&self, ctx: &AgentCtx, path: &Path, data: &[u8]) -> Result<()> {
         // The containment decision was made by `check_write` on the resolved
-        // path; `fs::write` writes exactly that resolved path (O_NOFOLLOW).
+        // path, which is `path`: a link in it now is not followed.
         if self.core.is_secret(path) {
             bail!("writing {} is not allowed (credential location)", path.display());
         }
         crate::builds::reach(&self.core, ctx, path).await?;
-        crate::builds::edited(&self.core, ctx.agent, path);
-        let r = mlc_agent::fs::write(path, data).await;
+        // By its name in the working copy, wherever that lies.
+        let named = path.strip_prefix(mlc_agent::fs::real_path(&ctx.workdir)).map(|rel| ctx.workdir.join(rel));
+        crate::builds::edited(&self.core, ctx.agent, named.as_deref().unwrap_or(path));
+        let r = mlc_agent::fs::write_exact(path, data).await;
         self.core.touch_agent_index(ctx.agent);
         r
     }
@@ -478,7 +481,9 @@ impl AgentEnv for DaemonEnv {
     fn form_tier(&self) -> FormTier { crate::plans::form_tier(&self.core) }
     async fn loaded_skills_prompt(&self, ctx: &AgentCtx) -> Option<String> { crate::skills::loaded_prompt(&self.core, ctx).await }
     async fn loaded_skills(&self, ctx: &AgentCtx) -> Vec<SkillEntry> { crate::skills::loaded_entries(&self.core, ctx) }
-    async fn peek_permission(&self, ctx: &AgentCtx, signature: &str) -> mlc_agent::PermissionPeek { self.core.peek_permission(ctx.agent, signature) }
+    async fn peek_permission(&self, ctx: &AgentCtx, signature: &str, subject: &PermissionSubject) -> mlc_agent::PermissionPeek {
+        self.core.peek_permission(ctx.agent, signature, subject)
+    }
 
     // ── memory (docs/specs/memory-retrieval.md) ──
 
@@ -676,6 +681,15 @@ pub(crate) fn enclosed_program(request: &mlc_policy::ExecRequest, program: &Path
         c.arg("-p").arg(mlc_policy::sandbox::profile(request)).arg(program);
         Ok(c)
     }
+}
+
+/// Start a program that runs for long, and what it said on stderr if it ended at once. The sandbox of Linux may give up while
+/// it is built, when another program's socket goes away just then; `make` is then asked again (`mlc_jail::spawn`).
+pub(crate) async fn start_enclosed(make: impl Fn() -> Result<tokio::process::Command>) -> Result<(tokio::process::Child, String)> {
+    #[cfg(target_os = "linux")]
+    return mlc_jail::spawn(make).await.map(|(child, said)| (child, String::from_utf8_lossy(&said).into_owned()));
+    #[cfg(not(target_os = "linux"))]
+    Ok((make()?.spawn()?, String::new()))
 }
 
 /// What mlcd sets for a command it runs, but for what the sandbox adds (`mlc_policy::sandbox::tool_env`), and the

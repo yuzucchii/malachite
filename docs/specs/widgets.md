@@ -39,8 +39,21 @@ Use KDL when its data and actions are enough. Otherwise change the Rust code.
 | `save_state(cx)` | JSON with everything needed to build the widget again | `null` |
 | `focus_handle(cx)` | what gets the focus when the tab is activated | the dock keeps it |
 | `closable(cx)` | whether the tab can be closed | yes |
-| `toolbar()` | a small view with controls in the header, beside the title | none |
+| `controls(this, cx)` | what it puts in the header (below); read on every render of the dock | nothing |
+| `toolbar()` | a small view of its own in the header, for what `controls` cannot say (the chat's status); one of the two is enough | none |
 | `overlay()` | a light view drawn over the widget, for animations; it must let mouse events through | none |
+
+**A widget has no bar of its own under the header.** `WidgetControls` (`crates/mlc-ui-workspace/src/controls.rs`) says what
+goes into the one row, at the same place for every widget:
+
+* `context`: quiet, beside the title: the project shown and the filter that is on ("malachite · Live").
+* `actions`: at most two are buttons (search, and the one thing people come to do). In a narrow header they are the first
+  entries of the menu; the menu's button stays.
+* `menu`: everything else, in groups with a title: "View", "Show", "Sort by", a group of the widget's own, then what acts,
+  without a title. A choice has a check mark. No entry opens another menu.
+
+The dock adds its own entries at the end: fullscreen, duplicate, "Header buttons…", close. `WidgetControls::problems()` is
+for the test of a widget: it lists what breaks these rules.
 
 What the dock must know without a live widget is declared once per kind, in `KindTraits`:
 
@@ -147,11 +160,11 @@ The full reference (every property, every field) is the module documentation at 
 2. **Write the widget.** This one compiles and passes the tests of §4.2 as it stands:
 
 ```rust
-use gpui::{Context, Entity, FocusHandle, Render, ScrollHandle, SharedString, Subscription, Window, prelude::*};
+use gpui::{App, Context, Entity, FocusHandle, Render, ScrollHandle, SharedString, Subscription, Window, prelude::*};
 use mlc_protocol::Lifecycle;
-use mlc_ui_kit::{ScrollExt as _, Switch, icons, panel};
+use mlc_ui_kit::{ScrollExt as _, icons, panel};
 use mlc_ui_state::AppStore;
-use mlc_ui_workspace::{AnyWidget, KindTraits, PlaceholderWidget, Widget, WidgetRegistry};
+use mlc_ui_workspace::{AnyWidget, KindTraits, MenuChoice, MenuGroup, PlaceholderWidget, Widget, WidgetControls, WidgetRegistry};
 use serde_json::{Value, json};
 
 pub const KIND: &str = "busy";
@@ -188,21 +201,11 @@ impl BusyWidget {
 
 impl Render for BusyWidget {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.weak_entity();
         panel::body(cx)
             .debug_selector(|| "busy".into())
             .track_focus(&self.focus)
             .scroll_y("busy")
             .track_scroll(&self.scroll)
-            .child(panel::context(format!("{} agents", self.names.len()), cx).child(
-                Switch::new("busy-all", self.all).aria_label("Show idle agents too").on_change(move |on, _, cx| {
-                    _ = this.update(cx, |w, cx| {
-                        w.all = *on;
-                        w.refresh(cx);
-                        cx.notify();
-                    });
-                }),
-            ))
             .children(self.names.iter().enumerate().map(|(ix, name)| {
                 gpui::div().debug_selector(move || format!("busy-row-{ix}")).flex_none().truncate().child(name.clone())
             }))
@@ -213,6 +216,18 @@ impl Widget for BusyWidget {
     fn kind(&self) -> SharedString { KIND.into() }
     fn title(&self, _: &gpui::App) -> SharedString { "Busy agents".into() }
     fn icon(&self, _: &gpui::App) -> Option<SharedString> { Some(icons::AGENT.into()) }
+    fn controls(this: &Entity<Self>, cx: &App) -> WidgetControls {
+        let me = this.read(cx);
+        let show = |id: &'static str, label: &'static str, all: bool| {
+            MenuChoice::choose(id, label, me.all == all, WidgetControls::on(this, move |w, _, cx| {
+                w.all = all;
+                w.refresh(cx);
+                cx.notify();
+            }))
+        };
+        let menu = vec![MenuGroup::new("Show", vec![show("busy-working", "At work", false), show("busy-all", "All agents", true)])];
+        WidgetControls { context: Some(format!("{} agents", me.names.len()).into()), menu, ..Default::default() }
+    }
     fn save_state(&self, _: &gpui::App) -> Value { json!({ "all": self.all }) }
     fn focus_handle(&self, _: &gpui::App) -> Option<FocusHandle> { Some(self.focus.clone()) }
 }
@@ -236,7 +251,7 @@ pub fn register(cx: &mut gpui::App) {
 5. **New data or a new action** goes through the store: a request in `mlc-protocol`, the handler in `mlc-daemon`, the same
    request in the mock, an action on `AppStore`. A widget never talks to the daemon itself.
 
-Use what is there: `panel::{body, context, search}` for the frame of the content, the components of `mlc-ui-kit`, colours and
+Use what is there: `panel::{body, search, empty, row_actions}` for the content, the components of `mlc-ui-kit`, colours and
 sizes from `cx.theme()`, scrolling only through `ScrollExt` (`docs/specs/scroll.md`), layout by size only through
 `mlc_ui_kit::layout::responsive` (`docs/GPUI-PITFALLS.md`). Text that people may want to copy is `mlc_ui_kit::select::words(id, text)`
 or a `Label` with `.selectable(id)`.
@@ -319,19 +334,32 @@ decision and no measurement of the previous frame is involved.
 |---|---|---|---|
 | `drag_grip` | six dots, left edge; fixed place, not reorderable | always | 3rd |
 | `move_left`, `move_up`, `move_down`, `move_right` | the four arrows of §3.3 (24 px; dimmed when nothing can move) | no drag is out, pane >= 300 px | 1st, together |
-| `widget_tools` | the widget's own `toolbar` view | the active widget has one | 2nd |
+| `widget_tools` | the widget's `toolbar` view, its buttons (`controls().actions`), then "⋯", the menu of the pane | the pane has a view | the toolbar 2nd, then the buttons (they go into the menu); "⋯" only when the widget has nothing in it |
 | `open_view` | the caret that opens the launcher | a real tab strip (two or more views not collapsed into the switcher; also in the tabbed placement style with any number) | 4th |
 | `fullscreen` | enter / exit fullscreen of this pane | the pane has a view, or is fullscreen | 5th |
 | `close` | closes the active view (the header's close button of a single view or a collapsed group; the close button inside the active chip of a strip) | the view can be closed | never, but for the way back from fullscreen (below) |
 
-**Collapse order** (first to go first): the four arrows together, the widget tools, the grip, the caret, fullscreen.
+**Collapse order** (first to go first): the four arrows together, the widget's toolbar, its buttons, "⋯" when the widget has
+nothing in it, the grip, the caret, fullscreen. The context beside the title has what is left over: it is cut off before the
+title is. "⋯" has a dot, and says so in its tooltip, while the menu's "Show" is not on its first choice, so that a filter is
+never silent in a header without room for the context. Hiding the widget tools hides the buttons; "⋯" stays when the widget
+has entries in it.
+
+**The menu of the pane** (`dock/pane_menu.rs`). "⋯", a secondary click on the header or a tab, and Shift+F10 or the Menu key
+on the focused tab open the same one: the buttons that have no place in the header, the widget's groups, then the pane's own
+entries (fullscreen, duplicate, duplicate beside, "Header buttons…", close, close all views here). It is a dropdown over the
+page under its button (or at the pointer), stays inside the window and scrolls when it is tall. Arrows, Home, End and Tab
+move, Enter and Space choose, Escape closes it; the focus goes back where it was before an entry acts.
+
+The title of a single view opens the view switcher ("Show another view here").
+
 The title or tab strip keeps 96 px (`TITLE_MIN`) while anything but fullscreen and close can still be given up, then 56 px
 (`TITLE_FLOOR`) before fullscreen goes; the close button does not go for width. A single view's header at 120 px, the
 narrowest the dock allows, shows the title and close; fullscreen joins at 130 px (a strip has no header close button, so it
 keeps fullscreen down to 120). Row padding is 4 px left and 6 px right.
 **One exception:** while a pane fills the dock its exit button always shows. Below 130 px there is no room for both, so the
 close button goes instead (`plan_maximized`); it is back when the pane is wider or no longer fullscreen.
-Hiding Close in the preferences never removes the way to close a widget: the tab menu ("Close view"), middle click on a
+Hiding Close in the preferences never removes the way to close a widget: the pane's menu ("Close view"), middle click on a
 tab, Delete on a focused tab and the shortcut stay. Arrows are four ids, not one group, so somebody who wants only up and
 down (or none) has that and the editor is one uniform row per button; they collapse together so the pane never shows a
 partial d-pad.
@@ -374,9 +402,8 @@ changed the buttons in this run (then a connection writes their choice again, wh
 was away), and saves on every change from either editor. Until the saved value was read once nothing is written: a change
 made before that goes onto the saved buttons when they arrive (`PaneHeaderPrefs::with_changes`). The mock keeps arbitrary settings, so `--mock` works unchanged.
 
-**Editing.** Three entry points, one value, live: (1) a secondary click on a header (not on a tab chip) asks for the
-view's tab menu (`DockEvent::TabMenu`, as a click on a chip does; an empty pane opens the editor directly), and the tab
-menu has "Customize header…" (Shift+F10 or the Menu key on the focused tab opens the same menu under the header); (2) the dock's editor (`dock/header_editor.rs`), a popover under that header: one row per
+**Editing.** Three entry points, one value, live: (1) the pane's menu has
+"Header buttons…" (a secondary click on the header of an empty pane opens the editor directly); (2) the dock's editor (`dock/header_editor.rs`), a popover under that header: one row per
 button with a switch and move up / move down (the grip has no move buttons), the double-click switch, "Reset to default",
 Done, a preview strip, Escape, "close view" or "close pane" (which then close only this) or a click outside closes it and focus
 returns where it was; (3) Settings > Layout & appearance >
@@ -397,7 +424,8 @@ not fit.
   targets: its left, right, upper and lower half. The outer 32 px of the dock are targets for a strip along that edge
   (not for a room from the sidebar). There is no "drop in the middle": joining as a tab is Shift and an arrow. Escape cancels.
 * Fullscreen is Cmd+Alt+M or the button. Opening or focusing a view in another pane ends it.
-* A right click on a header opens the tab menu: duplicate, open beside, close, "Customize header…".
+* A right click on a header opens the pane's menu, the one behind "⋯": the widget's options, fullscreen, duplicate, "Header
+  buttons…", close.
 
 ### 3.6 Saved layouts
 

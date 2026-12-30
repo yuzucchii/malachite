@@ -257,7 +257,7 @@ This section applies to **all agents** and **both permission routes** (chat loop
 
 ```
 struct PermissionGate {
-    pending: HashMap<(AgentId, String /*signature*/), Pending>,   // one card per key
+    pending: HashMap<Ask, Pending>,                               // one card per (agent, signature, exact subject)
     denied:  HashMap<(AgentId, String), DenyMemo>,                // owner said no
     repeats: HashMap<(AgentId, String), u32>,                     // repeats since the key last resolved Allowed
 }
@@ -277,11 +277,11 @@ key = (req.agent, req.signature)
        repeats[key] += 1
        if repeats[key] >= STOP_AFTER_REPEATS: stop_turn(agent)            // 7.4
        return Denied{ reason: memo.reason }                               // instant, no card, no event
-2. if pending[key] exists:
+2. if pending[(key, exact subject)] exists:
        repeats[key] += 1; live += 1
        if repeats[key] >= STOP_AFTER_REPEATS: stop_turn(agent)
        return await a new waiter on that card                              // no new card, no event
-3. else: create the card (store, PermissionRequested), pending[key] = Pending{.., live:1}; await.
+3. else: create the card (store, PermissionRequested), pending[(key, exact subject)] = Pending{.., live:1}; await.
 ```
 `Core::resolve_permission(id, resolution)`: remove `pending[key]`, send the resolution to **every** waiter;
 `Denied` with `is_owner_denial(reason)` inserts `denied[key]`; `Allowed` removes `denied[key]` and `repeats[key]`
