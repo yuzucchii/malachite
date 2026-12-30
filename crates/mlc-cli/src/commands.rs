@@ -824,8 +824,12 @@ async fn cmd_login(
     no_wait: bool,
 ) -> Result<i32> {
     let p = parse_provider(provider).map_err(|e| anyhow!(e))?;
-    if p == ProviderId::ClaudeCode {
-        let msg = "Claude Code uses your own `claude` login: run `claude` and sign in with /login. Malachite never handles Claude credentials.";
+    let elsewhere = match &p {
+        ProviderId::ClaudeCode => Some("Claude Code uses your own `claude` login: run `claude` and sign in with /login. Malachite never handles Claude credentials."),
+        p if p.is_grok_cli() => Some("Grok uses your own `grok login`: run it in a terminal (`grok login --device-auth` without a browser). Malachite never handles Grok credentials."),
+        _ => None,
+    };
+    if let Some(msg) = elsewhere {
         if ctx.json {
             out_json(&json!({ "provider": p, "external": true, "detail": msg }));
         } else {
@@ -1352,6 +1356,7 @@ fn default_agent_name(p: &ProviderId) -> String {
         ProviderId::OpenAi => "codex".into(),
         ProviderId::Xai => "grok".into(),
         ProviderId::ClaudeCode => "claude".into(),
+        p if p.is_grok_cli() => "grok".into(),
         ProviderId::Custom(n) => n.clone(),
         ProviderId::OpenRouter => "router".into(),
         ProviderId::Hosted(s) => s.clone(),

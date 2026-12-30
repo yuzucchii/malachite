@@ -42,6 +42,7 @@ mod env;
 mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)
 mod fire; // providers §11: letting agents go
 mod fork; // GUI port: ForkRoom
+mod grok; // grok.md: hosted:grok-cli, agents on the Grok subscription
 mod google; // gemini.md §5: hosted:google-cloud, the Google sign-in
 mod storage; // disk space: how much of what, and cleaning
 mod resume; // turns a daemon restart cut short continue by themselves

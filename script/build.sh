@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # Build Malachite for Linux, Windows and macOS (docs/BUILDING.md). Results go to dist/<platform>/ with their SHA256SUMS.
 #
-#   script/build.sh linux            # mlcd, mlc and the app, in Docker
-#   script/build.sh windows          # malachite.exe and the Linux it brings, in Docker
-#   script/build.sh linux windows    # both at the same time
-#   script/build.sh mac              # mlcd, mlc, subzero and the app; only on a Mac
-#   script/build.sh check            # cargo check of everything, tests included
-#   script/build.sh test [crate…]    # the tests that run on Linux
+#   script/build.sh linux                 # mlcd, mlc and the app, in Docker
+#   script/build.sh windows               # malachite.exe and the Linux it brings, in Docker
+#   script/build.sh linux windows         # both at the same time
+#   script/build.sh windows-quick         # malachite.exe alone, to look at a change; never what gets released
+#   script/build.sh mac                   # mlcd, mlc, subzero and the app; only on a Mac
+#   script/build.sh check [crate…]        # cargo check, tests included; of everything by default
+#   script/build.sh test [crate…]         # the tests that run on Linux: the three steps below
+#   script/build.sh test-build [crate…]   #   build them
+#   script/build.sh test-run [crate…]     #   run the ones that were built last
+#   script/build.sh test-doc [crate…]     #   the examples in the documentation
 #
+# `changed` instead of crates: those that differ from HEAD, and for `check` also those that use them.
 # On Windows run it from Git Bash, or as script\build.ps1 from PowerShell. CARGO_BUILD_JOBS limits the compiler's jobs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 die() { echo "build.sh: $*" >&2; exit 1; }
-[ $# -gt 0 ] || { sed -n '2,12p' "$0"; exit 2; }
+[ $# -gt 0 ] || { sed -n '2,16p' "$0"; exit 2; }
 [ -f gpui/Cargo.toml ] || die "gpui/ is empty: run \"git submodule update --init\" first"
 
 IMAGE=malachite-build
@@ -30,11 +35,15 @@ image() { docker build -q --target "$1" -t "$IMAGE:$1" "$HOST_ROOT/script/build"
 # namespaces it needs, so the tests run without them.
 SANDBOX=(--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined)
 
+# What the machine may be asked for, from the environment of the caller.
+LIMITS=()
+for name in CARGO_BUILD_JOBS MLC_BUILD_MAX_GB MLC_BUILD_KEEP_GB; do [ -z "${!name:-}" ] || LIMITS+=(-e "$name=${!name}"); done
+
 in_container() { # in_container <image> <step…>
   local target="$1"; shift
-  local extra=(); [ "$1" != test ] || extra=("${SANDBOX[@]}")
+  local extra=(); [[ "$1" != test* ]] || extra=("${SANDBOX[@]}")
   # --init collects the processes that a test leaves behind.
-  docker run --rm -i --init ${extra[@]+"${extra[@]}"} "${VOLUMES[@]}" -v "$HOST_ROOT/dist:/dist" ${CARGO_BUILD_JOBS:+-e "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"} \
+  docker run --rm -i --init ${extra[@]+"${extra[@]}"} "${VOLUMES[@]}" -v "$HOST_ROOT/dist:/dist" ${LIMITS[@]+"${LIMITS[@]}"} \
     "$IMAGE:$target" bash /work/src/script/build/container.sh "$@"
 }
 
@@ -52,6 +61,28 @@ shaders() { # the compiled shaders must belong to shaders.hlsl; only Windows can
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$HOST_ROOT/script/build/compile-shaders.ps1"
 }
 
+changed_crates() { # changed_crates <step>: what differs from HEAD, new files too
+  local files file; files="$({ git diff --name-only --no-renames HEAD; git ls-files -o --exclude-standard; } | sort -u)"
+  if grep -qE '^(Cargo\.(toml|lock)|rust-toolchain.*|\.cargo/.*|gpui)$' <<< "$files"; then ls crates
+  else
+    sed -nE 's|^crates/([^/]+)/.*|\1|p' <<< "$files"
+    # A few crates read files that are outside of them, always as "../../<file>".
+    grep -v '^crates/' <<< "$files" | while IFS= read -r file; do [ -z "$file" ] || git grep -lF "../$file" -- 'crates/*.rs'; done | cut -d/ -f2
+  fi | sort -u | while read -r crate; do
+    [ -f "crates/$crate/Cargo.toml" ] || continue
+    case "$1/$crate" in test*/mlc-sim|test*/mlc-ui-sim) echo "$crate has tests on a Mac only" >&2 ;; *) echo "$crate" ;; esac
+  done
+}
+
+linux_tar() { # the Linux of the Windows app. The id of an image covers all that went into it, so the same id needs no new file.
+  local out=dist/windows/malachite-linux.tar made=dist/malachite-linux.made id
+  id="$(docker build -q --provenance=false --target wsl -t "$IMAGE:wsl" "$HOST_ROOT/script/build")"
+  [ "$(head -1 "$made" 2>/dev/null)" != "$id" ] || [ ! -e "$out" ] || [ "$out" -nt "$made" ] || return 0
+  rm -f "$made"
+  docker build -q --provenance=false --target wsl -o "type=tar,dest=$HOST_ROOT/$out" "$HOST_ROOT/script/build"
+  printf '%s\n%s  malachite-linux.tar\n' "$id" "$(sha256sum < "$out" | cut -c1-64)" > "$made"
+}
+
 mac() {
   [ "$(uname -s)" = Darwin ] || die "the Mac programs are built on a Mac (Metal and Apple's SDK exist only there); this is $(uname -s)"
   cargo build --release --locked -p mlc-daemon -p mlc-cli -p mlc-subzero -p mlc-ui-app
@@ -63,24 +94,31 @@ mac() {
 }
 
 case "$1" in
-  check) sync; in_container linux check; exit ;;
-  test) shift; sync; in_container linux test "$@"; exit ;;
+  check|test|test-build|test-run|test-doc)
+    step="$1"; shift; crates=("$@")
+    if [ "${1:-}" = changed ]; then
+      crates=($(changed_crates "$step"))
+      [ ${#crates[@]} -gt 0 ] || { echo "no crate differs from HEAD: nothing to do"; exit 0; }
+      echo "changed: ${crates[*]}"
+      [ "$step" != check ] || crates=(--dependants "${crates[@]}")
+    fi
+    sync; in_container linux "$step" ${crates[@]+"${crates[@]}"}; exit ;;
 esac
-for p in "$@"; do case "$p" in linux|windows|mac) ;; *) die "unknown platform $p" ;; esac; done
-[[ " $* " != *" windows "* ]] || shaders
-if [[ " $* " == *" linux "* || " $* " == *" windows "* ]]; then sync; fi
+for p in "$@"; do case "$p" in linux|windows|windows-quick|mac) ;; *) die "unknown platform $p" ;; esac; done
+[[ " $* " != *" windows"* ]] || shaders
+if [[ " $* " == *" linux "* || " $* " == *" windows"* ]]; then sync; fi
 mkdir -p dist/windows
 jobs=()
 for p in "$@"; do
   case "$p" in
     mac) mac ;;
-    *) image "$p"; in_container "$p" "$p" & jobs+=($!) ;;
+    *) image "${p%-quick}"; in_container "${p%-quick}" "$p" & jobs+=($!) ;;
   esac
 done
 # What the Windows app brings: its Linux, and the engine to put in there (docs/BUILDING.md).
 if [[ " $* " == *" windows "* ]]; then
   [[ " $* " == *" linux "* ]] || { image linux; in_container linux engine & jobs+=($!); }
-  docker build -q --target wsl -o "type=tar,dest=$HOST_ROOT/dist/windows/malachite-linux.tar" "$HOST_ROOT/script/build" & jobs+=($!)
+  linux_tar & jobs+=($!)
 fi
 for j in "${jobs[@]:-}"; do [ -z "$j" ] || wait "$j"; done
 if [[ " $* " == *" windows "* ]]; then in_container linux pack-windows; fi

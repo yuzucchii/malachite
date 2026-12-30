@@ -465,7 +465,7 @@ impl UsagePage {
         let accounts = reports(s);
         if accounts.is_empty() {
             let message = if s.usage.loaded {
-                "No limits reported yet. A subscription reports its windows with its agents' first turn."
+                "No limits reported yet. They show up here once a subscription is signed in; Claude's with the first turn of an agent."
             } else {
                 "Reading usage from mlcd…"
             };

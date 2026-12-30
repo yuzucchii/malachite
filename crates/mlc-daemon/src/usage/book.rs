@@ -92,8 +92,9 @@ pub(super) fn set_credits(g: &mut Inner, key: Key, left: Option<u64>, limit: Opt
     }
 }
 
-/// A subscription's windows: each window's newest figure, the others kept. `None` when nothing changed.
-pub(super) fn merge_windows(g: &mut Inner, key: Key, windows: Vec<UsageWindow>, now: u64) -> Option<UsageReport> {
+/// A subscription's windows: each window's newest figure, the others kept, except when the provider was asked
+/// ([`MeterSource::Endpoint`]): it then names every window there is. `None` when nothing changed.
+pub(super) fn merge_windows(g: &mut Inner, key: Key, windows: Vec<UsageWindow>, source: MeterSource, now: u64) -> Option<UsageReport> {
     if windows.is_empty() {
         return None;
     }
@@ -102,11 +103,11 @@ pub(super) fn merge_windows(g: &mut Inner, key: Key, windows: Vec<UsageWindow>, 
         provider,
         account,
         meter: UsageMeter::Windows { windows: Vec::new() },
-        source: MeterSource::Stream,
+        source,
         observed_ms: now,
     });
     let mut merged: Vec<UsageWindow> = match &r.meter {
-        UsageMeter::Windows { windows } => windows.clone(),
+        UsageMeter::Windows { windows } if source != MeterSource::Endpoint => windows.clone(),
         _ => Vec::new(),
     };
     let binding = windows.iter().any(|w| w.binding);
@@ -124,11 +125,11 @@ pub(super) fn merge_windows(g: &mut Inner, key: Key, windows: Vec<UsageWindow>, 
     merged.sort_by_key(|w| (w.window_minutes.unwrap_or(u32::MAX), w.id.clone()));
     let meter = UsageMeter::Windows { windows: merged };
     r.observed_ms = now;
-    if r.meter == meter && r.source == MeterSource::Stream {
+    if r.meter == meter && r.source == source {
         return None;
     }
     r.meter = meter;
-    r.source = MeterSource::Stream;
+    r.source = source;
     Some(r.clone())
 }
 
@@ -255,16 +256,19 @@ mod tests {
         five.binding = true;
         let mut week = UsageWindow::new("seven_day", LimitStatus::Allowed);
         week.window_minutes = Some(10_080);
-        assert!(merge_windows(&mut g, k.clone(), vec![week.clone(), five.clone()], NOW).is_some());
-        assert!(merge_windows(&mut g, k.clone(), vec![five.clone()], NOW + 1).is_none(), "the same figure is no news");
+        assert!(merge_windows(&mut g, k.clone(), vec![week.clone(), five.clone()], MeterSource::Stream, NOW).is_some());
+        assert!(merge_windows(&mut g, k.clone(), vec![five.clone()], MeterSource::Stream, NOW + 1).is_none(), "the same figure is no news");
         week.used_pct = Some(91.0);
         week.status = LimitStatus::Warning;
         week.binding = true;
-        let r = merge_windows(&mut g, k, vec![week], NOW + 2).unwrap();
+        let r = merge_windows(&mut g, k.clone(), vec![week.clone()], MeterSource::Stream, NOW + 2).unwrap();
         let w = r.meter.windows();
         assert_eq!(w.len(), 2);
         assert_eq!((w[0].id.as_str(), w[0].used_pct, w[0].binding), ("five_hour", Some(42.0), false));
         assert_eq!((w[1].id.as_str(), w[1].status, w[1].binding), ("seven_day", LimitStatus::Warning, true));
+        // Asked, the provider names every window there is: the others are gone.
+        let r = merge_windows(&mut g, k, vec![week], MeterSource::Endpoint, NOW + 3).unwrap();
+        assert_eq!((r.meter.windows().len(), r.source), (1, MeterSource::Endpoint));
     }
 
     #[test]

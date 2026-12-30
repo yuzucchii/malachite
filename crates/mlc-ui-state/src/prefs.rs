@@ -33,6 +33,8 @@ impl ModelAccount {
         auth.iter()
             .filter_map(|a| match &a.state {
                 AuthState::SignedIn { account, .. } => Some((a.provider.clone(), account.clone().unwrap_or_else(|| a.provider.to_string()))),
+                // What is missing for it: the program or its sign-in.
+                AuthState::External { .. } if a.provider.is_grok_cli() => None,
                 AuthState::External { detail } => Some((a.provider.clone(), detail.clone())),
                 _ => None,
             })

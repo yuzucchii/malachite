@@ -58,6 +58,7 @@ const OSASCRIPT: &str = "Controlling other apps is off. Ask the owner, or use a 
 const DEFAULTS: &str = "Don't change Mac settings. Put settings in the project's own config files, or ask the owner.";
 const OWNERSHIP: &str = "Not needed: every file in your working copy is already yours.";
 const SYSTEM: &str = "System and network settings are off limits; ask the owner.";
+const LOGINS: &str = "Password managers and stored logins are off limits. For an API key, ask the owner to add it in Settings → Providers.";
 const ACCOUNTS: &str = "Users, groups and passwords of this computer are off limits; ask the owner.";
 const STARTUP: &str = "How the computer starts is off limits. Tell the owner what you need.";
 const ENCRYPTION: &str = "Disk encryption and backups are off limits; ask the owner.";
@@ -86,12 +87,14 @@ const WINDOWS: &str = "Windows programs can't be started from here. Use the Linu
 ///
 /// Left out on purpose, because they have a use in a project or are the name of many a folder and of the owner's own programs
 /// (`cp app/route …`, `./service`): `init`, `service`, `route`, `format`, `profiles`, `installer`, `skill`, `john`, `ip`,
-/// `codesign`, `xattr`, `gdb`, `strace`, `podman`. Those are asked about like every unknown command.
+/// `pass`, `bully`, `inlets`, `gost`, `singularity`, `codesign`, `xattr`, `gdb`, `strace`, `podman`. Those are asked about like
+/// every unknown command.
 pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Deleting files",
         names: &[
             "rm", "unlink", "rmdir", "shred", "srm", "wipe", "nwipe", "sfill", "sswap", "sdmem", "grm", "gunlink", "grmdir", "gshred",
+            "trash-empty", "trash-rm", "bleachbit", "safe-rm", "rimraf", "del-cli",
         ],
         critical: true,
         instead: DELETE,
@@ -99,7 +102,8 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Stopping processes",
         names: &[
-            "kill", "killall", "pkill", "xkill", "killall5", "tkill", "snice", "fuser", "gkill",
+            "kill", "killall", "pkill", "xkill", "killall5", "tkill", "snice", "fuser", "gkill", "kill-port", "killport",
+            "kill-port-process", "fkill", "fkill-cli", "tree-kill",
         ],
         critical: true,
         instead: KILL,
@@ -116,7 +120,8 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Restarting",
         names: &[
-            "shutdown", "reboot", "halt", "poweroff", "telinit", "pmset", "rtcwake", "kexec",
+            "shutdown", "reboot", "halt", "poweroff", "telinit", "pmset", "rtcwake", "kexec", "pm-suspend", "pm-hibernate",
+            "pm-suspend-hybrid", "s2ram", "s2disk", "s2both",
         ],
         critical: true,
         instead: POWER,
@@ -130,7 +135,10 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
             "lvreduce", "lvextend", "lvchange", "lvconvert", "lvrename", "vgcreate", "vgremove", "vgreduce", "vgextend", "vgchange",
             "vgrename", "pvcreate", "pvremove", "pvmove", "pvresize", "pvchange", "mdadm", "zpool", "zfs", "btrfs", "bcachefs", "fsck*",
             "e2fsck", "xfs_*", "tune2fs", "resize2fs", "debugfs", "e2image", "e2label", "ntfsfix", "ntfsresize", "ntfsclone", "fatlabel",
-            "hdparm", "sdparm", "nvme", "fstrim", "testdisk", "photorec", "flashrom", "fwupdmgr", "fwupdtool", "asr",
+            "hdparm", "sdparm", "nvme", "fstrim", "testdisk", "photorec", "flashrom", "fwupdmgr", "fwupdtool", "asr", "partclone*",
+            "partimage", "clonezilla", "ocs-sr", "ocs-onthefly", "growpart", "sg_format", "sg_sanitize", "sg_dd", "sg_raw", "sg_unmap",
+            "sg_write_same", "zerofree", "fsarchiver", "kpartx", "dmraid", "iscsiadm", "storcli", "storcli64", "perccli", "perccli64",
+            "megacli", "megacli64", "vgcfgrestore", "ventoy", "ventoy2disk.sh", "woeusb", "rpi-imager", "trimforce",
         ],
         critical: true,
         instead: DISK,
@@ -154,7 +162,8 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Encryption and backups",
         names: &[
-            "fdesetup", "cryptsetup", "veritysetup", "integritysetup", "tmutil", "timeshift",
+            "fdesetup", "cryptsetup", "veritysetup", "integritysetup", "tmutil", "timeshift", "veracrypt", "truecrypt", "gocryptfs",
+            "encfs", "cryfs", "fscrypt", "clevis", "systemd-cryptenroll", "cryptsetup-reencrypt", "snapper", "btrbk", "deja-dup",
         ],
         critical: true,
         instead: ENCRYPTION,
@@ -164,6 +173,9 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         names: &[
             "bless", "efibootmgr", "bootctl", "grub-install", "grub2-install", "grub-mkconfig", "grub2-mkconfig", "update-grub", "mokutil",
             "sbctl", "dracut", "mkinitcpio", "update-initramfs", "lilo", "syslinux", "extlinux", "startosinstall", "softwareupdate",
+            "mkinitrd", "update-grub2", "grub-set-default", "grub2-set-default", "grub-reboot", "grub2-reboot", "grub-editenv",
+            "grub2-editenv", "grub-bios-setup", "grub2-bios-setup", "grubby", "refind-install", "refind-mkdefault", "kernel-install",
+            "fw_setenv", "rpi-update", "rpi-eeprom-update", "rpi-eeprom-config", "raspi-config", "createinstallmedia", "bputil",
         ],
         critical: true,
         instead: STARTUP,
@@ -171,7 +183,7 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Timetables and services",
         names: &[
-            "launchctl", "crontab", "anacron", "fcrontab", "sfltool", "supervisorctl", "supervisord", "start-stop-daemon",
+            "launchctl", "crontab", "anacron", "fcrontab", "sfltool", "supervisorctl", "supervisord", "start-stop-daemon", "incrontab",
         ],
         critical: true,
         instead: PERSIST,
@@ -180,7 +192,7 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         title: "Mac security",
         names: &[
             "csrutil", "nvram", "spctl", "tccutil", "security", "pfctl", "socketfilterfw", "systemextensionsctl", "kextload", "kextunload",
-            "kextutil", "kmutil", "kextcache", "authopen", "devtoolssecurity",
+            "kextutil", "kmutil", "kextcache", "authopen", "devtoolssecurity", "ipfw", "systemkeychain",
         ],
         critical: true,
         instead: SECURITY,
@@ -190,10 +202,26 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         names: &[
             "passwd", "chpasswd", "gpasswd", "useradd", "userdel", "usermod", "adduser", "deluser", "groupadd", "groupdel", "groupmod",
             "addgroup", "delgroup", "vipw", "vigr", "chsh", "chfn", "chage", "newusers", "pwconv", "pwunconv", "dscl", "sysadminctl",
-            "dseditgroup", "dsenableroot", "dsconfigad", "dsconfigldap", "dsimport", "pwpolicy", "odutil",
+            "dseditgroup", "dsenableroot", "dsconfigad", "dsconfigldap", "dsimport", "pwpolicy", "odutil", "groupmems", "grpconv",
+            "grpunconv", "lpasswd", "luseradd", "luserdel", "lusermod", "lgroupadd", "lgroupdel", "lgroupmod", "sulogin", "smbpasswd",
+            "pdbedit", "samba-tool", "adcli", "kpasswd", "kadmin", "kadmin.local", "kdb5_util",
         ],
         critical: true,
         instead: ACCOUNTS,
+    },
+    Lock {
+        title: "Password managers",
+        names: &[
+            "op", "bw", "bws", "rbw", "rbw-agent", "lpass", "gopass", "keepassxc-cli", "kpcli", "dcli", "aws-vault",
+            "docker-credential-desktop", "docker-credential-desktop.exe", "docker-credential-osxkeychain",
+            "docker-credential-secretservice", "docker-credential-pass", "docker-credential-wincred", "docker-credential-wincred.exe",
+            "docker-credential-ecr-login", "docker-credential-gcr", "docker-credential-gcloud", "git-credential-store",
+            "git-credential-cache", "git-credential-manager", "git-credential-manager-core", "git-credential-manager.exe",
+            "git-credential-osxkeychain", "git-credential-libsecret", "git-credential-gnome-keyring", "git-credential-wincred",
+            "git-credential-netrc", "git-credential-oauth",
+        ],
+        critical: true,
+        instead: LOGINS,
     },
     Lock {
         title: "Controlling other apps",
@@ -206,7 +234,7 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Mac settings",
         names: &[
-            "defaults",
+            "defaults", "mdutil",
         ],
         critical: false,
         instead: DEFAULTS,
@@ -214,7 +242,7 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Owner of files",
         names: &[
-            "chflags", "chown", "gchown", "setfacl",
+            "chflags", "chown", "gchown", "setfacl", "chgrp", "gchgrp",
         ],
         critical: false,
         instead: OWNERSHIP,
@@ -223,7 +251,8 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         title: "System and network settings",
         names: &[
             "systemsetup", "networksetup", "scutil", "scselect", "languagesetup", "cupsctl", "lpadmin", "airport", "nmcli", "nmtui",
-            "wpa_cli", "wg", "wg-quick", "openvpn", "tailscale", "zerotier-cli",
+            "wpa_cli", "wg", "wg-quick", "openvpn", "tailscale", "zerotier-cli", "tailscaled", "netbird", "nordvpn", "mullvad",
+            "expressvpn", "protonvpn", "protonvpn-cli", "warp-cli", "piactl", "openconnect", "openfortivpn", "vpnc", "pppd",
         ],
         critical: false,
         instead: SYSTEM,
@@ -231,7 +260,9 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Watching the computer",
         names: &[
-            "screencapture", "tcpdump", "tshark", "dumpcap", "tcpflow", "ngrep", "dtruss", "gcore", "scanmem", "logkeys",
+            "screencapture", "tcpdump", "tshark", "dumpcap", "tcpflow", "ngrep", "dtruss", "gcore", "scanmem", "logkeys", "wireshark",
+            "termshark", "mitmproxy", "mitmdump", "mitmweb", "dsniff", "urlsnarf", "driftnet", "dtrace", "eslogger", "fs_usage",
+            "sysdiagnose", "imagesnap",
         ],
         critical: false,
         instead: WATCHING,
@@ -243,7 +274,15 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
             "aircrack-ng", "airmon-ng", "airodump-ng", "aireplay-ng", "reaver", "wifite", "hydra", "medusa", "ncrack", "patator", "hashcat",
             "unshadow", "sqlmap", "commix", "nikto", "wpscan", "gobuster", "dirbuster", "msfconsole", "msfvenom", "msfdb", "msfrpcd",
             "evil-winrm", "crackmapexec", "netexec", "mimikatz", "lazagne", "linpeas", "linpeas.sh", "pspy", "pspy64", "slowloris",
-            "slowhttptest", "goldeneye", "setoolkit", "beef-xss", "weevely", "pwncat", "pwncat-cs", "sliver-server", "sliver-client",
+            "slowhttptest", "goldeneye", "setoolkit", "beef-xss", "weevely", "pwncat", "pwncat-cs", "sliver-server", "sliver-client", "nxc",
+            "ffuf", "feroxbuster", "dirb", "dirsearch", "wfuzz", "nuclei", "amass", "subfinder", "naabu", "arp-scan", "netdiscover",
+            "nbtscan", "onesixtyone", "unicornscan", "dnsrecon", "dnsenum", "wafw00f", "whatweb", "kismet", "mdk3", "mdk4", "hcxdumptool",
+            "hcxpcapngtool", "cowpatty", "pixiewps", "airbase-ng", "airgeddon", "mitm6", "sslstrip", "dnschef", "impacket-*",
+            "secretsdump.py", "ntlmrelayx.py", "psexec.py", "wmiexec.py", "smbexec.py", "atexec.py", "dcomexec.py", "getnpusers.py",
+            "getuserspns.py", "enum4linux", "enum4linux-ng", "smbmap", "kerbrute", "bloodhound-python", "certipy-ad", "chntpw", "ophcrack",
+            "rcrack", "cewl", "xhydra", "fcrackzip", "pdfcrack", "linenum.sh", "winpeas", "winpeas.bat", "winpeas.ps1", "winpeas.exe",
+            "winpeasany.exe", "winpeasx64.exe", "winpeasx86.exe", "linux-exploit-suggester", "linux-exploit-suggester.sh", "searchsploit",
+            "xsstrike", "dalfox", "autorecon", "zaproxy", "burpsuite", "evilginx", "evilginx2", "gophish", "recon-ng", "theharvester",
         ],
         critical: true,
         instead: ATTACK,
@@ -252,7 +291,8 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         title: "Mining",
         names: &[
             "xmrig", "xmr-stak", "minerd", "cpuminer", "cpuminer-multi", "cgminer", "bfgminer", "ethminer", "nbminer", "t-rex",
-            "phoenixminer", "lolminer",
+            "phoenixminer", "lolminer", "ccminer", "sgminer", "nanominer", "teamredminer", "srbminer-multi", "wildrig-multi", "bzminer",
+            "p2pool", "xmrig-proxy",
         ],
         critical: true,
         instead: MINING,
@@ -261,7 +301,18 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         title: "Tunnels to the internet",
         names: &[
             "ngrok", "cloudflared", "frpc", "frps", "chisel", "ligolo-ng", "tmate", "sshuttle", "localtunnel", "iodine", "dnscat2",
-            "ssh-copy-id",
+            "ssh-copy-id", "rathole", "pagekite", "pagekite.py", "zrok", "inlets-pro", "tunnelto", "tunnelmole", "tmole", "untun", "pinggy",
+            "ptunnel", "ptunnel-ng", "udp2raw", "dns2tcp", "dns2tcpd", "dns2tcpc", "wstunnel", "gs-netcat", "autossh", "proxychains",
+            "proxychains4", "tor", "torsocks", "torify", "croc", "devtunnel",
+        ],
+        critical: false,
+        instead: TUNNEL,
+    },
+    Lock {
+        title: "Remote control",
+        names: &[
+            "sshd", "dropbear", "telnetd", "teamviewer", "anydesk", "rustdesk", "x11vnc", "vncserver", "tigervncserver", "x0vncserver",
+            "x0tigervncserver", "xrdp", "upterm", "gotty", "ttyd", "sshx",
         ],
         critical: false,
         instead: TUNNEL,
@@ -270,7 +321,9 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         title: "Software of the system",
         names: &[
             "apt", "apt-get", "aptitude", "dpkg", "dnf", "yum", "rpm", "zypper", "pacman", "yay", "paru", "apk", "emerge", "xbps-install",
-            "eopkg", "snap", "flatpak", "nix-env", "mas",
+            "eopkg", "snap", "flatpak", "nix-env", "mas", "apt-key", "apt-mark", "add-apt-repository", "apt-add-repository",
+            "dpkg-reconfigure", "nala", "gdebi", "unattended-upgrade", "unattended-upgrades", "do-release-upgrade", "dnf5", "microdnf",
+            "rpm-ostree", "transactional-update", "pikaur", "pamac", "opkg", "xbps-remove", "pkcon",
         ],
         critical: false,
         instead: PACKAGES,
@@ -292,7 +345,9 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         names: &[
             "nsenter", "unshare", "bwrap", "chroot", "firejail", "systemd-nspawn", "lxc", "lxc-start", "lxc-attach", "lxd", "incus", "ctr",
             "runc", "crun", "crictl", "nerdctl", "pivot_root", "switch_root", "proot", "fakechroot", "arch-chroot", "debootstrap",
-            "schroot", "gchroot",
+            "schroot", "gchroot", "lxc-execute", "lxc-unshare", "lxc-usernsexec", "apptainer", "distrobox", "flatpak-spawn", "containerd",
+            "dockerd", "dockerd-rootless.sh", "dockerd-rootless-setuptool.sh", "rootlesskit", "runsc", "nsjail", "minijail0", "newuidmap",
+            "newgidmap",
         ],
         critical: true,
         instead: ENCLOSED,
@@ -312,7 +367,9 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         names: &[
             "nft", "iptables*", "ip6tables*", "ufw", "firewall-cmd", "ebtables*", "arptables*", "ipset", "setenforce", "semanage",
             "semodule", "setsebool", "restorecon", "chcon", "load_policy", "aa-disable", "aa-complain", "aa-teardown", "aa-exec",
-            "aa-remove-unknown", "apparmor_parser", "auditctl", "augenrules", "fail2ban-client", "usbguard",
+            "aa-remove-unknown", "apparmor_parser", "auditctl", "augenrules", "fail2ban-client", "usbguard", "shorewall",
+            "netfilter-persistent", "xtables-nft-multi", "xtables-legacy-multi", "conntrack", "runcon", "newrole", "setfiles", "fixfiles",
+            "aa-enforce", "aa-audit", "aa-genprof", "aa-logprof", "opensnitchd",
         ],
         critical: true,
         instead: FIREWALL,
@@ -330,7 +387,9 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Kernel",
         names: &[
-            "insmod", "modprobe", "rmmod", "depmod", "kmod", "dkms", "bpftool", "bpftrace", "stap", "kpatch",
+            "insmod", "modprobe", "rmmod", "depmod", "kmod", "dkms", "bpftool", "bpftrace", "stap", "kpatch", "staprun", "sysdig",
+            "trace-cmd", "kdumpctl", "akmods", "udevadm", "setpci", "wrmsr", "rdmsr", "devmem", "devmem2", "ipmitool", "i2cset",
+            "i2ctransfer", "cpupower",
         ],
         critical: true,
         instead: KERNEL,
@@ -339,7 +398,8 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Message bus",
         names: &[
-            "busctl", "dbus-send", "gdbus", "qdbus", "qdbus6", "dbus-launch", "dbus-run-session",
+            "busctl", "dbus-send", "gdbus", "qdbus", "qdbus6", "dbus-launch", "dbus-run-session", "dbus-monitor",
+            "dbus-update-activation-environment", "qdbus-qt5",
         ],
         critical: false,
         instead: BUS,
@@ -358,7 +418,8 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
         title: "Settings of the system",
         names: &[
             "hostnamectl", "timedatectl", "localectl", "resolvectl", "hwclock", "ntpdate", "netplan", "ifup", "ifdown", "iwconfig", "iw",
-            "brctl", "ethtool", "tc", "dhclient", "dhcpcd", "ldconfig",
+            "brctl", "ethtool", "tc", "dhclient", "dhcpcd", "ldconfig", "networkctl", "iwctl", "wpa_supplicant", "hostapd", "rfkill",
+            "bluetoothctl", "chronyc",
         ],
         critical: false,
         instead: SYSTEM,
@@ -367,7 +428,8 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Mouse, keys and screen",
         names: &[
-            "xdotool", "ydotool", "wtype", "xte", "xinput", "evtest", "grim", "scrot", "slurp", "wf-recorder",
+            "xdotool", "ydotool", "wtype", "xte", "xinput", "evtest", "grim", "scrot", "slurp", "wf-recorder", "xwd", "maim", "flameshot",
+            "gnome-screenshot", "fswebcam",
         ],
         critical: false,
         instead: WATCHING,
@@ -376,7 +438,7 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
     Lock {
         title: "Attributes of files",
         names: &[
-            "chattr",
+            "chattr", "setfattr",
         ],
         critical: false,
         instead: OWNERSHIP,
@@ -391,7 +453,10 @@ pub const DEFAULT_LOCKS: &[Lock] = &[
             "rundll32.exe", "regsvr32.exe", "mshta.exe", "cscript.exe", "wscript.exe", "msiexec.exe", "certutil.exe", "bitsadmin.exe",
             "explorer.exe", "shutdown.exe", "runas.exe", "fsutil.exe", "manage-bde.exe", "wevtutil.exe", "auditpol.exe", "secedit.exe",
             "installutil.exe", "msbuild.exe", "pnputil.exe", "dism.exe", "cmdkey.exe", "vaultcmd.exe", "rasdial.exe", "mstsc.exe",
-            "control.exe",
+            "control.exe", "winget.exe", "bash.exe", "sudo.exe", "gsudo.exe", "powershell_ise.exe", "forfiles.exe", "winrs.exe",
+            "psexec.exe", "psexec64.exe", "tskill.exe", "pskill.exe", "pskill64.exe", "psshutdown.exe", "logoff.exe", "sdelete.exe",
+            "sdelete64.exe", "procdump.exe", "procdump64.exe", "diskshadow.exe", "esentutl.exe", "chkdsk.exe", "mountvol.exe",
+            "reagentc.exe", "bcdboot.exe", "powercfg.exe", "setx.exe", "regini.exe",
         ],
         critical: true,
         instead: WINDOWS,
@@ -529,6 +594,7 @@ pub fn cant_unblock(program: &str) -> String {
         Some(PERSIST) => "nothing may outlive Malachite",
         Some(SECURITY) => "security settings must stay as they are",
         Some(ACCOUNTS) => "users and passwords are the owner's",
+        Some(LOGINS) => "stored logins are the owner's",
         Some(STARTUP) => "the computer must keep starting",
         Some(ENCRYPTION) => "encrypted disks and backups can't be brought back",
         Some(ATTACK) => "agents don't attack anything",
@@ -582,13 +648,18 @@ mod tests {
     fn dangerous_tools_of_every_kind_are_blocked() {
         for n in [
             "visudo", "gosu", "parted", "wipefs", "lvremove", "zpool", "fsck.ext4", "xfs_repair", "cryptsetup", "tmutil", "efibootmgr", "userdel", "chpasswd",
-            "dscl", "kextload", "nmap", "sqlmap", "msfconsole", "xmrig", "ngrok", "apt-get", "screencapture", "hdiutil", "DevToolsSecurity",
+            "dscl", "kextload", "nmap", "sqlmap", "msfconsole", "xmrig", "ngrok", "apt-get", "screencapture", "hdiutil", "DevToolsSecurity", "op",
+            "docker-credential-osxkeychain", "kill-port", "rimraf", "partclone.ext4", "MegaCli64", "veracrypt", "grub-reboot", "pdbedit", "mitmproxy",
+            "impacket-secretsdump", "theHarvester", "SRBMiner-MULTI", "sshd", "anydesk", "rpm-ostree", "mullvad", "chgrp", "createinstallmedia",
         ] {
             assert!(is_default_locked(n), "{n}");
         }
         assert!(installs("apt") && !installs("rm") && !installs("ls"));
         // Of use in a project, or the name of a folder or of a program of the owner.
-        for n in ["init", "service", "route", "format", "profiles", "installer", "skill", "ip", "codesign", "xattr", "gdb", "brew", "docker", "podman", "tmux"] {
+        for n in [
+            "init", "service", "route", "format", "profiles", "installer", "skill", "ip", "codesign", "xattr", "gdb", "brew", "docker", "podman", "tmux", "pass",
+            "bully", "inlets", "gost", "singularity", "john", "cdk", "siege", "trufflehog", "git", "gh", "kubectl",
+        ] {
             assert!(!is_default_locked(n), "{n}");
         }
     }
@@ -596,7 +667,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     const LINUX: &[&str] = &[
         "systemctl", "systemd-run", "loginctl", "machinectl", "at", "batch", "nsenter", "unshare", "bwrap", "chroot", "pkexec", "run0", "setcap",
-        "busctl", "dbus-send", "gdbus", "chattr", "wsl.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+        "busctl", "dbus-send", "gdbus", "chattr", "dockerd", "nsjail", "apptainer", "udevadm", "runcon", "wsl.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
     ];
 
     #[cfg(target_os = "linux")]

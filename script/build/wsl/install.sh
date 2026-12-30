@@ -17,8 +17,10 @@ install -d -m 755 /etc/malachite
   printf 'GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=safe.directory\nGIT_CONFIG_VALUE_0="*"\n'
   printf 'MLC_GIT_CONFIG=/etc/malachite/gitconfig\nMLC_GIT_SYNC=0\n'
   # The login itself is never read here.
+  # The sign-in of Grok is in the folder next to it.
   # Quoted so that systemd and a shell read the same: a user of Windows may be called "Ana & Co".
   [ -z "$login" ] || echo "MLC_CLAUDE_ACCOUNT_DIR=\"$(printf %s "$login" | sed 's/[\\"$`]/\\&/g')\""
+  [ -z "$login" ] || echo "MLC_GROK_ACCOUNT_DIR=\"$(printf %s "$(dirname "$login")/.grok" | sed 's/[\\"$`]/\\&/g')\""
 } > /etc/malachite/env
 # The settings of the git on Windows, for what mlcd commits. Agents do not get them.
 : > /etc/malachite/gitconfig.new

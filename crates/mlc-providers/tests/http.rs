@@ -99,6 +99,7 @@ async fn openai_401_refreshes_and_retries() {
         "/oauth/token" => (200, "application/json", r#"{"access_token":"fresh","expires_in":3600}"#.to_string()),
         "/codex/responses" if n == 1 => (401, "application/json", r#"{"detail":"token expired"}"#.to_string()),
         "/codex/responses" => (200, "text/event-stream", RESPONSES_OK.to_string()),
+        "/wham/usage" => (200, "application/json", r#"{"rate_limit":{"allowed":true,"primary_window":{"used_percent":7,"limit_window_seconds":604800}}}"#.to_string()),
         _ => (404, "text/plain", String::new()),
     }))
     .await;
@@ -122,6 +123,9 @@ async fn openai_401_refreshes_and_retries() {
     )
     .unwrap();
     let chat = OpenAiChat::new(auth.clone()).with_base_url(format!("{url}/codex"));
+    let used = chat.usage().await.unwrap().expect("signed in: the windows");
+    assert_eq!((used.windows()[0].label.as_str(), used.windows()[0].used_pct), ("weekly", Some(7.0)));
+    assert_eq!(seen.lock().unwrap().iter().find(|r| r.path == "/wham/usage").map(|r| r.headers["chatgpt-account-id"].clone()).as_deref(), Some("acc-7"));
     let evs: Vec<_> = chat.stream(req("gpt-5.5")).await.unwrap().collect().await;
     let evs: Vec<ChatEvent> = evs.into_iter().map(Result::unwrap).collect();
     assert_eq!(evs.first(), Some(&ChatEvent::TextDelta { text: "Hi!".into() }));
@@ -153,6 +157,7 @@ async fn openai_http_errors_and_signed_out() {
     let auth = AuthManager::with_options(vec![ProviderAuthConfig::openai()], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
     let chat = OpenAiChat::new(auth.clone()).with_base_url(format!("{url}/codex"));
     assert!(matches!(chat.stream(req("gpt-5.5")).await.err(), Some(LlmError::Unauthorized(_))));
+    assert!(matches!(chat.usage().await, Ok(None)), "signed out: nothing is asked");
     auth.store_tokens(&ProviderId::OpenAi, TokenSet { access_token: "t".into(), ..Default::default() }).unwrap();
     match chat.stream(req("gpt-5.5")).await.err() {
         Some(LlmError::RateLimited { message, retry_after_ms }) => {

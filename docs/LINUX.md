@@ -20,7 +20,7 @@ This is built (section 6 says how). Until 2026-12-27 the code did not keep it: w
 |---|---|---|
 | `bash`, `run_code`, skill scripts and media tools of a chat agent | In the sandbox, or refused | `mlc-policy/src/enclosed.rs` |
 | Claude Code (`claude`), also for one question and for `delegate` | In the sandbox, or refused | `mlc-claude-code/src/jail.rs` |
-| ADK agents | In the sandbox, or refused | `mlc-daemon/src/jail.rs`, `adk` |
+| ADK and Grok agents | In the sandbox, or refused | `mlc-daemon/src/jail.rs`, `adk` and `grok` |
 | `delegate` to `codex` and `gemini` | In the sandbox, or refused. The working copy is read-only for them. (On macOS `gemini` still has none, and `codex` its own.) | `mlc-daemon/src/jail.rs`, `delegate` |
 | The readers of files (`perceive`) | In a narrow sandbox, or "not available" | `mlc-daemon/src/jail.rs`, `narrow` |
 | Language servers, and the owner's MCP servers on this computer | In the sandbox of the commands, or refused. An MCP server the owner added with `--no-sandbox` runs open, as on macOS | `mlc-policy/src/enclosed.rs`, `program` |
@@ -53,7 +53,7 @@ The library crates under them:
 | `mlc-protocol`, `mlc-llm`, `mlc-client`, `mlc-when` | Shared types, requests, paths, settings, times |
 | `mlc-policy` | Decides which command is allowed, asked or denied. Runs commands in the sandbox. |
 | `mlc-agent` | The loop of a chat agent and its tools |
-| `mlc-claude-code`, `mlc-adk`, `mlc-providers` | Ways to reach models |
+| `mlc-claude-code`, `mlc-adk`, `mlc-grok`, `mlc-providers` | Ways to reach models |
 | `mlc-store`, `mlc-vcs`, `mlc-buildstore`, `mlc-index`, `mlc-memory` | Database, version history, packed build folders, code index, memory |
 | `mlc-auth`, `mlc-release`, `mlc-search`, `mlc-skills` | Logins and keys, signed releases, web search, skills |
 
@@ -86,7 +86,7 @@ Test:
 ```sh
 cargo test --locked --no-fail-fast -j 2 \
   -p mlc-protocol -p mlc-when -p mlc-llm -p mlc-client -p mlc-store -p mlc-auth -p mlc-providers \
-  -p mlc-claude-code -p mlc-adk -p mlc-policy -p mlc-vcs -p mlc-buildstore -p mlc-index -p mlc-memory \
+  -p mlc-claude-code -p mlc-adk -p mlc-grok -p mlc-policy -p mlc-vcs -p mlc-buildstore -p mlc-index -p mlc-memory \
   -p mlc-agent -p mlc-release -p mlc-search -p mlc-skills -p mlc-subzero -p mlc-cli -p mlc-daemon
 ```
 
@@ -178,7 +178,7 @@ macOS. So do not run the tests of `mlc-adk` next to those of `mlc-subzero`.
 | File | What it does on macOS | On Linux | Fallback |
 |---|---|---|---|
 | `src/mac.rs` | Free memory, memory pressure, RAM, cores, free disk. Trait `Mac`; tests use another implementation. | `MemAvailable`, `/proc/pressure/memory` and the limits of the cgroup (`mlc-protocol/src/machine.rs`) | Done |
-| `src/adk.rs` | Sandbox profile for ADK agents | `src/jail.rs` | Done |
+| `src/adk.rs`, `src/grok.rs` | Sandbox profiles for ADK and Grok agents | `src/jail.rs` | Done |
 | `src/storage/changes.rs` | FSEvents: which folders changed | `fanotify` or `inotify` | Reads every folder at each look |
 | `src/storage/disk.rs` | Sizes with `getattrlistbulk`, shared copies, locked files | `statx`, `FIEMAP` for shared parts, `FS_IOC_GETFLAGS` | Reads folder by folder. Shared files count twice, locked files are not seen |
 | `src/send_files.rs` | Copies with `fclonefileat` | `FICLONE` | Normal copy |
@@ -308,6 +308,7 @@ The daemon knows WSL by `/proc/sys/fs/binfmt_misc/WSLInterop*` or by "microsoft"
 | Setting | What it does |
 |---|---|
 | `[defaults] never_read = ["/projects/general"]` in `policy.toml` | Folders no agent ever reads, whatever else is granted. Counts from the next start of `mlcd`. An entry that is no full path stops the start. |
+| `MLC_GROK_ACCOUNT_DIR=/mnt/c/Users/me/.grok` | The Grok CLI uses the sign-in of this folder and nothing else in it (`specs/grok.md`). |
 | `MLC_CLAUDE_ACCOUNT_DIR=/mnt/c/Users/me/.claude` | Claude Code uses the login of this folder and nothing else in it. Its own state, settings and history are in `$MLC_HOME/claude`. Malachite never opens the login; `mlc_claude_code::login_there()` says whether the file exists. |
 | `CLAUDE_CONFIG_DIR` | Where it is set, it takes the place of `~/.claude`, also outside the home folder |
 | `MLC_AGENT_DOCKER=/path/docker.sock` | The socket of a Docker for agents: separate, rootless, seeing only the agents' folders. It is shown inside, `DOCKER_HOST` points to it, and `docker` runs without a question. The machine's own Docker is refused. |

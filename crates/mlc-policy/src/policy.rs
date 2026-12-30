@@ -909,6 +909,18 @@ fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, command: &str, p
         return Analysis::Deny { reason: format!("running in {} (a credential location)", wd.cur.display()) };
     }
 
+    for cmd in &parsed.fetched {
+        let line = if cmd.opaque.is_some() { cmd.source.clone() } else { cmd.line() };
+        let unlocked = || rules.find(&line, mode).is_some_and(|r| r.unlock && r.decision != RuleDecision::Deny);
+        let reason = match (rules.blocked_line(&line), classify(cmd, &parsed.functions, rules)) {
+            (Some(b), _) => b.deny_line(),
+            (None, Class::Locked(reason)) => reason,
+            (None, Class::Deny(reason)) if rules.blocked(cmd.name()).is_some() && !unlocked() => reason,
+            _ => continue,
+        };
+        return Analysis::Deny { reason: format!("{reason}{}", via_note(cmd)) };
+    }
+
     // A link was made in this command to a place that is not known: a path through it leads there.
     let mut unknown_link = false;
     // Any link was made in this command: a path that is not there yet may lead elsewhere.

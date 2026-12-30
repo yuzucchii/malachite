@@ -192,6 +192,7 @@ pub(crate) fn has_usable_key(core: &Core, provider: &ProviderId) -> bool {
         ProviderId::ClaudeCode | ProviderId::Custom(_) => true,
         // ADK agents run on the Google sign-in and the local runtime, never a key (gemini.md §9).
         p if crate::adk::is_adk(p) => matches!(crate::adk::auth_state(&core.cfg, &core.auth), AuthState::SignedIn { .. }),
+        p if p.is_grok_cli() => crate::grok::usable(),
         _ => {
             if matches!(core.auth.status_of(provider).state, AuthState::SignedIn { .. }) {
                 return true;
@@ -422,6 +423,9 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     if !has_usable_key(core, &provider) {
         if crate::adk::is_adk(&provider) {
             bail!("provider `{provider}` cannot run yet: {}", crate::adk::note(core));
+        }
+        if provider.is_grok_cli() {
+            bail!("provider `{provider}` cannot run yet: {}", crate::grok::note());
         }
         bail!("provider `{provider}` has no usable API key: add one under Settings > Providers, or pick another provider");
     }

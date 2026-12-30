@@ -572,13 +572,16 @@ impl Core {
         };
         self.release_task_dirs(&AgentCtx::from_info(info)).await;
         let packed = crate::builds::forget(self, &AgentCtx::from_info(info), unsaved.is_some()).await;
-        // An ADK agent's session store (gemini.md §9) goes with the agent; nothing there is the person's work.
-        let adk_state = crate::adk::paths(&self.cfg).agent_state(&info.id.to_string());
+        // The session store of an ADK (gemini.md §9) or Grok agent goes with the agent; nothing there is the person's work.
+        let id = info.id.to_string();
+        let states = [crate::adk::paths(&self.cfg).agent_state(&id), mlc_grok::agent_state(&self.cfg.data_dir, &id)];
         let _ = blocking(move || {
-            if let Err(e) = std::fs::remove_dir_all(&adk_state)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!("remove {}: {e}", adk_state.display());
+            for state in states {
+                if let Err(e) = std::fs::remove_dir_all(&state)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!("remove {}: {e}", state.display());
+                }
             }
             Ok(())
         })

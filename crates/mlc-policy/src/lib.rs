@@ -33,6 +33,7 @@ pub mod parse;
 mod pathutil;
 mod policy;
 pub mod rules;
+mod runners;
 pub mod sandbox;
 mod shquote;
 mod signature;

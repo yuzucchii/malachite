@@ -222,6 +222,7 @@ pub const HOME_SECRETS: &[&str] = &[
     ".claude.json",
     ".claude/.credentials.json",
     ".codex/auth.json",
+    ".grok/auth.json",
     ".local/share/opencode/auth.json",
     ".config/claude",
     "Library/Application Support/Claude",
@@ -323,13 +324,18 @@ fn linux_secrets() -> Vec<PathBuf> {
     if let Some(h) = home() {
         v.extend(LINUX_HOME_SECRETS.iter().map(|d| h.join(d)));
     }
-    // Where Claude Code keeps its login when the owner moved it.
+    // Where Claude Code and Grok keep their login when the owner moved it.
     for (dir, all) in [("CLAUDE_CONFIG_DIR", false), ("MLC_CLAUDE_ACCOUNT_DIR", true)] {
         if let Some(d) = std::env::var_os(dir).map(PathBuf::from).filter(|d| d.is_absolute()) {
             v.extend([d.join(".credentials.json"), d.join(".claude.json")]);
             if all {
                 v.push(d);
             }
+        }
+    }
+    for dir in ["GROK_HOME", "MLC_GROK_ACCOUNT_DIR"] {
+        if let Some(d) = std::env::var_os(dir).map(PathBuf::from).filter(|d| d.is_absolute()) {
+            v.push(d.join("auth.json"));
         }
     }
     v

@@ -145,7 +145,7 @@ fn hyperfine(rest: &[Word]) -> Vec<Word> {
     out
 }
 
-fn with_text(w: &Word, text: &str) -> Word {
+pub(crate) fn with_text(w: &Word, text: &str) -> Word {
     let mut w = w.clone();
     w.text = text.to_string();
     w

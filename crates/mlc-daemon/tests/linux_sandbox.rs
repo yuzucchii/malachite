@@ -165,3 +165,53 @@ async fn the_file_tools_keep_to_the_project_on_a_drive_of_windows() {
     assert!(on.join("granted/new").exists(), "{written}");
     d.shutdown().await;
 }
+
+/// Renews its sign-in when it is asked for the billing. The percentage says what it found.
+const GROK: &str = r#"#!/bin/sh
+dir=$(dirname "$GROK_AUTH_PATH")
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"authMethods":[{"id":"cached_token"}]}}\n' "$id" ;;
+    *'"method":"_x.ai/billing"'*)
+      pct=12
+      grep -q old "$GROK_AUTH_PATH" || pct=20
+      ! grep -q SETTING "$dir/config.toml" || pct=30
+      echo x > "$dir/config.toml"
+      { printf '{"made":"new"}' > "$GROK_AUTH_PATH.1.tmp" && mv "$GROK_AUTH_PATH.1.tmp" "$GROK_AUTH_PATH"; } || pct=40
+      echo x > "$GROK_HOME/state" || pct=50
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"config":{"creditUsagePercent":%s,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"}}}}\n' "$id" "$pct"
+      ;;
+  esac
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_grok_cli_keeps_a_renewed_sign_in_and_reads_nothing_else_of_its_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, root) = place();
+    let (home, login, grok) = (root.join("h"), root.join("login"), root.join("grok"));
+    for d in [&home, &login] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(login.join("auth.json"), r#"{"made":"old"}"#).unwrap();
+    std::fs::write(login.join("config.toml"), "SETTING").unwrap();
+    std::fs::write(&grok, GROK).unwrap();
+    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _d = Running(mlcd(&home).env("MLC_GROK_BINARY", &grok).env("MLC_GROK_ACCOUNT_DIR", &login).stderr(Stdio::null()).spawn().unwrap());
+    let until = Instant::now() + Duration::from_secs(60);
+    let c = loop {
+        match Client::connect(&home.join("mlcd.sock"), "test").await {
+            Ok(c) => break c,
+            Err(e) => assert!(Instant::now() < until, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let grok: ProviderId = "grok-cli".parse().unwrap();
+    let Response::Usage(st) = c.call(Request::RefreshUsage { provider: Some(grok.clone()) }).await.unwrap() else { panic!() };
+    let report = st.providers.iter().find(|r| r.provider == grok).expect("Grok is in the book");
+    // The first question may have been the daemon's own at its start; the sign-in is new since then.
+    assert!(matches!(report.meter.windows()[0].used_pct, Some(p) if p == 12.0 || p == 20.0), "{report:?}");
+    assert_eq!(std::fs::read_to_string(login.join("auth.json")).unwrap(), r#"{"made":"new"}"#);
+    assert_eq!(std::fs::read_to_string(login.join("config.toml")).unwrap(), "SETTING");
+}

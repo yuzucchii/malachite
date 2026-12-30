@@ -7,14 +7,14 @@
 //! * **Asking** ([`look`]): held agents send nothing, so nothing would tell. Every [`LOOK_EVERY_MS`] one tiny request
 //!   goes to a subscription that waits. While the limit stands the provider refuses it, which costs nothing; the first
 //!   one it serves ends the wait, so at most a few words are paid for once per limit. The numbers come with it the way
-//!   they come with every turn (no usage endpoint is asked, no token is read).
+//!   they come with every turn. A provider that says for nothing what is used ([`super::ask`]) is read too.
 
 use super::{Inner, Key, holds, inner, is_subscription, now, pause_settings};
 use crate::core::Core;
 use futures::StreamExt;
 use mlc_llm::{AgentEvent, AgentSessionConfig, Backend, ChatEvent, ChatRequest, Turn};
 use mlc_protocol::lifecycle::Lifecycle;
-use mlc_protocol::usage::{HoldReason, LimitStatus, MAX_AUTO_REHOLDS, UsageHold, UsageMeter, UsageWindow};
+use mlc_protocol::usage::{HoldReason, LimitStatus, MAX_AUTO_REHOLDS, MeterSource, UsageHold, UsageMeter, UsageWindow};
 use mlc_protocol::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -161,7 +161,7 @@ pub(super) fn look(core: &Arc<Core>, provider: Option<&ProviderId>, asked: bool)
             inner(&core).looking.remove(&key);
             match answer {
                 Ok(a) => {
-                    super::book_windows(&core, &key, a.windows.clone());
+                    super::book_windows(&core, &key, a.windows.clone(), MeterSource::Stream);
                     read(&core, &key, &a.windows, a.served.then_some(since));
                     super::check_pause(&core, &key).await;
                 }

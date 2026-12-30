@@ -190,6 +190,7 @@ pub(crate) fn usable(core: &Core, p: &ProviderId) -> bool {
         ProviderId::Custom(_) => true,
         // The ADK row: the Google sign-in and the installed runtime (gemini.md §9).
         p if crate::adk::is_adk(p) => matches!(crate::adk::auth_state(&core.cfg, &core.auth), AuthState::SignedIn { .. }),
+        p if p.is_grok_cli() => crate::grok::usable(),
         _ => matches!(core.auth.status_of(p).state, AuthState::SignedIn { .. }) || core.auth.key_slots(p).has_key(),
     }
 }
@@ -245,10 +246,10 @@ fn label_of(m: &ModelInfo) -> String {
 
 fn helper_model(m: &ModelInfo) -> HelperModel { HelperModel::new(m.provider.clone(), m.id.clone()).with_label(label_of(m)) }
 
-/// A model the automatic choices may pick: not the mock, not a rate-limited `:free` variant, not an ADK agent (a whole
-/// agent process, not a helper; gemini.md §10).
+/// A model the automatic choices may pick: not the mock, not a rate-limited `:free` variant, not an ADK or Grok agent (a
+/// whole agent process, not a helper; gemini.md §10).
 fn automatic(m: &ModelInfo) -> bool {
-    m.provider != crate::backends::mock_provider() && !m.id.ends_with(":free") && m.provider != ProviderId::Hosted(mlc_protocol::providers::GOOGLE_ADK.into())
+    m.provider != crate::backends::mock_provider() && !m.id.ends_with(":free") && !crate::adk::is_adk(&m.provider) && !m.provider.is_grok_cli()
 }
 
 /// Answers in text (an empty list is unknown, taken as text).

@@ -86,5 +86,18 @@
   "terms_of_service_url": "https://cloud.google.com/terms/",
   "aliases": ["adk"],
   "notes": "An agent run by Google's Agent Development Kit on the Gemini models of Google Cloud (signed in), with Malachite's tools only (docs/specs/gemini.md Part 2). Install the runtime with `mlc adk install`."
+ },
+ {
+  "slug": "grok-cli",
+  "name": "Grok",
+  "kind": "chat",
+  "headquarters": "US",
+  "logo": "xai",
+  "key_env": [],
+  "agent_backend": "grok",
+  "privacy_policy_url": "https://x.ai/legal/privacy-policy",
+  "terms_of_service_url": "https://x.ai/legal/terms-of-service",
+  "aliases": ["grok-subscription", "supergrok"],
+  "notes": "Your Grok subscription, through the official Grok CLI, with Malachite's tools only (docs/specs/grok.md). Sign in with `grok login`."
  }
 ]

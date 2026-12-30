@@ -63,7 +63,7 @@ impl Spot {
                 "attachments" | "backups" | "memory" => Spot::All(K::Chats),
                 // The build store: builds at rest, compressed.
                 "builds" => Spot::All(K::Builds),
-                "sandbox" | "perceive" | "catalog" | "adk" | "releases" | "updates" => Spot::All(K::Caches),
+                "sandbox" | "perceive" | "catalog" | "adk" | "grok" | "releases" | "updates" => Spot::All(K::Caches),
                 _ => Spot::All(K::Other),
             },
             Spot::CacheRoom => {

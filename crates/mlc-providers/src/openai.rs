@@ -1,7 +1,7 @@
 //! `OpenAiChat`: ChatGPT-subscription Responses API (`/backend-api/codex/responses`) over SSE.
 //!
 //! The account's limit windows (the response's `x-codex-*` headers, first in the stream, and any `codex.rate_limits`
-//! event) become `ChatEvent::Meter` ([`crate::limits`]); a 429 for a used-up window waits for the window's reset.
+//! event, and the answer of `/wham/usage`) become `ChatEvent::Meter` ([`crate::limits`]); a 429 for a used-up window waits for the window's reset.
 
 use crate::errors;
 use crate::limits;
@@ -9,9 +9,10 @@ use crate::models;
 use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use mlc_auth::{AuthManager, Credential, consts};
+use mlc_auth::{AuthError, AuthManager, Credential, consts};
 use mlc_llm::{ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, MediaInput, Role, StopReason, Turn, Usage};
 use mlc_protocol::media::{self, InputKind, MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST};
+use mlc_protocol::usage::UsageMeter;
 use mlc_protocol::{FastKind, ModelInfo, ProviderId, ReasoningCaps, Speed};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -82,7 +83,26 @@ impl OpenAiChat {
         }
         rb.send().await.map_err(|e| LlmError::Transport(e.to_string()))
     }
+
+    /// `GET /wham/usage`, beside the `codex` folder of the backend: what the Codex CLI asks for its `/status`.
+    async fn ask_usage(&self, cred: &Credential) -> LlmResult<reqwest::Response> {
+        let root = self.base_url.strip_suffix("/codex").unwrap_or(&self.base_url);
+        let mut rb = self
+            .http
+            .get(format!("{root}/wham/usage"))
+            .timeout(USAGE_TIMEOUT)
+            .bearer_auth(&cred.token)
+            .header("originator", consts::openai::ORIGINATOR)
+            .header("Accept", "application/json");
+        if let Some(acc) = &cred.account_id {
+            rb = rb.header("chatgpt-account-id", acc);
+        }
+        rb.send().await.map_err(|e| LlmError::Transport(e.without_url().to_string()))
+    }
 }
+
+/// How long the backend may take to say what is used.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The `reasoning` object for a request, or `None` when the model must not get one: a model that cannot reason, or
 /// one whose default is "off" and nobody asked for thinking.
@@ -495,6 +515,27 @@ impl ChatBackend for OpenAiChat {
     fn provider(&self) -> ProviderId { ProviderId::OpenAi }
 
     async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(models::openai_models()) }
+
+    async fn usage(&self) -> LlmResult<Option<UsageMeter>> {
+        let provider = ProviderId::OpenAi;
+        let mut cred = match self.auth.credential(&provider).await {
+            Ok(c) => c,
+            Err(AuthError::NotSignedIn(_) | AuthError::NotConfigured(_)) => return Ok(None),
+            Err(e) => return Err(errors::from_auth(e)),
+        };
+        let mut resp = self.ask_usage(&cred).await?;
+        if resp.status().as_u16() == 401 {
+            cred = self.auth.force_refresh(&provider, &cred.token).await.map_err(errors::from_auth)?;
+            resp = self.ask_usage(&cred).await?;
+        }
+        let status = resp.status();
+        let text = crate::hosted::read_capped(resp, crate::hosted::ERROR_BODY_CAP, &cred.token).await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(errors::from_http(status.as_u16(), None, &text));
+        }
+        let body: Value = serde_json::from_str(&text).map_err(|_| LlmError::Other("ChatGPT's answer about the usage was not understood".into()))?;
+        Ok(limits::codex_from_usage(&body, mlc_protocol::now_ms()).meter())
+    }
 
     async fn stream(&self, req: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> {
         let provider = ProviderId::OpenAi;

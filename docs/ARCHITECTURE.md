@@ -19,7 +19,7 @@ What is built and what is not: `docs/ROADMAP.md`. Why something is as it is: `do
 ## Processes and layers
 
 ```
- GPUI app (malachite)            CLI (mlc)            Claude Code (claude -p), ADK runner
+ GPUI app (malachite)            CLI (mlc)            Claude Code (claude -p), Grok, ADK runner
       │ mlc-ui-state                │                       │ MCP stdio
       └──────── mlc-client ─────────┴──── mlc mcp ──────────┘
                      │  Unix socket, length-prefixed JSON (mlc-protocol::wire)
@@ -46,7 +46,7 @@ What is built and what is not: `docs/ROADMAP.md`. Why something is as it is: `do
 | `mlc-mcp` | — | The client for MCP servers the owner adds |
 | `mlc-lsp` | — | The client for language servers |
 | `mlc-claude-code` | protocol, llm, client | The `claude` CLI as a backend, and the MCP server behind `mlc mcp` |
-| `mlc-adk`, `mlc-agent` | protocol, llm | Google ADK agents; the runtime of an agent |
+| `mlc-adk`, `mlc-grok`, `mlc-agent` | protocol, llm | Google ADK agents; the `grok` CLI as a backend; the runtime of an agent |
 | `mlc-release` | protocol | Signed releases. With the feature `fetch` it has network code |
 | `mlc-daemon` | all of the above | `mlcd`. The only crate that puts the core together |
 | `mlc-cli` | protocol, client, claude-code, release (`fetch`) | `mlc` |
@@ -60,7 +60,7 @@ Rules:
 * **`mlc-protocol`, `mlc-llm` and `mlc-client` are contracts.** They change only by adding. A new feature adds a string to
   `build::caps`; `API_LEVEL` goes up only when older programs could not understand the wire any more.
 * Core library crates do not depend on each other. The exceptions are in the table: `providers → auth`,
-  `claude-code → client`, `memory → index`, and on Linux `policy, claude-code, adk → jail`.
+  `claude-code → client`, `memory → index`, and on Linux `policy, claude-code, adk, grok → jail`.
 * `mlc-agent` reaches the outside world only through its `AgentEnv` trait. The daemon implements it (`env.rs`).
 * The core runs on Tokio. GPUI code never blocks its foreground thread: the app has one Tokio thread for `mlc-client` and
   passes messages over channels.
@@ -104,6 +104,7 @@ builds/                       packed builds of all agents            languages/ 
 cache/fp/                     file contents that working copies share   cache/storage/   the last look at the disk space
 sandbox/                      private caches and temp dirs of sandboxed commands
 claude/                       Linux, with MLC_CLAUDE_ACCOUNT_DIR: Claude Code's own state and settings, without the login
+grok/agents/<agent>/          the Grok CLI's state and sessions of an agent, without the sign-in
 skills/<agent>/<name>/        the agent's shelf, read-only
 attachments/, perceive/cache/ files of the chat, and what helpers read in them
 memory/                       weights.toml, aliases.toml
@@ -400,9 +401,16 @@ mlcd's side is `lsp.rs`: one rust-analyzer or sourcekit-lsp per agent and projec
   signed in and installed, else External with the install or sign-in line; reach `Cli`. On Linux `mlc-daemon/src/jail.rs` (`adk`)
   says the same to `mlc-jail`.
 
+### mlc-grok — agents run by the Grok CLI (docs/specs/grok.md)
+* `GrokBackend: AgentBackend` for `hosted:grok-cli` (catalog row with `agent_backend: grok`), on the owner's own `grok login`. One long-lived
+  `[sandbox] grok agent --no-leader stdio` per agent, spoken to in the Agent Client Protocol. `acp.rs` has the messages and their mapping as
+  pure functions, `backend.rs` the process: start, session, turn, stop, crash limit, and `usage()`.
+* The model gets only Malachite's tools, through `mlc mcp`. The file with the sign-in is never opened, only looked for (`Login::is_there`).
+* The daemon (`mlc-daemon/src/grok.rs`) adds the provider's row and the sandbox. Tests use a fake `grok` script.
+
 ### mlc-jail — the sandbox on Linux (docs/LINUX.md §6)
 A leaf crate, empty on other systems. It knows nothing of agents: `mlc-policy` (`enclosed.rs`), `mlc-claude-code` (`jail.rs`),
-`mlc-adk` and the daemon (`jail.rs`: ADK, the programs of `delegate`, the readers of `perceive`) fill in a `Jail` (what may be written,
+`mlc-adk`, `mlc-grok` and the daemon (`jail.rs`: ADK, Grok, the programs of `delegate`, the readers of `perceive`) fill in a `Jail` (what may be written,
 hidden, lent, reached) and get a `Command` back.
 * `plan` turns it into the mounts of `bwrap`: the machine read-only, the writable folders, secrets covered on top. It looks at the
   machine each time (`host`: mounts, sockets that exist, drives of Windows). A socket or file that vanishes in between makes `bwrap`
@@ -787,9 +795,9 @@ The modules, by what they are about. Each begins with a description of itself.
 | Start and wiring | `main`, `lib` (`Daemon::start`), `config`, `core` (shared state), `server`, `handlers` (one request → one answer), `hello`, `subzero`, `open_files` (raises the limit of open files), `resume` (turns that a restart cut short go on) |
 | Projects | `ops` (projects, channels, threads, index), `files`, `system` and `defaults` (the "Malachite" project and its widgets), `gc` |
 | Agents | `agents`, `lifecycle`, `env` (`AgentEnv`), `spawn`, `fire`, `fork`, `manage`, `routing`, `chordinator`, `watch`, `schedules`, `delegate`, `send_files`, `processes` |
-| Permissions | `authorize` (Claude Code's tools), `gate` (every request passes here), `approvals` (timeouts), `policy_edit`, `plans` (plans, questions, skill cards), `jail` (Linux: the sandbox of ADK, `delegate` and the readers, and the proof at the start) |
+| Permissions | `authorize` (Claude Code's tools), `gate` (every request passes here), `approvals` (timeouts), `policy_edit`, `plans` (plans, questions, skill cards), `jail` (Linux: the sandbox of ADK, Grok, `delegate` and the readers, and the proof at the start) |
 | Versions | `vcs_human` (a person's commits), `merges`, `landing`, `git_sync` (`main` and the folder's git branch stay the same), `remote` (projects on a hub) |
-| Models | `providers`, `backends`, `catalog`, `google`, `adk`, `tuning`, `guardrails`, `compaction`, `capabilities`, `pragma`, `usage` |
+| Models | `providers`, `backends`, `catalog`, `google`, `adk`, `grok`, `tuning`, `guardrails`, `compaction`, `capabilities`, `pragma`, `usage` |
 | Media, web, skills, memory | `attachments`, `media`, `perceive`, `cutout_tool`, `search`, `skills`, `memory` |
 | Workflows | `workflow`, `build_slots`, `mac` |
 | Disk | `storage`, `builds`, `languages` |

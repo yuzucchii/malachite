@@ -126,6 +126,7 @@ pub(crate) fn build_backends_with(cfg: &DaemonConfig, auth: &AuthManager, custom
     // ADK agents (gemini.md Part 2): always registered; a start says what is missing (sign-in, runtime).
     let adk = crate::adk::backend(cfg, auth, map.get(&crate::google::provider()));
     map.insert(crate::adk::provider(), adk);
+    map.insert(crate::grok::provider(), crate::grok::backend(cfg));
     map.insert(mock_provider(), Backend::Chat(Arc::new(ScriptedChat::echo())));
     for b in &cfg.extra_backends {
         map.insert(b.provider(), b.clone());
@@ -265,6 +266,9 @@ pub(crate) fn auth_status(core: &Core) -> Vec<AuthStatus> {
     let adk = crate::adk::provider();
     out.retain(|s| s.provider != adk);
     out.push(AuthStatus { provider: adk, state: crate::adk::auth_state(&core.cfg, &core.auth) });
+    let grok = crate::grok::provider();
+    out.retain(|s| s.provider != grok);
+    out.push(AuthStatus { provider: grok, state: crate::grok::auth_state() });
     let mut extra: Vec<ProviderId> = core
         .backends
         .read()
@@ -310,6 +314,7 @@ fn fallback_models(p: &ProviderId) -> Vec<ModelInfo> {
         ProviderId::Xai => mlc_providers::models::xai_models(),
         ProviderId::ClaudeCode => ClaudeCodeBackend::model_list(),
         ProviderId::OpenRouter => openrouter_models(),
+        p if p.is_grok_cli() => mlc_grok::known_models(),
         // A provider whose `/models` failed (or timed out) shows no models rather than an error.
         ProviderId::Custom(_) | ProviderId::Hosted(_) => Vec::new(),
     }

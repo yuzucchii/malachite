@@ -16,6 +16,7 @@ members = [
     "crates/mlc-providers",
     "crates/mlc-claude-code",
     "crates/mlc-adk",
+    "crates/mlc-grok",
     "crates/mlc-policy",
     "crates/mlc-vcs",
     "crates/mlc-engine",
@@ -65,6 +66,7 @@ mlc-auth = { path = "crates/mlc-auth" }
 mlc-providers = { path = "crates/mlc-providers" }
 mlc-claude-code = { path = "crates/mlc-claude-code" }
 mlc-adk = { path = "crates/mlc-adk" }
+mlc-grok = { path = "crates/mlc-grok" }
 mlc-policy = { path = "crates/mlc-policy" }
 mlc-vcs = { path = "crates/mlc-vcs" }
 mlc-engine = { path = "crates/mlc-engine" }
@@ -230,3 +232,12 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
+
+# `script/build.sh windows-quick`: to look at a change in the app, never what gets released. A small change takes seconds, not a minute.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+debug = false
+strip = "symbols"

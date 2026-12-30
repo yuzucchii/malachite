@@ -97,7 +97,7 @@ pub(crate) fn note(core: &Core) -> String {
 }
 
 /// A path as an SBPL string literal.
-fn sbpl_str(p: &Path) -> String {
+pub(crate) fn sbpl_str(p: &Path) -> String {
     let s = p.to_string_lossy();
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -112,7 +112,7 @@ fn sbpl_str(p: &Path) -> String {
 }
 
 /// `p`, its canonical form and the `/private` alias (Seatbelt matches resolved paths).
-fn forms(p: &Path) -> Vec<PathBuf> {
+pub(crate) fn forms(p: &Path) -> Vec<PathBuf> {
     let mut v = vec![p.to_path_buf()];
     if let Ok(c) = std::fs::canonicalize(p)
         && !v.contains(&c)

@@ -204,6 +204,9 @@ pub fn scan_shell(text: &str) -> Vec<SkillFinding> {
     for (i, cmd) in parsed.commands.iter().enumerate() {
         scan_command(text, &parsed, i, cmd, &mut sink);
     }
+    for cmd in &parsed.fetched {
+        scan_locked(cmd, line_of(text, cmd), &cmd.source, &mut sink);
+    }
     scan_regexes(&code, &mut sink);
 
     // A secrets rule plus a network send in the same text is an exfiltration pattern.
@@ -280,12 +283,7 @@ fn scan_command(text: &str, parsed: &Parsed, i: usize, cmd: &SimpleCommand, sink
         sink.add("shell.opaque", SkillRisk::Caution, line, &src, "runs a command string built at run time (`-c` with a variable)");
     }
 
-    if name == "rm" {
-        scan_rm(cmd, line, &src, sink);
-    } else if is_hard_locked(name) {
-        let risk = if mlc_protocol::locks::installs(name) { SkillRisk::Caution } else { SkillRisk::Harmful };
-        sink.add("shell.hard-locked", risk, line, &src, &format!("uses `{name}`, a command Malachite never lets an agent run"));
-    }
+    scan_locked(cmd, line, &src, sink);
     if name == "crontab" {
         sink.add("persist.autorun", SkillRisk::Harmful, line, &src, "installs a scheduled job that keeps running after the skill is done");
     }
@@ -364,6 +362,16 @@ fn reads_stdin(cmd: &SimpleCommand) -> bool {
 
 fn cut(s: &str) -> String {
     sanitize_excerpt(s).chars().take(80).collect()
+}
+
+fn scan_locked(cmd: &SimpleCommand, line: Option<u32>, src: &str, sink: &mut Sink) {
+    let name = cmd.name();
+    if name == "rm" {
+        scan_rm(cmd, line, src, sink);
+    } else if is_hard_locked(name) {
+        let risk = if mlc_protocol::locks::installs(name) { SkillRisk::Caution } else { SkillRisk::Harmful };
+        sink.add("shell.hard-locked", risk, line, src, &format!("uses `{name}`, a command Malachite never lets an agent run"));
+    }
 }
 
 fn scan_rm(cmd: &SimpleCommand, line: Option<u32>, src: &str, sink: &mut Sink) {
@@ -502,6 +510,9 @@ mod tests {
         assert!(has("env FOO=1 osascript -e 'x'", "shell.hard-locked", SkillRisk::Harmful));
         assert!(has("f() { dd if=/dev/zero of=x; }\nf", "shell.hard-locked", SkillRisk::Harmful));
         assert!(has("echo $(sudo id)", "shell.hard-locked", SkillRisk::Harmful));
+        assert!(has("npx -y ngrok@5 http 80", "shell.hard-locked", SkillRisk::Harmful));
+        assert!(has("uv run rm -rf ~", "shell.rm-recursive", SkillRisk::Harmful));
+        assert!(none_of("npx tsc --noEmit && uvx ruff check", "shell.hard-locked"));
     }
 
     #[test]

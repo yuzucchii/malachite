@@ -71,7 +71,7 @@ async fn without_a_sandbox_no_agent_starts() {
     for a in &list {
         assert!(matches!(&a.state, AgentState::Failed { error } if error.contains(WHY)), "{a:?}");
     }
-    for provider in [ProviderId::ClaudeCode, ProviderId::Hosted("google-adk".into()), "custom:mock".parse().unwrap()] {
+    for provider in [ProviderId::ClaudeCode, ProviderId::Hosted("google-adk".into()), ProviderId::from_slug("grok-cli"), "custom:mock".parse().unwrap()] {
         let e = d.request(make(spec("new", provider.clone()))).await.expect_err("no agent starts");
         assert!(e.message.contains(WHY) && !e.message.contains('\n'), "{provider}: {}", e.message);
     }

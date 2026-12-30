@@ -173,6 +173,34 @@ fn the_rate_limits_event_gives_the_same_windows() {
 }
 
 #[test]
+fn the_usage_answer_gives_the_accounts_windows() {
+    // As the backend answered for a plan with one weekly window, which it calls the primary one.
+    let body = json!({
+        "plan_type": "pro",
+        "rate_limit": {
+            "allowed": true, "limit_reached": false,
+            "primary_window": {"used_percent": 1, "limit_window_seconds": 604800, "reset_after_seconds": 500000, "reset_at": 1_766_500_000i64},
+            "secondary_window": null
+        },
+        "credits": {"has_credits": true, "unlimited": false, "balance": "62500.0"},
+        "additional_rate_limits": [{"limit_name": "x", "metered_feature": "codex_x", "rate_limit": {"primary_window": {"used_percent": 100, "limit_window_seconds": 18000}}}]
+    });
+    let l = limits::codex_from_usage(&body, NOW);
+    assert_eq!(l.windows, vec![window("primary", "weekly", 1.0, LimitStatus::Allowed, Some(1_766_500_000_000), Some(10080))]);
+    assert_eq!(l.credits, Some(CodexCredits { has_credits: true, unlimited: false, balance: Some("62500.0".into()) }));
+    // Full: refused only where the backend says so.
+    let full = |allowed: bool| {
+        let body = json!({"rate_limit": {"allowed": allowed, "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_after_seconds": 60}, "secondary_window": {"used_percent": 30, "limit_window_seconds": 604800}}});
+        limits::codex_from_usage(&body, NOW).windows
+    };
+    assert_eq!(full(false)[0], window("primary", "5-hour", 100.0, LimitStatus::Rejected, Some(NOW + 60_000), Some(300)));
+    assert_eq!((full(false)[1].status, full(true)[0].status), (LimitStatus::Allowed, LimitStatus::Warning));
+    for junk in [json!({}), json!([]), json!({"rate_limit": null}), json!({"rate_limit": {"primary_window": {"limit_window_seconds": 5}}})] {
+        assert_eq!(limits::codex_from_usage(&junk, NOW).meter(), None, "{junk}");
+    }
+}
+
+#[test]
 fn an_event_about_another_limit_family_never_stands_in_for_the_account() {
     let ev = json!({"type":"codex.rate_limits","metered_limit_name":"codex_bengalfox","rate_limits":{"primary":{"used_percent":50,"window_minutes":300}}});
     let l = limits::codex_from_event(&ev, NOW);

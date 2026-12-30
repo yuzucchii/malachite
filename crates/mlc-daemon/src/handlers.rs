@@ -532,6 +532,9 @@ async fn login(core: &Arc<Core>, provider: ProviderId) -> RpcResult<Response> {
     if provider == ProviderId::ClaudeCode {
         return Err(RpcError::bad_request("Claude Code uses your own `claude` login: run `claude` in a terminal to sign in"));
     }
+    if provider.is_grok_cli() {
+        return Err(RpcError::bad_request("Grok uses your own `grok login`: run it in a terminal to sign in"));
+    }
     if !core.auth.providers().contains(&provider) {
         return Err(RpcError::bad_request(format!("{provider} has no sign-in")));
     }

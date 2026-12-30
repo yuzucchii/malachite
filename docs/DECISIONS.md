@@ -1428,7 +1428,7 @@ first design. Numbers 200 and up are reserved for the providers work.
 255. **After 3 automatic re-holds the agent waits for the owner.** A re-hold is a hold placed within 30 minutes of a
      hold resuming by itself; after the third, the agent stops resuming on its own so a provider that keeps refusing
      does not loop forever.
-256. **No undocumented usage endpoints.** Meters come only from what turns already return (Claude's
+256. **No undocumented usage endpoints** (552 makes exceptions for ChatGPT and Grok). Meters come only from what turns already return (Claude's
      `rate_limit_event`, ChatGPT's `x-codex-*` headers and `codex.rate_limits` event, OpenRouter's `usage.cost`), plus
      OpenRouter's documented `GET /key` on refresh. No `/wham/usage`, no CLI control requests, and no text parsing of
      refusals.
@@ -2315,3 +2315,28 @@ Taken while the parts were put together:
 549. **A started agent hangs from its parent's picture**: a line leads from it to each child, a child's picture is smaller, and the button for
      its details stands on the line. The indentation alone looked like the same level. The list of children has no fold of its own: only the
      agents of a workflow are one row until it is opened.
+550. **A package runner hides no blocked command, and more commands are blocked.** `npx ngrok`, `uvx --from sqlmap python` or `uv run rm` were
+     seen as the runner alone. The package and what it starts are now held against the blocks, and only against them: `npx tsc` asks nothing
+     new. They are kept apart from the commands of a line (`Parsed::fetched`), so nobody else who reads those sees a difference. A package is
+     known by its name, so one whose program is called otherwise passes unless that program is named too. Nor is a name behind `yarn x`,
+     `pnpm x` or `npm run x` read: it may be a script of the project. The table grew within its groups, so what an owner unblocked stays
+     unblocked, with its new names. Password managers and remote control are groups of their own: who allows `ngrok` does not allow `sshd`.
+551. **The tests wait in one queue, and the build volume loses only what is old.** All crates ran at once, with up to 48 threads each, and tests
+     with a time limit failed. Now the programs have together as many threads as the machine has cores, the longest first. The daemon's test
+     files stay programs of their own: many set the environment of the whole process. Above its limit the volume loses what builds have not
+     used for the longest time, not all of our crates. `windows-quick` builds the app without the slow last optimization, into a folder of its
+     own without the tars, so it cannot be taken for a release.
+
+### Usage of every subscription, and Grok (2026-12-30)
+
+552. **A subscription is asked what it used**, every 10 minutes, after a sign-in and on refresh, if that costs nothing. ChatGPT showed no limits
+     until an agent had worked with it, and the owner wants to see them as with Claude. This changes 256: `/wham/usage`, which `codex` asks for
+     its `/status`, and `_x.ai/billing` of the Grok CLI are not documented as interfaces, so what they answer is read leniently. A failure
+     changes nothing on the screen; only a refresh by hand says why.
+553. **A Grok subscription is used through the official Grok CLI**, as Claude Code is: `grok login` is the owner's, and Malachite neither signs in
+     nor opens the file. xAI's OAuth client is made for that program, not for others. `xai` stays the provider for keys, and "grok" alone
+     still means it.
+554. **A Grok agent has only Malachite's tools.** The profile of the session takes its own away, and what it asks for all the same is refused,
+     which ends the turn. Its settings, servers, hooks and skills, and those of other programs that it would read, stay out.
+555. **The sign-in of Grok is writable in the sandbox**, that one file and what is made next to it. The program renews it, and a renewal that is
+     lost would sign the owner out. The tools of agents cannot read it.

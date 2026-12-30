@@ -5,8 +5,9 @@
 //!
 //! * ChatGPT sign-in: the `x-codex-{primary,secondary}-{used-percent,window-minutes,reset-at}` response headers
 //!   ([`codex_from_headers`]), the `codex.rate_limits` stream event ([`codex_from_event`]) and the reset of a
-//!   `usage_limit_reached` refusal ([`codex_retry_after_ms`]). All undocumented (the open-source Codex client reads
-//!   them), so every field is optional and junk is skipped.
+//!   `usage_limit_reached` refusal ([`codex_retry_after_ms`]), and the answer of `GET /wham/usage`
+//!   ([`codex_from_usage`]). All undocumented (the open-source Codex client reads them), so every field is optional and
+//!   junk is skipped.
 //! * OpenRouter: `usage.cost` in the last chunk ([`openrouter_cost`]), the `X-RateLimit-*` headers of a 429
 //!   ([`openrouter_rate_limit`]) and the answer of `GET /key` ([`openrouter_key`]).
 //!
@@ -211,7 +212,11 @@ pub fn codex_from_event(event: &Value, now_ms: u64) -> CodexLimits {
             codex_window(&family, named, which, used, mins, resets)
         })
         .collect();
-    let credits = event.get("credits").filter(|c| c.is_object()).map(|c| CodexCredits {
+    CodexLimits { windows, credits: codex_credits(event), limit_name: named.map(str::to_string) }
+}
+
+fn codex_credits(body: &Value) -> Option<CodexCredits> {
+    body.get("credits").filter(|c| c.is_object()).map(|c| CodexCredits {
         has_credits: c.get("has_credits").and_then(Value::as_bool).unwrap_or(false),
         unlimited: c.get("unlimited").and_then(Value::as_bool).unwrap_or(false),
         balance: match c.get("balance") {
@@ -219,8 +224,32 @@ pub fn codex_from_event(event: &Value, now_ms: u64) -> CodexLimits {
             Some(Value::Number(n)) => Some(n.to_string()),
             _ => None,
         },
-    });
-    CodexLimits { windows, credits, limit_name: named.map(str::to_string) }
+    })
+}
+
+/// The account's windows from the answer of `GET /wham/usage`:
+/// `{rate_limit:{allowed, limit_reached, primary_window, secondary_window}, credits, additional_rate_limits}`, each window
+/// `{used_percent, limit_window_seconds, reset_after_seconds, reset_at}`. The limits of single models
+/// (`additional_rate_limits`) are not the account's. A full window is [`LimitStatus::Rejected`] only where the backend
+/// says that it refuses requests.
+pub fn codex_from_usage(body: &Value, now_ms: u64) -> CodexLimits {
+    let limit = body.get("rate_limit").unwrap_or(&Value::Null);
+    let refused = limit.get("allowed").and_then(Value::as_bool) == Some(false);
+    let windows = ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|which| {
+            let w = limit.get(format!("{which}_window")).filter(|w| w.is_object())?;
+            let get = |k: &str| w.get(k).and_then(number);
+            let mins = get("limit_window_seconds").and_then(|s| minutes((s / 60.0).ceil()));
+            let resets = get("reset_at").and_then(|v| reset_at_ms(v, now_ms)).or_else(|| get("reset_after_seconds").and_then(|s| in_seconds_ms(s, now_ms)));
+            let mut window = codex_window(CODEX_FAMILY, None, which, get("used_percent")?, mins, resets)?;
+            if refused && window.used_pct.is_some_and(|p| p >= 100.0) {
+                window.status = LimitStatus::Rejected;
+            }
+            Some(window)
+        })
+        .collect();
+    CodexLimits { windows, credits: codex_credits(body), limit_name: None }
 }
 
 /// The reset an error object of the ChatGPT backend gives, as epoch milliseconds: `resets_in_seconds` (from now) or

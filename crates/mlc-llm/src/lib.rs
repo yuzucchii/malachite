@@ -259,6 +259,9 @@ pub trait ChatBackend: Send + Sync + 'static {
     async fn models(&self) -> LlmResult<Vec<ModelInfo>>;
     /// Start a streaming completion. Dropping the stream cancels the request.
     async fn stream(&self, req: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>>;
+    /// The account's usage, asked without spending any of it (docs/specs/usage.md §3). `None`: it cannot be asked, or
+    /// nobody is signed in.
+    async fn usage(&self) -> LlmResult<Option<UsageMeter>> { Ok(None) }
 }
 
 // ──────────────────────────────── agent backends ─────────────────────────────
@@ -342,6 +345,8 @@ pub trait AgentBackend: Send + Sync + 'static {
     fn provider(&self) -> ProviderId;
     async fn models(&self) -> LlmResult<Vec<ModelInfo>>;
     async fn start(&self, cfg: AgentSessionConfig) -> LlmResult<Box<dyn AgentSession>>;
+    /// As [`ChatBackend::usage`].
+    async fn usage(&self) -> LlmResult<Option<UsageMeter>> { Ok(None) }
 }
 
 /// What the daemon hands to `mlc-agent` for a given provider.
@@ -356,6 +361,14 @@ impl Backend {
         match self {
             Backend::Chat(b) => b.provider(),
             Backend::Agent(b) => b.provider(),
+        }
+    }
+
+    /// The account's usage, asked without spending any of it.
+    pub async fn usage(&self) -> LlmResult<Option<UsageMeter>> {
+        match self {
+            Backend::Chat(b) => b.usage().await,
+            Backend::Agent(b) => b.usage().await,
         }
     }
 }

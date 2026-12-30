@@ -202,6 +202,49 @@ async fn claude_code_on_an_api_key_books_dollars_and_can_be_capped() {
     h.daemon.shutdown().await;
 }
 
+/// A subscription that says what is used when it is asked, until `broken`.
+#[derive(Default)]
+struct Plan {
+    broken: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl mlc_llm::ChatBackend for Plan {
+    fn provider(&self) -> ProviderId { ProviderId::OpenAi }
+
+    async fn models(&self) -> mlc_llm::LlmResult<Vec<ModelInfo>> { Ok(vec![]) }
+
+    async fn stream(&self, _: mlc_llm::ChatRequest) -> mlc_llm::LlmResult<futures::stream::BoxStream<'static, mlc_llm::LlmResult<mlc_llm::ChatEvent>>> {
+        Err(mlc_llm::LlmError::Other("no turns here".into()))
+    }
+
+    async fn usage(&self) -> mlc_llm::LlmResult<Option<UsageMeter>> {
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(mlc_llm::LlmError::Unauthorized("sign in again".into()));
+        }
+        Ok(Some(UsageMeter::Windows { windows: vec![five_hour(42.0)] }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_is_asked_before_any_agent_worked() {
+    isolate(None);
+    let plan = std::sync::Arc::new(Plan::default());
+    let h = Harness::start_with(vec![mlc_llm::Backend::Chat(plan.clone())]).await;
+    let refresh = || Request::RefreshUsage { provider: Some(ProviderId::OpenAi) };
+    let Response::Usage(st) = h.ok(refresh()).await else { panic!() };
+    let of_plan = |st: &UsageStatus| st.providers.iter().find(|r| r.provider == ProviderId::OpenAi).cloned().expect("ChatGPT is in the book");
+    let r = of_plan(&st);
+    assert_eq!((r.source, r.account.as_str(), r.meter.windows()[0].used_pct), (MeterSource::Endpoint, usage::SUBSCRIPTION, Some(42.0)));
+
+    plan.broken.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = h.err(refresh()).await;
+    assert_eq!(e.code, ErrorCode::Unavailable);
+    assert!(e.message.contains("could not be read") && e.message.contains("sign in again"), "{}", e.message);
+    assert_eq!(of_plan(&status(&h).await).meter, r.meter, "the book keeps what it had");
+    h.daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_reads_openrouters_credit_from_its_key_endpoint() {
     isolate(None);
@@ -214,7 +257,7 @@ async fn refresh_reads_openrouters_credit_from_its_key_endpoint() {
     assert_eq!(e.code, ErrorCode::NotFound);
     assert_eq!(e.message, "OpenRouter has no key, so it has no credit to show: add one under Settings → Providers");
     assert!(matches!(h.ok(Request::RefreshUsage { provider: None }).await, Response::Usage(_)));
-    // Other providers' numbers come with their turns: no endpoint is asked.
+    // Claude Code's numbers come with its turns: nothing is asked.
     assert!(matches!(h.ok(Request::RefreshUsage { provider: Some(ProviderId::ClaudeCode) }).await, Response::Usage(_)));
     assert!(fake.requests().is_empty());
 

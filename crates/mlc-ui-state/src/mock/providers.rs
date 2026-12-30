@@ -193,6 +193,10 @@ fn seed() -> Stored {
             p.models = Some(direct_models("google-cloud").len() as u32);
         }
     }
+    for p in list.iter_mut().filter(|p| p.id.is_grok_cli()) {
+        p.reach = Reach::Cli;
+        p.note = Some("Grok is not signed in. Run `grok login` in a terminal.".into());
+    }
     recompute(&mut list);
     let catalog = CatalogStatus { providers: providers::catalog().len() as u32, models: OPENROUTER_MODELS, source: CatalogSource::Snapshot, fetched_ms: None, error: None };
     Stored { providers: list, rejected, catalog }
@@ -208,7 +212,7 @@ fn recompute(list: &mut [ProviderState]) {
         match &p.id {
             ProviderId::ClaudeCode | ProviderId::OpenAi | ProviderId::Custom(_) => continue,
             // Reached by the sign-in, not by keys: set once in the seed.
-            _ if google_signin(p) => continue,
+            _ if google_signin(p) || p.id.is_grok_cli() => continue,
             _ => {}
         }
         let (reach, note) = if has_key && (direct || p.kind == ProviderKind::Search || p.id == ProviderId::OpenRouter) {

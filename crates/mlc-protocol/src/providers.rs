@@ -203,7 +203,7 @@ pub struct ProviderEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<String>,
     /// The agent backend that runs this provider's agents instead of a chat loop: [`AGENT_BACKEND_ADK`] (Google's Agent
-    /// Development Kit; gemini.md §11). Unknown values are ignored. Additive.
+    /// Development Kit; gemini.md §11) or [`AGENT_BACKEND_GROK`] (the Grok CLI; grok.md). Unknown values are ignored. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_backend: Option<String>,
 }
@@ -212,6 +212,10 @@ pub struct ProviderEntry {
 pub const CREDENTIALS_GOOGLE_ADC: &str = "google_adc";
 /// [`ProviderEntry::agent_backend`]: Google's Agent Development Kit (`mlc-adk`).
 pub const AGENT_BACKEND_ADK: &str = "adk";
+/// [`ProviderEntry::agent_backend`]: the official Grok CLI (`mlc-grok`).
+pub const AGENT_BACKEND_GROK: &str = "grok";
+/// Slug of the Grok subscription (`hosted:grok-cli`, grok.md).
+pub const GROK_CLI: &str = "grok-cli";
 /// Slug of the Google sign-in provider (`hosted:google-cloud`, gemini.md Part 1).
 pub const GOOGLE_CLOUD: &str = "google-cloud";
 /// Slug of the ADK agent provider (`hosted:google-adk`, gemini.md Part 2).
@@ -226,6 +230,9 @@ impl ProviderEntry {
 
     /// Are this row's agents run by ADK?
     pub fn is_adk_backend(&self) -> bool { self.agent_backend.as_deref() == Some(AGENT_BACKEND_ADK) }
+
+    /// Are this row's agents run by the Grok CLI?
+    pub fn is_grok_backend(&self) -> bool { self.agent_backend.as_deref() == Some(AGENT_BACKEND_GROK) }
 }
 
 static BASE: &str = include_str!("../data/providers/base.json");
@@ -375,7 +382,10 @@ impl ProviderId {
     }
 
     /// Does this provider authenticate with API keys the user stores (as opposed to a sign-in or a CLI)?
-    pub fn uses_api_keys(&self) -> bool { !matches!(self, ProviderId::OpenAi | ProviderId::ClaudeCode) }
+    pub fn uses_api_keys(&self) -> bool { !matches!(self, ProviderId::OpenAi | ProviderId::ClaudeCode) && !self.is_grok_cli() }
+
+    /// The Grok subscription, through the official Grok CLI.
+    pub fn is_grok_cli(&self) -> bool { matches!(self, ProviderId::Hosted(slug) if slug == GROK_CLI) }
 }
 
 #[cfg(test)]
@@ -494,8 +504,8 @@ mod tests {
     }
 
     #[test]
-    fn the_google_ids_round_trip() {
-        for slug in [GOOGLE_CLOUD, GOOGLE_ADK] {
+    fn the_sign_in_ids_round_trip() {
+        for slug in [GOOGLE_CLOUD, GOOGLE_ADK, GROK_CLI] {
             let id = ProviderId::from_slug(slug);
             assert_eq!(id, ProviderId::Hosted(slug.into()));
             assert_eq!(id.catalog_slug(), Some(slug));
@@ -509,6 +519,15 @@ mod tests {
         assert_eq!(ProviderId::Hosted(GOOGLE_CLOUD.into()).display_name(), "Google Cloud (signed in)");
         assert_eq!(ProviderId::Hosted(GOOGLE_ADK.into()).display_name(), "Google ADK agent");
         assert_eq!(ProviderId::Hosted(GOOGLE_CLOUD.into()).mark_key(), "google-cloud");
+    }
+
+    #[test]
+    fn the_grok_subscription_is_not_the_api_of_xai() {
+        let grok = ProviderId::Hosted(GROK_CLI.into());
+        assert!(entry_of(&grok).unwrap().is_grok_backend() && !grok.uses_api_keys());
+        assert_eq!(grok.display_name(), "Grok");
+        assert_eq!("grok".parse::<ProviderId>().unwrap(), ProviderId::Xai);
+        assert!(ProviderId::Xai.uses_api_keys());
     }
 
     #[test]

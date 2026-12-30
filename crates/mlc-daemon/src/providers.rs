@@ -198,7 +198,7 @@ fn build_state(core: &Core, ctx: &Ctx, spec: &Spec) -> ProviderState {
         // The Google sign-in (gemini.md §2, G2): a sign-in, never a key.
         id if crate::google::is_google_cloud(id) => Reach::Subscription,
         // ADK agents run as a local process, like the `claude` CLI (gemini.md §11).
-        id if crate::adk::is_adk(id) => Reach::Cli,
+        id if crate::adk::is_adk(id) || id.is_grok_cli() => Reach::Cli,
         _ if has_direct && (usable_key || self_hosted) => Reach::Direct,
         _ if spec.kind.has_agent_models() && ctx.openrouter_key => Reach::Gateway,
         _ => Reach::Unavailable,
@@ -221,6 +221,7 @@ fn note_for(core: &Core, spec: &Spec, reach: Reach, keys: &ProviderKeys, has_dir
         (ProviderId::Custom(_), _) => "A custom OpenAI-compatible endpoint.".into(),
         (id, _) if crate::google::is_google_cloud(id) => crate::google::note(&core.auth),
         (id, _) if crate::adk::is_adk(id) => crate::adk::note(core),
+        (id, _) if id.is_grok_cli() => crate::grok::note(),
         _ if matches!(spec.kind, ProviderKind::Media | ProviderKind::Embedding | ProviderKind::Other) => {
             "Keys can be kept here; agents do not run on this provider's models.".into()
         }
@@ -244,6 +245,7 @@ fn catalog_count(spec: &Spec) -> Option<u32> {
     let n = match (&spec.id, spec.entry) {
         (ProviderId::OpenRouter, _) => cat.models.len(),
         (ProviderId::ClaudeCode, _) => ClaudeCodeBackend::model_list().len(),
+        (id, _) if id.is_grok_cli() => mlc_grok::known_models().len(),
         (_, Some(e)) if spec.kind.has_agent_models() => cat.models.iter().filter(|m| m.vendor == e.slug || e.vendor_ids.contains(&m.vendor)).count(),
         _ => 0,
     };
@@ -401,6 +403,7 @@ fn keyed_spec(core: &Core, id: &ProviderId) -> RpcResult<Spec> {
         ProviderId::ClaudeCode => Err(RpcError::bad_request(
             "Claude Code uses your own `claude` login and has no API key here. An Anthropic API key goes to the provider `hosted:anthropic`.",
         )),
+        id if id.is_grok_cli() => Err(RpcError::bad_request(crate::grok::SET_KEY_REFUSED)),
         id if is_mock(id) => Err(RpcError::bad_request("the mock provider needs no key")),
         id => {
             let custom = crate::backends::load_custom(&core.store);

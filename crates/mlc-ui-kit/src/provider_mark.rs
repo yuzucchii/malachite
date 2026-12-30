@@ -30,7 +30,7 @@ enum Resolved {
 
 fn resolve(key: &str) -> Resolved {
     match key {
-        "xai" => Resolved::Glyph(icons::X_LOGO, Tint::Brand("Bolt")),
+        "xai" | "grok-cli" => Resolved::Glyph(icons::X_LOGO, Tint::Brand("Bolt")),
         "chatgpt" | "openai" => Resolved::Glyph(icons::OPENAI_LOGO, Tint::Text),
         "google" | "google-ai-studio" | "google-vertex" | "google-cloud" | "google-adk" => Resolved::Glyph(icons::GOOGLE_LOGO, Tint::Text),
         "meta" => Resolved::Glyph(icons::META_LOGO, Tint::Text),
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn xai_is_the_x_logo_never_the_bolt() {
         assert_eq!(resolve("xai"), Resolved::Glyph(icons::X_LOGO, Tint::Brand("Bolt")));
-        for key in ["xai", "chatgpt", "openai", "google-vertex", "google-cloud", "google-adk", "meta", "amazon-bedrock", "claude-code", "openrouter", "custom"] {
+        for key in ["xai", "grok-cli", "chatgpt", "openai", "google-vertex", "google-cloud", "google-adk", "meta", "amazon-bedrock", "claude-code", "openrouter", "custom"] {
             assert!(!matches!(resolve(key), Resolved::Glyph(g, _) if g == icons::BOLT), "{key} is drawn with the bolt");
         }
     }

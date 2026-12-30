@@ -9,10 +9,15 @@ A new clone needs `git submodule update --init` first: `gpui/` is a submodule.
 |---|---|---|
 | `script/build.sh linux` | `mlcd`, `mlc`, `subzero`, `malachite` | anywhere with Docker |
 | `script/build.sh windows` | `malachite.exe`, and beside it the Linux it brings: `malachite-linux.tar`, `malachite-engine.tar` and its checksum | anywhere with Docker |
+| `script/build.sh windows-quick` | `dist/windows-quick/malachite.exe` alone, to look at a change in the app: a small one takes seconds, not a minute. It uses the Linux that is installed. **Never what gets released**: it is larger and less optimized | anywhere with Docker |
 | `script/build.sh linux windows` | both, at the same time | anywhere with Docker |
 | `script/build.sh mac` | `mlcd`, `mlc`, `subzero`, `malachite`, `malachite-ui`, signed by `script/sign-dev.sh` | only on a Mac |
-| `script/build.sh check` | nothing: `cargo check` of everything, tests included | anywhere with Docker |
+| `script/build.sh check [crate…]` | nothing: `cargo check` of these crates and their tests, of everything by default | anywhere with Docker |
 | `script/build.sh test [crate…]` | nothing: the tests that run on Linux, the app's crates by default. The container may make namespaces, for the tests of the sandbox | anywhere with Docker |
+| `script/build.sh test-build`, `test-run`, `test-doc` | the three parts of `test`, one by one: build the test programs, run the ones that were built last, run the examples in the documentation | anywhere with Docker |
+
+`check changed` and `test changed` take the crates that differ from HEAD, new files too, and say which ones. `check` also takes every crate that uses
+one of them. A change of `Cargo.toml`, `Cargo.lock` or `gpui/` counts for all crates.
 
 On Windows, run it from Git Bash, or `script\build.ps1 windows` from PowerShell. `CARGO_BUILD_JOBS=8` limits the compiler's jobs. The mac step has not
 been run yet since this script exists.
@@ -26,6 +31,16 @@ been run yet since this script exists.
 * **Windows** is compiled with mingw. Direct3D's shaders can only be compiled on Windows, so the results are in `script/build/shaders/`, with the hash
   of the `shaders.hlsl` they came from. When that file changes, `build.sh` runs `compile-shaders.ps1` on Windows, and stops with a message elsewhere.
 * The tests run as an ordinary user, because root opens folders that a test has locked. Tests that need macOS programs are left out.
+* The test programs of all crates wait in one queue, the longest first, by the times of the last run. Together they have as many threads as the machine
+  has cores, because some tests have a time limit; a program counts with its number of tests, at most 6. `mlc-subzero` runs last and alone. The
+  output of a program that failed is shown, then a line for each crate, the name of each test that failed, and how long each step took.
+* `test-run` refuses when the sources changed after the programs were built.
+* **Room.** Every choice of crates gives the dependencies other features, so cargo builds them again and takes none away. Above 150 GB
+  (`MLC_BUILD_MAX_GB`) a build first takes away what was not used for the longest time, until 100 GB are left (`MLC_BUILD_KEEP_GB`), but never what
+  was used in the last quarter of an hour (`script/build/make-room.py`). Cargo builds a missing part again. While another build runs, nothing is
+  taken away. Only when it is not enough, all of our own crates go.
+* `malachite-linux.tar` and `malachite-engine.tar` are made only when something in them changed. What they were made of is in `dist/*.made`; delete
+  these files to have both made again.
 
 ## The Windows app and its daemon
 

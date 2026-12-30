@@ -148,6 +148,9 @@ pub(crate) fn key_refusal(p: &ProviderId) -> Option<String> {
         let name = name.trim_end_matches(" (signed in)");
         return Some(format!("{name} uses your Google sign-in, not a key. Run `agents-cli login -i` or `gcloud auth application-default login`."));
     }
+    if p.is_grok_cli() {
+        return Some("Grok uses your own `grok login`, not a key: run `grok login` in a terminal. An xAI API key goes to `xai`.".into());
+    }
     if !p.uses_api_keys() {
         return Some(format!("{} signs in instead of using an API key: use `mlc login {}`", slug_of(p), slug_of(p)));
     }

@@ -16,6 +16,7 @@
 //! auto-allow it.
 
 use crate::heredoc::{self, Heredoc};
+use crate::runners::{Fetched, fetched};
 use crate::starts::{Started, option_word, started};
 use crate::vars::Vars;
 use serde::{Deserialize, Serialize};
@@ -140,6 +141,10 @@ pub struct Parsed {
     /// Names of shell functions defined in the command line (their bodies are
     /// already part of `commands`).
     pub functions: Vec<String>,
+    /// What package runners start (`npx ngrok`, `uv run rm`), besides the runners themselves: of these only the blocked
+    /// ones matter (`crate::runners`).
+    #[serde(default)]
+    pub fetched: Vec<SimpleCommand>,
 }
 
 /// Extract the simple commands of a shell command line.
@@ -843,6 +848,7 @@ impl<'s> Walker<'s, '_> {
             };
             frame.unsure_program |= !w0.is_static() || name != basename(&w0.text);
             self.started_by(&name, &words, &redirs, &env, &frame, &source);
+            self.fetched_by(&name, &words, &frame, &source);
             let rest = &words[1..];
             // Index (into `words`) where the wrapped command starts, if any.
             let inner: Option<usize> = match name.as_str() {
@@ -1017,6 +1023,22 @@ impl<'s> Walker<'s, '_> {
         f.via.push(name.to_string());
         f.stdin_piped &= !per_file && name != "entr";
         self.emit(inner, redirs.to_vec(), env.to_vec(), f, source.to_string(), per_file);
+    }
+
+    /// What a package runner starts, kept apart from the commands (`runners.rs`).
+    fn fetched_by(&mut self, name: &str, words: &[Word], frame: &Frame, source: &str) {
+        let Fetched { commands, scripts } = fetched(name, &words[1..]);
+        let (start, had_error, unsure) = (self.out.commands.len(), self.out.syntax_error, self.unsure);
+        for s in scripts {
+            self.recurse(&s.text, frame, name);
+        }
+        for c in commands {
+            let mut f = frame.clone();
+            f.via.push(name.to_string());
+            self.emit(c, Vec::new(), Vec::new(), f, source.to_string(), false);
+        }
+        self.out.fetched.extend(self.out.commands.drain(start..));
+        (self.out.syntax_error, self.unsure) = (had_error, unsure);
     }
 
     /// Push an opaque command, then parse the unresolved script text on a best-effort

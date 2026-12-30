@@ -13,6 +13,8 @@
 //!   Quiesce wins: nothing resumes while mlcd waits to restart.
 //! * **Early resets** (`early`): a reading that shows room in the window an account waits for ends the wait at once, and
 //!   an account that waits is asked now and then, so that somebody sees it.
+//! * **Asking** (`ask`): a subscription that can say what is used without spending any of it is asked at the start,
+//!   after a sign-in, every few minutes and when the owner refreshes.
 //! * **Caps** (`caps`): per agent, per swarm (a spawn tree), and a default.
 //!
 //! The clock is the wall clock plus an offset that only the tests move ([`testing`]).
@@ -33,6 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
+mod ask;
 mod book;
 mod caps;
 mod early;
@@ -86,6 +89,10 @@ struct Inner {
     resumed: HashMap<Key, (u64, u8)>,
     /// A pause-on-warning the owner ended: not placed again for that account before this time (the window's reset).
     dismissed: HashMap<Key, u64>,
+    /// When each subscription was last asked what is used ([`ask`]).
+    asked: HashMap<ProviderId, u64>,
+    /// Held while a subscription is asked: two programs that renew the same sign-in at once can lose it.
+    asking: HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>,
     /// When each waiting account was last asked whether it still has to wait ([`early`]).
     looked: HashMap<Key, u64>,
     /// Accounts that are being asked now.
@@ -201,6 +208,7 @@ pub(crate) fn observe(core: &Core, ev: &Event) {
     match ev {
         Event::AgentUpserted(info) => observe_agent(core, info),
         Event::AgentRemoved { id, .. } => holds::forget(core, *id),
+        Event::AuthChanged(AuthStatus { provider, state: AuthState::SignedIn { .. } }) => ask::signed_in(core, provider),
         _ => {}
     }
 }
@@ -357,7 +365,7 @@ pub(crate) async fn record_meter(core: &Arc<Core>, agent: AgentId, meter: UsageM
             }
         }
         UsageMeter::Windows { windows } => {
-            book_windows(core, &key, windows.clone());
+            book_windows(core, &key, windows.clone(), MeterSource::Stream);
             early::read(core, &key, &windows, None);
             check_pause(core, &key).await;
         }
@@ -371,8 +379,8 @@ pub(crate) async fn record_meter(core: &Arc<Core>, agent: AgentId, meter: UsageM
 }
 
 /// The windows of a subscription as the provider just gave them: booked, and told to clients when they are news.
-fn book_windows(core: &Core, key: &Key, windows: Vec<UsageWindow>) {
-    let report = book::merge_windows(&mut inner(core), key.clone(), windows, now(core));
+fn book_windows(core: &Core, key: &Key, windows: Vec<UsageWindow>, source: MeterSource) {
+    let report = book::merge_windows(&mut inner(core), key.clone(), windows, source, now(core));
     if let Some(r) = report {
         core.publish(Event::UsageChanged(r));
     }
@@ -572,11 +580,23 @@ fn status(core: &Arc<Core>, agent: Option<AgentId>) -> RpcResult<UsageStatus> {
     Ok(UsageStatus { providers, agents, caps, pause_on_warning, pause_at_pct })
 }
 
-/// `RefreshUsage`: OpenRouter's `/key` (credits left and the limit) is the one endpoint asked; the other providers'
-/// numbers come with their turns. A subscription whose agents wait is asked in the background whether they still have to.
+/// `RefreshUsage`: OpenRouter's `/key` (credits left and the limit) and the subscriptions that can be asked
+/// ([`ask`]); the other providers' numbers come with their turns. A subscription whose agents wait is asked in the
+/// background whether they still have to.
 async fn refresh(core: &Arc<Core>, provider: Option<ProviderId>) -> RpcResult<()> {
+    let (failed, credit) = tokio::join!(ask::ask(core, provider.as_ref()), refresh_credit(core, provider.as_ref()));
     early::look(core, provider.as_ref(), true);
-    if !provider.as_ref().is_none_or(|p| *p == ProviderId::OpenRouter) {
+    for (p, why) in failed {
+        if provider.is_some() {
+            return Err(RpcError::new(ErrorCode::Unavailable, format!("The usage of {} could not be read: {why}", p.display_name())));
+        }
+        tracing::info!(provider = %p, "usage was not refreshed: {why}");
+    }
+    credit
+}
+
+async fn refresh_credit(core: &Arc<Core>, provider: Option<&ProviderId>) -> RpcResult<()> {
+    if !provider.is_none_or(|p| *p == ProviderId::OpenRouter) {
         return Ok(());
     }
     match crate::providers::openrouter_credits(core).await {
@@ -655,6 +675,7 @@ async fn tick(core: &Arc<Core>) -> Duration {
         }
         holds::spawn_resumes(core, list, holds::Ended::Reset);
         early::look(core, None, false);
+        ask::when_due(core);
     }
     book_pending(core).await;
     let now = self::now(core);

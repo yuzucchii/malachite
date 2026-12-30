@@ -15,7 +15,7 @@ mlc usage refresh
 
 ## 1. What the owner gets
 
-* **Subscriptions** (Claude Code through the `claude` CLI, the ChatGPT sign-in) show **windows**: "Claude · 5-hour 42%
+* **Subscriptions** (Claude Code through the `claude` CLI, the ChatGPT sign-in, Grok through the `grok` CLI) show **windows**: "Claude · 5-hour 42%
   · resets 2:00 pm", "weekly 90% · resets Fri 2:00 pm". **API keys** show tokens and dollars ("$1.24 of $5.00").
   Without any data: "N turns in the last 5 h (estimate)". Tokens stay in a tooltip.
 * **Wait for the reset.** When a provider says "limit reached, resets at T", the agent goes to **Waiting until T**
@@ -156,8 +156,11 @@ As built:
   Subscription sessions record no dollars (the CLI's `total_cost_usd` is list price; not shown). `spend_check` runs
   before each model step; over the cap → a SpendCap hold with no T. Swarm = the spawn-tree root plus descendants.
 * **Unknown meter**: a ring of turn timestamps per provider+account gives `turns_5h`; Claude Code turns count too.
-* No calls to undocumented usage endpoints (`/wham/usage`, CLI control requests); meters come only from what turns
-  already return, plus OpenRouter `/key` on RefreshUsage.
+* **Asking.** Meters come with the turns. A subscription that can say what is used without spending any of it is asked as well
+  (`Backend::usage`, `mlc-daemon/src/usage/ask.rs`): every 10 minutes, after a sign-in and on RefreshUsage. ChatGPT: `/wham/usage`, the one
+  `codex` asks for its `/status`. Grok: `_x.ai/billing` of its CLI (`specs/grok.md` §5). Claude is not asked: its numbers come with every turn, and no documented way asks for them.
+  One question at a time per subscription: two programs that renew the same sign-in at once can lose it.
+  OpenRouter's `/key` is asked on RefreshUsage.
 
 As built:
 * A `Rejected` meter alone does not end a turn: it makes the next refusal of a request (a `RateLimited` with any hint,
@@ -171,7 +174,7 @@ As built:
   over its cap is refused ("… is still over its cap (…): raise the cap first, then resume it"). The owner's resume posts
   "Resumed; continuing.".
 * Turns for the estimate are counted when an agent goes from not busy to busy.
-* The book of reports is in memory (rebuilt from the next turns); holds, caps, spend and parked messages are stored.
+* The book of reports is in memory (asked again after a start, or rebuilt from the next turns); holds, caps, spend and parked messages are stored.
 * Spend: pricing waits at most 3 s for the model's price; tokens × price is used only when no `Metered` meter came
   that turn.
 * The timer task starts with the socket server (`server::accept_loop`).
@@ -214,6 +217,7 @@ As built:
 Tested only with canned answers, not with the real provider:
 * Claude's `allowed_warning` and `rejected` events, and the error text of the `result` at a real limit.
 * ChatGPT's `x-codex-*` headers and `codex.rate_limits` event against the live backend.
+* ChatGPT's `/wham/usage` and Grok's `_x.ai/billing` with every plan: the shapes are those their own programs read.
 * OpenRouter's `is_byok` / `upstream_inference_cost` on a real BYOK request.
 * A 7-day hold resuming by itself across a Mac sleep (the timer is tested with a moved clock).
 

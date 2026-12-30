@@ -1,4 +1,4 @@
-//! The sandboxes of the programs that the daemon starts itself on Linux: the ADK runner, `codex` and `gemini` for `delegate`,
+//! The sandboxes of the programs that the daemon starts itself on Linux: the ADK runner, `grok`, `codex` and `gemini` for `delegate`,
 //! the readers of untrusted files. What `adk::sandbox_profile` and `perceive`'s `own_profile` say to Seatbelt, said to
 //! [`mlc_jail`]. (Commands: `mlc_policy::enclosed`. `claude`: `mlc_claude_code`.)
 
@@ -39,6 +39,21 @@ pub(crate) fn adk(cfg: &DaemonConfig, session: &AgentSessionConfig, state_dir: &
         docker: mlc_jail::agent_docker(),
         ..Jail::default()
     }
+}
+
+/// Where `grok` finds the folder with the sign-in inside.
+pub(crate) const GROK_LOGIN: &str = "/run/malachite/grok-login";
+
+/// The Grok CLI of an agent: as the runner of ADK, with the sign-in writable (a renewed one has to be kept) and nothing else of
+/// the folder it is in.
+pub(crate) fn grok(cfg: &DaemonConfig, session: &AgentSessionConfig, binary: &Path, state_dir: &Path, bridge_dir: &Path, login: Option<&mlc_grok::Login>) -> Jail {
+    let mut jail = adk(cfg, session, state_dir, bridge_dir, None);
+    jail.read = vec![binary.to_path_buf(), session.mlc_binary.clone()];
+    jail.read.extend(session.extra_read_dirs.iter().chain(&session.project_dirs).cloned());
+    if let Some(login) = login.filter(|l| l.dir.is_absolute() && !mlc_policy::is_never_read(&l.file())) {
+        jail.folders.push(Folder { at: GROK_LOGIN.into(), from: login.dir.clone(), write: vec![mlc_grok::Login::NAMES.into()], hide: vec![], whole: true });
+    }
+    jail
 }
 
 /// Where `codex` finds its own folder inside.

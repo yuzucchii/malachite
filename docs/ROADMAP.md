@@ -20,6 +20,7 @@ One line per piece of work, checked against the code on 2026-12-23. How a piece 
 | Pragma: workflows of many agents in phases, with reviews | `mlc-daemon/src/workflow` | `specs/pragma.md`, `specs/pragma-engine.md` |
 | Disk space: what is used, cleaning, packed builds | `mlc-daemon/src/storage`, `mlc-buildstore` | `specs/build-store.md` |
 | Providers, keys, effort; Gemini by Google sign-in and ADK | `mlc-providers`, `mlc-adk` | `specs/providers.md`, `specs/gemini.md` |
+| Agents on a Grok subscription | `mlc-grok` | `specs/grok.md` (lists what is not checked) |
 | Signed releases and updates | `mlc-release`, `mlc-subzero` | `specs/updates.md` (lists what is missing) |
 | The desktop app: dock, chat, terminal as a widget, scrolling, layout by size | `mlc-ui-*` | `ARCHITECTURE.md` "UI crates", `specs/scroll.md` |
 | iPhone and iPad Simulator widget (macOS only) | `mlc-sim`, `mlc-ui-sim` | `ARCHITECTURE.md`, `specs/simulator.md` (lists what is missing) |

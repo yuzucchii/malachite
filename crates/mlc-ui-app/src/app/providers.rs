@@ -68,6 +68,9 @@ const MAX_KEY_CHARS: usize = 1024;
 pub(super) const GOOGLE_SIGNIN_COMMAND: &str = "agents-cli login -i";
 /// What installs the ADK runtime (gemini.md §9). Copied, never run by the page.
 pub(super) const ADK_INSTALL_COMMAND: &str = "mlc adk install";
+/// Signs in to Grok, and installs its program (docs/specs/grok.md).
+pub(super) const GROK_SIGNIN_COMMAND: &str = "grok login";
+pub(super) const GROK_INSTALL_COMMAND: &str = "curl -fsSL https://x.ai/cli/install.sh | bash";
 
 /// An entry of a dropdown, how many show before it scrolls, the width of its list and the height of the rest of it
 /// (search, gaps, border); below the list of providers there is a foot with the catalog's line and the switch.
@@ -1161,7 +1164,7 @@ fn configured(p: &ProviderState, auth: Option<&AuthState>) -> bool {
             _ => false,
         },
         ProviderId::Custom(_) => true,
-        _ if google_signin(p) => signin_line(p).is_some_and(|(signed_in, _)| signed_in) || matches!(auth, Some(AuthState::Error { .. })),
+        _ if program_signin(p) => signin_line(p).is_some_and(|(signed_in, _)| signed_in) || matches!(auth, Some(AuthState::Error { .. })),
         _ => p.keys.has_key() || !p.keys.detected.is_empty() || p.keys.base_url.is_some() || p.keys.signed_in.is_some(),
     }
 }
@@ -1304,10 +1307,13 @@ fn can_add_key(p: &ProviderState) -> bool {
 /// A row that signs in with Google (Application Default Credentials) instead of a key (gemini.md §2).
 pub(super) fn google_signin(p: &ProviderState) -> bool { p.entry.as_ref().is_some_and(|e| e.uses_google_adc()) }
 
-/// What a Google sign-in row says about itself: `(signed in, text)`. Signed in: "Signed in as you@x · project p".
+/// A row whose sign-in is made with a program in a terminal: Google's, and Grok's.
+fn program_signin(p: &ProviderState) -> bool { google_signin(p) || p.id.is_grok_cli() }
+
+/// What such a row says about itself: `(signed in, text)`. Signed in: "Signed in as you@x · project p".
 /// Otherwise the daemon's note (signed out with the command to run, no project, an expired sign-in).
 pub(super) fn signin_line(p: &ProviderState) -> Option<(bool, String)> {
-    if !google_signin(p) {
+    if !program_signin(p) {
         return None;
     }
     if let Some(si) = &p.keys.signed_in {
@@ -1321,13 +1327,21 @@ pub(super) fn signin_line(p: &ProviderState) -> Option<(bool, String)> {
     if let Some(n) = note.filter(|n| n.starts_with("Signed in")) {
         return Some((true, n.split(". ").next().unwrap_or(n).trim_end_matches('.').to_string()));
     }
-    Some((false, note.map_or_else(|| format!("Not signed in. Run `{GOOGLE_SIGNIN_COMMAND}` in a terminal, then come back."), str::to_string)))
+    let command = if p.id.is_grok_cli() { GROK_SIGNIN_COMMAND } else { GOOGLE_SIGNIN_COMMAND };
+    Some((false, note.map_or_else(|| format!("Not signed in. Run `{command}` in a terminal, then come back."), str::to_string)))
 }
 
 /// The commands an open Google sign-in row offers to copy. The `google-cloud` row always offers the sign-in (to sign
 /// in, or again as someone else); the ADK row offers `mlc adk install` when its note asks for it, else the sign-in
-/// while it is not signed in.
+/// while it is not signed in. Grok's is as the ADK row.
 pub(super) fn copy_commands(p: &ProviderState) -> Vec<&'static str> {
+    if p.id.is_grok_cli() {
+        return match signin_line(p) {
+            Some((true, _)) => Vec::new(),
+            _ if p.note.as_deref().is_some_and(|n| n.contains(GROK_INSTALL_COMMAND)) => vec![GROK_INSTALL_COMMAND],
+            _ => vec![GROK_SIGNIN_COMMAND],
+        };
+    }
     if !google_signin(p) {
         return Vec::new();
     }
@@ -1716,6 +1730,7 @@ impl ProvidersPage {
             (ProviderId::OpenRouter, "OpenRouter", "One key for almost every model"),
             (ProviderId::OpenAi, "ChatGPT", "Sign in with the plan you have"),
             (ProviderId::ClaudeCode, "Claude Code", "Your Claude plan, through the claude program"),
+            (ProviderId::from_slug(mlc_protocol::providers::GROK_CLI), "Grok", "Your Grok plan, through the grok program"),
         ];
         let choices = usual.into_iter().filter(|(id, ..)| state_of(s, id).is_some()).map(|(id, name, what)| {
             let slug = id.to_string();
@@ -1903,7 +1918,7 @@ impl ProvidersPage {
         let mut body = stack().w_full().gap(px(10.)).px(px(ROW_INSET)).pb(px(16.)).pt(px(12.)).border_t_1().border_color(c.border).children(account);
         let muted = |text: SharedString| div().min_w_0().text_size(t.metrics.text_sm).text_color(c.text_muted).child(text);
 
-        if google_signin(p) {
+        if program_signin(p) {
             return self.signin_body(p, body, cx);
         }
         if !p.id.uses_api_keys() || p.entry.is_none() {
@@ -2061,13 +2076,16 @@ impl ProvidersPage {
             .child(div().min_w_0().child(text));
         let mut buttons = line().flex_wrap().gap(px(8.));
         for command in copy_commands(p) {
-            let (label, tip) = if command == GOOGLE_SIGNIN_COMMAND {
+            let signs_in = matches!(command, GOOGLE_SIGNIN_COMMAND | GROK_SIGNIN_COMMAND);
+            let (label, tip) = if signs_in {
                 ("Copy sign-in command", "Copies the command. Run it in a terminal; this page updates when the sign-in is there.")
+            } else if command == GROK_INSTALL_COMMAND {
+                ("Copy install command", "Copies the command. Run it in a terminal to install the program these agents run with.")
             } else {
                 ("Copy install command", "Copies the command. Run it in a terminal to install Google's ADK for these agents.")
             };
             let provider = p.id.clone();
-            let what = if command == GOOGLE_SIGNIN_COMMAND { "signin" } else { "install" };
+            let what = if signs_in { "signin" } else { "install" };
             buttons = buttons.child(tagged(
                 format!("keys:copy-{what}:{slug}"),
                 Button::new(id_of(&["keys-copy", what, &slug]), label)
@@ -2078,7 +2096,7 @@ impl ProvidersPage {
                     .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| page.copy_command(&provider, command, cx))),
             ));
         }
-        let testable = signed_in && p.entry.as_ref().is_some_and(|e| !e.is_adk_backend());
+        let testable = signed_in && google_signin(p) && p.entry.as_ref().is_some_and(|e| !e.is_adk_backend());
         if testable {
             let busy = self.busy.contains(&Op::SignIn(p.id.clone()));
             let provider = p.id.clone();

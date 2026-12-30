@@ -53,7 +53,10 @@ pub struct Harness {
 }
 
 impl Harness {
-    pub async fn start() -> Harness {
+    pub async fn start() -> Harness { Self::start_with(vec![]).await }
+
+    /// With these backends in place of the daemon's own for their providers.
+    pub async fn start_with(backends: Vec<mlc_llm::Backend>) -> Harness {
         let root = isolate(None);
         let dir = tempfile::Builder::new().prefix("t").tempdir_in(root).unwrap().keep();
         let mut cfg = DaemonConfig::with_data_dir(dir.join("h"));
@@ -65,6 +68,7 @@ impl Harness {
         cfg.chordinator = false;
         cfg.restore_agents = false;
         cfg.claude_binary = Some(dir.join("no-claude-here"));
+        cfg.extra_backends = backends;
         let daemon = Daemon::start(cfg).await.expect("daemon starts");
         let client = Client::connect(daemon.socket_path(), "providers-test").await.expect("client connects");
         client.call(Request::Subscribe { category: None }).await.unwrap();

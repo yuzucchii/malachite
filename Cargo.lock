@@ -4513,6 +4513,7 @@ dependencies = [
  "mlc-buildstore",
  "mlc-claude-code",
  "mlc-client",
+ "mlc-grok",
  "mlc-index",
  "mlc-jail",
  "mlc-llm",
@@ -4565,6 +4566,24 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "mlc-grok"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "libc",
+ "mlc-jail",
+ "mlc-llm",
+ "mlc-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "which",
 ]
 
 [[package]]

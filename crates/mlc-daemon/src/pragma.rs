@@ -58,7 +58,11 @@ pub(crate) async fn worker_model(core: &Core, orchestrator: &AgentInfo) -> Resul
         return Err(unusable(format!("provider `{}` is not set up here", preset.provider)));
     }
     if !crate::spawn::has_usable_key(core, &preset.provider) {
-        return Err(unusable(if crate::adk::is_adk(&preset.provider) { crate::adk::note(core) } else { format!("provider `{}` has no usable API key or sign-in", preset.provider) }));
+        return Err(unusable(match &preset.provider {
+            p if crate::adk::is_adk(p) => crate::adk::note(core),
+            p if p.is_grok_cli() => crate::grok::note(),
+            p => format!("provider `{p}` has no usable API key or sign-in"),
+        }));
     }
     let model = crate::spawn::resolve_model(core, &preset.provider, preset.model.trim()).await.map_err(|e| unusable(e.to_string()))?;
     if crate::spawn::makes_media(core, &preset.provider, &model).await {
